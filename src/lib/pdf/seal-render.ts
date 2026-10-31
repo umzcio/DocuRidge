@@ -640,12 +640,34 @@ function drawWrappedLines(
   }
 }
 
-/** `text`, or as much of it as fits in `width` followed by "...". */
-function fitText(text: string, width: number, font: PDFFont, size: number): string {
-  if (font.widthOfTextAtSize(text, size) <= width) return text;
-  let end = text.length;
-  while (end > 0 && font.widthOfTextAtSize(`${text.slice(0, end)}...`, size) > width) end--;
-  return end > 0 ? `${text.slice(0, end)}...` : '';
+/**
+ * Longest text `fitText` measures. An audit-page line is at most 495pt wide
+ * and drawn at 7pt or more, and the narrowest Helvetica glyph (quotesingle)
+ * is 191/1000 em, so no more than about 370 characters ever fit: cutting a
+ * longer (WinAnsi-safe, so one unit per character) text here first gives the
+ * same result. Stored names and filenames from before their caps can be
+ * arbitrarily long.
+ */
+const FIT_TEXT_MAX_CHARS = 512;
+
+/**
+ * `text`, or the longest start of it that fits in `width` followed by "...".
+ * Each added character widens the text (pdf-lib's standard-font widths have
+ * no negative kerning), so the cut point is found by bisection.
+ */
+export function fitText(text: string, width: number, font: PDFFont, size: number): string {
+  const cut = text.length > FIT_TEXT_MAX_CHARS;
+  const t = cut ? text.slice(0, FIT_TEXT_MAX_CHARS) : text;
+  if (!cut && font.widthOfTextAtSize(t, size) <= width) return t;
+  // The longest prefix `lo` (0 = none) whose `${prefix}...` fits.
+  let lo = 0;
+  let hi = t.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (font.widthOfTextAtSize(`${t.slice(0, mid)}...`, size) <= width) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo > 0 ? `${t.slice(0, lo)}...` : '';
 }
 
 /**

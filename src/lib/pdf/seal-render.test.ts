@@ -11,7 +11,7 @@ vi.mock('../logger', () => { throw new Error('seal-render must not import ../log
 vi.mock('../crypto/org-key', () => { throw new Error('seal-render must not import ../crypto/org-key'); });
 vi.mock('../audit/envelope', () => { throw new Error('seal-render must not import ../audit/envelope'); });
 
-import { renderSealedEnvelope, runSealJob, type SealRenderInput, type SealRenderWarning } from './seal-render';
+import { fitText, renderSealedEnvelope, runSealJob, type SealRenderInput, type SealRenderWarning } from './seal-render';
 import { canonicalJson, hexToBytes, sha256Hex } from '../audit/canonical';
 import { sealedContentDigestFromBytes, type SealedContentDigest } from './content-digest';
 import { PdfDecodeLimitError } from './decode-limits';
@@ -435,6 +435,53 @@ describe('the audit page', () => {
     expect(inside(recipient), recipient.text).toBe(true);
     expect(recipient.text.endsWith(`...  SIGNED at ${new Date('2026-10-24T15:20:00Z').toUTCString()}`)).toBe(true);
     expect(recipient.text.startsWith('- Alice SIGNED at Mon, <aaa')).toBe(true);
+  });
+});
+
+describe('fitText', () => {
+  /** The character-at-a-time search it replaced. */
+  function linearFit(text: string, width: number, font: Awaited<ReturnType<PDFDocument['embedFont']>>, size: number): string {
+    if (font.widthOfTextAtSize(text, size) <= width) return text;
+    let end = text.length;
+    while (end > 0 && font.widthOfTextAtSize(`${text.slice(0, end)}...`, size) > width) end--;
+    return end > 0 ? `${text.slice(0, end)}...` : '';
+  }
+
+  it('cuts at the same place as the character-at-a-time search', async () => {
+    const helv = await (await PDFDocument.create()).embedFont(StandardFonts.Helvetica);
+    // Deterministic pseudo-random WinAnsi text, narrow and wide glyphs mixed.
+    const alphabet = " 'il.,|-ABCDMWmw0123456789_éß\"()";
+    let seed = 7;
+    const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648);
+    for (let i = 0; i < 120; i++) {
+      const length = next() % 700;
+      const text = Array.from({ length }, () => alphabet[next() % alphabet.length]).join('');
+      const width = 5 + (next() % 495);
+      for (const size of [7, 9]) {
+        expect(fitText(text, width, helv, size), `${length} chars in ${width}pt at ${size}pt`).toBe(linearFit(text, width, helv, size));
+      }
+    }
+    // The narrowest glyph, past the measuring cap: still the longest prefix that fits.
+    const quotes = "'".repeat(2000);
+    expect(fitText(quotes, 495, helv, 7)).toBe(linearFit(quotes, 495, helv, 7));
+  });
+
+  it('seals a 100,000-character stored filename, title and recipient name quickly', async () => {
+    const base = input([{ bytes: await sourcePdf(1, 'doc'), fields: [] }]);
+    const long = 'x'.repeat(100_000);
+    const started = performance.now();
+    const bytes = await renderSealedEnvelope({
+      ...base,
+      auditPage: {
+        ...base.auditPage,
+        items: [{ title: long, documentFile: { sha256: 'a'.repeat(64) }, canonicalSha256: 'c'.repeat(64) }],
+        recipients: [{ name: long, email: `${long}@example.com`, signingStatus: 'SIGNED', signedAt: null }],
+        fields: [{ type: 'ATTACHMENT', recipient: { name: long }, attachment: { filename: long, sha256: 'b'.repeat(64), sizeBytes: 2048 } }],
+      },
+    }, signer());
+    expect(performance.now() - started).toBeLessThan(3000);
+    const texts = auditTextLines((await PDFDocument.load(bytes)).getPage(1)).map((l) => l.text);
+    expect(texts.some((t) => /sha256:b{12}\.\.\./.test(t))).toBe(true);
   });
 });
 
