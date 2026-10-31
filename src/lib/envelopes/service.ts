@@ -2,7 +2,14 @@ import { Prisma, EnvelopeStatus, FieldType, RecipientRole } from '@prisma/client
 import { prisma } from '../prisma';
 import { authorize, type AuthnContext } from '../authz/can';
 import { recordEnvelopeEvent } from '../audit/envelope';
-import { prepareUploadedPdf, saveUploadedPdf, scanFile, UploadValidationError } from '../storage';
+import {
+  CHANGED_SINCE_REVIEW_MESSAGE,
+  prepareUploadedPdf,
+  saveUploadedPdf,
+  scanFile,
+  UploadValidationError,
+  type PreparedUpload,
+} from '../storage';
 import { childLogger } from '../logger';
 import { assertCanAddField } from './field-caps';
 import { getEnvelopeSealLimits, type PdfSealCost } from '../pdf/seal-limits';
@@ -57,8 +64,6 @@ async function assertSealableWith(
   }
 }
 
-export const CHANGED_SINCE_REVIEW_MESSAGE = 'This document changed since you reviewed it. Add it again.';
-
 /**
  * What a sender reviews before saving: the canonical copy `addEnvelopeFile`
  * would store for `buffer`, made by the same checks and the same worker job
@@ -86,6 +91,8 @@ export async function addEnvelopeFile(args: {
    * When set, a stored copy with other bytes is refused before any row is written.
    */
   reviewedCanonicalSha256?: string;
+  /** `prepareUploadedPdf(buffer)`, when the caller already ran it (see `saveUploadedPdf`). */
+  prepared?: PreparedUpload;
 }) {
   const env = await loadEnvelopeForMutation(args.ctx, args.envelopeId);
 
@@ -110,9 +117,11 @@ export async function addEnvelopeFile(args: {
     orgId: args.ctx.orgId,
     buffer: args.buffer,
     declaredMime: args.declaredMime,
+    prepared: args.prepared,
   });
   // The sender placed fields on the copy they reviewed; signers and the seal
-  // get the stored one. They must be the same bytes.
+  // get the stored one. They must be the same bytes. The builder's action
+  // compares before it creates anything; this is the backstop.
   if (args.reviewedCanonicalSha256 !== undefined && args.reviewedCanonicalSha256 !== stored.canonical.sha256) {
     log.warn({ envelopeId: env.id }, 'stored canonical copy differs from the reviewed one');
     throw new UploadValidationError('changed_since_review', CHANGED_SINCE_REVIEW_MESSAGE);

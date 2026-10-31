@@ -195,9 +195,11 @@ export async function saveUploadedPdf(args: {
   orgId: string;
   buffer: Buffer;
   declaredMime: string;
+  /** `prepareUploadedPdf(buffer)`'s result when the caller already has it (one canonicalize job, not two). */
+  prepared?: PreparedUpload;
 }): Promise<StoredFile & { canonical: StoredCanonical }> {
   const env = getEnv();
-  const prepared = await prepareUploadedPdf(args.buffer);
+  const prepared = args.prepared ?? await prepareUploadedPdf(args.buffer);
   // From here on, work with the (possibly decrypted) buffer.
   // The hash + storage path is computed from this — re-uploading the same
   // encrypted source gives the same content-addressed path because the
@@ -551,6 +553,9 @@ export type UploadValidationCode =
   | 'envelope_too_complex'
   /** The canonical copy stored is not the one the sender reviewed (by its sha256). */
   | 'changed_since_review';
+
+/** The stored canonical copy is not the one the sender reviewed (`changed_since_review`). */
+export const CHANGED_SINCE_REVIEW_MESSAGE = 'This document changed since you reviewed it. Add it again.';
 
 export class UploadValidationError extends Error {
   readonly code: UploadValidationCode;

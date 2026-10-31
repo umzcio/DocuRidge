@@ -36,8 +36,8 @@ vi.mock('../pdf-worker/runner', async (importOriginal) => {
   return { ...actual, runPdfJob: vi.fn(actual.runPdfJob) };
 });
 
-import { CHANGED_SINCE_REVIEW_MESSAGE, addEnvelopeFile, previewEnvelopeFile } from './service';
-import { UploadValidationError, saveUploadedPdf } from '../storage';
+import { addEnvelopeFile, previewEnvelopeFile } from './service';
+import { CHANGED_SINCE_REVIEW_MESSAGE, UploadValidationError, prepareUploadedPdf, saveUploadedPdf } from '../storage';
 import { AuthorizationError } from '../authz/can';
 import { runPdfJob } from '../pdf-worker/runner';
 
@@ -109,6 +109,22 @@ describe('previewEnvelopeFile', () => {
 
     expect(err).toBeInstanceOf(UploadValidationError);
     expect((err as UploadValidationError).code).toBe('envelope_too_complex');
+  });
+});
+
+describe('addEnvelopeFile with a copy the caller already prepared', () => {
+  it('stores it without a second canonicalize job', async () => {
+    const buffer = await contract();
+    const prepared = await prepareUploadedPdf(buffer);
+    vi.mocked(runPdfJob).mockClear();
+
+    await addEnvelopeFile({
+      ctx, envelopeId: 'env1', buffer, declaredMime: 'application/pdf', filename: 'contract.pdf',
+      reviewedCanonicalSha256: prepared.canonical.sha256, prepared,
+    });
+
+    expect(runPdfJob).not.toHaveBeenCalled();
+    expect(mocks.createFile).toHaveBeenCalledWith({ data: expect.objectContaining({ canonicalSha256: prepared.canonical.sha256 }) });
   });
 });
 

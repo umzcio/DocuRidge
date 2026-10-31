@@ -7,7 +7,8 @@ export async function createAndSendEnvelopeAction(_previous: unknown, formData: 
     __submittedFields: JSON.parse(String(formData.get('fields'))),
     __submittedDocuments: JSON.parse(String(formData.get('documents'))),
   });
-  return { ok: true };
+  // A test can set the server's answer (for example a refusal).
+  return (window as unknown as { __submitResult?: unknown }).__submitResult ?? { ok: true };
 }
 
 /**

@@ -301,3 +301,29 @@ test('annotation preview matches the saved PDF rendering', async ({ page }) => {
   await expect(dialog.locator('[data-pdf-preview]')).toHaveAttribute('data-loaded', 'true');
   expect(await canvas.evaluate((c: HTMLCanvasElement) => c.toDataURL())).toBe(preview);
 });
+
+test('a save refused because the stored copy differs from the reviewed one leaves the builder usable to add the document again', async ({ page }) => {
+  await upload(page);
+  const message = 'contract.pdf: This document changed since you reviewed it. Add it again.';
+  // The server refuses before creating anything: no envelopeId in its answer.
+  await page.evaluate(m => { (window as any).__submitResult = { ok: false, error: m }; }, message);
+  await page.getByRole('button', { name: /continue to prepare/i }).click();
+  await page.getByRole('button', { name: /save draft/i }).click();
+  const region = page.getByRole('region', { name: 'Document preparation' });
+  await expect(region.getByRole('alert')).toContainText(message);
+  await expect(region.getByRole('link', { name: 'Open existing envelope' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /save draft/i })).toBeEnabled();
+  await expect(page.getByRole('button', { name: /^send for signature/i })).toBeEnabled();
+  // Back out, remove the document and add it again; then saving works.
+  await page.getByRole('button', { name: /exit/i }).click();
+  await page.getByRole('button', { name: 'Remove contract.pdf', exact: true }).click();
+  await page.evaluate(() => { delete (window as any).__submitResult; (window as any).__submittedPdf = undefined; });
+  const pdf = await PDFDocument.create();
+  pdf.addPage([600, 800]);
+  await page.getByLabel('Add PDF documents').setInputFiles({ name: 'contract.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await pdf.save()) });
+  await expect(page.getByText(/^1 page ·/)).toBeVisible();
+  await page.getByRole('button', { name: /continue to prepare/i }).click();
+  await page.getByRole('button', { name: /save draft/i }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__submittedPdf?.length || 0)).toBeGreaterThan(0);
+  expect(await page.evaluate(() => (window as any).__submittedDocuments)).toHaveLength(1);
+});

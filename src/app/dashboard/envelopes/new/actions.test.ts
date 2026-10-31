@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
 const auth = vi.hoisted(() => ({
   session: null as null | { user: { id: string }; orgId: string; role: string },
   checkRateLimit: vi.fn(),
+  prepareUploadedPdf: vi.fn(),
 }));
 vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
 vi.mock('next/navigation', () => ({ redirect: (url: string) => { throw new Error(`REDIRECT:${url}`); } }));
@@ -20,6 +21,10 @@ vi.mock('@/lib/envelopes/lifecycle', () => ({ sendEnvelope: mocks.sendEnvelope }
 vi.mock('@/lib/prisma', () => ({ prisma: {
   envelope: { update: mocks.envelopeUpdate }, envelopeMeta: { upsert: mocks.metaUpsert },
 } }));
+vi.mock('@/lib/storage', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/storage')>()),
+  prepareUploadedPdf: auth.prepareUploadedPdf,
+}));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: auth.checkRateLimit }));
 vi.mock('@/lib/logger', () => ({ childLogger: () => ({ warn: vi.fn(), error: vi.fn() }) }));
 
@@ -48,6 +53,10 @@ beforeEach(() => {
   vi.resetAllMocks();
   auth.session = { user: { id: 'user' }, orgId: 'org', role: 'ADMIN' };
   auth.checkRateLimit.mockResolvedValue({ allowed: true, count: 1, limit: 30, retryAfterSeconds: 60 });
+  // The canonical copy made at save is the one the builder reviewed.
+  auth.prepareUploadedPdf.mockImplementation(async (buffer: Buffer) => ({
+    buffer, canonical: { bytes: new Uint8Array(), sha256: REVIEWED, pageCount: 1, sealCost: { pages: 1, objects: 1, bytes: 1 } },
+  }));
   mocks.createDraft.mockResolvedValue({ id: 'envelope' });
   mocks.addEnvelopeFile.mockResolvedValue({ item: { id: 'item', pageCount: 1 } });
   mocks.addRecipient.mockResolvedValue({ id: 'recipient' });
@@ -213,9 +222,11 @@ describe('create-and-send validation before persistence', () => {
 });
 
 describe('the reviewed canonical copy', () => {
-  it('passes each document\'s reviewed sha256 to addEnvelopeFile', async () => {
+  it('passes each document\'s reviewed sha256 and its prepared copy (one canonicalize job) to addEnvelopeFile', async () => {
     await expect(createAndSendEnvelopeAction({ ok: false }, submission())).rejects.toThrow('REDIRECT:/dashboard/envelopes/envelope');
-    expect(mocks.addEnvelopeFile).toHaveBeenCalledWith(expect.objectContaining({ reviewedCanonicalSha256: REVIEWED }));
+    expect(auth.prepareUploadedPdf).toHaveBeenCalledOnce();
+    const prepared = await auth.prepareUploadedPdf.mock.results[0]!.value;
+    expect(mocks.addEnvelopeFile).toHaveBeenCalledWith(expect.objectContaining({ reviewedCanonicalSha256: REVIEWED, prepared }));
   });
 
   it('refuses a document with no reviewed sha256 before creating a draft', async () => {
@@ -226,12 +237,26 @@ describe('the reviewed canonical copy', () => {
     expect(mocks.createDraft).not.toHaveBeenCalled();
   });
 
-  it('refuses, before any invite, when the stored copy is not the reviewed one', async () => {
-    mocks.addEnvelopeFile.mockRejectedValue(new UploadValidationError('changed_since_review', 'This document changed since you reviewed it. Add it again.'));
+  it('refuses a copy other than the reviewed one before creating anything, and leaves the builder free to retry', async () => {
+    auth.prepareUploadedPdf.mockImplementation(async (buffer: Buffer) => ({
+      buffer, canonical: { bytes: new Uint8Array(), sha256: 'e'.repeat(64), pageCount: 1, sealCost: { pages: 1, objects: 1, bytes: 1 } },
+    }));
     const result = await createAndSendEnvelopeAction({ ok: false }, submission());
-    expect(result).toEqual({ ok: false, envelopeId: 'envelope', error: expect.stringContaining('This document changed since you reviewed it. Add it again.') });
+    // No envelopeId: the builder does not block its Save/Send buttons.
+    expect(result).toEqual({ ok: false, error: 'test.pdf: This document changed since you reviewed it. Add it again.' });
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+    expect(mocks.metaUpsert).not.toHaveBeenCalled();
+    expect(mocks.envelopeUpdate).not.toHaveBeenCalled();
+    expect(mocks.addEnvelopeFile).not.toHaveBeenCalled();
     expect(mocks.addRecipient).not.toHaveBeenCalled();
     expect(mocks.sendEnvelope).not.toHaveBeenCalled();
+  });
+
+  it('answers an upload refusal at save before creating anything, naming the document', async () => {
+    auth.prepareUploadedPdf.mockRejectedValue(new UploadValidationError('busy', 'DocuRidge is busy processing other documents. Try again in a minute.'));
+    const result = await createAndSendEnvelopeAction({ ok: false }, submission());
+    expect(result).toEqual({ ok: false, error: 'test.pdf: DocuRidge is busy processing other documents. Try again in a minute.' });
+    expect(mocks.createDraft).not.toHaveBeenCalled();
   });
 });
 

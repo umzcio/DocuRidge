@@ -15,7 +15,7 @@ import {
 import { sendEnvelope } from '@/lib/envelopes/lifecycle';
 import { prisma } from '@/lib/prisma';
 import { childLogger } from '@/lib/logger';
-import { UploadValidationError } from '@/lib/storage';
+import { CHANGED_SINCE_REVIEW_MESSAGE, prepareUploadedPdf, UploadValidationError, type PreparedUpload } from '@/lib/storage';
 import { can } from '@/lib/authz/can';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { getEnvelopeSealLimits } from '@/lib/pdf/seal-limits';
@@ -308,6 +308,26 @@ export async function createAndSendEnvelopeAction(
 
   const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
 
+  // Make each document's canonical copy and compare it with the one the
+  // sender reviewed before anything is created, so a refusal leaves no draft
+  // behind and the builder stays usable: the sender removes the document and
+  // adds it again. addEnvelopeFile stores these same copies (no second job).
+  const prepared: PreparedUpload[] = [];
+  for (let i = 0; i < files.length; i++) {
+    const desc = parsedDocs[i]!;
+    try {
+      prepared.push(await prepareUploadedPdf(Buffer.from(await files[i]!.arrayBuffer())));
+    } catch (err) {
+      if (!(err instanceof UploadValidationError)) throw err;
+      log.warn({ code: err.code }, 'upload validation failed');
+      return { ok: false, error: `${desc.filename}: ${err.message}` };
+    }
+    if (prepared[i]!.canonical.sha256 !== desc.canonicalSha256) {
+      log.warn({ document: i + 1 }, 'canonical copy differs from the reviewed one');
+      return { ok: false, error: `${desc.filename}: ${CHANGED_SINCE_REVIEW_MESSAGE}` };
+    }
+  }
+
   let envelopeId: string | undefined;
   try {
     const env = await createDraft(ctx, { title: input.title, message: input.message });
@@ -345,14 +365,14 @@ export async function createAndSendEnvelopeAction(
     for (let i = 0; i < files.length; i++) {
       const file = files[i]!;
       const desc = parsedDocs[i]!;
-      const buffer = Buffer.from(await file.arrayBuffer());
       const { item } = await addEnvelopeFile({
         ctx,
         envelopeId: env.id,
-        buffer,
+        buffer: Buffer.from(await file.arrayBuffer()),
         declaredMime: file.type || 'application/pdf',
         filename: desc.filename || file.name,
         reviewedCanonicalSha256: desc.canonicalSha256,
+        prepared: prepared[i],
       });
       itemByClientId.set(desc.clientId, item.id);
       pageCountByClientId.set(desc.clientId, item.pageCount);
