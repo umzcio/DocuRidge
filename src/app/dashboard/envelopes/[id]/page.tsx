@@ -812,6 +812,7 @@ function activityMeta(type: string): { verb: string; icon: React.ReactNode; tone
     case 'recipient.access_code_unlocked': return { verb: 'unlocked the document with an access code', icon: <LockIcon />, tone: 'bg-status-sent-bg text-status-sent' };
     case 'recipient.access_code_locked': return { verb: 'was locked out after repeated wrong access codes', icon: <LockIcon />, tone: 'bg-destructive-bg text-destructive' };
     case 'recipient.field_filled':     return { verb: 'filled a field', icon: <PenIcon />, tone: 'bg-muted text-muted-foreground' };
+    case 'recipient.attachment_uploaded': return { verb: 'uploaded an attachment', icon: <FilePlusIcon />, tone: 'bg-muted text-muted-foreground' };
     case 'recipient.signed':           return { verb: 'signed the document', icon: <Check />, tone: 'bg-success-bg text-success' };
     case 'recipient.declined':         return { verb: 'declined to sign', icon: <X />, tone: 'bg-destructive-bg text-destructive' };
     case 'email.sent':                 return { verb: 'received the signing email', icon: <MailIcon />, tone: 'bg-muted text-muted-foreground' };
@@ -844,6 +845,7 @@ function certEventLabel(type: string): string {
     case 'recipient.declined':      return 'DECLINED';
     case 'recipient.consent_given': return 'CONSENT';
     case 'recipient.field_filled':  return 'FILLED';
+    case 'recipient.attachment_uploaded': return 'ATTACHED';
     case 'envelope.advanced':       return 'ADVANCED';
     case 'envelope.cloned':         return 'CLONED';
     case 'envelope.forwarded':      return 'FORWARDED';

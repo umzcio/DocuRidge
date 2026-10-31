@@ -48,6 +48,8 @@ export type EnvelopeEventType =
   | 'recipient.access_code_unlocked'
   | 'recipient.access_code_locked'
   | 'recipient.field_filled'
+  /** A recipient uploaded (or replaced) the file for an ATTACHMENT field. */
+  | 'recipient.attachment_uploaded'
   | 'recipient.signed'
   | 'recipient.declined'
   | 'recipient.skipped_by_condition'

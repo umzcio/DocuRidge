@@ -739,6 +739,11 @@ export interface StagedRecipientFile {
  * signatures, and the field is still this recipient's attachment field. The
  * file is moved into place only then, inside the transaction. Returns false,
  * having written nothing, otherwise; the caller discards the staged file.
+ *
+ * Each upload, a replacement included, appends `recipient.attachment_uploaded`
+ * (field, recipient, stored filename, sha256, size, MIME type) to the audit
+ * chain in the same transaction, so the sealed manifest records every file a
+ * signer attached independently of the drawn audit page.
  */
 export async function attachRecipientFile(args: {
   envelopeId: string;
@@ -746,9 +751,11 @@ export async function attachRecipientFile(args: {
   jti: string;
   fieldId: string;
   file: StagedRecipientFile;
+  ipAddress?: string | null;
+  userAgent?: string | null;
 }): Promise<boolean> {
   const { file } = args;
-  return prisma.$transaction(async (tx) => {
+  return commitWithEnvelopeEvents(args.envelopeId, async (tx, record) => {
     // A no-op write: it takes the recipient row lock with the CAS condition,
     // so a concurrent sign, decline, reassignment or re-pin is serialised
     // with this, and the envelope write below takes the envelope row lock in
@@ -769,6 +776,24 @@ export async function attachRecipientFile(args: {
     });
     if (!field) return false;
 
+    // Locks the chain after the recipient and envelope rows, as the signing
+    // commit does; before the file moves, so a seal fence refusing the
+    // append (the transaction is then run again) leaves nothing behind.
+    await record({
+      envelopeId: args.envelopeId,
+      type: 'recipient.attachment_uploaded',
+      actorRecipientId: args.recipientId,
+      ipAddress: args.ipAddress ?? null,
+      userAgent: args.userAgent ?? null,
+      data: {
+        fieldId: args.fieldId,
+        recipientId: args.recipientId,
+        filename: file.filename,
+        sha256: file.sha256,
+        sizeBytes: file.sizeBytes,
+        mimeType: file.mimeType,
+      },
+    });
     await file.commit();
     const row = {
       recipientId: args.recipientId,

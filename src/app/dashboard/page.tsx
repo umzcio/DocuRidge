@@ -346,6 +346,7 @@ function eventVerb(type: string): string {
     case 'recipient.access_code_unlocked': return 'unlocked with access code on';
     case 'recipient.access_code_locked': return 'was locked out by wrong access codes on';
     case 'recipient.field_filled': return 'filled a field on';
+    case 'recipient.attachment_uploaded': return 'uploaded an attachment to';
     case 'envelope.advanced': return 'advanced to next signer on';
     case 'email.sent': return 'sent an email about';
     case 'email.failed': return 'failed to send email for';

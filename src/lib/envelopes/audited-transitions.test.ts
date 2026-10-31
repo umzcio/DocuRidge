@@ -1523,6 +1523,51 @@ describe('a recipient attachment is recorded only for the link that is still cur
     })).resolves.toBe(false);
     expect(file.commit).not.toHaveBeenCalled();
   });
+
+  const uploads = () => db.state.audit.filter((e) => e.type === 'recipient.attachment_uploaded');
+
+  it('appends recipient.attachment_uploaded to the chain with the stored file\'s identity', async () => {
+    const before = db.state.audit.length;
+    await expect(attachRecipientFile({
+      envelopeId: 'env1', recipientId: 'r1', jti: originalJti, fieldId: 'fa', file: staged(),
+      ipAddress: '203.0.113.9', userAgent: 'vitest',
+    })).resolves.toBe(true);
+
+    expect(uploads()).toHaveLength(1);
+    expect(uploads()[0]).toMatchObject({
+      envelopeId: 'env1', actorRecipientId: 'r1', ipAddress: '203.0.113.9', userAgent: 'vitest',
+      data: { fieldId: 'fa', recipientId: 'r1', filename: 'proof.pdf', sha256: 'ab'.repeat(32), sizeBytes: 3, mimeType: 'application/pdf' },
+    });
+    // Chained after what was there, like every other event.
+    expect(db.state.audit).toHaveLength(before + 1);
+    expect(uploads()[0]!.prevHash).toBe(db.state.audit[before - 1]?.eventHash ?? '0'.repeat(64));
+  });
+
+  it('records a replacement upload as a second event; the chain keeps both', async () => {
+    await attach(staged());
+    const second = { ...staged(), filename: 'proof-v2.pdf', sha256: 'cd'.repeat(32), sizeBytes: 9 };
+    await expect(attach(second)).resolves.toBe(true);
+
+    expect(uploads().map((e) => (e.data as { filename: string; sha256: string }).filename)).toEqual(['proof.pdf', 'proof-v2.pdf']);
+    expect((uploads()[1]!.data as { sha256: string }).sha256).toBe('cd'.repeat(32));
+    expect(attachments().get('fa')).toMatchObject({ filename: 'proof-v2.pdf', sha256: 'cd'.repeat(32) });
+  });
+
+  it('leaves no event, no attachment row and no moved file when the transaction fails', async () => {
+    const file = staged();
+    db.failAuditInsert = true;
+
+    await expect(attach(file)).rejects.toThrow('audit insert failed');
+
+    expect(uploads()).toHaveLength(0);
+    expect(attachments().size).toBe(0);
+    expect(file.commit).not.toHaveBeenCalled();
+  });
+
+  it('records no event for a refused upload', async () => {
+    await expect(attach(staged(), 'older-jti')).resolves.toBe(false);
+    expect(uploads()).toHaveLength(0);
+  });
 });
 
 describe('a replacement recipient does not inherit the previous holder\'s access-code lockout', () => {

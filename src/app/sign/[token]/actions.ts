@@ -342,7 +342,7 @@ export async function uploadAttachmentAction(
   formData: FormData,
 ): Promise<AttachmentActionState> {
   const headerStore = await headers();
-  const { ipAddress } = captureClientContext(headerStore);
+  const { ipAddress, userAgent } = captureClientContext(headerStore);
 
   const rl = await checkRateLimit(`ip:${ipAddress}`, 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
@@ -404,6 +404,8 @@ export async function uploadAttachmentAction(
       jti: session.jti,
       fieldId: field.id,
       file: stored,
+      ipAddress,
+      userAgent,
     });
   } finally {
     await stored.discard();

@@ -135,3 +135,49 @@ describe('the sealed chain ends with envelope.completed on every path', () => {
     expect((await verifySealedPdf(retry.bytes, trust())).ok).toBe(true);
   });
 });
+
+describe('a recipient attachment in the sealed chain', () => {
+  it('carries every upload of the file (a replacement too) in the signed manifest, and verifies', async () => {
+    // An upload, then a replacement, before the signature.
+    const uploads = [
+      { filename: 'proof.pdf', sha256: 'ab'.repeat(32), sizeBytes: 2048 },
+      { filename: 'proof-v2.pdf', sha256: 'cd'.repeat(32), sizeBytes: 4096 },
+    ];
+    const signed = history.pop()!;
+    for (const [i, u] of uploads.entries()) {
+      history.push(await prepareEnvelopeEvent({
+        key: state.key, prior: history.at(-1)!, createdAt: new Date(`2026-10-24T15:1${i + 1}:00.000Z`),
+        event: {
+          envelopeId: 'env1', type: 'recipient.attachment_uploaded', actorRecipientId: 'r1',
+          data: { fieldId: 'fa', recipientId: 'r1', ...u, mimeType: 'application/pdf' },
+        },
+      }));
+    }
+    history.push(await prepareEnvelopeEvent({
+      key: state.key, prior: history.at(-1)!, createdAt: new Date('2026-10-24T15:20:00.000Z'),
+      event: { envelopeId: 'env1', type: 'recipient.signed', actorRecipientId: signed.actorRecipientId },
+    }));
+    state.envelope = {
+      ...envelope('IN_PROGRESS', history, null),
+      fields: [{
+        id: 'fa', envelopeItemId: 'item1', recipientId: 'r1', type: 'ATTACHMENT', page: 1,
+        x: 0.1, y: 0.1, w: 0.3, h: 0.05, value: null, meta: null,
+        recipient: { name: 'Alice', email: 'alice@example.com' },
+        attachment: { ...uploads[1], mimeType: 'application/pdf' },
+      }],
+    };
+
+    const build = await buildSealedEnvelope({
+      envelopeId: 'env1',
+      completion: { completedAt: COMPLETED_AT, actor: { ipAddress: '203.0.113.9', userAgent: 'vitest' } },
+    });
+
+    const events = (build.manifest as unknown as { auditChain: { events: Array<{ type: string; data: unknown }> } }).auditChain.events;
+    expect(events.filter((e) => e.type === 'recipient.attachment_uploaded').map((e) => e.data)).toEqual(
+      uploads.map((u) => ({ fieldId: 'fa', recipientId: 'r1', ...u, mimeType: 'application/pdf' })),
+    );
+    const result = await verifySealedPdf(build.bytes, trust());
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+  });
+});
