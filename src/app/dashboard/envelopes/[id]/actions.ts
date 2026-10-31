@@ -13,7 +13,7 @@ import {
   removePendingRecipient,
   retryEnvelopeSealing,
 } from '@/lib/envelopes/lifecycle';
-import { createDraft, addEnvelopeFile, addRecipient, addField, prepareDocumentsToCopy, type DocumentToCopy } from '@/lib/envelopes/service';
+import { createDraft, addEnvelopeFile, addRecipient, addField } from '@/lib/envelopes/service';
 import { commitWithEnvelopeEvents, recordEnvelopeEvent } from '@/lib/audit/envelope';
 import {
   CorrectEnvelopeSchema,
@@ -23,7 +23,7 @@ import {
   isActionableRole,
   parseExpirationInput,
 } from './correction';
-import { UploadValidationError } from '@/lib/storage';
+import { readPdfFromStorage, UploadValidationError } from '@/lib/storage';
 import { prisma } from '@/lib/prisma';
 import { revalidatePath } from 'next/cache';
 import { childLogger } from '@/lib/logger';
@@ -133,11 +133,8 @@ export async function retrySealingAction(
  * tokens, signatures, audit chain, attachments, send/sign timestamps. The
  * source envelope is untouched apart from a single `envelope.cloned` audit
  * event recording the new envelope's id. Redirects to the new draft's
- * builder so the sender can edit before send.
- *
- * The copied fields were placed on each document's canonical copy, so a
- * document the canonicalizer now prepares differently is refused (see
- * `prepareDocumentsToCopy`) before anything is created; the error names it.
+ * builder so the sender can edit before send. Refusals (an upload the
+ * pipeline refuses, a missing envelope, no permission) come back as state.
  */
 export interface CloneEnvelopeState {
   error?: string;
@@ -177,42 +174,36 @@ export async function cloneEnvelopeAction(
   });
   if (!source) return { error: 'Envelope not found.' };
 
-  // 0. Each document's original, checked against the canonical copy its
-  //    fields were placed on, before anything is created.
-  let documents: DocumentToCopy[];
-  try {
-    documents = await prepareDocumentsToCopy(ctx, source.items.map((it) => ({
-      title: it.title, documentFileId: it.documentFileId, storagePath: it.documentFile.storagePath,
-    })));
-  } catch (err) {
-    if (err instanceof UploadValidationError) {
-      log.warn({ sourceId, code: err.code }, 'clone refused');
-      return { error: err.message };
-    }
-    throw err;
-  }
-
   // 1. New draft
   const draft = await createDraft(ctx, {
     title: `Copy of ${source.title}`.slice(0, 200),
     message: source.message ?? undefined,
   });
 
-  // 2. Items — add each stored original via the same upload pipeline so
-  //    storagePath is content-addressed (sha matches the source). A new
-  //    EnvelopeItem row is created, with the page count of its canonical
-  //    copy, which must still be the source's.
+  // 2. Items — re-read each PDF buffer from storage and add via the same
+  //    upload pipeline so storagePath is content-addressed (sha matches the
+  //    source). A new EnvelopeItem row is created, with the page count of
+  //    its canonical copy.
+  //    The canonical copy made here may differ from the source's (a newer
+  //    canonicalizer): the clone is a DRAFT, and its sender reviews the
+  //    server's canonical copy on the draft page before sending it.
   const itemMap = new Map<string, string>(); // sourceItemId → newItemId
-  for (const [i, it] of source.items.entries()) {
-    const { item: newItem } = await addEnvelopeFile({
-      ctx,
-      envelopeId: draft.id,
-      buffer: documents[i]!.buffer,
-      declaredMime: 'application/pdf',
-      filename: it.title,
-      reviewedCanonicalSha256: documents[i]!.canonicalSha256,
-    });
-    itemMap.set(it.id, newItem.id);
+  for (const it of source.items) {
+    try {
+      const buf = await readPdfFromStorage(it.documentFile.storagePath);
+      const { item: newItem } = await addEnvelopeFile({
+        ctx,
+        envelopeId: draft.id,
+        buffer: Buffer.from(buf),
+        declaredMime: 'application/pdf',
+        filename: it.title,
+      });
+      itemMap.set(it.id, newItem.id);
+    } catch (err) {
+      if (!(err instanceof UploadValidationError)) throw err;
+      log.warn({ sourceId, newId: draft.id, code: err.code }, 'clone document refused');
+      return { error: `"${it.title}" could not be copied: ${err.message} The new draft "Copy of ${source.title}" is incomplete; delete it from your drafts.` };
+    }
   }
 
   // 3. Recipients — preserve signingOrder + role + roleLabel. Routing

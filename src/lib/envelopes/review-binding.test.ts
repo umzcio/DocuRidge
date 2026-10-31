@@ -14,7 +14,6 @@ const mocks = vi.hoisted(() => ({
   createFile: vi.fn(),
   createItem: vi.fn(),
   recordEvent: vi.fn(),
-  ensureCanonical: vi.fn(),
 }));
 
 vi.mock('../env', () => ({ getEnv: () => ({ MAX_UPLOAD_BYTES: 26214400, UPLOADS_DIR: uploadsDir }) }));
@@ -32,18 +31,12 @@ vi.mock('../prisma', () => ({
   },
 }));
 vi.mock('../audit/envelope', () => ({ recordEnvelopeEvent: mocks.recordEvent }));
-vi.mock('../pdf/canonical-source', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../pdf/canonical-source')>()),
-  ensureCanonicalDocument: mocks.ensureCanonical,
-}));
 vi.mock('../pdf-worker/runner', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../pdf-worker/runner')>();
   return { ...actual, runPdfJob: vi.fn(actual.runPdfJob) };
 });
 
-import { CHANGED_SINCE_REVIEW_MESSAGE, addEnvelopeFile, prepareDocumentsToCopy, previewEnvelopeFile } from './service';
-import { CanonicalRefusedError } from '../pdf/canonical-source';
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { CHANGED_SINCE_REVIEW_MESSAGE, addEnvelopeFile, previewEnvelopeFile } from './service';
 import { UploadValidationError, saveUploadedPdf } from '../storage';
 import { AuthorizationError } from '../authz/can';
 import { runPdfJob } from '../pdf-worker/runner';
@@ -133,46 +126,5 @@ describe('addEnvelopeFile with the reviewed sha256', () => {
     expect(mocks.createFile).not.toHaveBeenCalled();
     expect(mocks.createItem).not.toHaveBeenCalled();
     expect(mocks.recordEvent).not.toHaveBeenCalled();
-  });
-});
-
-describe('prepareDocumentsToCopy (clone)', () => {
-  async function stored(name: string, buffer: Buffer) {
-    mkdirSync(join(uploadsDir, 'org1'), { recursive: true });
-    writeFileSync(join(uploadsDir, 'org1', name), buffer);
-    return { title: name, documentFileId: `df-${name}`, storagePath: `org1/${name}` };
-  }
-
-  it('returns each original with the source\'s canonical sha256 when its copy is made the same way today', async () => {
-    const buffer = await contract();
-    const today = (await previewEnvelopeFile({ ctx, buffer })).sha256;
-    mocks.ensureCanonical.mockResolvedValue({ sha256: today });
-
-    const docs = await prepareDocumentsToCopy(ctx, [await stored('a.pdf', buffer)]);
-
-    expect(docs).toEqual([{ title: 'a.pdf', buffer, canonicalSha256: today }]);
-    expect(mocks.ensureCanonical).toHaveBeenCalledWith('df-a.pdf');
-  });
-
-  it('refuses, naming every document whose copy is now made differently', async () => {
-    const same = await contract(1);
-    const sameSha = (await previewEnvelopeFile({ ctx, buffer: same })).sha256;
-    mocks.ensureCanonical.mockImplementation(async (id: string) => ({ sha256: id === 'df-same.pdf' ? sameSha : 'f'.repeat(64) }));
-    const items = [await stored('old.pdf', await contract(2)), await stored('same.pdf', same), await stored('older.pdf', await contract(3))];
-
-    const err = await prepareDocumentsToCopy(ctx, items).catch((e: unknown) => e);
-
-    expect(err).toBeInstanceOf(UploadValidationError);
-    expect((err as UploadValidationError).code).toBe('changed_since_review');
-    expect((err as Error).message).toBe(
-      '"old.pdf" must be added again: DocuRidge now prepares it differently. "older.pdf" must be added again: DocuRidge now prepares it differently.',
-    );
-  });
-
-  it('refuses a source document whose canonical copy was refused', async () => {
-    mocks.ensureCanonical.mockRejectedValue(new CanonicalRefusedError('visible_annotations'));
-    const err = await prepareDocumentsToCopy(ctx, [await stored('a.pdf', await contract())]).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(UploadValidationError);
-    expect((err as Error).message).toMatch(/^"a\.pdf" can't be copied: /);
   });
 });
