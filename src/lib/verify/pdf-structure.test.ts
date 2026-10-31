@@ -431,6 +431,13 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
       return Buffer.from(text.replace(from, to), 'latin1');
     };
 
+    /** Replace `from` with `to` once, where it lies after the xref table (no offset moves). */
+    const patchAfterXref = (bytes: Uint8Array, from: string, to: string): Uint8Array => {
+      const text = Buffer.from(bytes).toString('latin1');
+      expect(text.indexOf(from)).toBeGreaterThan(text.lastIndexOf('\nxref'));
+      return Buffer.from(text.replace(from, to), 'latin1');
+    };
+
     it('refuses a ) after the catalog\'s endobj, with a carrier holding a forged page', async () => {
       // pdf-lib skips the stray byte; pdf.js lexes one token past endobj,
       // fails to fetch the catalog, rebuilds the xref from the raw bytes and
@@ -452,6 +459,43 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
     it('refuses a comment between objects', async () => {
       const bytes = writeClassic(objects.map((o) => (o.num === catalogNum() ? { ...o, after: '\n% note' } : o)), trailer);
       expect((await verify(bytes)).code).toBe('object_framing');
+    });
+
+    it('refuses a forged page dictionary hidden in a comment inside a signed object', async () => {
+      // pdf-lib, and so the digest, skip the comment; a raw-bytes repair
+      // indexes the `N 0 obj` in it, and that copy of the page draws an
+      // unreferenced stream of plain drawing operators.
+      const page = doc.getPage(0).ref.objectNumber;
+      const ops = { num: nextNumber(), body: streamBody('<< /Length 25 >>', '1 0 0 rg 0 0 612 792 re f') };
+      const forged = bodyOf(page).body.toString('latin1').replace(/\/Contents\s+(\[[^\]]*\]|\d+ 0 R)/, `/Contents ${ops.num} 0 R`).replace(/[\r\n]+/g, ' ');
+      const bytes = writeClassic([
+        ...withBody(catalogNum(), (b) => edit(b, (t) => t.replace('<<', `<<\n%${page} 0 obj ${forged}\n`))),
+        ops,
+      ], trailer);
+      await expectRefusedBeforeDigest(bytes, 'object_framing');
+    });
+
+    it('refuses a comment inside an object of an object stream', async () => {
+      const font = bodyOf(fontRef(doc).objectNumber);
+      const commented = { num: font.num, body: edit(font.body, (t) => t.replace('<<', `<<\n%${pageContentRef(doc).objectNumber} 0 obj\n`)) };
+      const bytes = writeWithObjectStream(objects.filter((o) => o.num !== font.num), { num: nextNumber(), members: [commented] }, trailer);
+      const result = await verify(bytes);
+      expect(result.code).toBe('object_framing');
+      expect(result.reason).toMatch(/comment/);
+    });
+
+    it('refuses a comment inside the trailer dictionary', async () => {
+      expect((await verify(patchAfterXref(writeClassic(objects, trailer), 'trailer\n<<', 'trailer\n<<\n% x\n'))).code).toBe('object_framing');
+    });
+
+    it('accepts a % inside a literal string and inside stream data', async () => {
+      const info = (doc.context.trailerInfo.Info as PDFRef).objectNumber;
+      const bytes = writeClassic([
+        ...withBody(info, (b) => appendToDict(b, '/Note (100% genuine)')),
+        { num: nextNumber(), body: streamBody('<< /Length 18 >>', 'q % not a remark Q') },
+      ], trailer);
+      const result = await verify(bytes);
+      expect(result.ok, result.reason).toBe(true);
     });
 
     it('refuses an object with no endobj', async () => {

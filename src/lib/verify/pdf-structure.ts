@@ -77,7 +77,9 @@
  *                         and reads /F and /DP in place of /Filter and
  *                         /DecodeParms, so the two decode different entries
  *                         or objects (and pdf.js may reject and repair)
- *   object_framing        an object not closed by `endobj`, or any byte but
+ *   object_framing        an object not closed by `endobj`, a comment inside
+ *                         an object or the trailer (pdf-lib skips it, a
+ *                         raw-bytes repair indexes an `N G obj` in it), or any byte but
  *                         whitespace between objects, the cross-reference
  *                         section and `startxref` (comments only between the
  *                         header and the first object): pdf-lib skips such
@@ -190,6 +192,7 @@ interface ObjectParserInternals {
   parseDict(): PDFDict;
   parseDictOrStream(): PDFObject;
   parseName(): PDFName;
+  skipComment(): boolean;
 }
 
 /** The pdf-lib 1.17 parser internals this check instruments, per instance. */
@@ -318,6 +321,8 @@ interface SyntaxWatch {
   onTopObject?(object: PDFObject, start: number, end: number): void;
   /** Every stream parsed, with its data range in this parser's bytes. */
   onStream(stream: PDFRawStream, dataStart: number, dataEnd: number, depth: number): void;
+  /** Whether the parser is inside an object (or the trailer), where a comment is refused. */
+  inBody(): boolean;
   problem(code: ParseProblemCode, message: string): void;
 }
 
@@ -326,7 +331,14 @@ interface SyntaxWatch {
  * stream's): every name it reads must be spelled exactly as pdf-lib writes
  * that name (`asString()`: `#xx` with upper-case hex, only for characters
  * that need it), every dictionary must spell each key once, every reference
- * must be to generation 0, and each stream's data range is reported.
+ * must be to generation 0, no comment may sit inside an object, and each
+ * stream's data range is reported.
+ *
+ * pdf-lib skips a comment wherever it skips whitespace, so a comment inside a
+ * signed object leaves the digest unchanged; pdf.js's raw-bytes repair reads
+ * through it and indexes any `N G obj` it holds. pdf-lib never writes a
+ * comment after the header. (String and stream data are read without
+ * skipping comments, so a `%` there is not one.)
  */
 function watchObjectSyntax(parser: ObjectParserInternals, watch: SyntaxWatch): void {
   let depth = 0;
@@ -376,6 +388,16 @@ function watchObjectSyntax(parser: ObjectParserInternals, watch: SyntaxWatch): v
       frame.keys.add(name);
     }
     return name;
+  };
+
+  const skipComment = parser.skipComment.bind(parser);
+  parser.skipComment = (): boolean => {
+    const start = parser.bytes.offset();
+    const skipped = skipComment();
+    if (skipped && watch.inBody()) {
+      watch.problem('object_framing', `A comment (at byte ${start}) sits inside an object; pdf-lib skips it, but a viewer repairing the file reads object syntax inside it.`);
+    }
+    return skipped;
   };
 
   // parseDictOrStream reads a stream's data with exactly one bytes.slice(start, end).
@@ -462,8 +484,11 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
   // The indirect object being parsed, if any: its body, its stream's
   // framing, and (for an object stream) what that stream's parser read.
   let current: ObjectRecord | undefined;
+  let inTrailer = false;
   let first = true;
   watchObjectSyntax(parser, {
+    // From an object's `N G obj` to its `endobj`, and in the trailer dictionary.
+    inBody: () => current !== undefined || inTrailer,
     onTopObject: (object, _start, end) => {
       if (current) {
         current.object = object;
@@ -489,6 +514,7 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
       onStream: () => {
         objectStream.holdsStream = true;
       },
+      inBody: () => true,
       problem,
     });
   });
@@ -553,7 +579,12 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
   parser.maybeParseTrailerDict = (): void => {
     const before = context.trailerInfo;
     lastDict = undefined;
-    maybeParseTrailerDict();
+    inTrailer = true;
+    try {
+      maybeParseTrailerDict();
+    } finally {
+      inTrailer = false;
+    }
     if (context.trailerInfo !== before && lastDict) {
       layout.trailerDicts.push(lastDict);
       layout.trailerEnds.push(parser.bytes.offset());
