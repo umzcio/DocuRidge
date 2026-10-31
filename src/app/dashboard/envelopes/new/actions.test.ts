@@ -2,13 +2,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   createDraft: vi.fn(), addEnvelopeFile: vi.fn(), addRecipient: vi.fn(),
-  addField: vi.fn(), sendEnvelope: vi.fn(),
+  addField: vi.fn(), sendEnvelope: vi.fn(), previewEnvelopeFile: vi.fn(),
   envelopeUpdate: vi.fn(), metaUpsert: vi.fn(),
+}));
+const auth = vi.hoisted(() => ({
+  session: null as null | { user: { id: string }; orgId: string; role: string },
+  checkRateLimit: vi.fn(),
 }));
 vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
 vi.mock('next/navigation', () => ({ redirect: (url: string) => { throw new Error(`REDIRECT:${url}`); } }));
 vi.mock('@/lib/auth/session', () => ({
-  getSession: async () => ({ user: { id: 'user' }, orgId: 'org', role: 'ADMIN' }),
+  getSession: async () => auth.session,
   captureClientContext: () => ({ ipAddress: '127.0.0.1' }),
 }));
 vi.mock('@/lib/envelopes/service', () => mocks);
@@ -16,11 +20,14 @@ vi.mock('@/lib/envelopes/lifecycle', () => ({ sendEnvelope: mocks.sendEnvelope }
 vi.mock('@/lib/prisma', () => ({ prisma: {
   envelope: { update: mocks.envelopeUpdate }, envelopeMeta: { upsert: mocks.metaUpsert },
 } }));
+vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: auth.checkRateLimit }));
 vi.mock('@/lib/logger', () => ({ childLogger: () => ({ warn: vi.fn(), error: vi.fn() }) }));
 
-import { createAndSendEnvelopeAction } from './actions';
+import { createAndSendEnvelopeAction, previewDocumentAction } from './actions';
 import { UploadValidationError } from '@/lib/storage';
 
+/** The sha256 of the canonical copy the builder reviewed. */
+const REVIEWED = 'c'.repeat(64);
 const signer = { clientId: 'signer', name: 'Test Signer', email: 'signer@example.com', signingOrder: 1, role: 'SIGNER' };
 const approver = { clientId: 'approver', name: 'Test Approver', email: 'approver@example.com', signingOrder: 2, role: 'APPROVER' };
 const field = { id: 'field', documentClientId: 'document', recipientClientId: 'signer', type: 'SIGNATURE', page: 1, x: 0.1, y: 0.2, w: 0.2, h: 0.1, required: true };
@@ -28,7 +35,7 @@ const field = { id: 'field', documentClientId: 'document', recipientClientId: 's
 function submission(options: { recipients?: object[]; fields?: object[]; intent?: string; autoReminders?: string } = {}) {
   const data = new FormData();
   data.set('document', new File(['%PDF-test'], 'test.pdf', { type: 'application/pdf' }));
-  data.set('documents', JSON.stringify([{ clientId: 'document', filename: 'test.pdf', pageCount: 1, order: 1 }]));
+  data.set('documents', JSON.stringify([{ clientId: 'document', filename: 'test.pdf', pageCount: 1, order: 1, canonicalSha256: REVIEWED }]));
   data.set('recipients', JSON.stringify(options.recipients ?? [signer]));
   data.set('fields', JSON.stringify(options.fields ?? [field]));
   data.set('title', 'Signing test');
@@ -39,6 +46,8 @@ function submission(options: { recipients?: object[]; fields?: object[]; intent?
 
 beforeEach(() => {
   vi.resetAllMocks();
+  auth.session = { user: { id: 'user' }, orgId: 'org', role: 'ADMIN' };
+  auth.checkRateLimit.mockResolvedValue({ allowed: true, count: 1, limit: 30, retryAfterSeconds: 60 });
   mocks.createDraft.mockResolvedValue({ id: 'envelope' });
   mocks.addEnvelopeFile.mockResolvedValue({ item: { id: 'item', pageCount: 1 } });
   mocks.addRecipient.mockResolvedValue({ id: 'recipient' });
@@ -75,7 +84,7 @@ describe('create-and-send validation before persistence', () => {
     const data = submission({
       fields: Array.from({ length: 2001 }, (_, i) => ({ ...field, id: `f${i}`, page: (i % 20) + 1 })),
     });
-    data.set('documents', JSON.stringify([{ clientId: 'document', filename: 'test.pdf', pageCount: 20, order: 1 }]));
+    data.set('documents', JSON.stringify([{ clientId: 'document', filename: 'test.pdf', pageCount: 20, order: 1, canonicalSha256: REVIEWED }]));
     await expect(createAndSendEnvelopeAction({ ok: false }, data)).resolves.toEqual({
       ok: false,
       error: 'An envelope can have at most 2000 fields.',
@@ -129,7 +138,7 @@ describe('create-and-send validation before persistence', () => {
     // The client claims 7 pages; the stored item (from the canonical file) has 2.
     mocks.addEnvelopeFile.mockResolvedValue({ item: { id: 'item', pageCount: 2 } });
     const data = submission({ fields: [{ ...field, page: 2 }, { ...field, id: 'field-3', page: 3 }] });
-    data.set('documents', JSON.stringify([{ clientId: 'document', filename: 'test.pdf', pageCount: 7, order: 1 }]));
+    data.set('documents', JSON.stringify([{ clientId: 'document', filename: 'test.pdf', pageCount: 7, order: 1, canonicalSha256: REVIEWED }]));
 
     const result = await createAndSendEnvelopeAction({ ok: false }, data);
 
@@ -147,7 +156,7 @@ describe('create-and-send validation before persistence', () => {
   it('accepts fields within the stored page count, whatever the client sent', async () => {
     mocks.addEnvelopeFile.mockResolvedValue({ item: { id: 'item', pageCount: 3 } });
     const data = submission({ fields: [{ ...field, page: 3 }] });
-    data.set('documents', JSON.stringify([{ clientId: 'document', filename: 'test.pdf', pageCount: 1, order: 1 }]));
+    data.set('documents', JSON.stringify([{ clientId: 'document', filename: 'test.pdf', pageCount: 1, order: 1, canonicalSha256: REVIEWED }]));
 
     await expect(createAndSendEnvelopeAction({ ok: false }, data)).rejects.toThrow('REDIRECT:/dashboard/envelopes/envelope');
     expect(mocks.addField).toHaveBeenCalledWith(expect.objectContaining({ page: 3 }));
@@ -200,5 +209,77 @@ describe('create-and-send validation before persistence', () => {
     expect(result.error).toMatch(/Documents.*could not be read/i);
     expect(result.error).not.toContain('private-content');
     expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+});
+
+describe('the reviewed canonical copy', () => {
+  it('passes each document\'s reviewed sha256 to addEnvelopeFile', async () => {
+    await expect(createAndSendEnvelopeAction({ ok: false }, submission())).rejects.toThrow('REDIRECT:/dashboard/envelopes/envelope');
+    expect(mocks.addEnvelopeFile).toHaveBeenCalledWith(expect.objectContaining({ reviewedCanonicalSha256: REVIEWED }));
+  });
+
+  it('refuses a document with no reviewed sha256 before creating a draft', async () => {
+    const data = submission();
+    data.set('documents', JSON.stringify([{ clientId: 'document', filename: 'test.pdf', pageCount: 1, order: 1 }]));
+    const result = await createAndSendEnvelopeAction({ ok: false }, data);
+    expect(result.error).toMatch(/add it again/i);
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it('refuses, before any invite, when the stored copy is not the reviewed one', async () => {
+    mocks.addEnvelopeFile.mockRejectedValue(new UploadValidationError('changed_since_review', 'This document changed since you reviewed it. Add it again.'));
+    const result = await createAndSendEnvelopeAction({ ok: false }, submission());
+    expect(result).toEqual({ ok: false, envelopeId: 'envelope', error: expect.stringContaining('This document changed since you reviewed it. Add it again.') });
+    expect(mocks.addRecipient).not.toHaveBeenCalled();
+    expect(mocks.sendEnvelope).not.toHaveBeenCalled();
+  });
+});
+
+describe('previewDocumentAction', () => {
+  const pdf = () => {
+    const data = new FormData();
+    data.set('document', new File(['%PDF-original'], 'contract.pdf', { type: 'application/pdf' }));
+    return data;
+  };
+
+  it('returns the canonical bytes, sha256 and page count for the uploaded file', async () => {
+    mocks.previewEnvelopeFile.mockResolvedValue({ bytes: Buffer.from('%PDF-canonical'), sha256: REVIEWED, pageCount: 3 });
+    const result = await previewDocumentAction(pdf());
+    expect(result).toEqual({ ok: true, canonical: new Uint8Array(Buffer.from('%PDF-canonical')), sha256: REVIEWED, pageCount: 3 });
+    expect(mocks.previewEnvelopeFile).toHaveBeenCalledWith({
+      ctx: { userId: 'user', orgId: 'org', role: 'ADMIN' }, buffer: Buffer.from('%PDF-original'),
+    });
+    expect(auth.checkRateLimit).toHaveBeenCalledWith('preview:org:user', 'document_preview');
+    // Nothing is created.
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+    expect(mocks.addEnvelopeFile).not.toHaveBeenCalled();
+  });
+
+  it('refuses without a session, or for a role that cannot create envelopes, before any work', async () => {
+    auth.session = null;
+    expect(await previewDocumentAction(pdf())).toEqual({ ok: false, error: 'Sign in required.' });
+    auth.session = { user: { id: 'user' }, orgId: 'org', role: 'VIEWER' };
+    expect(await previewDocumentAction(pdf())).toEqual({ ok: false, error: 'You do not have permission to prepare envelopes.' });
+    expect(auth.checkRateLimit).not.toHaveBeenCalled();
+    expect(mocks.previewEnvelopeFile).not.toHaveBeenCalled();
+  });
+
+  it('is rate-limited per user', async () => {
+    auth.checkRateLimit.mockResolvedValue({ allowed: false, count: 31, limit: 30, retryAfterSeconds: 20 });
+    const result = await previewDocumentAction(pdf());
+    expect(result).toEqual({ ok: false, error: expect.stringMatching(/wait a minute/i) });
+    expect(mocks.previewEnvelopeFile).not.toHaveBeenCalled();
+  });
+
+  it('answers a refusal with the save path\'s message, and anything else with a fixed text', async () => {
+    mocks.previewEnvelopeFile.mockRejectedValueOnce(new UploadValidationError('not_pdf', 'File does not look like a PDF.'));
+    expect(await previewDocumentAction(pdf())).toEqual({ ok: false, error: 'File does not look like a PDF.' });
+    mocks.previewEnvelopeFile.mockRejectedValueOnce(new Error('ENOENT /srv/private/path'));
+    expect(await previewDocumentAction(pdf())).toEqual({ ok: false, error: 'This PDF could not be prepared for review. Try adding it again.' });
+  });
+
+  it('asks for a file when none was sent', async () => {
+    expect(await previewDocumentAction(new FormData())).toEqual({ ok: false, error: 'Attach a PDF.' });
+    expect(mocks.previewEnvelopeFile).not.toHaveBeenCalled();
   });
 });

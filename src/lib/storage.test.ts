@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeAll, afterAll, afterEach, beforeEach } 
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PDFDocument, PDFName } from 'pdf-lib';
+import { PDFDocument, PDFHexString, PDFName } from 'pdf-lib';
 import { buildBombPdf, doubleFlate } from './pdf/__fixtures__/bomb-pdf';
 import { sharedImagePdf } from './pdf/__fixtures__/shared-resource-pdf';
 import { sharedAnnotsPdf, sharedKidsFormPdf, wideFormPdf } from './pdf/__fixtures__/hostile-form-pdf';
@@ -25,7 +25,7 @@ vi.mock('./pdf-worker/runner', async (orig) => {
   return { ...actual, runPdfJob: vi.fn(actual.runPdfJob) };
 });
 
-const { CanonicalIntegrityError, CanonicalUnavailableError, readCanonicalPdf, saveUploadedPdf, UploadValidationError, writeCanonicalPdf } = await import('./storage');
+const { CanonicalIntegrityError, CanonicalUnavailableError, prepareUploadedPdf, readCanonicalPdf, saveUploadedPdf, UploadValidationError, writeCanonicalPdf } = await import('./storage');
 const { canonicalizeUploadedPdf } = await import('./pdf/canonicalize');
 const { runPdfJob, PdfWorkerError } = await import('./pdf-worker/runner');
 const { createHash } = await import('node:crypto');
@@ -276,6 +276,69 @@ describe('saveUploadedPdf worker integration', () => {
     vi.mocked(runPdfJob).mockResolvedValue({ ok: false, key: 'unsupported_form', message: 'Use a flattened PDF please' });
     const err = await saveUploadedPdf({ orgId: 'org4', buffer: await ordinary(), declaredMime: 'application/pdf' }).catch((e: unknown) => e);
     expect((err as Error).message).toBe('Use a flattened PDF please');
+  });
+});
+
+describe('prepareUploadedPdf (the canonical copy a sender reviews before saving)', () => {
+  afterEach(() => { mocks.decryptPdf.mockReset(); });
+  const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+  async function textPdf(id?: string): Promise<Buffer> {
+    const doc = await PDFDocument.create();
+    doc.addPage([612, 792]).drawText('Terms', { x: 50, y: 700 });
+    // A trailer /ID, as qpdf writes a fresh one on every decrypt.
+    if (id) doc.context.trailerInfo.ID = doc.context.obj([PDFHexString.of(id), PDFHexString.of(id)]);
+    return Buffer.from(await doc.save());
+  }
+  async function refusal(run: () => Promise<unknown>): Promise<{ code: string; message: string }> {
+    const err = await run().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(UploadValidationError);
+    const { code, message } = err as InstanceType<typeof UploadValidationError>;
+    return { code, message };
+  }
+
+  it('stores nothing, and gives the canonical copy saveUploadedPdf then stores, byte for byte', async () => {
+    const source = await textPdf();
+    const prepared = await prepareUploadedPdf(source);
+    expect(existsSync(join(uploadsDir, 'org9'))).toBe(false);
+    expect(prepared.canonical.sha256).toBe(sha(prepared.canonical.bytes));
+
+    const stored = await saveUploadedPdf({ orgId: 'org9', buffer: source, declaredMime: 'application/pdf' });
+    expect(stored.canonical.sha256).toBe(prepared.canonical.sha256);
+    expect(stored.canonical.pageCount).toBe(prepared.canonical.pageCount);
+    expect(stored.canonical.sealCost).toEqual(prepared.canonical.sealCost);
+    expect(readFileSync(join(uploadsDir, stored.canonical.relativePath)).equals(Buffer.from(prepared.canonical.bytes))).toBe(true);
+  });
+
+  it('is deterministic: the same upload gives the same canonical sha256 every time', async () => {
+    const source = await textPdf();
+    const shas = new Set<string>();
+    for (let i = 0; i < 3; i++) shas.add((await prepareUploadedPdf(source)).canonical.sha256);
+    expect(shas.size).toBe(1);
+  });
+
+  it('ignores the trailer /ID, so decrypting an encrypted upload twice gives the same canonical copy', async () => {
+    // Uploads that differ only in their trailer /ID canonicalize alike...
+    const a = await prepareUploadedPdf(await textPdf('aa'.repeat(16)));
+    const b = await prepareUploadedPdf(await textPdf('bb'.repeat(16)));
+    expect(b.canonical.sha256).toBe(a.canonical.sha256);
+    // ...so the copy reviewed and the copy stored match for an encrypted
+    // upload even though qpdf's output differs run to run.
+    const encrypted = Buffer.from(await encryptedPdf('aes'));
+    mocks.decryptPdf.mockResolvedValueOnce(await textPdf('cc'.repeat(16))).mockResolvedValueOnce(await textPdf('dd'.repeat(16)));
+    const reviewed = await prepareUploadedPdf(encrypted);
+    const stored = await saveUploadedPdf({ orgId: 'org9', buffer: encrypted, declaredMime: 'application/pdf' });
+    expect(mocks.decryptPdf).toHaveBeenCalledTimes(2);
+    expect(stored.canonical.sha256).toBe(reviewed.canonical.sha256);
+  });
+
+  it('refuses what saveUploadedPdf refuses, with the same code and message, and stores nothing', async () => {
+    const { doc } = await opaqueSquareOverText();
+    const big = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(26214400)]);
+    for (const buffer of [Buffer.from('not a pdf'), big, Buffer.from(await doc.save())]) {
+      const previewed = await refusal(() => prepareUploadedPdf(buffer));
+      expect(existsSync(join(uploadsDir, 'org10'))).toBe(false);
+      expect(await refusal(() => saveUploadedPdf({ orgId: 'org10', buffer, declaredMime: 'application/pdf' }))).toEqual(previewed);
+    }
   });
 });
 

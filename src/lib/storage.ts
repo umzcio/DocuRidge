@@ -90,25 +90,35 @@ export interface StoredCanonical {
   sealCost: PdfSealCost;
 }
 
-/**
- * Save a PDF buffer to org-scoped storage, with its canonical copy (what
- * signers see and the seal is built from). Returns the metadata needed for a
- * `DocumentFile` row. Idempotent — re-uploading the same content reuses the
- * existing files (content-addressed).
- */
-export async function saveUploadedPdf(args: {
-  orgId: string;
+/** An upload that passed every check, with its canonical copy, before anything is stored. */
+export interface PreparedUpload {
+  /** The bytes to store as the original: the upload, or its qpdf-decrypted copy. */
   buffer: Buffer;
-  declaredMime: string;
-}): Promise<StoredFile & { canonical: StoredCanonical }> {
+  canonical: {
+    bytes: Uint8Array;
+    /** sha256 of `bytes`, computed here, as writeCanonicalPdf names the file. */
+    sha256: string;
+    pageCount: number;
+    sealCost: PdfSealCost;
+  };
+}
+
+/**
+ * Validate an uploaded PDF and make its canonical copy, storing nothing. The
+ * one pipeline behind both saving an upload and showing a sender, before
+ * they save it, the canonical copy it will store (the canonicalizer is
+ * deterministic, so the same upload gives the same copy). Throws
+ * UploadValidationError with the message a sender is shown.
+ */
+export async function prepareUploadedPdf(buffer: Buffer): Promise<PreparedUpload> {
   const env = getEnv();
-  if (!sniffPdf(args.buffer)) {
+  if (!sniffPdf(buffer)) {
     throw new UploadValidationError('not_pdf', 'File does not look like a PDF.');
   }
-  if (args.buffer.length > env.MAX_UPLOAD_BYTES) {
+  if (buffer.length > env.MAX_UPLOAD_BYTES) {
     throw new UploadValidationError(
       'too_large',
-      `File exceeds size limit of ${args.buffer.length}B vs cap ${env.MAX_UPLOAD_BYTES}B.`,
+      `File exceeds size limit of ${buffer.length}B vs cap ${env.MAX_UPLOAD_BYTES}B.`,
     );
   }
   // Canonicalization (parse under the decode ceilings, apply the source
@@ -123,14 +133,14 @@ export async function saveUploadedPdf(args: {
   // then canonicalize the decrypted bytes in a second job. The decrypted bytes
   // are capped (measured before they are read) at DECRYPTED_OUTPUT_CAP_FACTOR
   // times the upload cap: decryption leaves object streams uncompressed.
-  let workingBuffer = args.buffer;
-  let result = await canonicalizeInWorker(args.buffer);
+  let workingBuffer = buffer;
+  let result = await canonicalizeInWorker(buffer);
   if (!result.ok && result.key === 'encrypted') {
     const { DECRYPTED_OUTPUT_CAP_FACTOR, decryptPdf, QpdfBusyError, QpdfOutputTooLargeError, QpdfPasswordError } =
       await import('./pdf/decrypt');
     const maxOutputBytes = env.MAX_UPLOAD_BYTES * DECRYPTED_OUTPUT_CAP_FACTOR;
     try {
-      workingBuffer = await decryptPdf(args.buffer, { maxOutputBytes });
+      workingBuffer = await decryptPdf(buffer, { maxOutputBytes });
     } catch (decryptErr) {
       if (decryptErr instanceof QpdfPasswordError) {
         throw new UploadValidationError(
@@ -164,10 +174,35 @@ export async function saveUploadedPdf(args: {
     // flattener's own short "flattened PDF" text.
     throw new UploadValidationError(canonicalRefusalUploadCode(key), result.message ?? CANONICAL_REFUSAL_MESSAGES[key]);
   }
+  return {
+    buffer: workingBuffer,
+    canonical: {
+      bytes: result.bytes,
+      sha256: createHash('sha256').update(result.bytes).digest('hex'),
+      pageCount: result.pageCount,
+      sealCost: result.sealCost,
+    },
+  };
+}
+
+/**
+ * Save a PDF buffer to org-scoped storage, with its canonical copy (what
+ * signers see and the seal is built from). Returns the metadata needed for a
+ * `DocumentFile` row. Idempotent — re-uploading the same content reuses the
+ * existing files (content-addressed).
+ */
+export async function saveUploadedPdf(args: {
+  orgId: string;
+  buffer: Buffer;
+  declaredMime: string;
+}): Promise<StoredFile & { canonical: StoredCanonical }> {
+  const env = getEnv();
+  const prepared = await prepareUploadedPdf(args.buffer);
   // From here on, work with the (possibly decrypted) buffer.
   // The hash + storage path is computed from this — re-uploading the same
   // encrypted source gives the same content-addressed path because the
   // decrypted output is byte-identical for a given input.
+  const workingBuffer = prepared.buffer;
 
   const sha256 = createHash('sha256').update(workingBuffer).digest('hex');
   const dir = orgUploadDir(env.UPLOADS_DIR, args.orgId);
@@ -176,7 +211,7 @@ export async function saveUploadedPdf(args: {
   if (!existsSync(storagePath)) {
     await writeFile(storagePath, workingBuffer, { mode: 0o600 });
   }
-  const canonical = await writeCanonicalPdf({ orgId: args.orgId, bytes: result.bytes });
+  const canonical = await writeCanonicalPdf({ orgId: args.orgId, bytes: prepared.canonical.bytes });
   return {
     storagePath,
     relativePath: `${args.orgId}/${sha256}.pdf`,
@@ -186,8 +221,8 @@ export async function saveUploadedPdf(args: {
     canonical: {
       relativePath: canonical.relativePath,
       sha256: canonical.sha256,
-      pageCount: result.pageCount,
-      sealCost: result.sealCost,
+      pageCount: prepared.canonical.pageCount,
+      sealCost: prepared.canonical.sealCost,
     },
   };
 }
@@ -513,7 +548,9 @@ export type UploadValidationCode =
   /** The envelope already holds PDF_MAX_ENVELOPE_ITEMS documents. */
   | 'too_many_documents'
   /** This document would push the envelope past its envelope-wide seal caps. */
-  | 'envelope_too_complex';
+  | 'envelope_too_complex'
+  /** The canonical copy stored is not the one the sender reviewed (by its sha256). */
+  | 'changed_since_review';
 
 export class UploadValidationError extends Error {
   readonly code: UploadValidationCode;

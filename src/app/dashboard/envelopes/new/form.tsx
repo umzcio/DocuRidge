@@ -12,7 +12,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useFormStatus } from 'react-dom';
-import { createAndSendEnvelopeAction } from './actions';
+import { createAndSendEnvelopeAction, previewDocumentAction } from './actions';
 import { submitEnvelopeSafely, type EnvelopeSubmissionState } from '@/lib/pdf/submission';
 import { Select } from '@/components/ui/select';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -59,7 +59,48 @@ const FIELD_DEFAULTS: Record<FieldType, FieldDefaults> = {
   DRAWING:    { w: 0.30, h: 0.10,  label: 'Drawing' },
 };
 
-interface DocumentDef { clientId: string; file: File; name: string; pageCount: number }
+interface DocumentDef {
+  clientId: string;
+  /** The bytes uploaded on save: the sender's file, or its edited copy. Never rendered. */
+  file: File;
+  /**
+   * The canonical copy the server will store for `file` (previewDocumentAction):
+   * what signers see and the seal is built from. Every render, page count,
+   * anchor-tag scan and field suggestion here uses these bytes.
+   */
+  canonical: File;
+  /** sha256 of `canonical`, sent on save; the server refuses a stored copy with other bytes. */
+  canonicalSha256: string;
+  name: string;
+  /** Pages in `canonical`. */
+  pageCount: number;
+}
+
+const MAX_PDF_BYTES = 25 * 1024 * 1024;
+
+/**
+ * Ask the server for the canonical copy of `file` (stored nothing). Throws an
+ * Error whose message is shown to the sender: the save path's refusal, or a
+ * fixed text when the request itself failed.
+ */
+async function reviewCopy(file: File): Promise<{ canonical: File; sha256: string; pageCount: number }> {
+  const data = new FormData();
+  data.append('document', file, file.name);
+  let result: Awaited<ReturnType<typeof previewDocumentAction>>;
+  try {
+    result = await previewDocumentAction(data);
+  } catch {
+    throw new Error('Unable to check this PDF. Check your connection and add it again.');
+  }
+  if (!result.ok) throw new Error(result.error);
+  if (!result.pageCount || result.pageCount > 2000) throw new Error('PDF must contain between 1 and 2,000 pages.');
+  return {
+    canonical: new File([new Uint8Array(result.canonical)], file.name, { type: 'application/pdf' }),
+    sha256: result.sha256,
+    pageCount: result.pageCount,
+  };
+}
+
 interface RecipientDef {
   clientId: string;
   name: string;
@@ -199,36 +240,50 @@ export function NewEnvelopeForm() {
   }, [recipients, activeRecipientId]);
 
   // ─── File handling ──────────────────────────────────────────────
+  // Files still being prepared by the server (previewDocumentAction), shown
+  // by name; the sender continues once every one is ready or refused.
+  const [preparing, setPreparing] = useState<Array<{ id: string; name: string }>>([]);
+  // The title and subject as last rendered: a preparation finishing late
+  // fills them only if the sender has not typed one meanwhile.
+  const latestMeta = useRef({ title, emailSubject });
+  latestMeta.current = { title, emailSubject };
   async function onFilesChosen(files: File[]) {
     if (!files.length) return;
-    try {
-      const pdfjs = await loadPdfjs();
-      const newDocs: DocumentDef[] = [];
-      for (const f of files) {
-        let pdf: import('pdfjs-dist').PDFDocumentProxy | undefined;
-        try {
-          if (f.size > 25 * 1024 * 1024) throw new Error('PDF exceeds the 25 MB upload limit.');
-          pdf = await pdfjs.getDocument({ data: await f.arrayBuffer() }).promise;
-          if (!pdf.numPages || pdf.numPages > 2000) throw new Error('PDF must contain between 1 and 2,000 pages.');
-          newDocs.push({ clientId: crypto.randomUUID(), file: f, name: f.name, pageCount: pdf.numPages });
-        } catch {
-          toast.error(`${f.name}: Unable to open this PDF. Check that it is a readable PDF under 25 MB without a password.`);
-        } finally { await pdf?.destroy(); }
+    const queued = files.map(f => ({ id: crypto.randomUUID(), name: f.name, file: f }));
+    setPreparing(cur => [...cur, ...queued.map(({ id, name }) => ({ id, name }))]);
+    // One at a time: each is a worker job on the server.
+    for (const { id, file: f } of queued) {
+      try {
+        if (f.size > MAX_PDF_BYTES) throw new Error('PDF exceeds the 25 MB upload limit.');
+        const copy = await reviewCopy(f);
+        setDocuments(cur => [...cur, {
+          clientId: crypto.randomUUID(), file: f, canonical: copy.canonical, canonicalSha256: copy.sha256,
+          name: f.name, pageCount: copy.pageCount,
+        }]);
+        if (!latestMeta.current.title.trim()) {
+          const stem = f.name.replace(/\.pdf$/i, '');
+          setTitle(stem);
+          if (!latestMeta.current.emailSubject.trim()) setEmailSubject(`Please sign: ${stem}`);
+          latestMeta.current = { title: stem, emailSubject: latestMeta.current.emailSubject || `Please sign: ${stem}` };
+        }
+      } catch (err) {
+        toast.error(`${f.name}: ${err instanceof Error ? err.message : 'Unable to open this PDF.'}`);
+      } finally {
+        setPreparing(cur => cur.filter(p => p.id !== id));
       }
-      setDocuments(cur => [...cur, ...newDocs]);
-      if (!title.trim() && newDocs[0]) {
-        const stem = newDocs[0].name.replace(/\.pdf$/i, '');
-        setTitle(stem);
-        if (!emailSubject.trim()) setEmailSubject(`Please sign: ${stem}`);
-      }
-    } catch { toast.error('Unable to load the PDF reader. Reload the page and try again.'); }
+    }
   }
-  function applyDocumentEdits(documentId: string, file: File, pages: PdfPageEdit[]) {
-    if (file.size > 25 * 1024 * 1024) throw new Error('The edited PDF exceeds the 25 MB upload limit.');
+  async function applyDocumentEdits(documentId: string, file: File, pages: PdfPageEdit[]) {
+    if (file.size > MAX_PDF_BYTES) throw new Error('The edited PDF exceeds the 25 MB upload limit.');
     const before = fields.filter(f => f.documentClientId === documentId);
     const after = remapFieldsForPages(before, pages);
     assertSafePageDeletion(fields, [...fields.filter(f => f.documentClientId !== documentId), ...after], recipients);
-    setDocuments(current => current.map(d => d.clientId === documentId ? { ...d, file, pageCount: pages.length } : d));
+    // The edited file is a new upload: the sender goes on with its canonical copy.
+    const copy = await reviewCopy(file);
+    if (copy.pageCount !== pages.length) throw new Error('The edited PDF could not be prepared. Try the edits again.');
+    setDocuments(current => current.map(d => d.clientId === documentId
+      ? { ...d, file, canonical: copy.canonical, canonicalSha256: copy.sha256, pageCount: copy.pageCount }
+      : d));
     setFields(current => [...current.filter(f => f.documentClientId !== documentId), ...after]);
     setSelectedFieldIds([]);
     toast.success('PDF edits applied.');
@@ -314,7 +369,7 @@ export function NewEnvelopeForm() {
       const newFields: FieldDef[] = [];
       let unmatched = 0;
       for (const d of documents) {
-        const buf = await d.file.arrayBuffer();
+        const buf = await d.canonical.arrayBuffer();
         const matches = await scanAnchorTags(buf);
         for (const m of matches) {
           const recipient = recipients[m.recipientOrder - 1];
@@ -429,7 +484,7 @@ export function NewEnvelopeForm() {
       <input
         type="hidden"
         name="documents"
-        value={JSON.stringify(documents.map((d, i) => ({ clientId: d.clientId, filename: d.name, pageCount: d.pageCount, order: i + 1 })))}
+        value={JSON.stringify(documents.map((d, i) => ({ clientId: d.clientId, filename: d.name, pageCount: d.pageCount, order: i + 1, canonicalSha256: d.canonicalSha256 })))}
       />
       <input
         type="hidden"
@@ -451,6 +506,7 @@ export function NewEnvelopeForm() {
         message={message}
         setMessage={setMessage}
         onFilesChosen={onFilesChosen}
+        preparing={preparing}
         onRemoveDocument={removeDocument}
         onEditDocument={setEditingId}
         onContinue={continueToPrepare}
@@ -497,10 +553,10 @@ export function NewEnvelopeForm() {
         />
       )}
 
-      {editingDocument && <PdfEditor file={editingDocument.file} pageCount={editingDocument.pageCount}
+      {editingDocument && <PdfEditor file={editingDocument.canonical} pageCount={editingDocument.pageCount}
         fields={fields.filter(f => f.documentClientId === editingDocument.clientId)}
         onApply={(file, pages) => applyDocumentEdits(editingDocument.clientId, file, pages)} onClose={() => setEditingId(null)} />}
-      {suggestingDocument && <FieldSuggestionsDialog file={suggestingDocument.file} pageCount={suggestingDocument.pageCount}
+      {suggestingDocument && <FieldSuggestionsDialog file={suggestingDocument.canonical} pageCount={suggestingDocument.pageCount}
         existingFields={fields.filter(f => f.documentClientId === suggestingDocument.clientId)} recipients={recipients}
         activeRecipientId={activeRecipientId} onApply={suggestions => applySuggestions(suggestingDocument.clientId, suggestions)} onClose={() => setSuggestingId(null)}
         onAddSigner={(name, email) => addRecipient(name, email, 'SIGNER')} />}
@@ -522,10 +578,11 @@ export function NewEnvelopeForm() {
    PHASE 1: Start
    ═══════════════════════════════════════════════════════════════ */
 function StartPhase({
-  documents, title, setTitle, emailSubject, setEmailSubject, message, setMessage,
+  documents, preparing, title, setTitle, emailSubject, setEmailSubject, message, setMessage,
   onFilesChosen, onRemoveDocument, onEditDocument, onContinue, titleError,
 }: {
   documents: DocumentDef[];
+  preparing: Array<{ id: string; name: string }>;
   title: string; setTitle: (v: string) => void;
   emailSubject: string; setEmailSubject: (v: string) => void;
   message: string; setMessage: (v: string) => void;
@@ -553,7 +610,7 @@ function StartPhase({
     if (files.length) onFilesChosen(files);
   }
 
-  const ready = documents.length > 0 && title.trim().length > 0;
+  const ready = documents.length > 0 && preparing.length === 0 && title.trim().length > 0;
 
   return (
     <div className="grid grid-cols-1 gap-4">
@@ -597,8 +654,19 @@ function StartPhase({
             />
           </div>
 
-          {documents.length > 0 && (
+          {(documents.length > 0 || preparing.length > 0) && (
             <ul className="mt-4 rounded-md border border-border bg-card divide-y divide-border overflow-hidden">
+              {preparing.map((p) => (
+                <li key={p.id} className="flex items-center gap-3 px-3 py-2.5" data-preparing>
+                  <span className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-muted text-muted-foreground">
+                    <FileIcon />
+                  </span>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-[13px] font-medium text-foreground truncate">{p.name}</p>
+                    <p role="status" className="text-[11.5px] text-faint">Preparing the copy recipients will see…</p>
+                  </div>
+                </li>
+              ))}
               {documents.map((d) => (
                 <li key={d.clientId} className="flex items-center gap-3 px-3 py-2.5">
                   <span className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-destructive-bg text-destructive">
@@ -620,7 +688,7 @@ function StartPhase({
           )}
 
           {/* Meta fields appear once a document is uploaded */}
-          {documents.length > 0 && (
+          {(documents.length > 0 || preparing.length > 0) && (
             <div className="mt-5 grid grid-cols-1 gap-4">
               <label htmlFor={titleId} className="flex flex-col gap-1">
                 <span className="text-[12px] font-medium text-muted-foreground">Document name</span>
@@ -1299,7 +1367,7 @@ function PageDropTarget(props: {
     let canceled = false;
     (async () => {
       const pdfjs = await loadPdfjs();
-      const buf = await props.doc.file.arrayBuffer();
+      const buf = await props.doc.canonical.arrayBuffer();
       const pdf = await pdfjs.getDocument({ data: buf }).promise;
       if (canceled) return;
       const page = await pdf.getPage(props.page);
@@ -1316,7 +1384,7 @@ function PageDropTarget(props: {
       if (!canceled) setDimensions({ w: viewport.width, h: viewport.height });
     })().catch(() => { if (!canceled) setDimensions({ w: 800, h: 1000 }); });
     return () => { canceled = true; };
-  }, [props.doc.file, props.page]);
+  }, [props.doc.canonical, props.page]);
 
   function fractionalFromEvent(e: { clientX: number; clientY: number }) {
     const wrap = wrapRef.current;

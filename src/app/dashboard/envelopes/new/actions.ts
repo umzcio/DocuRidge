@@ -10,11 +10,14 @@ import {
   addEnvelopeFile,
   addRecipient,
   addField,
+  previewEnvelopeFile,
 } from '@/lib/envelopes/service';
 import { sendEnvelope } from '@/lib/envelopes/lifecycle';
 import { prisma } from '@/lib/prisma';
 import { childLogger } from '@/lib/logger';
 import { UploadValidationError } from '@/lib/storage';
+import { can } from '@/lib/authz/can';
+import { checkRateLimit } from '@/lib/ratelimit';
 import { getEnvelopeSealLimits } from '@/lib/pdf/seal-limits';
 import { emailSchema, nameSchema } from '@/lib/auth/passwords';
 import { checkEmbeddableImage } from '@/lib/signing/signature-image';
@@ -89,6 +92,7 @@ const FieldItemSchema = z.object({
 const FieldsSchemaSend = z.array(FieldItemSchema);
 const FieldsSchemaSave = z.array(FieldItemSchema);
 
+const REVIEW_AGAIN = 'Remove this document and add it again, so you can review it before saving.';
 const DocumentsSchema = z
   .array(
     z.object({
@@ -97,6 +101,9 @@ const DocumentsSchema = z
       // The client's pageCount is ignored (dropped here): fields are checked
       // against the count of the stored canonical file, after upload.
       order: z.coerce.number().int().min(1).max(50),
+      // The sha256 of the canonical copy the sender reviewed and placed
+      // fields on (previewDocumentAction); the stored copy must match it.
+      canonicalSha256: z.string({ required_error: REVIEW_AGAIN }).regex(/^[0-9a-f]{64}$/, REVIEW_AGAIN),
     }),
   )
   .min(1, 'Add at least one PDF');
@@ -128,6 +135,45 @@ const Schema = z.object({
   expiresInDays: z.coerce.number().int().min(1).max(365).optional(),
   intent: z.enum(['send', 'save']).default('send'),
 });
+
+export type DocumentPreviewResult =
+  | { ok: true; canonical: Uint8Array; sha256: string; pageCount: number }
+  | { ok: false; error: string };
+
+/**
+ * The canonical copy one PDF (`document`) would be stored as: what signers
+ * will see and the seal will be built from. The builder renders, counts,
+ * scans and places fields on these bytes, never the local file, and sends
+ * their sha256 back with the envelope; `addEnvelopeFile` refuses a stored
+ * copy with other bytes. Stores nothing. Refusals carry the save path's
+ * messages, so the sender sees them as soon as they add the file.
+ */
+export async function previewDocumentAction(formData: FormData): Promise<DocumentPreviewResult> {
+  const log = childLogger({ action: 'envelope_document_preview' });
+  const session = await getSession();
+  if (!session) return { ok: false, error: 'Sign in required.' };
+  const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
+  if (!can(ctx, 'envelope:create', { orgId: ctx.orgId, createdById: ctx.userId })) {
+    return { ok: false, error: 'You do not have permission to prepare envelopes.' };
+  }
+  const limit = await checkRateLimit(`preview:${ctx.orgId}:${ctx.userId}`, 'document_preview');
+  if (!limit.allowed) {
+    return { ok: false, error: 'Too many documents added in a short time. Wait a minute, then add this one again.' };
+  }
+  const file = formData.get('document');
+  if (!(file instanceof File) || file.size === 0) return { ok: false, error: 'Attach a PDF.' };
+  try {
+    const preview = await previewEnvelopeFile({ ctx, buffer: Buffer.from(await file.arrayBuffer()) });
+    return { ok: true, canonical: new Uint8Array(preview.bytes), sha256: preview.sha256, pageCount: preview.pageCount };
+  } catch (err) {
+    if (err instanceof UploadValidationError) {
+      log.warn({ code: err.code }, 'document preview refused');
+      return { ok: false, error: err.message };
+    }
+    log.error({ err: err instanceof Error ? err.name : 'unknown' }, 'document preview failed');
+    return { ok: false, error: 'This PDF could not be prepared for review. Try adding it again.' };
+  }
+}
 
 /** Appended to an error returned after the draft exists, so the sender reviews it instead of retrying. */
 const ENVELOPE_EXISTS =
@@ -306,6 +352,7 @@ export async function createAndSendEnvelopeAction(
         buffer,
         declaredMime: file.type || 'application/pdf',
         filename: desc.filename || file.name,
+        reviewedCanonicalSha256: desc.canonicalSha256,
       });
       itemByClientId.set(desc.clientId, item.id);
       pageCountByClientId.set(desc.clientId, item.pageCount);

@@ -11,7 +11,7 @@ type EditState = { pages: PdfPageEdit[]; annotations: PdfAnnotation[] };
 
 export function PdfEditor({ file, pageCount, fields, onApply, onClose }: {
   file: File; pageCount: number; fields: Box[];
-  onApply: (file: File, pages: PdfPageEdit[]) => void; onClose: () => void;
+  onApply: (file: File, pages: PdfPageEdit[]) => void | Promise<void>; onClose: () => void;
 }) {
   const [state, setState] = useState<EditState>({ pages: Array.from({ length: pageCount }, (_, i) => ({ sourcePage: i + 1, rotation: 0 })), annotations: [] });
   const [history, setHistory] = useState<EditState[]>([]);
@@ -82,7 +82,7 @@ export function PdfEditor({ file, pageCount, fields, onApply, onClose }: {
     setBusy(true); setError('');
     try {
       const bytes = await applyPdfEdits(new Uint8Array(await file.arrayBuffer()), state.pages, state.annotations);
-      onApply(new File([new Uint8Array(bytes)], file.name, { type: 'application/pdf' }), state.pages);
+      await onApply(new File([new Uint8Array(bytes)], file.name, { type: 'application/pdf' }), state.pages);
       onClose();
     } catch (err) { setError(err instanceof Error ? err.message : 'Unable to save PDF edits.'); }
     finally { setBusy(false); }

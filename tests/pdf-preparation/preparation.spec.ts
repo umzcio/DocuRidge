@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { createHash } from 'node:crypto';
 
 test.beforeEach(({ page }) => { page.on('pageerror', error => { throw error; }); });
 
@@ -108,8 +109,52 @@ test('AI suggests, reviews, assigns and deduplicates fields in the actual builde
 test('invalid PDF is rejected immediately', async ({ page }) => {
   await page.goto('/');
   await page.getByLabel('Add PDF documents').setInputFiles({ name: 'broken.pdf', mimeType: 'application/pdf', buffer: Buffer.from('not a PDF') });
-  await expect(page.getByText(/Unable to open this PDF/)).toBeVisible();
+  // The server's refusal (the save path's message), as soon as the file is added.
+  await expect(page.getByText('broken.pdf: File does not look like a PDF.')).toBeVisible();
   await expect(page.getByRole('button', { name: /continue to prepare/i })).not.toBeVisible();
+});
+
+test('the builder shows, counts, scans and suggests from the server canonical copy, and submits its sha256', async ({ page }) => {
+  // The upload has two "Contract page" pages; the server's copy (stubbed) has one "CANONICAL COPY" page.
+  const canonical = await PDFDocument.create();
+  canonical.addPage([600, 800]).drawText('CANONICAL COPY {{sig:1}}', { x: 50, y: 700, font: await canonical.embedFont(StandardFonts.Helvetica) });
+  const canonicalBytes = await canonical.save();
+  const requests: { text: string }[] = [];
+  await page.route('**/api/ai/field-suggestions', async route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { enabled: true } });
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ json: { suggestions: [] } });
+  });
+  await page.goto('/');
+  await page.evaluate(bytes => { (window as any).__canonicalPdf = bytes; }, Array.from(canonicalBytes));
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  for (let i = 1; i <= 2; i++) pdf.addPage([600, 800]).drawText(`Contract page ${i}`, { x: 50, y: 700, font });
+  const original = await pdf.save();
+  await page.getByLabel('Add PDF documents').setInputFiles({ name: 'contract.pdf', mimeType: 'application/pdf', buffer: Buffer.from(original) });
+  await expect(page.getByText(/^1 page ·/)).toBeVisible();
+  await page.getByRole('button', { name: /continue to prepare/i }).click();
+  await expect(page.locator('[data-page-target]')).toHaveCount(1);
+  await page.getByTestId('builder-add-recipient').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Name', { exact: true }).fill('Alice');
+  await dialog.getByLabel('Email', { exact: true }).fill('alice@example.test');
+  await dialog.getByRole('button', { name: 'Add recipient', exact: true }).click();
+  // Anchor tags come from the canonical copy's text.
+  await page.getByRole('button', { name: /anchor tags/i }).click();
+  await expect.poll(async () => JSON.parse(await page.locator('input[name=fields]').inputValue()).length).toBe(1);
+  await page.getByRole('button', { name: 'AI: Suggest fields', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Analyze document', exact: true }).click();
+  await expect.poll(() => requests.length).toBe(1);
+  expect(requests[0]!.text).toContain('CANONICAL COPY');
+  expect(requests[0]!.text).not.toContain('Contract page');
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.getByRole('button', { name: /save draft/i }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).__submittedPdf?.length || 0)).toBeGreaterThan(0);
+  // The upload itself is submitted, with the sha256 of the copy the sender reviewed.
+  expect(Buffer.from(await page.evaluate(() => (window as any).__submittedPdf as number[])).equals(Buffer.from(original))).toBe(true);
+  const [submitted] = await page.evaluate(() => (window as any).__submittedDocuments);
+  expect(submitted.canonicalSha256).toBe(createHash('sha256').update(canonicalBytes).digest('hex'));
 });
 
 test('analysis before adding a signer can be applied without losing or rerunning suggestions', async ({ page }) => {

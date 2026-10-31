@@ -15,6 +15,8 @@ export type Action =
   | 'signing_token'
   | 'bulk_send_create'
   | 'ai_field_suggestions'
+  /** A sender's look at the canonical copy of a PDF before saving it (one worker job each), per user. */
+  | 'document_preview'
   | 'share_view'
   /** Dashboard requests that append to an envelope's audit chain (audit JSON, comments), per user and envelope. */
   | 'envelope_event';
@@ -27,6 +29,8 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   signing_token: () => getEnv().RL_SIGNING_TOKEN_PER_MIN,
   bulk_send_create: () => 5,
   ai_field_suggestions: () => 20,
+  // Above an envelope's document cap (PDF_MAX_ENVELOPE_ITEMS, 25 by default), so one full envelope fits in a minute.
+  document_preview: () => 30,
   share_view: () => getEnv().RL_SHARE_VIEW_PER_MIN,
   envelope_event: () => 10,
 };

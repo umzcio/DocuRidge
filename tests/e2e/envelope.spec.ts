@@ -95,7 +95,8 @@ test.describe('envelope flow — negative paths', () => {
     await page.getByLabel('Add PDF documents').setInputFiles({
       name: 'evil.pdf', mimeType: 'application/pdf', buffer: Buffer.from('this is not a pdf'),
     });
-    await expect(appAlert(page)).toContainText(/unable to open this pdf/i);
+    // The server refuses it as soon as it is added (the save path's message).
+    await expect(appAlert(page)).toContainText(/evil\.pdf: File does not look like a PDF/i);
     await expect(page.getByText('evil.pdf', { exact: true })).not.toBeVisible();
   });
 

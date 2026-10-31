@@ -2,10 +2,10 @@ import { Prisma, EnvelopeStatus, FieldType, RecipientRole } from '@prisma/client
 import { prisma } from '../prisma';
 import { authorize, type AuthnContext } from '../authz/can';
 import { recordEnvelopeEvent } from '../audit/envelope';
-import { saveUploadedPdf, scanFile, UploadValidationError } from '../storage';
+import { prepareUploadedPdf, saveUploadedPdf, scanFile, UploadValidationError } from '../storage';
 import { childLogger } from '../logger';
 import { assertCanAddField } from './field-caps';
-import { getEnvelopeSealLimits } from '../pdf/seal-limits';
+import { getEnvelopeSealLimits, type PdfSealCost } from '../pdf/seal-limits';
 import { EnvelopeNotSealableError, assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
 import { CURRENT_CANONICAL_VERSION } from '../pdf/canonical-source';
 
@@ -42,12 +42,50 @@ export async function createDraft(ctx: AuthnContext, args: CreateDraftArgs) {
   return envelope;
 }
 
+/** A document's own seal cost against the envelope-wide caps, refused with the upload's codes. */
+async function assertSealableWith(
+  existing: ReadonlyArray<{ title: string; documentFileId: string }>,
+  sealCost: PdfSealCost,
+): Promise<void> {
+  try {
+    await assertEnvelopeItemsSealable(existing, [sealCost]);
+  } catch (e) {
+    if (e instanceof EnvelopeNotSealableError) {
+      throw new UploadValidationError(e.retryable ? 'busy' : 'envelope_too_complex', e.message);
+    }
+    throw e;
+  }
+}
+
+export const CHANGED_SINCE_REVIEW_MESSAGE = 'This document changed since you reviewed it. Add it again.';
+
+/**
+ * What a sender reviews before saving: the canonical copy `addEnvelopeFile`
+ * would store for `buffer`, made by the same checks and the same worker job
+ * (its concurrency limits included), with nothing stored. Throws
+ * UploadValidationError with the save path's message, and AuthorizationError
+ * for a role that cannot create envelopes.
+ */
+export async function previewEnvelopeFile(args: { ctx: AuthnContext; buffer: Buffer }) {
+  authorize(args.ctx, 'envelope:create', { orgId: args.ctx.orgId, createdById: args.ctx.userId });
+  const { canonical } = await prepareUploadedPdf(args.buffer);
+  // The envelope-wide caps on this document alone; the save checks it with
+  // the envelope's other documents.
+  await assertSealableWith([], canonical.sealCost);
+  return { bytes: canonical.bytes, sha256: canonical.sha256, pageCount: canonical.pageCount };
+}
+
 export async function addEnvelopeFile(args: {
   ctx: AuthnContext;
   envelopeId: string;
   buffer: Buffer;
   declaredMime: string;
   filename: string;
+  /**
+   * The sha256 of the canonical copy the sender reviewed (`previewEnvelopeFile`).
+   * When set, a stored copy with other bytes is refused before any row is written.
+   */
+  reviewedCanonicalSha256?: string;
 }) {
   const env = await loadEnvelopeForMutation(args.ctx, args.envelopeId);
 
@@ -73,14 +111,13 @@ export async function addEnvelopeFile(args: {
     buffer: args.buffer,
     declaredMime: args.declaredMime,
   });
-  try {
-    await assertEnvelopeItemsSealable(existing, [stored.canonical.sealCost]);
-  } catch (e) {
-    if (e instanceof EnvelopeNotSealableError) {
-      throw new UploadValidationError(e.retryable ? 'busy' : 'envelope_too_complex', e.message);
-    }
-    throw e;
+  // The sender placed fields on the copy they reviewed; signers and the seal
+  // get the stored one. They must be the same bytes.
+  if (args.reviewedCanonicalSha256 !== undefined && args.reviewedCanonicalSha256 !== stored.canonical.sha256) {
+    log.warn({ envelopeId: env.id }, 'stored canonical copy differs from the reviewed one');
+    throw new UploadValidationError('changed_since_review', CHANGED_SINCE_REVIEW_MESSAGE);
   }
+  await assertSealableWith(existing, stored.canonical.sealCost);
   const scanStatus = await scanFile(args.buffer);
 
   const docFile = await prisma.documentFile.create({
