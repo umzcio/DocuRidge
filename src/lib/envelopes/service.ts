@@ -2,12 +2,13 @@ import { Prisma, EnvelopeStatus, FieldType, RecipientRole } from '@prisma/client
 import { prisma } from '../prisma';
 import { authorize, type AuthnContext } from '../authz/can';
 import { recordEnvelopeEvent } from '../audit/envelope';
-import { prepareUploadedPdf, saveUploadedPdf, scanFile, UploadValidationError } from '../storage';
+import { prepareUploadedPdf, readPdfFromStorage, saveUploadedPdf, scanFile, UploadValidationError } from '../storage';
 import { childLogger } from '../logger';
 import { assertCanAddField } from './field-caps';
 import { getEnvelopeSealLimits, type PdfSealCost } from '../pdf/seal-limits';
 import { EnvelopeNotSealableError, assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
-import { CURRENT_CANONICAL_VERSION } from '../pdf/canonical-source';
+import { CURRENT_CANONICAL_VERSION, CanonicalRefusedError, ensureCanonicalDocument } from '../pdf/canonical-source';
+import { PdfWorkerError } from '../pdf-worker/runner';
 
 const log = childLogger({ module: 'envelope-service' });
 
@@ -73,6 +74,59 @@ export async function previewEnvelopeFile(args: { ctx: AuthnContext; buffer: Buf
   // the envelope's other documents.
   await assertSealableWith([], canonical.sealCost);
   return { bytes: canonical.bytes, sha256: canonical.sha256, pageCount: canonical.pageCount };
+}
+
+/** A stored document about to be copied into a new envelope, with the canonical copy its fields were placed on. */
+export interface DocumentToCopy {
+  title: string;
+  /** The stored original, to upload into the new envelope. */
+  buffer: Buffer;
+  /** The source document's canonical sha256: what its fields were placed on and its signers saw. */
+  canonicalSha256: string;
+}
+
+/**
+ * Copying stored documents into a new envelope (clone) uploads each
+ * original again, which makes a new canonical copy, and places the source's
+ * fields on it. Those fields were placed on the source's canonical copy, so
+ * the two must be the same bytes: a document the canonicalizer now prepares
+ * differently is refused, all such documents named, before anything is
+ * created. Throws UploadValidationError with a message for the sender.
+ */
+export async function prepareDocumentsToCopy(
+  ctx: AuthnContext,
+  items: ReadonlyArray<{ title: string; documentFileId: string; storagePath: string }>,
+): Promise<DocumentToCopy[]> {
+  const docs: DocumentToCopy[] = [];
+  const changed: string[] = [];
+  for (const item of items) {
+    let source: { sha256: string };
+    let buffer: Buffer;
+    try {
+      // The source's copy (made now for a row from before canonical copies, as sending it would).
+      source = await ensureCanonicalDocument(item.documentFileId);
+      buffer = Buffer.from(await readPdfFromStorage(item.storagePath));
+    } catch (err) {
+      if (err instanceof CanonicalRefusedError) {
+        throw new UploadValidationError('unsupported_content', `"${item.title}" can't be copied: ${err.message}`);
+      }
+      if (err instanceof PdfWorkerError && (err.reason === 'busy' || err.reason === 'unavailable')) {
+        throw new UploadValidationError('busy', 'DocuRidge is busy processing other documents. Try again in a minute.');
+      }
+      log.error({ documentFileId: item.documentFileId, err: err instanceof Error ? err.name : 'unknown' }, 'copy: source document unreadable');
+      throw new UploadValidationError('unreadable_pdf', `"${item.title}" could not be read, so it could not be copied.`);
+    }
+    const { canonical } = await prepareUploadedPdf(buffer);
+    if (canonical.sha256 !== source.sha256) changed.push(item.title);
+    docs.push({ title: item.title, buffer, canonicalSha256: source.sha256 });
+  }
+  if (changed.length > 0) {
+    throw new UploadValidationError(
+      'changed_since_review',
+      changed.map((title) => `"${title}" must be added again: DocuRidge now prepares it differently.`).join(' '),
+    );
+  }
+  return docs;
 }
 
 export async function addEnvelopeFile(args: {

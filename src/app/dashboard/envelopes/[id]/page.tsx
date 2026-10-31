@@ -14,7 +14,7 @@ import { RetrySealButton } from './retry-seal-button';
 import { SaveAsTemplateButton } from './save-template-button';
 import { SendReminderButton } from './send-reminder-button';
 import { SignNowButton } from '../sign-now-button';
-import { cloneEnvelopeAction } from './actions';
+import { CloneButton } from './clone-button';
 import { ForwardButton } from './forward-button';
 import { FolderPicker } from './folder-picker';
 import { CommentsPanel } from './comments-panel';
@@ -181,16 +181,7 @@ export default async function EnvelopeDetailPage({
             currentFolderId={env.folderId}
             folders={allFolders}
           />
-          <form action={cloneEnvelopeAction} className="contents">
-            <input type="hidden" name="envelopeId" value={env.id} />
-            <button
-              type="submit"
-              className="inline-flex h-9 items-center gap-1.5 rounded-md border border-border bg-card px-3 text-[13px] font-medium text-foreground hover:bg-muted/60 transition-colors"
-              title="Create a new draft with the same documents, recipients, and fields"
-            >
-              <CopyIcon /> Clone
-            </button>
-          </form>
+          <CloneButton envelopeId={env.id} />
           {sealed ? (
             <>
               <Link

@@ -33,7 +33,7 @@ vi.mock('@/lib/auth/session', () => ({ getSession: async () => mocks.session }))
 vi.mock('@/lib/logger', () => ({
   childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
-vi.mock('@/lib/storage', () => ({ readPdfFromStorage: vi.fn() }));
+vi.mock('@/lib/storage', () => ({ UploadValidationError: class UploadValidationError extends Error {} }));
 vi.mock('@/lib/envelopes/service', () => ({
   createDraft: vi.fn(), addEnvelopeFile: vi.fn(), addRecipient: vi.fn(),
   addField: vi.fn(),
