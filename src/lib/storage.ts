@@ -427,9 +427,7 @@ export async function stageRecipientAttachment(args: {
     );
   }
 
-  // The name is shown on the sealed audit page, whose fonts encode no
-  // control characters: any the client sent become "_".
-  const filename = toSingleLineText(args.filename, '_');
+  const filename = attachmentFilename(args.filename);
   const sha256 = createHash('sha256').update(args.buffer).digest('hex');
   if (!/^[a-z0-9]+$/i.test(args.orgId)) {
     throw new Error('Invalid orgId for storage path');
@@ -461,6 +459,25 @@ export async function stageRecipientAttachment(args: {
     },
     discard,
   };
+}
+
+/** Longest stored attachment filename, in characters (code points). */
+export const MAX_ATTACHMENT_FILENAME_LENGTH = 128;
+
+/**
+ * The filename stored for a recipient's attachment. It is the signer's own
+ * text and the sealed audit page draws it ahead of the size, hash and
+ * uploader DocuRidge recorded, so it is held to one short line: control
+ * characters (which the page's fonts cannot encode) become "_", runs of
+ * spaces become one, and a name longer than MAX_ATTACHMENT_FILENAME_LENGTH
+ * keeps its start and its extension with "..." between them.
+ */
+export function attachmentFilename(name: string): string {
+  const filename = toSingleLineText(name, '_').replace(/ {2,}/g, ' ').trim();
+  const chars = Array.from(filename);
+  if (chars.length <= MAX_ATTACHMENT_FILENAME_LENGTH) return filename;
+  const ext = /\.[A-Za-z0-9]{1,12}$/.exec(filename)?.[0] ?? '';
+  return `${chars.slice(0, MAX_ATTACHMENT_FILENAME_LENGTH - ext.length - 3).join('')}...${ext}`;
 }
 
 export async function readAttachment(relativePath: string): Promise<Buffer> {

@@ -648,6 +648,20 @@ function fitText(text: string, width: number, font: PDFFont, size: number): stri
   return end > 0 ? `${text.slice(0, end)}...` : '';
 }
 
+/**
+ * An audit-page list line: `- `, then `typed` (a name, email or filename a
+ * person chose), then `recorded` (what DocuRidge recorded: a size, a hash, a
+ * status, a time). `typed` has its runs of spaces collapsed, so the trailer's
+ * double-space separators are the only ones on the line, and is shortened to
+ * the room `recorded` leaves, so `recorded` is always drawn in full, inside
+ * `width`, however long the stored text.
+ */
+function listLine(typed: string, recorded: string, width: number, font: PDFFont, size: number): string {
+  const trailer = winAnsiSafe(recorded, font);
+  const room = width - font.widthOfTextAtSize(`- ${trailer}`, size);
+  return `- ${fitText(winAnsiSafe(typed, font).replace(/ {2,}/g, ' '), room, font, size)}${trailer}`;
+}
+
 function drawAuditPage(
   page: PDFPage,
   env: AuditPageData,
@@ -699,9 +713,11 @@ function drawAuditPage(
 
   page.drawText('Recipients', { x: 50, y: cursor, size: 12, font: helvBold, color: rgb(0, 0, 0) });
   cursor -= 14;
+  const listLineWidth = page.getWidth() - 100;
   for (const r of env.recipients) {
+    const status = `  ${r.signingStatus}${r.signedAt ? ' at ' + new Date(r.signedAt).toUTCString() : ''}`;
     page.drawText(
-      winAnsiSafe(`- ${r.name} <${r.email}>  ${r.signingStatus}${r.signedAt ? ' at ' + new Date(r.signedAt).toUTCString() : ''}`, helv),
+      listLine(`${r.name} <${r.email}>`, status, listLineWidth, helv, 9),
       { x: 50, y: cursor, size: 9, font: helv, color: rgb(0.1, 0.1, 0.1) },
     );
     cursor -= 12;
@@ -719,9 +735,11 @@ function drawAuditPage(
     for (const f of attachmentRows) {
       const a = f.attachment!;
       const kb = Math.max(1, Math.round(a.sizeBytes / 1024));
-      const who = f.recipient?.name ?? '';
+      // The filename is the signer's; the uploader's name is held to a
+      // third of the line so the filename keeps some room.
+      const who = fitText(winAnsiSafe(f.recipient?.name ?? '', helv).replace(/ {2,}/g, ' '), listLineWidth / 3, helv, 9);
       page.drawText(
-        winAnsiSafe(`- ${a.filename}  ${kb} KB  sha256:${a.sha256.slice(0, 12)}...  by ${who}`, helv),
+        listLine(a.filename, `  ${kb} KB  sha256:${a.sha256.slice(0, 12)}...  by ${who}`, listLineWidth, helv, 9),
         { x: 50, y: cursor, size: 9, font: helv, color: rgb(0.1, 0.1, 0.1) },
       );
       cursor -= 12;

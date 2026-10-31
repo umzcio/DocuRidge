@@ -397,6 +397,45 @@ describe('the audit page', () => {
     expect(texts).toContain('Events');
     for (let i = 0; i < 5; i++) expect(texts.some((t) => t.includes(`event.${i}`))).toBe(true);
   });
+
+  it('draws the recorded size, hash, uploader, status and time in full whatever a typed name or filename holds', async () => {
+    // A 1,000-character filename of fake metadata and padding (as stored
+    // before filenames were capped), and a recipient name and email at their
+    // caps that imitate a status.
+    const fake = `invoice.pdf  512 KB  sha256:000000000000...  by Mallory${' '.repeat(100)}`;
+    const filename = `${fake}${'x'.repeat(1000)}`.slice(0, 1000);
+    const name = `Alice${' '.repeat(100)}SIGNED at Mon, 01 Jan 2024`.slice(0, 120);
+    const email = `${'a'.repeat(300)}@example.com`;
+    const base = input([{ bytes: await sourcePdf(1, 'doc'), fields: [] }]);
+    const sealed = await PDFDocument.load(await renderSealedEnvelope({
+      ...base,
+      auditPage: {
+        ...base.auditPage,
+        recipients: [{ name, email, signingStatus: 'SIGNED', signedAt: new Date('2026-10-24T15:20:00Z') }],
+        fields: [{
+          type: 'ATTACHMENT', recipient: { name: `Bob ${'b'.repeat(116)}` },
+          attachment: { filename, sha256: 'b'.repeat(64), sizeBytes: 2048 },
+        }],
+      },
+    }, signer()));
+
+    const page = sealed.getPage(1);
+    const lines = auditTextLines(page);
+    const helv = await (await PDFDocument.create()).embedFont(StandardFonts.Helvetica);
+    const inside = (line: { x: number; size: number; text: string }) =>
+      line.x + helv.widthOfTextAtSize(line.text, line.size) <= page.getWidth() - 50;
+
+    const attachment = lines.find((l) => l.text.startsWith('- invoice.pdf'))!;
+    expect(attachment, 'attachment line').toBeDefined();
+    expect(inside(attachment), attachment.text).toBe(true);
+    // The name is cut short ("..."); what was recorded follows it in full.
+    expect(attachment.text).toMatch(/^- invoice\.pdf 512 KB sha256:0[^ ]*\.\.\.  2 KB  sha256:b{12}\.\.\.  by Bob b+\.\.\.$/);
+
+    const recipient = lines.find((l) => l.text.startsWith('- Alice'))!;
+    expect(inside(recipient), recipient.text).toBe(true);
+    expect(recipient.text.endsWith(`...  SIGNED at ${new Date('2026-10-24T15:20:00Z').toUTCString()}`)).toBe(true);
+    expect(recipient.text.startsWith('- Alice SIGNED at Mon, <aaa')).toBe(true);
+  });
 });
 
 describe('stored text the WinAnsi fonts cannot encode', () => {
