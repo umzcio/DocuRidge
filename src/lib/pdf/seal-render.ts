@@ -671,17 +671,25 @@ export function fitText(text: string, width: number, font: PDFFont, size: number
 }
 
 /**
- * An audit-page list line: `- `, then `typed` (a name, email or filename a
- * person chose), then `recorded` (what DocuRidge recorded: a size, a hash, a
- * status, a time). `typed` has its runs of spaces collapsed, so the trailer's
- * double-space separators are the only ones on the line, and is shortened to
- * the room `recorded` leaves, so `recorded` is always drawn in full, inside
- * `width`, however long the stored text.
+ * Text a person typed (a title, name or filename) as the audit page draws it
+ * on a line that also carries what DocuRidge recorded: in double quotes, its
+ * own `"` made `'` and its runs of spaces collapsed, shortened inside the
+ * quotes to `width`. However it is worded, it cannot pass for the recorded
+ * size, hash, uploader, status or time beside it, nor push them off the line.
+ */
+function quoted(text: string, width: number, font: PDFFont, size: number): string {
+  const typed = winAnsiSafe(text, font).replace(/"/g, "'").replace(/ {2,}/g, ' ');
+  return `"${fitText(typed, width - font.widthOfTextAtSize('""', size), font, size)}"`;
+}
+
+/**
+ * An audit-page list line: `- `, then `typed` (quoted, see `quoted`), then
+ * `recorded` (what DocuRidge recorded), always drawn in full inside `width`:
+ * the typed text is shortened to the room `recorded` leaves.
  */
 function listLine(typed: string, recorded: string, width: number, font: PDFFont, size: number): string {
   const trailer = winAnsiSafe(recorded, font);
-  const room = width - font.widthOfTextAtSize(`- ${trailer}`, size);
-  return `- ${fitText(winAnsiSafe(typed, font).replace(/ {2,}/g, ' '), room, font, size)}${trailer}`;
+  return `- ${quoted(typed, width - font.widthOfTextAtSize(`- ${trailer}`, size), font, size)}${trailer}`;
 }
 
 function drawAuditPage(
@@ -723,10 +731,7 @@ function drawAuditPage(
   const documentLineSize = 7;
   const documentLineWidth = page.getWidth() - 100;
   for (const it of env.items) {
-    const hashes = `  signed copy ${it.canonicalSha256}`;
-    const room = documentLineWidth - helv.widthOfTextAtSize(`- ${hashes}`, documentLineSize);
-    const title = fitText(winAnsiSafe(it.title, helv), room, helv, documentLineSize);
-    page.drawText(`- ${title}${hashes}`, {
+    page.drawText(listLine(it.title, `  signed copy ${it.canonicalSha256}`, documentLineWidth, helv, documentLineSize), {
       x: 50, y: cursor, size: documentLineSize, font: helv, color: rgb(0.1, 0.1, 0.1),
     });
     cursor -= 12;
@@ -737,9 +742,15 @@ function drawAuditPage(
   cursor -= 14;
   const listLineWidth = page.getWidth() - 100;
   for (const r of env.recipients) {
-    const status = `  ${r.signingStatus}${r.signedAt ? ' at ' + new Date(r.signedAt).toUTCString() : ''}`;
+    // `- "name" <email>  STATUS at time`: the name (which a public form's
+    // signer types) is quoted and held to half the room the status leaves.
+    const status = winAnsiSafe(`  ${r.signingStatus}${r.signedAt ? ' at ' + new Date(r.signedAt).toUTCString() : ''}`, helv);
+    const room = listLineWidth - helv.widthOfTextAtSize(`- ${status}`, 9);
+    const name = quoted(r.name, room / 2, helv, 9);
+    const emailRoom = room - helv.widthOfTextAtSize(`${name} <>`, 9);
+    const email = fitText(winAnsiSafe(r.email, helv).replace(/ {2,}/g, ' '), emailRoom, helv, 9);
     page.drawText(
-      listLine(`${r.name} <${r.email}>`, status, listLineWidth, helv, 9),
+      `- ${name} <${email}>${status}`,
       { x: 50, y: cursor, size: 9, font: helv, color: rgb(0.1, 0.1, 0.1) },
     );
     cursor -= 12;
@@ -759,7 +770,7 @@ function drawAuditPage(
       const kb = Math.max(1, Math.round(a.sizeBytes / 1024));
       // The filename is the signer's; the uploader's name is held to a
       // third of the line so the filename keeps some room.
-      const who = fitText(winAnsiSafe(f.recipient?.name ?? '', helv).replace(/ {2,}/g, ' '), listLineWidth / 3, helv, 9);
+      const who = quoted(f.recipient?.name ?? '', listLineWidth / 3, helv, 9);
       page.drawText(
         listLine(a.filename, `  ${kb} KB  sha256:${a.sha256.slice(0, 12)}...  by ${who}`, listLineWidth, helv, 9),
         { x: 50, y: cursor, size: 9, font: helv, color: rgb(0.1, 0.1, 0.1) },

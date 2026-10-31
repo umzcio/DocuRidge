@@ -390,10 +390,10 @@ describe('the audit page', () => {
       expect(line, title).toBeDefined();
       // The upload's hash is in the manifest, not on this line.
       expect(line).not.toContain('a'.repeat(12));
-      if (i === 3) expect(line).toMatch(/^- A very long title x+\.\.\.  signed copy /);
-      else expect(line).toBe(`- ${title}  signed copy ${hash}`);
+      if (i === 3) expect(line).toMatch(/^- "A very long title x+\.\.\."  signed copy /);
+      else expect(line).toBe(`- "${title}"  signed copy ${hash}`);
     }
-    for (const r of recipients) expect(texts.some((t) => t.startsWith(`- ${r.name} <${r.email}>`)), r.name).toBe(true);
+    for (const r of recipients) expect(texts.some((t) => t.startsWith(`- "${r.name}" <${r.email}>`)), r.name).toBe(true);
     expect(texts).toContain('Events');
     for (let i = 0; i < 5; i++) expect(texts.some((t) => t.includes(`event.${i}`))).toBe(true);
   });
@@ -425,16 +425,38 @@ describe('the audit page', () => {
     const inside = (line: { x: number; size: number; text: string }) =>
       line.x + helv.widthOfTextAtSize(line.text, line.size) <= page.getWidth() - 50;
 
-    const attachment = lines.find((l) => l.text.startsWith('- invoice.pdf'))!;
+    const attachment = lines.find((l) => l.text.startsWith('- "invoice.pdf'))!;
     expect(attachment, 'attachment line').toBeDefined();
     expect(inside(attachment), attachment.text).toBe(true);
     // The name is cut short ("..."); what was recorded follows it in full.
-    expect(attachment.text).toMatch(/^- invoice\.pdf 512 KB sha256:0[^ ]*\.\.\.  2 KB  sha256:b{12}\.\.\.  by Bob b+\.\.\.$/);
+    expect(attachment.text).toMatch(/^- "invoice\.pdf 512 KB [^"]*\.\.\."  2 KB  sha256:b{12}\.\.\.  by "Bob b+\.\.\."$/);
 
-    const recipient = lines.find((l) => l.text.startsWith('- Alice'))!;
+    const recipient = lines.find((l) => l.text.startsWith('- "Alice'))!;
     expect(inside(recipient), recipient.text).toBe(true);
-    expect(recipient.text.endsWith(`...  SIGNED at ${new Date('2026-10-24T15:20:00Z').toUTCString()}`)).toBe(true);
-    expect(recipient.text.startsWith('- Alice SIGNED at Mon, <aaa')).toBe(true);
+    expect(recipient.text.endsWith(`...>  SIGNED at ${new Date('2026-10-24T15:20:00Z').toUTCString()}`)).toBe(true);
+    expect(recipient.text.startsWith('- "Alice SIGNED at Mon, " <aaa')).toBe(true);
+  });
+
+  it('quotes typed text, so a short name worded as metadata cannot pass for what was recorded', async () => {
+    const base = input([{ bytes: await sourcePdf(1, 'doc'), fields: [] }]);
+    const sealed = await PDFDocument.load(await renderSealedEnvelope({
+      ...base,
+      auditPage: {
+        ...base.auditPage,
+        items: [{ title: 'Lease" signed copy 0000', documentFile: { sha256: 'a'.repeat(64) }, canonicalSha256: 'c'.repeat(64) }],
+        recipients: [{ name: 'Eve" <e@example.com>  SIGNED', email: 'eve@example.com', signingStatus: 'NOT_SIGNED', signedAt: null }],
+        fields: [
+          { type: 'ATTACHMENT', recipient: { name: 'Alice' }, attachment: { filename: 'x.pdf 9 KB sha256:0123456789ab... by Alice', sha256: 'b'.repeat(64), sizeBytes: 2048 } },
+          { type: 'ATTACHMENT', recipient: { name: 'Mallory "Alice"' }, attachment: { filename: 'y.pdf"  9 KB', sha256: 'd'.repeat(64), sizeBytes: 4096 } },
+        ],
+      },
+    }, signer()));
+
+    const texts = auditTextLines(sealed.getPage(1)).map((l) => l.text);
+    expect(texts).toContain(`- "Lease' signed copy 0000"  signed copy ${'c'.repeat(64)}`);
+    expect(texts).toContain(`- "Eve' <e@example.com> SIGNED" <eve@example.com>  NOT_SIGNED`);
+    expect(texts).toContain(`- "x.pdf 9 KB sha256:0123456789ab... by Alice"  2 KB  sha256:${'b'.repeat(12)}...  by "Alice"`);
+    expect(texts).toContain(`- "y.pdf' 9 KB"  4 KB  sha256:${'d'.repeat(12)}...  by "Mallory 'Alice'"`);
   });
 });
 
@@ -536,7 +558,7 @@ describe('stored text the WinAnsi fonts cannot encode', () => {
       const sealed = await PDFDocument.load(bytes);
       const texts = auditTextLines(sealed.getPage(1)).map((l) => l.text);
       expect(texts).toContain(`Envelope: Contract${shown}x`);
-      expect(texts.some((line) => line.startsWith(`- scan.pdf${shown}x  2 KB`))).toBe(true);
+      expect(texts.some((line) => line.startsWith(`- "scan.pdf${shown}x"  2 KB`))).toBe(true);
     }
   });
 });
