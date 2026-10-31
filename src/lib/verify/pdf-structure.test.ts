@@ -318,7 +318,7 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
   });
 
   describe('object-stream slots (object_stream_layout)', () => {
-    const inStream = (members: (ObjectBody & { offset?: number })[], without: number[]) =>
+    const inStream = (members: (ObjectBody & { offset?: number; after?: string })[], without: number[]) =>
       writeWithObjectStream(objects.filter((o) => !without.includes(o.num)), { num: nextNumber() + 1, members }, trailer);
 
     it('refuses an extra object sharing the target\'s offset, which leaves the target an empty slot in pdf.js', async () => {
@@ -340,8 +340,171 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
       const bytes = inStream([font, { num: nextNumber(), body: streamBody('<< /Length 3 >>', 'q Q') }], [font.num]);
       expect((await verify(bytes)).code).toBe('object_stream_layout');
     });
+
+    it('refuses a byte other than whitespace between two objects, which pdf.js reads as part of the first', async () => {
+      const font = objects.find((o) => o.num === fontRef(doc).objectNumber)!;
+      const bytes = inStream([{ ...font, after: '\n)\n' }, { num: nextNumber(), body: Buffer.from('null', 'latin1') }], [font.num]);
+      const result = await verify(bytes);
+      expect(result.code).toBe('object_stream_layout');
+      expect(result.reason).toMatch(/not whitespace/);
+    });
+
+    it('refuses a byte other than whitespace after the last object', async () => {
+      const font = objects.find((o) => o.num === fontRef(doc).objectNumber)!;
+      expect((await verify(inStream([{ ...font, after: '\n)' }], [font.num]))).code).toBe('object_stream_layout');
+    });
+  });
+
+  /**
+   * An unreferenced stream listed in the xref whose data holds `endobj` and
+   * then `defs`: harmless to pdf-lib, which skips it by /Length, but a viewer
+   * that rebuilds the xref from the raw bytes takes these later copies.
+   */
+  const carrier = (num: number, defs: ObjectBody[]): ObjectBody => {
+    const data = Buffer.concat([
+      Buffer.from('endobj\n', 'latin1'),
+      ...defs.map((d) => Buffer.concat([Buffer.from(`${d.num} 0 obj\n`, 'latin1'), d.body, Buffer.from('\nendobj\n', 'latin1')])),
+    ]);
+    return { num, body: streamBody(`<< /Length ${data.length} >>`, data) };
+  };
+  const forgedPage = (): ObjectBody => ({ num: pageContentRef(doc).objectNumber, body: forgedContentStream(doc, 'AMOUNT: $1,000,000') });
+  const bodyOf = (num: number): ObjectBody => objects.find((o) => o.num === num)!;
+  /** Refused by the structure check, before any digest is computed, while pdf-lib's view (and so the digest) is the genuine one. */
+  const expectRefusedBeforeDigest = async (bytes: Uint8Array, code: string) => {
+    expect(await sealedContentDigestFromBytes(bytes)).toEqual(await sealedContentDigestFromBytes(sealed));
+    const result = await verify(bytes);
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe(code);
+    expect(result.checks).toEqual([]);
+  };
+
+  describe('xref and object stream encoding (stream_filter)', () => {
+    const withFontInStream = (opts: Parameters<typeof writeWithObjectStream>[3], extra: ObjectBody[] = []) => {
+      const font = bodyOf(fontRef(doc).objectNumber);
+      return writeWithObjectStream([...objects.filter((o) => o.num !== font.num), ...extra], { num: nextNumber() + 1, members: [font] }, trailer, opts);
+    };
+
+    it('accepts both streams compressed with a plain /FlateDecode, as pdf-lib writes them', async () => {
+      const result = await verify(withFontInStream({ flate: true }));
+      expect(result.ok, result.reason).toBe(true);
+    });
+
+    it('refuses an xref stream with a PNG predictor (pdf.js applies it, pdf-lib does not), even with a carrier of forged objects', async () => {
+      // pdf.js un-predicts the rows, finds too few entries, rebuilds the xref
+      // from the raw bytes and renders the carrier's forged content stream.
+      const bytes = withFontInStream(
+        { flate: true, xrefDict: (d) => `${d} /DecodeParms << /Predictor 12 /Columns 7 >>` },
+        [carrier(nextNumber(), [forgedPage()])],
+      );
+      await expectRefusedBeforeDigest(bytes, 'stream_filter');
+    });
+
+    const XREF_KEYS: [string, (dict: string) => string][] = [
+      ['an /F string (pdf.js reads it in place of /Filter)', (d) => `${d} /F (x)`],
+      ['an /F of null', (d) => `${d} /F null`],
+      ['a /DP predictor', (d) => `${d} /DP << /Predictor 12 /Columns 7 >>`],
+      ['an /FFilter', (d) => `${d} /FFilter /FlateDecode`],
+      ['a filter array', (d) => d.replace('/Filter /FlateDecode', '/Filter [/FlateDecode]')],
+    ];
+    for (const [name, change] of XREF_KEYS) {
+      it(`refuses an xref stream with ${name}`, async () => {
+        expect((await verify(withFontInStream({ flate: true, xrefDict: change }))).code).toBe('stream_filter');
+      });
+    }
+
+    it('refuses an object stream with a predictor', async () => {
+      const bytes = withFontInStream({ flate: true, objStmDict: (d) => `${d} /DecodeParms << /Predictor 12 /Columns 3 >>` });
+      const result = await verify(bytes);
+      expect(result.code).toBe('stream_filter');
+      expect(result.reason).toMatch(/Object stream/);
+    });
+  });
+
+  describe('bytes between objects (object_framing)', () => {
+    const catalogNum = () => catalogNumOf(doc);
+    /** Replace `from` with `to` (same length, so every offset stays put) once in the written file. */
+    const patch = (bytes: Uint8Array, from: string, to: string): Uint8Array => {
+      expect(to.length).toBe(from.length);
+      const text = Buffer.from(bytes).toString('latin1');
+      expect(text.indexOf(from)).toBeGreaterThanOrEqual(0);
+      return Buffer.from(text.replace(from, to), 'latin1');
+    };
+
+    it('refuses a ) after the catalog\'s endobj, with a carrier holding a forged page', async () => {
+      // pdf-lib skips the stray byte; pdf.js lexes one token past endobj,
+      // fails to fetch the catalog, rebuilds the xref from the raw bytes and
+      // takes the carrier's later copies.
+      const bytes = writeClassic([
+        ...objects.map((o) => (o.num === catalogNum() ? { ...o, after: ')' } : o)),
+        carrier(nextNumber(), [bodyOf(catalogNum()), forgedPage()]),
+      ], trailer);
+      await expectRefusedBeforeDigest(bytes, 'object_framing');
+    });
+
+    it('refuses a ) after the Form XObject\'s endobj, which pdf.js would drop from the page', async () => {
+      const xobjects = doc.getPage(0).node.Resources()!.lookup(PDFName.of('XObject'), PDFDict);
+      const xobject = (xobjects.entries()[0]![1] as PDFRef).objectNumber;
+      const bytes = writeClassic(objects.map((o) => (o.num === xobject ? { ...o, after: ')' } : o)), trailer);
+      await expectRefusedBeforeDigest(bytes, 'object_framing');
+    });
+
+    it('refuses a comment between objects', async () => {
+      const bytes = writeClassic(objects.map((o) => (o.num === catalogNum() ? { ...o, after: '\n% note' } : o)), trailer);
+      expect((await verify(bytes)).code).toBe('object_framing');
+    });
+
+    it('refuses an object with no endobj', async () => {
+      const catalog = bodyOf(catalogNum()).body.toString('latin1');
+      const bytes = patch(writeClassic(objects, trailer), `${catalog}\nendobj`, `${catalog}\n      `);
+      const result = await verify(bytes);
+      expect(result.code).toBe('object_framing');
+      expect(result.reason).toMatch(/not closed by endobj/);
+    });
+
+    it('refuses bytes between the header and the first object', async () => {
+      expect((await verify(patch(writeClassic(objects, trailer), '\n%\xe2', '\n)\xe2'))).code).toBe('object_framing');
+    });
+
+    it('refuses bytes between the trailer and startxref', async () => {
+      expect((await verify(patch(writeClassic(objects, trailer), '>>\nstartxref', '>>)startxref'))).code).toBe('object_framing');
+    });
+  });
+
+  describe('generation numbers (object_generation)', () => {
+    it('refuses the page tree in an object stream of generation 1, with a carrier holding forged pages', async () => {
+      // pdf.js fetches an object stream only as generation 0, so it cannot
+      // reach /Pages, rebuilds the xref and takes the carrier's copies;
+      // pdf-lib reads the object stream at any generation.
+      const pages = (doc.catalog.get(PDFName.of('Pages')) as PDFRef).objectNumber;
+      const bytes = writeWithObjectStream(
+        [...objects.filter((o) => o.num !== pages), carrier(nextNumber(), [bodyOf(pages), forgedPage()])],
+        { num: nextNumber() + 1, gen: 1, members: [bodyOf(pages)] },
+        trailer,
+      );
+      await expectRefusedBeforeDigest(bytes, 'object_generation');
+    });
+
+    it('refuses a top-level object of generation 1', async () => {
+      const info = (doc.context.trailerInfo.Info as PDFRef).objectNumber;
+      const bytes = writeClassic(
+        objects.map((o) => (o.num === info ? { ...o, gen: 1 } : o)),
+        trailer.replace(`/Info ${info} 0 R`, `/Info ${info} 1 R`),
+      );
+      expect((await verify(bytes)).code).toBe('object_generation');
+    });
+
+    it('refuses a reference to generation 1', async () => {
+      const bytes = writeClassic(withBody(catalogNumOf(doc), (b) => appendToDict(b, `/X ${fontRef(doc).objectNumber} 1 R`)), trailer);
+      const result = await verify(bytes);
+      expect(result.code).toBe('object_generation');
+      expect(result.reason).toContain(`${fontRef(doc).objectNumber} 1 R`);
+    });
   });
 });
+
+function catalogNumOf(doc: PDFDocument): number {
+  return (doc.context.trailerInfo.Root as PDFRef).objectNumber;
+}
 
 /** The first font of the sealed page (a plain dictionary object). */
 function fontRef(doc: PDFDocument): PDFRef {

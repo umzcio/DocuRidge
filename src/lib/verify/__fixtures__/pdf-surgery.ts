@@ -5,6 +5,7 @@
  * edited as text. Each produces a file a viewer reads through its xref while
  * pdf-lib reads it front to back.
  */
+import { deflateSync } from 'node:zlib';
 import { PDFArray, PDFDocument, PDFName, PDFObject, PDFRef } from 'pdf-lib';
 
 export function serialize(obj: PDFObject): Buffer {
@@ -150,6 +151,13 @@ export function streamBody(dict: string, data: Buffer | string): Buffer {
 
 const HEADER = '%PDF-1.7\n%\xe2\xe3\xcf\xd3\n';
 
+/** An object to write: `gen` (default 0) is its generation, `after` goes right after its `endobj`. */
+export type WrittenObject = ObjectBody & { gen?: number; after?: string };
+
+function indirect(o: WrittenObject): Buffer {
+  return Buffer.concat([Buffer.from(`${o.num} ${o.gen ?? 0} obj\n`, 'latin1'), o.body, Buffer.from(`\nendobj${o.after ?? ''}\n`, 'latin1')]);
+}
+
 /**
  * One revision with a classic xref table: `objects` in the order given, then
  * one subsection `0 <size>` listing every number (gaps as free entries).
@@ -157,24 +165,24 @@ const HEADER = '%PDF-1.7\n%\xe2\xe3\xcf\xd3\n';
  * entry line; `size` overrides the trailer /Size.
  */
 export function writeClassic(
-  objects: ObjectBody[],
+  objects: WrittenObject[],
   trailer: string,
   opts: { xrefHeader?: string; objectZero?: string; size?: number } = {},
 ): Uint8Array {
   const parts: Buffer[] = [Buffer.from(HEADER, 'latin1')];
   let length = parts[0]!.length;
-  const offsets = new Map<number, number>();
+  const offsets = new Map<number, [number, number]>();
   for (const o of objects) {
-    offsets.set(o.num, length);
-    const chunk = Buffer.concat([Buffer.from(`${o.num} 0 obj\n`, 'latin1'), o.body, Buffer.from('\nendobj\n', 'latin1')]);
+    offsets.set(o.num, [length, o.gen ?? 0]);
+    const chunk = indirect(o);
     parts.push(chunk);
     length += chunk.length;
   }
   const size = Math.max(...objects.map((o) => o.num)) + 1;
   let xref = `xref\n${opts.xrefHeader ?? `0 ${size}`}\n${opts.objectZero ?? '0000000000 65535 f '}\n`;
   for (let n = 1; n < size; n++) {
-    const offset = offsets.get(n);
-    xref += offset === undefined ? '0000000000 00001 f \n' : `${String(offset).padStart(10, '0')} 00000 n \n`;
+    const entry = offsets.get(n);
+    xref += entry === undefined ? '0000000000 00001 f \n' : `${String(entry[0]).padStart(10, '0')} ${String(entry[1]).padStart(5, '0')} n \n`;
   }
   xref += `trailer\n<< /Size ${opts.size ?? size} ${trailer} >>\nstartxref\n${length}\n%%EOF\n`;
   parts.push(Buffer.from(xref, 'latin1'));
@@ -184,29 +192,38 @@ export function writeClassic(
 /**
  * One revision with an xref stream and one object stream holding `members`
  * (each written at its natural offset; `offset` overrides only the value in
- * the stream's header). `xrefDict` may rewrite the xref stream's dictionary
- * text.
+ * the stream's header; `after` replaces the newline that follows it). The
+ * object stream is written with generation `gen` (default 0). `xrefDict` and
+ * `objStmDict` may rewrite the two streams' dictionary text (before /Length);
+ * `flate` compresses both streams' data with /FlateDecode, as pdf-lib does.
  */
 export function writeWithObjectStream(
-  top: ObjectBody[],
-  stream: { num: number; members: (ObjectBody & { offset?: number })[] },
+  top: WrittenObject[],
+  stream: { num: number; gen?: number; members: (ObjectBody & { offset?: number; after?: string })[] },
   trailer: string,
-  opts: { xrefDict?: (dict: string) => string } = {},
+  opts: { xrefDict?: (dict: string) => string; objStmDict?: (dict: string) => string; flate?: boolean } = {},
 ): Uint8Array {
+  const filter = opts.flate ? ' /Filter /FlateDecode' : '';
+  const encode = (data: Buffer): Buffer => (opts.flate ? deflateSync(data) : data);
   let header = '';
   let data = Buffer.alloc(0);
   for (const m of stream.members) {
     header += `${m.num} ${m.offset ?? data.length} `;
-    data = Buffer.concat([data, m.body, Buffer.from('\n', 'latin1')]);
+    data = Buffer.concat([data, m.body, Buffer.from(m.after ?? '\n', 'latin1')]);
   }
-  const raw = Buffer.concat([Buffer.from(header, 'latin1'), data]);
-  const objStm = { num: stream.num, body: streamBody(`<< /Type /ObjStm /N ${stream.members.length} /First ${header.length} /Length ${raw.length} >>`, raw) };
+  const raw = encode(Buffer.concat([Buffer.from(header, 'latin1'), data]));
+  const objStmDict = `<< /Type /ObjStm /N ${stream.members.length} /First ${header.length}${filter}`;
+  const objStm: WrittenObject = {
+    num: stream.num,
+    gen: stream.gen,
+    body: streamBody(`${opts.objStmDict ? opts.objStmDict(objStmDict) : objStmDict} /Length ${raw.length} >>`, raw),
+  };
   const parts: Buffer[] = [Buffer.from(HEADER, 'latin1')];
   let length = parts[0]!.length;
   const entries = new Map<number, [number, number, number]>();
   for (const o of [...top, objStm].sort((a, b) => a.num - b.num)) {
-    entries.set(o.num, [1, length, 0]);
-    const chunk = Buffer.concat([Buffer.from(`${o.num} 0 obj\n`, 'latin1'), o.body, Buffer.from('\nendobj\n', 'latin1')]);
+    entries.set(o.num, [1, length, o.gen ?? 0]);
+    const chunk = indirect(o);
     parts.push(chunk);
     length += chunk.length;
   }
@@ -214,17 +231,18 @@ export function writeWithObjectStream(
   const xrefNum = Math.max(...entries.keys()) + 1;
   entries.set(xrefNum, [1, length, 0]);
   const size = xrefNum + 1;
-  const rows = Buffer.alloc(size * 7);
+  const plainRows = Buffer.alloc(size * 7);
   for (let n = 0; n < size; n++) {
     const [type, field2, field3] = entries.get(n) ?? [0, 0, n === 0 ? 65535 : 0];
-    rows.writeUInt8(type, n * 7);
-    rows.writeUInt32BE(field2, n * 7 + 1);
-    rows.writeUInt16BE(field3, n * 7 + 5);
+    plainRows.writeUInt8(type, n * 7);
+    plainRows.writeUInt32BE(field2, n * 7 + 1);
+    plainRows.writeUInt16BE(field3, n * 7 + 5);
   }
-  const dict = `<< /Type /XRef /Size ${size} /W [1 4 2] /Index [0 ${size}] ${trailer} /Length ${rows.length} >>`;
+  const rows = encode(plainRows);
+  const dict = `<< /Type /XRef /Size ${size} /W [1 4 2] /Index [0 ${size}] ${trailer}${filter}`;
   parts.push(Buffer.concat([
     Buffer.from(`${xrefNum} 0 obj\n`, 'latin1'),
-    streamBody(opts.xrefDict ? opts.xrefDict(dict) : dict, rows),
+    streamBody(`${opts.xrefDict ? opts.xrefDict(dict) : dict} /Length ${rows.length} >>`, rows),
     Buffer.from(`\nendobj\nstartxref\n${length}\n%%EOF\n`, 'latin1'),
   ]));
   return Buffer.concat(parts);

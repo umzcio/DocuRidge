@@ -65,12 +65,33 @@
  *                         number pairs before /First, whose offsets do not
  *                         strictly increase, or whose objects run past the
  *                         next one's offset (pdf.js parses each object only
- *                         up to the next offset; pdf-lib reads on), or that
- *                         holds a stream
+ *                         up to the next offset; pdf-lib reads on), that
+ *                         holds a stream, or that has anything but whitespace
+ *                         between or after its objects (pdf.js reads one
+ *                         token past each object and fails on it)
+ *   stream_filter         an xref or object stream not encoded as pdf-lib
+ *                         writes one (no /Filter, or a direct /FlateDecode,
+ *                         and no /DecodeParms, /F, /DP, /FFilter or
+ *                         /FDecodeParms): pdf-lib ignores a /Predictor and
+ *                         the abbreviated keys, pdf.js applies the predictor
+ *                         and reads /F and /DP in place of /Filter and
+ *                         /DecodeParms, so the two decode different entries
+ *                         or objects (and pdf.js may reject and repair)
+ *   object_framing        an object not closed by `endobj`, or any byte but
+ *                         whitespace between objects, the cross-reference
+ *                         section and `startxref` (comments only between the
+ *                         header and the first object): pdf-lib skips such
+ *                         bytes, while pdf.js reads one token past `endobj`,
+ *                         fails the fetch on them, and repairs
+ *   object_generation     an object defined or referenced with a generation
+ *                         other than 0: pdf.js fetches an object stream only
+ *                         as generation 0 (pdf-lib takes it at any), and the
+ *                         sealer writes only generation 0
  *
  * When all of that holds, the object pdf-lib holds for every number is the
  * one a conforming reader fetches through the xref, read the same way, so
- * the digest and the rendered document are the same objects. Objects that
+ * the digest and the rendered document are the same objects, and every byte
+ * of the file belongs to an object, the xref section or the trailer. Objects that
  * nothing references are not refused: pdf-lib leaves some in genuine seals,
  * and with the xref a viewer reads exactly as pdf-lib does, no viewer ever
  * falls back to reading them.
@@ -105,10 +126,13 @@ export type PdfStructureCode =
   | 'xref_malformed'
   | 'stream_framing'
   | 'name_encoding'
-  | 'object_stream_layout';
+  | 'object_stream_layout'
+  | 'stream_filter'
+  | 'object_framing'
+  | 'object_generation';
 
 /** Codes recorded while parsing (the first problem of each is reported). */
-type ParseProblemCode = 'stream_framing' | 'name_encoding' | 'object_stream_layout';
+type ParseProblemCode = 'stream_framing' | 'name_encoding' | 'object_stream_layout' | 'object_framing' | 'object_generation';
 
 export class PdfStructureError extends Error {
   constructor(
@@ -185,6 +209,10 @@ interface ParsedLayout {
   objectStreams: ObjectStreamLayout[];
   /** The first top-level object in the file (pdf.js looks there for /Linearized). */
   firstObject?: PDFObject;
+  /** Each top-level object's extent, from its `N G obj` to just past its `endobj`, in file order. */
+  objectExtents: { start: number; end: number }[];
+  /** Where each trailer dictionary ends (just past its `>>`). */
+  trailerEnds: number[];
   problems: Map<ParseProblemCode, string>;
   context: PDFContext;
 }
@@ -206,6 +234,12 @@ function matchesAt(bytes: Uint8Array, at: number, keyword: string): boolean {
   if (at < 0 || at + keyword.length > bytes.length) return false;
   for (let i = 0; i < keyword.length; i++) if (bytes[at + i] !== keyword.charCodeAt(i)) return false;
   return true;
+}
+
+/** The first byte in [start, end) that is not PDF whitespace, or undefined. */
+function firstNonWhitespace(bytes: Uint8Array, start: number, end: number): number | undefined {
+  for (let i = start; i < end; i++) if (!isPdfWhitespace(bytes[i])) return i;
+  return undefined;
 }
 
 function latin1(bytes: Uint8Array, start: number, end: number): string {
@@ -262,8 +296,8 @@ interface SyntaxWatch {
  * Instrument one pdf-lib parser instance (the file's, or an object
  * stream's): every name it reads must be spelled exactly as pdf-lib writes
  * that name (`asString()`: `#xx` with upper-case hex, only for characters
- * that need it), every dictionary must spell each key once, and each stream's
- * data range is reported.
+ * that need it), every dictionary must spell each key once, every reference
+ * must be to generation 0, and each stream's data range is reported.
  */
 function watchObjectSyntax(parser: ObjectParserInternals, watch: SyntaxWatch): void {
   let depth = 0;
@@ -273,6 +307,9 @@ function watchObjectSyntax(parser: ObjectParserInternals, watch: SyntaxWatch): v
     depth += 1;
     try {
       const object = parseObject();
+      if (object instanceof PDFRef && object.generationNumber !== 0) {
+        watch.problem('object_generation', `The reference ${String(object)} is to a generation other than 0; the sealer writes only generation 0.`);
+      }
       if (depth === 1) watch.onTopObject?.(object, start, parser.bytes.offset());
       return object;
     } finally {
@@ -373,6 +410,8 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
     trailerDicts: [],
     startxrefs: [],
     objectStreams: [],
+    objectExtents: [],
+    trailerEnds: [],
     problems: new Map(),
     context,
   };
@@ -393,11 +432,14 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
 
   // The indirect object being parsed, if any: its body, its stream's
   // framing, and (for an object stream) what that stream's parser read.
-  let current: { object?: PDFObject; framing?: string; objectStream?: ObjectStreamRead } | undefined;
+  let current: { object?: PDFObject; objectEnd?: number; framing?: string; objectStream?: ObjectStreamRead } | undefined;
   let first = true;
   watchObjectSyntax(parser, {
-    onTopObject: (object) => {
-      if (current) current.object = object;
+    onTopObject: (object, _start, end) => {
+      if (current) {
+        current.object = object;
+        current.objectEnd = end;
+      }
     },
     onStream: (stream, start, end, depth) => {
       if (!current || depth !== 1) {
@@ -425,7 +467,7 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
   parser.parseIndirectObject = async (): Promise<PDFRef> => {
     const offset = parser.bytes.offset();
     assigned = [];
-    const record: { object?: PDFObject; framing?: string; objectStream?: ObjectStreamRead } = {};
+    const record: { object?: PDFObject; objectEnd?: number; framing?: string; objectStream?: ObjectStreamRead } = {};
     current = record;
     let ref: PDFRef;
     try {
@@ -436,6 +478,14 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
     const inner = assigned;
     assigned = undefined;
     define(ref.objectNumber, { kind: 'top', gen: ref.generationNumber, offset });
+    // pdf-lib reads on when `endobj` is missing: it must follow the body
+    // after nothing but whitespace, and end where pdf-lib stopped.
+    const end = parser.bytes.offset();
+    const close = firstNonWhitespace(bytes, record.objectEnd ?? end, end) ?? end;
+    if (!matchesAt(bytes, close, 'endobj') || close + 'endobj'.length !== end) {
+      problem('object_framing', `Object ${ref.objectNumber} is not closed by endobj right after its body; pdf-lib reads on past it, viewers do not.`);
+    }
+    layout.objectExtents.push({ start: offset, end });
     if (first) layout.firstObject = record.object;
     first = false;
     if (record.framing) {
@@ -474,7 +524,10 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
     const before = context.trailerInfo;
     lastDict = undefined;
     maybeParseTrailerDict();
-    if (context.trailerInfo !== before && lastDict) layout.trailerDicts.push(lastDict);
+    if (context.trailerInfo !== before && lastDict) {
+      layout.trailerDicts.push(lastDict);
+      layout.trailerEnds.push(parser.bytes.offset());
+    }
   };
 
   const maybeParseTrailer = parser.maybeParseTrailer.bind(parser);
@@ -617,7 +670,10 @@ function xrefShapeProblem(bytes: Uint8Array, layout: ParsedLayout, xref: XRefSec
  * offsets that strictly increase, and each object ending at or before the
  * next one's offset (pdf.js parses object i only within
  * [First + offset_i, First + offset_{i+1}); pdf-lib reads on). No member
- * may be a stream. Returns what is wrong, or undefined.
+ * may be a stream, and nothing but whitespace may follow a member up to the
+ * next one's offset or the end of the data (pdf.js lexes one token past each
+ * object, so any other byte there fails the fetch). Returns what is wrong, or
+ * undefined.
  */
 function objectStreamProblem(objectStream: ObjectStreamLayout): string | undefined {
   if (objectStream.holdsStream) return 'it holds a stream';
@@ -636,6 +692,57 @@ function objectStreamProblem(objectStream: ObjectStreamLayout): string | undefin
     if (members[i - 1]!.end > first + pairs[i]!.offset) {
       return `object ${pairs[i - 1]!.objectNumber} runs past the offset of the next object`;
     }
+  }
+  for (let i = 0; i < n; i++) {
+    const stray = firstNonWhitespace(data, members[i]!.end, i + 1 < n ? members[i + 1]!.start : data.length);
+    if (stray !== undefined) return `byte ${stray} after object ${pairs[i]!.objectNumber} is not whitespace`;
+  }
+  return undefined;
+}
+
+/**
+ * An xref or object stream encoded as pdf-lib writes one, which pdf.js
+ * decodes to the same bytes: no /Filter or a direct /FlateDecode, and none of
+ * /DecodeParms, /F, /DP, /FFilter, /FDecodeParms (a null value counts: pdf.js
+ * reads `/F null` as "no filter"). Returns what is wrong, or undefined.
+ */
+function streamFilterProblem(dict: PDFDict): string | undefined {
+  for (const key of ['DecodeParms', 'F', 'DP', 'FFilter', 'FDecodeParms']) {
+    if (dict.get(PDFName.of(key), true) !== undefined) return `it has a /${key} entry`;
+  }
+  const filter = dict.get(PDFName.of('Filter'), true);
+  if (filter !== undefined && filter !== PDFName.of('FlateDecode')) return '/Filter is not a direct /FlateDecode';
+  return undefined;
+}
+
+/**
+ * Every byte outside the objects, the cross-reference table and trailer, and
+ * the final `startxref`/`%%EOF` is whitespace, with at least one byte of it
+ * after each `endobj` and before `startxref`; before the first object, only
+ * the `%PDF-x.y` line and whitespace or comments. pdf-lib skips anything
+ * else; pdf.js lexes past an object's `endobj` into those bytes and fails the
+ * fetch on a token it cannot read. Returns what is wrong, or undefined.
+ */
+function interObjectProblem(bytes: Uint8Array, layout: ParsedLayout, tailStart: number): string | undefined {
+  const extents = [...layout.objectExtents];
+  const [section] = layout.classicSections;
+  const [trailerEnd] = layout.trailerEnds;
+  if (section && trailerEnd !== undefined) extents.push({ start: section.offset, end: trailerEnd });
+  extents.push({ start: tailStart, end: bytes.length });
+  extents.sort((a, b) => a.start - b.start);
+  const version = /^%PDF-\d+\.\d+/.exec(latin1(bytes, 0, Math.min(extents[0]!.start, 32)));
+  let at = version ? version[0].length : 0;
+  while (version && at < extents[0]!.start) {
+    if (bytes[at] === 0x25) while (at < extents[0]!.start && bytes[at] !== CR && bytes[at] !== LF) at++;
+    else if (isPdfWhitespace(bytes[at])) at++;
+    else break;
+  }
+  if (!version || at !== extents[0]!.start) return 'the header line is followed by something other than whitespace and comments';
+  for (let i = 1; i < extents.length; i++) {
+    const [gapStart, gapEnd] = [extents[i - 1]!.end, extents[i]!.start];
+    if (gapEnd <= gapStart) return `nothing separates the data ending at byte ${gapStart} from what follows`;
+    const stray = firstNonWhitespace(bytes, gapStart, gapEnd);
+    if (stray !== undefined) return `byte ${stray} (${shownName(latin1(bytes, stray, Math.min(gapEnd, stray + 8)))}) lies between objects`;
   }
   return undefined;
 }
@@ -678,10 +785,12 @@ export async function checkPdfStructure(
   const layout = parsed.layout;
 
   // 1. One revision: one xref section, one startxref, nothing after %%EOF.
-  const tail = TAIL.exec(Buffer.from(bytes.subarray(Math.max(0, bytes.length - 1024))).toString('latin1'));
+  const tailFrom = Math.max(0, bytes.length - 1024);
+  const tail = TAIL.exec(Buffer.from(bytes.subarray(tailFrom)).toString('latin1'));
   if (!tail) {
     fail('The file has data after its final %%EOF, or does not end with startxref/%%EOF; it was modified after sealing.', 'post_seal_revision');
   }
+  const tailStart = tailFrom + tail.index;
   const sections = layout.xrefStreams.length + layout.classicSections.length;
   if (sections > 1 || layout.startxrefs.length > 1 || (layout.xrefStreams.length > 0 && layout.trailerDicts.length > 0) || layout.trailerDicts.length > 1) {
     fail(
@@ -699,10 +808,33 @@ export async function checkPdfStructure(
     fail(`Object number(s) ${numbers} are defined more than once; readers would not agree on which copy is the document.`, 'duplicate_object');
   }
 
-  // 3. Every object is written in a shape pdf.js reads as pdf-lib does.
-  for (const code of ['stream_framing', 'name_encoding', 'object_stream_layout'] as const) {
+  // 3. Generation 0 only: pdf.js fetches an object stream as generation 0
+  //    whatever its definition says, and pdf-lib numbers its members gen 0.
+  for (const [n, def] of layout.definitions) {
+    if (def.kind === 'top' && def.gen !== 0) {
+      fail(`Object ${n} is written with generation ${def.gen}; the sealer writes only generation 0, and viewers fetch some objects only as generation 0.`, 'object_generation');
+    }
+  }
+  const generation = layout.problems.get('object_generation');
+  if (generation) fail(generation, 'object_generation');
+
+  // 4. Every object is written in a shape pdf.js reads as pdf-lib does, and
+  //    nothing but whitespace lies between objects.
+  for (const code of ['stream_framing', 'name_encoding', 'object_stream_layout', 'object_framing'] as const) {
     const message = layout.problems.get(code);
     if (message) fail(message, code);
+  }
+  const stray = interObjectProblem(bytes, layout, tailStart);
+  if (stray) {
+    fail(`The file is not laid out as pdf-lib writes one (${stray}); pdf-lib skips such bytes, while a viewer reads on past the endobj before them and fails to read that object (dropping it, or rebuilding the file from the raw bytes).`, 'object_framing');
+  }
+  for (const { ref, stream } of layout.xrefStreams) {
+    const problem = streamFilterProblem(stream.dict);
+    if (problem) fail(`The cross-reference stream (object ${ref.objectNumber}) is not encoded as pdf-lib writes one (${problem}); pdf.js would decode different entries from it.`, 'stream_filter');
+  }
+  for (const objectStream of layout.objectStreams) {
+    const problem = streamFilterProblem(objectStream.dict);
+    if (problem) fail(`Object stream ${objectStream.stream} is not encoded as pdf-lib writes one (${problem}); pdf.js would decode different objects from it.`, 'stream_filter');
   }
   for (const objectStream of layout.objectStreams) {
     const problem = objectStreamProblem(objectStream);
@@ -728,7 +860,7 @@ export async function checkPdfStructure(
     fail('The trailer /Root is not the catalog pdf-lib resolves.', 'xref_mismatch');
   }
 
-  // 4. The xref resolves every object to exactly the definition pdf-lib holds,
+  // 5. The xref resolves every object to exactly the definition pdf-lib holds,
   //    and lists every object pdf-lib holds.
   const listed = new Set<number>();
   for (const entry of xref.entries) {
