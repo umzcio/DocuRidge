@@ -28,6 +28,7 @@ import {
 } from './content-digest';
 import { uiToPdf } from './coords';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
+import { assertGraphicsStateBalanced } from './page-content';
 import { SealedContentStructureError, sealedMaxParseObjects } from './page-tree';
 import {
   PdfComplexityError,
@@ -154,7 +155,13 @@ export async function renderSealedEnvelope(
   // unsafe (pdfjs could fail to render ops after a source's graphics-state or
   // clipping leftovers), but a canonical page's content is our own `q cm Do
   // Q`, and pdf-lib brackets it in a further q/Q before the first stamp, so
-  // the stamps are top-level operators every renderer agrees on.
+  // the stamps are top-level operators every renderer agrees on. That holds
+  // only while no stream the page runs restores a state it did not save:
+  // pdf.js keeps one state stack across Form XObjects, so a surplus `Q` in
+  // the copied content would pop those brackets and leave its clip or
+  // transform over the stamps. Each copy is checked for that before it is
+  // copied (assertGraphicsStateBalanced), including copies made before
+  // canonicalization refused such content.
   // Envelope-wide caps (seal-limits.ts): the documents' summed seal cost is
   // bounded as at upload and send, checked before each document is copied.
   assertEnvelopeItemCount(input.items.length);
@@ -173,6 +180,10 @@ export async function renderSealedEnvelope(
       loadPdfWithDecodeLimits(item.bytes, { pageTreeMode: 'sealed', maxParseObjects: sealedMaxParseObjects() }),
     );
     await sourceStep(async () => assertCanonicalPages(source), CANONICAL_STRUCTURE_MESSAGE);
+    await sourceStep(
+      () => withPdfDecodeBudget(async () => assertGraphicsStateBalanced(source)),
+      CANONICAL_GRAPHICS_STATE_MESSAGE,
+    );
     // Every field must land on a page of its document. Send checks this
     // against the canonical page count; a field that still misses (a row
     // changed since) fails the seal rather than vanishing from it.
@@ -260,6 +271,10 @@ const FIELD_PAGE_MESSAGE = 'A field is on a page its document does not have, so 
 const SOURCE_STRUCTURE_MESSAGE = 'Malformed page tree: a page of a source document cannot be copied into the sealed document.';
 /** The fixed message for a canonical copy that is not the file canonicalization writes (structure or page layout). */
 const CANONICAL_STRUCTURE_MESSAGE = "A document's canonical copy is not the file DocuRidge wrote, so it cannot be sealed.";
+
+/** The fixed message for a canonical copy with a content stream that restores a graphics state it did not save. */
+const CANONICAL_GRAPHICS_STATE_MESSAGE =
+  "A document's canonical copy has content that would hide or move the signatures and field values drawn on it, so it cannot be sealed.";
 
 /** The entries canonicalization writes on a page. `copyPages` would carry any other one into the seal. */
 const CANONICAL_PAGE_KEYS = new Set(['/Type', '/Parent', '/MediaBox', '/Resources', '/Contents', '/Annots']);

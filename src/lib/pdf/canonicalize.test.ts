@@ -64,13 +64,19 @@ const occurrences = (haystack: string, needle: string) => haystack.split(needle)
 
 /** The decoded content of the Form XObjects a page draws. */
 function pageXObjectText(page: PDFPage): string {
-  const xobjects = page.node.Resources()!.lookup(PDFName.of('XObject'), PDFDict);
-  let text = '';
-  for (const [, ref] of xobjects.entries()) {
-    const stream = page.doc.context.lookup(ref);
-    if (stream instanceof PDFRawStream) text += Buffer.from(decodePDFRawStream(stream).decode()).toString('latin1');
-  }
-  return text;
+  // The page draws its Form XObject, which draws the source content's own (page-content.ts).
+  const formsText = (resources: PDFDict | undefined): string => {
+    const xobjects = resources?.lookupMaybe(PDFName.of('XObject'), PDFDict);
+    let text = '';
+    for (const [, ref] of xobjects?.entries() ?? []) {
+      const stream = page.doc.context.lookup(ref);
+      if (!(stream instanceof PDFRawStream)) continue;
+      text += Buffer.from(decodePDFRawStream(stream).decode()).toString('latin1');
+      text += formsText(stream.dict.lookupMaybe(PDFName.of('Resources'), PDFDict));
+    }
+    return text;
+  };
+  return formsText(page.node.Resources());
 }
 
 /** Indirect objects reachable from the trailer's /Root and /Info, against all the file defines. */

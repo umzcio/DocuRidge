@@ -8,7 +8,9 @@
  * document: no annotations, no form, no catalog extras (outlines, names,
  * structure tree, metadata, optional-content properties), an Info dictionary
  * holding only /Producer, and no object the trailer does not reach. Same
- * input, same bytes.
+ * input, same bytes. Each page's content is first given its own Form
+ * XObject, read as pdf.js reads the original (page-content.ts), and no
+ * content stream of the result may restore a graphics state it did not save.
  *
  * Runs in the PDF worker (and inline under unit tests), so it must not import
  * the database, the env loader, keys, the audit log or the logger, and must
@@ -19,6 +21,7 @@ import { PDFDocument, PDFString } from 'pdf-lib';
 import { checkPdfStructure } from '../verify/pdf-structure';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
 import { flattenPdfFormAppearances } from './form-appearance';
+import { GraphicsStateError, assertGraphicsStateBalanced, isolatePageContents } from './page-content';
 import { pageTreeLeaves, sealedMaxParseObjects } from './page-tree';
 import { PdfComplexityError, assertSealCost, getPdfSealLimits, type PdfSealCost } from './seal-limits';
 import { SourcePolicyError, assertNoNeedAppearances, assertNoVisibleAnnotations, optionalContentPolicy } from './source-policy';
@@ -120,7 +123,23 @@ async function loadSource(bytes: Uint8Array, ignoreEncryption: boolean): Promise
   return source;
 }
 
-/** Step 4: bake the form's widget appearances into the page content, as sealing does. */
+/**
+ * Step 4a: give each page its content as pdf.js runs it, in a Form XObject
+ * of its own (page-content.ts): the /Contents streams joined with nothing
+ * between them, against the /Resources merged from the page tree. A page
+ * whose content cannot be decoded as pdf.js decodes it is unreadable.
+ */
+async function isolateContents(source: PDFDocument): Promise<void> {
+  const leaves = pageTreeLeaves(source, { mode: 'source', maxPages: getPdfSealLimits().maxPages });
+  try {
+    await withPdfDecodeBudget(async () => isolatePageContents(source, leaves));
+  } catch (err) {
+    if (isLimitError(err)) throw err;
+    refuse('unreadable_pdf');
+  }
+}
+
+/** Step 4b: bake the form's widget appearances into the page content, as sealing does. */
 async function flattenForm(source: PDFDocument): Promise<void> {
   try {
     await withPdfDecodeBudget(() => flattenPdfFormAppearances(source));
@@ -191,6 +210,7 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
 
   const written = await withSeededRandom(async () => {
     // 4.
+    await isolateContents(source);
     await flattenForm(source);
     // 5. What is still on a page after flattening, or layered, the seal would not show alike.
     const leaves = pageTreeLeaves(source, { mode: 'source', maxPages: getPdfSealLimits().maxPages });
@@ -211,7 +231,17 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
   });
 
   const canonical = await selfCheck(written, pageCount);
-  // 10. What sealing will copy out of the canonical file.
+  // 10. No content stream may restore a graphics state it did not save:
+  // pdf.js would pop the copy's own wrappers, and later the stamps' (see
+  // page-content.ts). Checked on what was written, which holds every stream
+  // the pages can run.
+  try {
+    await withPdfDecodeBudget(async () => assertGraphicsStateBalanced(canonical));
+  } catch (err) {
+    if (err instanceof GraphicsStateError) refuse('unreadable_pdf');
+    throw err;
+  }
+  // 11. What sealing will copy out of the canonical file.
   const sealCost = assertSealCost(canonical);
   return { ok: true, bytes: written, pageCount, sealCost };
 }

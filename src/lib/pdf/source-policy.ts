@@ -68,18 +68,39 @@ function hasNormalAppearance(annot: PDFDict): boolean {
 }
 
 /**
+ * The /Annots pdf.js reads for a page (`Page.annotations`): the page's own
+ * entry, or else the nearest one up its /Parent chain, so an array on a
+ * /Pages node is every page's below it that has none of its own. pdf-lib's
+ * `Annots()` reads the page's own entry only. Undefined when there is none;
+ * a node met twice on the chain ends it.
+ */
+export function pageAnnots(leaf: PDFDict): PDFObject | undefined {
+  const ANNOTS = PDFName.of('Annots');
+  const seen = new Set<PDFDict>();
+  for (let node: PDFDict | undefined = leaf; node && !seen.has(node);) {
+    seen.add(node);
+    if (node.get(ANNOTS) !== undefined) return node.lookup(ANNOTS);
+    const parent: PDFObject | undefined = node.lookup(PDFName.of('Parent'));
+    node = isPlainDict(parent) ? parent : undefined;
+  }
+  return undefined;
+}
+
+/**
  * Refuse any annotation still on a page that the seal would not draw:
  * everything except Hidden or NoView annotations, and Link or Popup
- * annotations with no normal appearance. Call after the form is flattened, so
- * in-tree widgets are gone and a widget left over is an orphan. Annotations
- * scanned count against `maxAnnotations`.
+ * annotations with no normal appearance. A page's annotations are the ones
+ * pdf.js draws for it, inherited from a /Pages node included (`pageAnnots`).
+ * Call after the form is flattened, so in-tree widgets are gone and a widget
+ * left over is an orphan. Annotations scanned count against
+ * `maxAnnotations`, an inherited array once for each page it applies to.
  */
 export function assertNoVisibleAnnotations(_doc: PDFDocument, leaves: PDFDict[]): void {
   const limit = getPdfSealLimits().maxAnnotations;
   let scanned = 0;
   const SUBTYPE = PDFName.of('Subtype');
   for (const leaf of leaves) {
-    const annots = leaf.lookup(PDFName.of('Annots'));
+    const annots = pageAnnots(leaf);
     if (annots === undefined) continue;
     if (!(annots instanceof PDFArray)) throw new SourcePolicyError('visible_annotations');
     for (let i = 0, n = annots.size(); i < n; i++) {

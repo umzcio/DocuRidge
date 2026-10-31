@@ -149,7 +149,7 @@ const PREDICTED_FILTERS = new Set(['FlateDecode', 'Fl', 'LZWDecode', 'LZW']);
  * at all, or when one of its Flate or LZW filters has a /Predictor above 1
  * (each filter paired with its own /DecodeParms entry).
  */
-function usesPredictor(doc: PDFDocument, stream: PDFRawStream): boolean {
+export function usesPredictor(doc: PDFDocument, stream: PDFRawStream): boolean {
   // `get(key, true)`: a key holding null counts (pdf-lib's `has` says no).
   if (stream.dict.get(PDFName.of('F'), true) !== undefined || stream.dict.get(PDFName.of('DP'), true) !== undefined) return true;
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);

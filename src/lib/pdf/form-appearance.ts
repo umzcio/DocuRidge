@@ -6,7 +6,7 @@ import {
   type PDFField, type PDFObject, type PDFWidgetAnnotation,
 } from 'pdf-lib';
 import { PdfComplexityError, getPdfSealLimits, type PdfSealLimits } from './seal-limits';
-import { annotationFlags } from './source-policy';
+import { annotationFlags, pageAnnots } from './source-policy';
 
 /** The widget's displayed normal appearance, with the reference it is stored under. */
 function appearanceFor(widget: PDFDict): { stream: PDFStream; ref?: PDFRef } | undefined {
@@ -114,16 +114,25 @@ function assertBoundedFormTree(doc: PDFDocument, limits: PdfSealLimits): void {
   }
 }
 
+/** The page's /Annots as pdf.js reads them (inherited included), when an array. */
+function annotsOf(page: PDFPage): PDFArray | undefined {
+  const annots = pageAnnots(page.node);
+  return annots instanceof PDFArray ? annots : undefined;
+}
+
 /**
- * Map each annotation dictionary to the first page listing it, scanning every
- * page's /Annots once (not once per widget). The scan is capped, counting a
- * shared /Annots array again for each page that lists it.
+ * Map each annotation dictionary to the page listing it, or to `null` when it
+ * is listed more than once (on several pages, or twice on one), scanning
+ * every page's /Annots once (not once per widget), inherited ones included,
+ * since pdf.js draws an annotation for every listing. The scan is capped,
+ * counting a shared or inherited /Annots array again for each page it
+ * applies to.
  */
-function indexAnnotationPages(doc: PDFDocument, pages: PDFPage[], limits: PdfSealLimits): Map<PDFDict, PDFPage> {
-  const index = new Map<PDFDict, PDFPage>();
+function indexAnnotationPages(doc: PDFDocument, pages: PDFPage[], limits: PdfSealLimits): Map<PDFDict, PDFPage | null> {
+  const index = new Map<PDFDict, PDFPage | null>();
   let scanned = 0;
   for (const page of pages) {
-    const annots = page.node.Annots();
+    const annots = annotsOf(page);
     if (!annots) continue;
     scanned += annots.size();
     if (scanned > limits.maxAnnotations) {
@@ -131,10 +140,24 @@ function indexAnnotationPages(doc: PDFDocument, pages: PDFPage[], limits: PdfSea
     }
     for (let i = 0, n = annots.size(); i < n; i++) {
       const annot = doc.context.lookup(annots.get(i));
-      if (annot instanceof PDFDict && !index.has(annot)) index.set(annot, page);
+      if (annot instanceof PDFDict) index.set(annot, index.has(annot) ? null : page);
     }
   }
   return index;
+}
+
+/** A 2D affine matrix [a b c d e f] inverted, or undefined when it is singular. */
+function invert([a, b, c, d, e, f]: number[]): number[] | undefined {
+  const det = a! * d! - b! * c!;
+  if (!Number.isFinite(det) || det === 0) return undefined;
+  return [d! / det, -b! / det, -c! / det, a! / det, (c! * f! - d! * e!) / det, (b! * e! - a! * f!) / det];
+}
+
+/** Axis-aligned bounds of `points` mapped through `m`. */
+function bounds(m: number[], points: number[][]): number[] {
+  const xs = points.map(([x, y]) => m[0]! * x! + m[2]! * y! + m[4]!);
+  const ys = points.map(([x, y]) => m[1]! * x! + m[3]! * y! + m[5]!);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
 }
 
 /** A form value as pdf.js decodes it (`_decodeFormValue`). */
@@ -234,6 +257,8 @@ export async function flattenPdfFormAppearances(
     for (const widget of widgets) {
       // A widget already flattened through another field has left its page.
       const page = flattened.has(widget.dict) ? undefined : annotationPages.get(widget.dict);
+      // pdf.js draws a widget wherever it is listed; it is drawn here once.
+      if (page === null) throw new Error('A PDF form widget is shown on more than one page. Export a flattened PDF first.');
       if (!page) throw new Error('A PDF form widget has no page. Export a flattened PDF first.');
       const flags = annotationFlags(widget.dict);
       if (!(flags & (2 | 32))) {
@@ -261,10 +286,36 @@ export async function flattenPdfFormAppearances(
           const tx = degenerate ? left : left - minX * sx;
           const ty = degenerate ? bottom : bottom - minY * sy;
           if (![sx, sy, tx, ty].every(Number.isFinite)) throw new Error('Invalid PDF form appearance transform.');
-          let ref = appearance.ref ?? appearanceRefs.get(appearance.stream);
+          // pdf.js runs the appearance's operators under [sx 0 0 sy tx ty] x
+          // /Matrix, clipped to /Rect only; drawn as a Form XObject, they are
+          // also clipped to /BBox, and drawn at all only with /Subtype /Form.
+          // Where the /BBox would cut into /Rect (a zero-area box, a /Matrix
+          // that is not axis-aligned), the appearance is drawn from a copy
+          // whose /BBox is the part of form space /Rect shows.
+          const inverse = invert([sx * a, sy * b, sx * c, sy * d, sx * e + tx, sy * f + ty]);
+          if (!inverse) throw new Error('A PDF form field appearance has a singular /Matrix. Export a flattened PDF first.');
+          const shown = bounds(inverse, [[left, bottom], [left, top], [right, bottom], [right, top]]);
+          if (!shown.every(Number.isFinite)) throw new Error('Invalid PDF form appearance transform.');
+          const box = appearance.stream.dict.has(PDFName.of('BBox'))
+            ? [Math.min(bbox[0]!, bbox[2]!), Math.min(bbox[1]!, bbox[3]!), Math.max(bbox[0]!, bbox[2]!), Math.max(bbox[1]!, bbox[3]!)]
+            : undefined;
+          const slack = 1e-6 * Math.max(1, ...shown.map(Math.abs));
+          const clipsRect = box !== undefined && (
+            box[0]! > shown[0]! + slack || box[1]! > shown[1]! + slack || box[2]! < shown[2]! - slack || box[3]! < shown[3]! - slack
+          );
+          const notForm = appearance.stream.dict.lookup(PDFName.of('Subtype')) !== PDFName.of('Form');
+          // A copy fitted to one /Rect is this widget's alone; any other
+          // appearance is written once however many widgets draw it.
+          let ref = clipsRect ? undefined : notForm ? appearanceRefs.get(appearance.stream) : appearance.ref ?? appearanceRefs.get(appearance.stream);
           if (!ref) {
-            ref = doc.context.register(appearance.stream);
-            appearanceRefs.set(appearance.stream, ref);
+            let drawn = appearance.stream;
+            if (clipsRect || notForm) {
+              drawn = appearance.stream.clone();
+              drawn.dict.set(PDFName.of('Subtype'), PDFName.of('Form'));
+              if (clipsRect) drawn.dict.set(PDFName.of('BBox'), doc.context.obj(shown));
+            }
+            ref = doc.context.register(drawn);
+            if (!clipsRect) appearanceRefs.set(appearance.stream, ref);
           }
           const key = page.node.newXObject('FlatWidget', ref);
           // The Form XObject applies its own Matrix; the outer matrix fits its
@@ -278,10 +329,11 @@ export async function flattenPdfFormAppearances(
       flattened.add(widget.dict);
     }
   }
-  // Drop the flattened widgets from every page in one pass per /Annots array.
+  // Drop the flattened widgets from every page in one pass per /Annots array
+  // (an inherited one included).
   const swept = new Set<PDFArray>();
   for (const page of pages) {
-    const annots = page.node.Annots();
+    const annots = annotsOf(page);
     if (!annots || swept.has(annots)) continue;
     swept.add(annots);
     for (let i = annots.size() - 1; i >= 0; i--) {
