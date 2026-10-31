@@ -11,7 +11,9 @@ vi.mock('../logger', () => { throw new Error('seal-render must not import ../log
 vi.mock('../crypto/org-key', () => { throw new Error('seal-render must not import ../crypto/org-key'); });
 vi.mock('../audit/envelope', () => { throw new Error('seal-render must not import ../audit/envelope'); });
 
-import { fitText, renderSealedEnvelope, runSealJob, type SealRenderInput, type SealRenderWarning } from './seal-render';
+import { renderSealedEnvelope, runSealJob, type SealRenderInput, type SealRenderWarning } from './seal-render';
+import { drawnWidth, fitText } from './winansi';
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { canonicalJson, hexToBytes, sha256Hex } from '../audit/canonical';
 import { sealedContentDigestFromBytes, type SealedContentDigest } from './content-digest';
 import { PdfDecodeLimitError } from './decode-limits';
@@ -381,7 +383,7 @@ describe('the audit page', () => {
     for (const line of lines) {
       expect(line.y, line.text).toBeGreaterThanOrEqual(60);
       // Every line stays inside the right margin (headings, in bold, are short).
-      expect(line.x + helv.widthOfTextAtSize(line.text, line.size), line.text).toBeLessThanOrEqual(page.getWidth() - 50);
+      expect(line.x + drawnWidth(line.text, helv, line.size), line.text).toBeLessThanOrEqual(page.getWidth() - 50);
     }
     const texts = lines.map((l) => l.text);
     for (const [i, title] of titles.entries()) {
@@ -423,7 +425,7 @@ describe('the audit page', () => {
     const lines = auditTextLines(page);
     const helv = await (await PDFDocument.create()).embedFont(StandardFonts.Helvetica);
     const inside = (line: { x: number; size: number; text: string }) =>
-      line.x + helv.widthOfTextAtSize(line.text, line.size) <= page.getWidth() - 50;
+      line.x + drawnWidth(line.text, helv, line.size) <= page.getWidth() - 50;
 
     const attachment = lines.find((l) => l.text.startsWith('- "invoice.pdf'))!;
     expect(attachment, 'attachment line').toBeDefined();
@@ -461,13 +463,48 @@ describe('the audit page', () => {
 });
 
 describe('fitText', () => {
-  /** The character-at-a-time search it replaced. */
+  /** The character-at-a-time search it replaced, measuring as drawText draws. */
   function linearFit(text: string, width: number, font: Awaited<ReturnType<PDFDocument['embedFont']>>, size: number): string {
-    if (font.widthOfTextAtSize(text, size) <= width) return text;
+    if (drawnWidth(text, font, size) <= width) return text;
     let end = text.length;
-    while (end > 0 && font.widthOfTextAtSize(`${text.slice(0, end)}...`, size) > width) end--;
+    while (end > 0 && drawnWidth(`${text.slice(0, end)}...`, font, size) > width) end--;
     return end > 0 ? `${text.slice(0, end)}...` : '';
   }
+
+  it('measures text as drawText draws it, without kerning', async () => {
+    const doc = await PDFDocument.create();
+    const helv = await doc.embedFont(StandardFonts.Helvetica);
+    const kerned = 'P,P,P,AVAVAWAY.To.Ty.Yo"L\'LTVW';
+    doc.addPage([612, 792]).drawText(kerned, { x: 20, y: 700, size: 9, font: helv });
+    // pdf.js's width for the drawn run: what a viewer lays out.
+    const pdf = await getDocument({
+      data: await doc.save(), useSystemFonts: false,
+      standardFontDataUrl: `${process.cwd()}/node_modules/pdfjs-dist/standard_fonts/`,
+    }).promise;
+    const items = (await (await pdf.getPage(1)).getTextContent()).items as Array<{ str: string; width: number }>;
+    await pdf.destroy();
+    const drawn = items.reduce((sum, item) => sum + item.width, 0);
+    expect(drawnWidth(kerned, helv, 9)).toBeCloseTo(drawn, 2);
+    // The kerned measure is narrower than what is drawn.
+    expect(helv.widthOfTextAtSize(kerned, 9)).toBeLessThan(drawn - 5);
+  });
+
+  it('keeps the recorded size, hash and uploader inside the page after a heavily kerned filename', async () => {
+    const base = input([{ bytes: await sourcePdf(1, 'doc'), fields: [] }]);
+    const sealed = await PDFDocument.load(await renderSealedEnvelope({
+      ...base,
+      auditPage: {
+        ...base.auditPage,
+        fields: [{ type: 'ATTACHMENT', recipient: { name: 'Mallory' }, attachment: { filename: 'P,'.repeat(64), sha256: 'b'.repeat(64), sizeBytes: 12288 } }],
+      },
+    }, signer()));
+    const page = sealed.getPage(1);
+    const helv = await (await PDFDocument.create()).embedFont(StandardFonts.Helvetica);
+    const line = auditTextLines(page).find((l) => l.text.startsWith('- "P,P,'))!;
+    expect(line.text).toMatch(/\.\.\."  12 KB  sha256:b{12}\.\.\.  by "Mallory"$/);
+    // Every character, the last of the recorded trailer included, ends inside the MediaBox.
+    expect(line.x + drawnWidth(line.text, helv, line.size)).toBeLessThanOrEqual(page.getWidth() - 50);
+  });
 
   it('cuts at the same place as the character-at-a-time search', async () => {
     const helv = await (await PDFDocument.create()).embedFont(StandardFonts.Helvetica);

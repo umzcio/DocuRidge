@@ -1,5 +1,5 @@
 import { PDFDocument, StandardFonts, PDFFont, PDFPage, rgb } from 'pdf-lib';
-import { winAnsiSafe } from './pdf/winansi';
+import { drawnWidth, fitText, winAnsiSafe } from './pdf/winansi';
 
 /**
  * Completion package — human-readable "Certificate of Completion" PDF.
@@ -118,8 +118,12 @@ export async function buildCompletionCertificate(
         : '—';
     const outcomeSize = fitSize(helv, winAnsiSafe(outcome, helv), col.ip - col.outcome - 6, 8);
     const ipSize = fitSize(helv, winAnsiSafe(r.ipAddress ?? '—', helv), 612 - M - col.ip, 8);
-    page.drawText(winAnsiSafe(r.name, helv), { x: col.name, y: cursor, size: 9, font: helv, color: INK });
-    page.drawText(winAnsiSafe(r.email, helv), { x: col.email, y: cursor, size: 9, font: helv, color: INK });
+    // Typed name and email are shortened to their columns, so they never run
+    // over the recorded outcome and IP address beside them.
+    const name = fitText(winAnsiSafe(r.name, helv), col.email - col.name - 6, helv, 9);
+    const email = fitText(winAnsiSafe(r.email, helv), col.outcome - col.email - 6, helv, 9);
+    page.drawText(name, { x: col.name, y: cursor, size: 9, font: helv, color: INK });
+    page.drawText(email, { x: col.email, y: cursor, size: 9, font: helv, color: INK });
     page.drawText(winAnsiSafe(outcome, helv), { x: col.outcome, y: cursor, size: outcomeSize, font: helv, color: INK });
     page.drawText(winAnsiSafe(r.ipAddress ?? '—', helv), { x: col.ip, y: cursor, size: ipSize, font: helv, color: INK });
     cursor -= 14;
@@ -189,7 +193,7 @@ export async function buildCompletionCertificate(
 /** Shrink a font size (bounded) until `text` fits `maxWidth`, seal.ts-style. */
 function fitSize(font: PDFFont, text: string, maxWidth: number, base: number): number {
   let size = base;
-  for (let i = 0; i < 6 && font.widthOfTextAtSize(text, size) > maxWidth; i++) {
+  for (let i = 0; i < 6 && drawnWidth(text, font, size) > maxWidth; i++) {
     size *= 0.85;
   }
   return size;
@@ -207,7 +211,7 @@ function drawMetaRow(
   const size = 10;
   const labelText = winAnsiSafe(`${label}:`, bold);
   page.drawText(labelText, { x, y: yTop - size, size, font: bold, color: INK });
-  const labelWidth = bold.widthOfTextAtSize(labelText, size);
+  const labelWidth = drawnWidth(labelText, bold, size);
   return drawWrapped(page, value, {
     x: x + labelWidth + 8,
     y: yTop,
@@ -249,7 +253,7 @@ function drawWrapped(
   };
   for (const word of words) {
     const candidate = line ? `${line} ${word}` : word;
-    if (opts.font.widthOfTextAtSize(candidate, opts.size) > opts.maxWidth && line) {
+    if (drawnWidth(candidate, opts.font, opts.size) > opts.maxWidth && line) {
       flush();
       line = word;
     } else {

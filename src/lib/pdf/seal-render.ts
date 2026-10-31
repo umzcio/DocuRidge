@@ -37,7 +37,7 @@ import {
   assertSealCost,
   type PdfSealCost,
 } from './seal-limits';
-import { splitLines, winAnsiSafe } from './winansi';
+import { drawnWidth, fitText, splitLines, winAnsiSafe } from './winansi';
 
 /** A field to stamp, as the parent read it, with Prisma `Decimal` coordinates turned into numbers. */
 export interface SealRenderField {
@@ -641,36 +641,6 @@ function drawWrappedLines(
 }
 
 /**
- * Longest text `fitText` measures. An audit-page line is at most 495pt wide
- * and drawn at 7pt or more, and the narrowest Helvetica glyph (quotesingle)
- * is 191/1000 em, so no more than about 370 characters ever fit: cutting a
- * longer (WinAnsi-safe, so one unit per character) text here first gives the
- * same result. Stored names and filenames from before their caps can be
- * arbitrarily long.
- */
-const FIT_TEXT_MAX_CHARS = 512;
-
-/**
- * `text`, or the longest start of it that fits in `width` followed by "...".
- * Each added character widens the text (pdf-lib's standard-font widths have
- * no negative kerning), so the cut point is found by bisection.
- */
-export function fitText(text: string, width: number, font: PDFFont, size: number): string {
-  const cut = text.length > FIT_TEXT_MAX_CHARS;
-  const t = cut ? text.slice(0, FIT_TEXT_MAX_CHARS) : text;
-  if (!cut && font.widthOfTextAtSize(t, size) <= width) return t;
-  // The longest prefix `lo` (0 = none) whose `${prefix}...` fits.
-  let lo = 0;
-  let hi = t.length;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (font.widthOfTextAtSize(`${t.slice(0, mid)}...`, size) <= width) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo > 0 ? `${t.slice(0, lo)}...` : '';
-}
-
-/**
  * Text a person typed (a title, name or filename) as the audit page draws it
  * on a line that also carries what DocuRidge recorded: in double quotes, its
  * own `"` made `'` and its runs of spaces collapsed, shortened inside the
@@ -679,7 +649,7 @@ export function fitText(text: string, width: number, font: PDFFont, size: number
  */
 function quoted(text: string, width: number, font: PDFFont, size: number): string {
   const typed = winAnsiSafe(text, font).replace(/"/g, "'").replace(/ {2,}/g, ' ');
-  return `"${fitText(typed, width - font.widthOfTextAtSize('""', size), font, size)}"`;
+  return `"${fitText(typed, width - drawnWidth('""', font, size), font, size)}"`;
 }
 
 /**
@@ -689,7 +659,7 @@ function quoted(text: string, width: number, font: PDFFont, size: number): strin
  */
 function listLine(typed: string, recorded: string, width: number, font: PDFFont, size: number): string {
   const trailer = winAnsiSafe(recorded, font);
-  return `- ${quoted(typed, width - font.widthOfTextAtSize(`- ${trailer}`, size), font, size)}${trailer}`;
+  return `- ${quoted(typed, width - drawnWidth(`- ${trailer}`, font, size), font, size)}${trailer}`;
 }
 
 function drawAuditPage(
@@ -745,9 +715,9 @@ function drawAuditPage(
     // `- "name" <email>  STATUS at time`: the name (which a public form's
     // signer types) is quoted and held to half the room the status leaves.
     const status = winAnsiSafe(`  ${r.signingStatus}${r.signedAt ? ' at ' + new Date(r.signedAt).toUTCString() : ''}`, helv);
-    const room = listLineWidth - helv.widthOfTextAtSize(`- ${status}`, 9);
+    const room = listLineWidth - drawnWidth(`- ${status}`, helv, 9);
     const name = quoted(r.name, room / 2, helv, 9);
-    const emailRoom = room - helv.widthOfTextAtSize(`${name} <>`, 9);
+    const emailRoom = room - drawnWidth(`${name} <>`, helv, 9);
     const email = fitText(winAnsiSafe(r.email, helv).replace(/ {2,}/g, ' '), emailRoom, helv, 9);
     page.drawText(
       `- ${name} <${email}>${status}`,

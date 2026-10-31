@@ -135,3 +135,35 @@ describe('buildCompletionCertificate', () => {
     expect(text).toContain('How to verify');
   });
 });
+
+describe('the recipient table', () => {
+  it('keeps a long or kerned typed name and email inside their columns, clear of the recorded outcome and IP', async () => {
+    const bytes = await buildCompletionCertificate({
+      envelopeTitle: 'Contract',
+      completedAt: new Date('2026-08-30T12:00:00Z'),
+      senderName: 'Sender',
+      recipients: [{
+        name: `P,P,${'W'.repeat(116)}`,
+        email: `${'AV'.repeat(150)}@example.com`,
+        signedAt: new Date('2026-08-29T10:00:00Z'),
+        declinedAt: null,
+        ipAddress: '203.0.113.10',
+      }],
+      auditChainHash: AUDIT_HASH,
+      verifyInstructions: 'Run: npm run verify -- <sealed.pdf>',
+    });
+    const doc = await pdfjs.getDocument({ data: bytes }).promise;
+    const items = (await (await doc.getPage(1)).getTextContent()).items as Array<{ str: string; width: number; transform: number[] }>;
+    await doc.destroy();
+    const at = (prefix: string) => items.find((i) => i.str.startsWith(prefix))!;
+    const name = at('P,P,W');
+    const email = at('AVAV');
+    const outcome = at('Signed ');
+    expect(name.str.endsWith('...')).toBe(true);
+    expect(email.str.endsWith('...')).toBe(true);
+    // Columns: name at 50, email at 205, outcome at 385 (see the layout).
+    expect(name.transform[4]! + name.width).toBeLessThanOrEqual(205);
+    expect(email.transform[4]! + email.width).toBeLessThanOrEqual(outcome.transform[4]!);
+    expect(at('203.0.113.10')).toBeDefined();
+  });
+});
