@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll } from 'vitest';
+import { deflateSync } from 'node:zlib';
 import { PDFDict, PDFDocument, PDFName, PDFRef } from 'pdf-lib';
 import { verifySealedPdf } from './sealed-pdf';
 import { checkPdfStructure } from './pdf-structure';
@@ -467,6 +468,54 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
 
     it('refuses bytes between the trailer and startxref', async () => {
       expect((await verify(patch(writeClassic(objects, trailer), '>>\nstartxref', '>>)startxref'))).code).toBe('object_framing');
+    });
+  });
+
+  describe('unreferenced carriers (unreferenced_payload)', () => {
+    it('refuses an unreferenced stream holding forged object copies, with no other trigger', async () => {
+      const bytes = writeClassic([...objects, carrier(nextNumber(), [bodyOf(catalogNumOf(doc)), forgedPage()])], trailer);
+      await expectRefusedBeforeDigest(bytes, 'unreferenced_payload');
+      // Only sealed-PDF verification scans for carriers; the shared structure check alone accepts it.
+      await expect(checkPdfStructure(bytes)).resolves.toBeUndefined();
+    });
+
+    it('refuses a carrier whose copies show only once its data is decoded', async () => {
+      const plain = carrier(nextNumber(), [forgedPage()]).body.toString('latin1');
+      const data = deflateSync(Buffer.from(plain.slice(plain.indexOf('stream\n') + 7, plain.lastIndexOf('\nendstream')), 'latin1'));
+      const packed = { num: nextNumber(), body: streamBody(`<< /Filter /FlateDecode /Length ${data.length} >>`, data) };
+      expect(packed.body.includes('endobj')).toBe(false);
+      await expectRefusedBeforeDigest(writeClassic([...objects, packed], trailer), 'unreferenced_payload');
+    });
+
+    it('refuses an unreferenced object-stream member holding object syntax', async () => {
+      const font = bodyOf(fontRef(doc).objectNumber);
+      const bytes = writeWithObjectStream(objects.filter((o) => o.num !== font.num), {
+        num: nextNumber() + 1,
+        members: [font, { num: nextNumber(), body: Buffer.from('(endobj 7 0 obj)', 'latin1') }],
+      }, trailer);
+      expect((await verify(bytes)).code).toBe('unreferenced_payload');
+    });
+
+    it('accepts unreferenced objects with innocuous data, as pdf-lib leaves in genuine seals', async () => {
+      const bytes = writeClassic([
+        ...objects,
+        { num: nextNumber(), body: streamBody('<< /Length 3 >>', 'q Q') },
+        { num: nextNumber() + 1, body: Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>', 'latin1') },
+      ], trailer);
+      const result = await verify(bytes);
+      expect(result.ok, result.reason).toBe(true);
+    });
+
+    it('accepts object syntax inside a referenced stream (a document about PDF syntax)', async () => {
+      const info = (doc.context.trailerInfo.Info as PDFRef).objectNumber;
+      const note = nextNumber();
+      const text = '1 0 obj << >> endobj xref trailer startxref';
+      const bytes = writeClassic([
+        ...withBody(info, (b) => appendToDict(b, `/Note ${note} 0 R`)),
+        { num: note, body: streamBody(`<< /Length ${text.length} >>`, text) },
+      ], trailer);
+      const result = await verify(bytes);
+      expect(result.ok, result.reason).toBe(true);
     });
   });
 

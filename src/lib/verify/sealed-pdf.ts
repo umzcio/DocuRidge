@@ -197,7 +197,7 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
   //    one definition per object, resolved by the xref the way viewers do.
   const maxParseObjects = options.maxParseObjects ?? sealedMaxParseObjects();
   try {
-    await checkPdfStructure(bytes, { maxParseObjects });
+    await checkPdfStructure(bytes, { maxParseObjects, unreferencedPayloads: true });
   } catch (err) {
     if (err instanceof PdfStructureError) fail(err.message, err.code);
     throw err;
