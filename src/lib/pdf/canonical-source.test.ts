@@ -130,6 +130,22 @@ describe('ensureCanonicalDocument', () => {
     expect(readFileSync(join(uploadsDir, db.rows.get('df1')!.storagePath as string)).equals(Buffer.from(original))).toBe(true);
   });
 
+  it('returns a copy an earlier canonicalizer version wrote as it is, without a job', async () => {
+    expect(CURRENT_CANONICAL_VERSION).toBe(2);
+    legacyRow('df1', await pages(1));
+    const first = await ensureCanonicalDocument('df1');
+    const bytes = await readCanonicalPdf(first);
+    db.rows.get('df1')!.canonicalVersion = 1;
+    vi.mocked(runPdfJob).mockClear();
+    const writes = db.writes;
+
+    await expect(ensureEnvelopeCanonical([{ title: 'a', documentFileId: 'df1' }])).resolves.toEqual([first]);
+    expect((await readCanonicalPdf(first)).equals(bytes)).toBe(true);
+    expect(vi.mocked(runPdfJob)).not.toHaveBeenCalled();
+    expect(db.writes).toBe(writes);
+    expect(db.rows.get('df1')!.canonicalVersion).toBe(1);
+  });
+
   it('returns the stored copy without a job', async () => {
     legacyRow('df1', await pages(1));
     const first = await ensureCanonicalDocument('df1');

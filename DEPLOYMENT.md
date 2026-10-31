@@ -110,8 +110,11 @@ Flags:
   the current one. Use it only after a deliberate canonicalizer change. It
   never clears a row a template uses (every envelope made from it shares the
   row) or one any non-draft envelope uses (a signer may already have seen the
-  old bytes): those are reported as `skipped_in_use`, with the envelopes in
-  `inUse`.
+  old bytes), checked again in the same statement that clears the row, so an
+  envelope sent meanwhile keeps its copy: those are reported as
+  `skipped_in_use`, with the envelopes in `inUse`. Nothing else reads the
+  version: a copy an earlier version wrote is served, sent and sealed as it
+  is. (Version 2 runs each page's content as pdf.js runs the original.)
 - `--verify`: instead of canonicalizing, reads every stored canonical copy
   and checks it against the sha256 its row records. Rows without a copy are
   counted as `unsettled` and not listed. It never changes a row.
@@ -119,7 +122,10 @@ Flags:
   found `missing` or `mismatch` again and writes the file only when the
   result is byte for byte the copy the row names (canonicalization is
   deterministic); otherwise it reports `repair_mismatch` and writes nothing.
-  It never changes a row. With `--dry-run` it reports `would_repair`.
+  A copy an earlier canonicalizer version wrote cannot be made again byte for
+  byte, so it is reported `not_reproducible` without trying (restore it from
+  a backup). It never changes a row. With `--dry-run` it reports
+  `would_repair`.
 
 ```sh
 docker exec -w /app <app-container> node canonical-backfill.cjs --verify
@@ -151,7 +157,7 @@ titles only: never PDF content, a hash of an original or a storage path.
   Review these envelopes by hand (sending such an envelope is refused).
 
 With `--verify`, `status` is `verified`, `missing`, `mismatch`, `repaired`,
-`would_repair`, `repair_mismatch`, `busy` or `error`; `found` says what a
+`would_repair`, `repair_mismatch`, `not_reproducible`, `busy` or `error`; `found` says what a
 repair started from.
 
 The exit code is non-zero if any row ended `busy` or `error` (with `--verify`,

@@ -22,9 +22,16 @@ import type { PdfSealCost } from './seal-limits';
  * The canonicalizer's output version, stored with every canonical copy and
  * refusal. Bump it only when the canonical output changes on purpose. A row
  * with a lower version keeps its copy here (a signer may already have seen
- * those bytes); only the backfill's `--recanonicalize` redoes it.
+ * those bytes); only the backfill's `--recanonicalize` redoes it, and only
+ * for a row no sent, in-progress or finished envelope (or template) uses.
+ * Nothing that serves, sends or seals a document reads the version.
+ *
+ *   1. The first canonical copies.
+ *   2. Each page's content in a Form XObject of its own, read as pdf.js
+ *      reads the original (page-content.ts), and widget appearances fitted
+ *      to their /Rect where their /BBox would clip them.
  */
-export const CURRENT_CANONICAL_VERSION = 1;
+export const CURRENT_CANONICAL_VERSION = 2;
 
 export interface CanonicalDocument {
   documentFileId: string;

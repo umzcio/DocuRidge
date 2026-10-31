@@ -18,6 +18,8 @@ const db = vi.hoisted(() => ({
   envelopes: new Map<string, { id: string; status: string; type: string }>(),
   writes: 0,
   clears: [] as unknown[],
+  /** Runs just before a guarded (redo) clear is evaluated: a concurrent send. */
+  onGuardedClear: undefined as (() => void) | undefined,
 }));
 
 // Equality, or `{ not: null }`, per column: all the backfill's queries use.
@@ -38,9 +40,19 @@ vi.mock('../prisma', () => ({
         const row = db.files.get(where.id);
         return row ? pick(row, select) : null;
       },
-      updateMany: async ({ where, data }: { where: Match; data: Match }) => {
+      updateMany: async ({ where: { envelopeItems, ...where }, data }: { where: Match; data: Match }) => {
         const row = db.files.get(where.id as string);
         if (!row || !matches(row, where)) return { count: 0 };
+        // The redo's guard, `none` of the row's items in a non-draft or
+        // non-document envelope: the one relation filter the backfill uses.
+        if (envelopeItems !== undefined) {
+          db.onGuardedClear?.();
+          const blocked = [...db.items.values()].some((i) => {
+            const envelope = db.envelopes.get(i.envelopeId as string)!;
+            return i.documentFileId === row.id && (envelope.status !== 'DRAFT' || envelope.type !== 'DOCUMENT');
+          });
+          if (blocked) return { count: 0 };
+        }
         // Prisma refuses a bare null for a Json column; it wants Prisma.DbNull.
         if (data.canonicalSealCost === null) throw new Error('null is not valid for a Json column');
         db.clears.push(data.canonicalSealCost);
@@ -110,7 +122,7 @@ async function run(...argv: string[]): Promise<{ code: number; lines: Array<Reco
 const filesOnDisk = () => readdirSync(uploadsDir, { recursive: true }).map(String).sort();
 
 beforeEach(() => {
-  db.files.clear(); db.items.clear(); db.fields.clear(); db.envelopes.clear(); db.writes = 0; db.clears = [];
+  db.files.clear(); db.items.clear(); db.fields.clear(); db.envelopes.clear(); db.writes = 0; db.clears = []; db.onGuardedClear = undefined;
   vi.mocked(runPdfJob).mockReset().mockImplementation(realRun);
   mocks.decryptPdf.mockReset();
 });
@@ -216,6 +228,22 @@ describe('canonical backfill', () => {
     expect(status).toEqual({ old: 'ok', new: 'already' });
     expect(db.files.get('old')!.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
     expect(vi.mocked(runPdfJob)).toHaveBeenCalledTimes(1);
+  });
+
+  it('--recanonicalize does not clear a row whose draft is sent after its items were read', async () => {
+    const { row } = await seedCanonicalDocument(db.files, uploadsDir, 'old', await pages(1, 'Old'));
+    row.canonicalVersion = CURRENT_CANONICAL_VERSION - 1;
+    addItem(row, 'i1', 'e1', 'DRAFT', 1);
+    // The envelope is sent between the item read and the clear.
+    db.onGuardedClear = () => { db.envelopes.get('e1')!.status = 'SENT'; };
+    const before = structuredClone(db.files.get('old'));
+
+    const { lines, code } = await run('--recanonicalize');
+
+    expect(lines[0]).toMatchObject({ status: 'skipped_in_use', inUse: [{ envelopeId: 'e1', type: 'DOCUMENT', status: 'SENT' }] });
+    expect(db.files.get('old')).toEqual(before);
+    expect(vi.mocked(runPdfJob)).not.toHaveBeenCalled();
+    expect(code).toBe(0);
   });
 
   it.each([
@@ -426,6 +454,35 @@ describe('canonical backfill --verify', () => {
     expect(readFileSync(canonicalPath(changed)).equals(expected.changed)).toBe(true);
     expect([...db.files.values()]).toEqual(rowsBefore);
     expect(db.writes).toBe(0);
+  });
+
+  it('verifies a copy an earlier canonicalizer version wrote by its bytes alone', async () => {
+    const old = await settled('a-old', 'Old');
+    old.canonicalVersion = CURRENT_CANONICAL_VERSION - 1;
+
+    const { lines, code } = await run('--verify');
+
+    expect(lines[0]).toMatchObject({ documentFileId: 'a-old', status: 'verified' });
+    expect(code).toBe(0);
+    expect(vi.mocked(runPdfJob)).not.toHaveBeenCalled();
+  });
+
+  it('--repair reports an earlier version\'s missing copy as not reproducible, without a job or a write', async () => {
+    const old = await settled('b-old', 'Old');
+    old.canonicalVersion = CURRENT_CANONICAL_VERSION - 1;
+    rmSync(canonicalPath(old));
+    const rowsBefore = structuredClone([...db.files.values()]);
+
+    for (const argv of [['--dry-run', '--verify', '--repair'], ['--verify', '--repair']]) {
+      const { lines, code } = await run(...argv);
+      expect(lines[0]).toMatchObject({ documentFileId: 'b-old', status: 'not_reproducible', found: 'missing' });
+      expect(lines.at(-1)).toMatchObject({ not_reproducible: 1 });
+      expect(code).toBe(1);
+    }
+    expect(() => readFileSync(canonicalPath(old))).toThrow();
+    expect([...db.files.values()]).toEqual(rowsBefore);
+    expect(db.writes).toBe(0);
+    expect(vi.mocked(runPdfJob)).not.toHaveBeenCalled();
   });
 
   it('--repair writes nothing when the original no longer gives the same copy', async () => {

@@ -30,7 +30,7 @@ import { QpdfMissingError } from '../pdf/decrypt';
 
 type Status = 'ok' | 'already' | 'refused' | 'busy' | 'error' | 'skipped_in_use';
 type VerifyStatus =
-  | 'verified' | 'missing' | 'mismatch' | 'repaired' | 'would_repair' | 'repair_mismatch' | 'busy' | 'error';
+  | 'verified' | 'missing' | 'mismatch' | 'repaired' | 'would_repair' | 'repair_mismatch' | 'not_reproducible' | 'busy' | 'error';
 type ErrorCategory =
   | 'worker_crashed'
   | 'worker_timeout'
@@ -182,9 +182,20 @@ async function backfillRow(id: string, items: ItemRow[], options: Options): Prom
   }
   if (clear && !options.dryRun) {
     // The same conditional write the canonicalizer uses: only a row that
-    // still holds what was read is cleared.
-    await prisma.documentFile.updateMany({
-      where: { id, canonicalSha256: row.canonicalSha256, canonicalRefusal: row.canonicalRefusal },
+    // still holds what was read is cleared. A redo is also conditional, in
+    // the same statement, on no item's envelope having left DRAFT (or being
+    // a template) since the items were read: an envelope sent in between
+    // may already have shown the old copy to a signer.
+    const cleared = await prisma.documentFile.updateMany({
+      where: {
+        id,
+        canonicalSha256: row.canonicalSha256,
+        canonicalRefusal: row.canonicalRefusal,
+        ...(retry ? {} : {
+          canonicalVersion: row.canonicalVersion,
+          envelopeItems: { none: { envelope: { OR: [{ status: { not: 'DRAFT' } }, { type: { not: 'DOCUMENT' } }] } } },
+        }),
+      },
       data: {
         canonicalStoragePath: null,
         canonicalSha256: null,
@@ -194,6 +205,15 @@ async function backfillRow(id: string, items: ItemRow[], options: Options): Prom
         canonicalRefusal: null,
       },
     });
+    if (cleared.count === 0 && !retry) {
+      const inUse = (await loadItems(id)).filter((item) => blocksClearing(item.envelope, 'redo'));
+      if (inUse.length > 0) {
+        return {
+          status: 'skipped_in_use',
+          inUse: inUse.map((item) => ({ envelopeId: item.envelopeId, type: item.envelope.type, status: item.envelope.status })),
+        };
+      }
+    }
     row = await prisma.documentFile.findUnique({ where: { id }, select: ROW_SELECT });
     if (!row) throw new CanonicalUnavailableError();
   }
@@ -288,12 +308,15 @@ interface VerifyRow {
   storagePath: string;
   canonicalStoragePath: string | null;
   canonicalSha256: string | null;
+  canonicalVersion: number | null;
 }
 
 /**
  * Make the canonical file again from the original, and write it only if it
  * is byte for byte the copy the row names (canonicalization is
- * deterministic). The row is never changed.
+ * deterministic). A copy an earlier canonicalizer version wrote cannot be
+ * made again by this one: it is reported `not_reproducible`, with no job
+ * run. The row is never changed.
  */
 async function repairCopy(
   row: VerifyRow & { canonicalStoragePath: string; canonicalSha256: string },
@@ -302,6 +325,7 @@ async function repairCopy(
   if (row.canonicalStoragePath !== `${row.orgId}/canonical/${row.canonicalSha256}.pdf`) {
     return { status: 'error', error: 'unexpected_path' };
   }
+  if (row.canonicalVersion !== CURRENT_CANONICAL_VERSION) return { status: 'not_reproducible' };
   const result = await canonicalizeStored(await readPdfFromStorage(row.storagePath));
   if (!result.ok) return { status: 'repair_mismatch' };
   const sha256 = createHash('sha256').update(result.bytes).digest('hex');
@@ -314,7 +338,8 @@ async function repairCopy(
 
 async function runVerify(targets: Array<{ id: string }>, options: Options, stdout: (line: string) => void): Promise<number> {
   const tally: Record<VerifyStatus | 'unsettled', number> = {
-    verified: 0, missing: 0, mismatch: 0, repaired: 0, would_repair: 0, repair_mismatch: 0, busy: 0, error: 0, unsettled: 0,
+    verified: 0, missing: 0, mismatch: 0, repaired: 0, would_repair: 0, repair_mismatch: 0, not_reproducible: 0,
+    busy: 0, error: 0, unsettled: 0,
   };
   for (const { id } of targets) {
     const line: Record<string, unknown> = { documentFileId: id };
@@ -322,7 +347,9 @@ async function runVerify(targets: Array<{ id: string }>, options: Options, stdou
     try {
       const row: VerifyRow | null = await prisma.documentFile.findUnique({
         where: { id },
-        select: { id: true, orgId: true, storagePath: true, canonicalStoragePath: true, canonicalSha256: true },
+        select: {
+          id: true, orgId: true, storagePath: true, canonicalStoragePath: true, canonicalSha256: true, canonicalVersion: true,
+        },
       });
       if (!row || row.canonicalSha256 === null || row.canonicalStoragePath === null) {
         // No copy to check (none yet, or refused): the plain backfill's business.
@@ -368,7 +395,8 @@ async function runVerify(targets: Array<{ id: string }>, options: Options, stdou
     stdout(JSON.stringify(line));
   }
   stdout(JSON.stringify({ summary: true, verify: true, repair: options.repair, dryRun: options.dryRun, total: targets.length, ...tally }));
-  const unresolved = tally.missing + tally.mismatch + tally.repair_mismatch + tally.would_repair + tally.busy + tally.error;
+  const unresolved = tally.missing + tally.mismatch + tally.repair_mismatch + tally.not_reproducible + tally.would_repair
+    + tally.busy + tally.error;
   return unresolved > 0 ? 1 : 0;
 }
 
