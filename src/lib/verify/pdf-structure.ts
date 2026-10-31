@@ -97,12 +97,19 @@
  * ever falls back to reading them. In case one ever does, verification of a
  * sealed PDF also refuses (defence in depth):
  *
- *   unreferenced_payload  an object that nothing reachable from the trailer's
- *                         /Root, /Info or /Encrypt references, whose bytes or
- *                         decoded stream data hold `N G obj`, `endobj`,
- *                         `xref`, `startxref` or `trailer`: a carrier whose
+ *   unreferenced_payload  an object outside the signed graph (what the
+ *                         trailer's /Root reaches, less the manifest
+ *                         attachment the seal adds after the digest) whose
+ *                         bytes hold `N G obj`, `endobj`, `xref`, `startxref`
+ *                         or `trailer` with any separator pdf.js's repair
+ *                         accepts (or, for a stream nothing references,
+ *                         whose decoded data does), or such syntax in an
+ *                         object or xref stream's dictionary: a carrier whose
  *                         hidden copies a raw-bytes repair would take for the
  *                         document's objects
+ *   trailer_info          a trailer /Info that is not one dictionary of
+ *                         plain values (it is not signed, so nothing may
+ *                         hang off it)
  *
  * This applies to every manifest and digest version: it hardens the
  * verifier, it is not part of the signed digest.
@@ -139,7 +146,8 @@ export type PdfStructureCode =
   | 'stream_filter'
   | 'object_framing'
   | 'object_generation'
-  | 'unreferenced_payload';
+  | 'unreferenced_payload'
+  | 'trailer_info';
 
 /** Codes recorded while parsing (the first problem of each is reported). */
 type ParseProblemCode = 'stream_framing' | 'name_encoding' | 'object_stream_layout' | 'object_framing' | 'object_generation';
@@ -209,6 +217,17 @@ interface ObjectStreamLayout extends ObjectStreamRead {
   dict: PDFDict;
 }
 
+type Extent = { start: number; end: number };
+
+/** What the parse of one indirect object recorded: its body, where the body ended, its stream's framing and data range, and (for an object stream) what that stream's parser read. */
+interface ObjectRecord {
+  object?: PDFObject;
+  objectEnd?: number;
+  framing?: string;
+  data?: Extent;
+  objectStream?: ObjectStreamRead;
+}
+
 interface ParsedLayout {
   definitions: Map<number, Definition>;
   duplicates: number[];
@@ -220,7 +239,7 @@ interface ParsedLayout {
   /** The first top-level object in the file (pdf.js looks there for /Linearized). */
   firstObject?: PDFObject;
   /** Each top-level object's extent, from its `N G obj` to just past its `endobj`, in file order. */
-  objectExtents: { num: number; start: number; end: number }[];
+  objectExtents: { num: number; start: number; end: number; data?: Extent }[];
   /** Where each trailer dictionary ends (just past its `>>`). */
   trailerEnds: number[];
   problems: Map<ParseProblemCode, string>;
@@ -442,7 +461,7 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
 
   // The indirect object being parsed, if any: its body, its stream's
   // framing, and (for an object stream) what that stream's parser read.
-  let current: { object?: PDFObject; objectEnd?: number; framing?: string; objectStream?: ObjectStreamRead } | undefined;
+  let current: ObjectRecord | undefined;
   let first = true;
   watchObjectSyntax(parser, {
     onTopObject: (object, _start, end) => {
@@ -457,6 +476,7 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
         return;
       }
       current.framing = streamFramingProblem(bytes, stream, start, end);
+      current.data = { start, end };
     },
     problem,
   });
@@ -477,7 +497,7 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
   parser.parseIndirectObject = async (): Promise<PDFRef> => {
     const offset = parser.bytes.offset();
     assigned = [];
-    const record: { object?: PDFObject; objectEnd?: number; framing?: string; objectStream?: ObjectStreamRead } = {};
+    const record: ObjectRecord = {};
     current = record;
     let ref: PDFRef;
     try {
@@ -495,7 +515,7 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
     if (!matchesAt(bytes, close, 'endobj') || close + 'endobj'.length !== end) {
       problem('object_framing', `Object ${ref.objectNumber} is not closed by endobj right after its body; pdf-lib reads on past it, viewers do not.`);
     }
-    layout.objectExtents.push({ num: ref.objectNumber, start: offset, end });
+    layout.objectExtents.push({ num: ref.objectNumber, start: offset, end, data: record.data });
     if (first) layout.firstObject = record.object;
     first = false;
     if (record.framing) {
@@ -768,8 +788,8 @@ function interObjectProblem(bytes: Uint8Array, layout: ParsedLayout, tailStart: 
  * `PdfDecodeLimitError`.
  *
  * With `unreferencedPayloads` (sealed-PDF verification), also refuses an
- * object nothing in the document reaches whose bytes or decoded stream data
- * hold object or cross-reference syntax (`unreferenced_payload`). Files we
+ * /Info that is not a dictionary of plain values (`trailer_info`) and object
+ * or cross-reference syntax outside the signed graph (`unreferenced_payload`). Files we
  * write ourselves (canonical copies, at upload and at seal) skip that scan:
  * their unreferenced objects are pdf-lib's own leftovers, and a false hit
  * there would refuse an upload rather than a forged seal.
@@ -905,8 +925,10 @@ export async function checkPdfStructure(
     fail(`Object ${n} is defined in the file but not resolved by the cross-reference table.`, 'xref_mismatch');
   }
 
-  // 6. (Sealed PDFs only.) Nothing outside the document can stand in for it.
+  // 6. (Sealed PDFs only.) Nothing outside the signed document can stand in for it.
   if (options.unreferencedPayloads) {
+    const info = trailerInfoProblem(layout.context, xref.dict);
+    if (info) fail(`The trailer /Info ${info}; it may hold only plain values.`, 'trailer_info');
     const payload = await withPdfDecodeBudget(async () => unreferencedPayloadProblem(bytes, layout, xref.dict));
     if (payload) {
       fail(`${payload}; a viewer that rebuilt the file from its raw bytes could take it for part of the document.`, 'unreferenced_payload');
@@ -914,14 +936,53 @@ export async function checkPdfStructure(
   }
 }
 
-/** What a viewer rebuilding a damaged file from its raw bytes acts on: an object header, `endobj`, `xref` (also in `startxref`), `trailer`. */
-const RECOVERY_TOKEN = new RegExp(`\\d${PDF_WHITESPACE}+\\d+${PDF_WHITESPACE}+obj|endobj|xref|trailer`);
+/**
+ * Separators and tokens of pdf.js's raw-bytes repair (`XRef.indexObjects`),
+ * which runs JS `\s` over the bytes as latin1 (so \x0b and \xa0 separate too)
+ * and acts on an object header, `endobj`, `xref`, `trailer` and `startxref`.
+ * Matched as a superset: PDF whitespace as well, and without pdf.js's word
+ * boundaries (after an `xref` token it seeks the next `trailer` bytes
+ * anywhere).
+ */
+const REPAIR_SPACE = '[\\x00\\x09-\\x0d\\x20\\xa0]';
+const RECOVERY_TOKEN = new RegExp(`\\d${REPAIR_SPACE}+\\d+${REPAIR_SPACE}+obj|endobj|xref|trailer`);
 const OBJECT_HEADER = new RegExp(`^\\d+${PDF_WHITESPACE}+\\d+${PDF_WHITESPACE}+obj`);
 
-/** Every object number reachable from the trailer's /Root, /Info and /Encrypt, through pdf-lib's objects. */
-function reachableObjects(context: PDFContext, trailer: PDFDict): Set<number> {
+/** True when `value` holds a reference at any depth. */
+function holdsReference(value: PDFObject): boolean {
+  if (value instanceof PDFRef || value instanceof PDFRawStream) return true;
+  if (value instanceof PDFDict) return value.values().some(holdsReference);
+  if (value instanceof PDFArray) return value.asArray().some(holdsReference);
+  return false;
+}
+
+/**
+ * The trailer /Info, when present, is one dictionary (direct, or one
+ * indirect object) of plain values: no reference or stream at any depth. It
+ * is outside the signed graph, so nothing may hang off it. Returns what is
+ * wrong, or undefined.
+ */
+function trailerInfoProblem(context: PDFContext, trailer: PDFDict): string | undefined {
+  const info = trailer.get(PDFName.of('Info'), true);
+  if (info === undefined) return undefined;
+  const dict = info instanceof PDFRef ? context.lookup(info) : info;
+  if (!(dict instanceof PDFDict)) return 'is not a dictionary';
+  return holdsReference(dict) ? 'refers to other objects' : undefined;
+}
+
+/**
+ * The object numbers of the signed document: everything reachable from the
+ * trailer's /Root, except through the catalog's /AF and /Names
+ * /EmbeddedFiles (the manifest attachment, which the seal adds after taking
+ * the digest), or, with `attachments`, through those too.
+ */
+function reachableObjects(context: PDFContext, trailer: PDFDict, attachments: boolean): Set<number> {
   const seen = new Set<number>();
-  const stack: PDFObject[] = ['Root', 'Info', 'Encrypt'].flatMap((key) => trailer.get(PDFName.of(key)) ?? []);
+  const root = trailer.get(PDFName.of('Root'));
+  const catalog = root instanceof PDFRef ? context.lookup(root) : undefined;
+  const stack: PDFObject[] = root ? [root] : [];
+  /** Entries of `dict` other than `skip`, as values to visit. */
+  const without = (dict: PDFDict, skip: string): PDFObject[] => dict.entries().filter(([k]) => k.asString() !== skip).map(([, v]) => v);
   while (stack.length > 0) {
     const value = stack.pop()!;
     if (value instanceof PDFRef) {
@@ -929,6 +990,12 @@ function reachableObjects(context: PDFContext, trailer: PDFDict): Set<number> {
       seen.add(value.objectNumber);
       const target = context.lookup(value);
       if (target) stack.push(target);
+    } else if (value === catalog && value instanceof PDFDict && !attachments) {
+      stack.push(...without(value, '/AF').filter((v) => v !== value.get(PDFName.of('Names'))));
+      const names = value.get(PDFName.of('Names'));
+      if (names instanceof PDFRef) seen.add(names.objectNumber);
+      const namesDict = names instanceof PDFRef ? context.lookup(names) : names;
+      if (namesDict instanceof PDFDict) stack.push(...without(namesDict, '/EmbeddedFiles'));
     } else if (value instanceof PDFDict) {
       stack.push(...value.values());
     } else if (value instanceof PDFArray) {
@@ -941,27 +1008,50 @@ function reachableObjects(context: PDFContext, trailer: PDFDict): Set<number> {
 }
 
 /**
- * The first object nothing in the document reaches (from the trailer's
- * /Root, /Info or /Encrypt) whose bytes, or whose stream data as pdf-lib
- * decodes it, hold a token a raw-bytes repair acts on, described; or
- * undefined. Such an object is a carrier: pdf-lib skips it, but a viewer that
- * ever re-indexes the file finds the `N G obj` copies inside it, and later
- * copies win. Object and xref streams are containers, not objects of the
- * document; their members are checked one by one. A stream pdf-lib cannot
- * decode (an image filter) is checked on its raw bytes only.
+ * The first place outside the signed document whose bytes hold a token
+ * pdf.js's raw-bytes repair acts on, described; or undefined. Such bytes are
+ * a carrier: pdf-lib skips them, but a viewer that ever re-indexes the file
+ * finds the `N G obj` copies inside, and later copies win. Scanned:
+ *   - every object outside the signed graph (`reachableObjects`): one nothing
+ *     references, the /Info dictionary, and the manifest attachment's objects,
+ *     on its bytes as written (for an object-stream member, its bytes in the
+ *     decoded object stream); a stream that nothing references at all also
+ *     on its data as pdf-lib decodes it (an image filter pdf-lib cannot decode
+ *     is checked as written only);
+ *   - the dictionaries of object and xref streams, which pdf.js reads as
+ *     objects too (their data holds members and binary entries).
+ * The signed graph is not scanned, so a document about PDF syntax verifies.
  */
 function unreferencedPayloadProblem(bytes: Uint8Array, layout: ParsedLayout, trailer: PDFDict): string | undefined {
-  const reachable = reachableObjects(layout.context, trailer);
+  const signed = reachableObjects(layout.context, trailer, false);
+  const referenced = reachableObjects(layout.context, trailer, true);
+  // The catalog and its /Names dictionary may hold the attachment entries
+  // inline, which the digest skips; they hold no document text, so their own
+  // bytes are scanned too.
+  const root = trailer.get(PDFName.of('Root'));
+  const catalog = root instanceof PDFRef ? layout.context.lookup(root) : undefined;
+  const names = catalog instanceof PDFDict ? catalog.get(PDFName.of('Names')) : undefined;
+  for (const ref of [root, names]) if (ref instanceof PDFRef) signed.delete(ref.objectNumber);
+  const info = trailer.get(PDFName.of('Info'));
+  if (info instanceof PDFRef) referenced.add(info.objectNumber);
   const containers = new Set([...layout.objectStreams.map((s) => s.stream), ...layout.xrefStreams.map((s) => s.ref.objectNumber)]);
   const has = (data: Uint8Array, start: number, end: number) => RECOVERY_TOKEN.test(latin1(data, start, end));
-  for (const { num, start, end } of layout.objectExtents) {
-    if (reachable.has(num) || containers.has(num)) continue;
+  for (const { num, start, end, data } of layout.objectExtents) {
     const header = OBJECT_HEADER.exec(latin1(bytes, start, Math.min(end, start + 64)));
-    if (!header || has(bytes, start + header[0].length, end - 'endobj'.length)) {
-      return `Object ${num}, which nothing in the document references, holds object or cross-reference syntax`;
+    const bodyStart = header ? start + header[0].length : start;
+    const bodyEnd = end - 'endobj'.length;
+    if (containers.has(num)) {
+      if (has(bytes, bodyStart, data?.start ?? bodyEnd) || (data && has(bytes, data.end, bodyEnd))) {
+        return `The dictionary of object or cross-reference stream ${num} holds object or cross-reference syntax`;
+      }
+      continue;
+    }
+    if (signed.has(num)) continue;
+    if (!header || has(bytes, bodyStart, bodyEnd)) {
+      return `Object ${num}, which is not part of the signed document, holds object or cross-reference syntax`;
     }
     const object = layout.context.lookup(PDFRef.of(num, 0));
-    if (object instanceof PDFRawStream) {
+    if (object instanceof PDFRawStream && !referenced.has(num)) {
       let decoded: Uint8Array | undefined;
       try {
         decoded = decodePDFRawStream(object).decode();
@@ -976,9 +1066,9 @@ function unreferencedPayloadProblem(bytes: Uint8Array, layout: ParsedLayout, tra
   for (const objectStream of layout.objectStreams) {
     for (const [index, pair] of objectStream.pairs.entries()) {
       const member = objectStream.members[index];
-      if (!member || reachable.has(pair.objectNumber)) continue;
+      if (!member || signed.has(pair.objectNumber)) continue;
       if (has(objectStream.data, member.start, member.end)) {
-        return `Object ${pair.objectNumber} (in object stream ${objectStream.stream}), which nothing in the document references, holds object or cross-reference syntax`;
+        return `Object ${pair.objectNumber} (in object stream ${objectStream.stream}), which is not part of the signed document, holds object or cross-reference syntax`;
       }
     }
   }

@@ -506,16 +506,59 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
       expect(result.ok, result.reason).toBe(true);
     });
 
-    it('accepts object syntax inside a referenced stream (a document about PDF syntax)', async () => {
-      const info = (doc.context.trailerInfo.Info as PDFRef).objectNumber;
+    it('accepts object syntax inside a stream of the document graph (a document about PDF syntax)', async () => {
+      // Reached from the page, so it is signed content; the structure check
+      // alone is asked, since the edit also changes the page's digest.
+      const page = doc.getPage(0).ref.objectNumber;
       const note = nextNumber();
       const text = '1 0 obj << >> endobj xref trailer startxref';
       const bytes = writeClassic([
-        ...withBody(info, (b) => appendToDict(b, `/Note ${note} 0 R`)),
+        ...withBody(page, (b) => appendToDict(b, `/PieceInfo ${note} 0 R`)),
         { num: note, body: streamBody(`<< /Length ${text.length} >>`, text) },
       ], trailer);
-      const result = await verify(bytes);
-      expect(result.ok, result.reason).toBe(true);
+      await expect(checkPdfStructure(bytes, { unreferencedPayloads: true })).resolves.toBeUndefined();
+    });
+
+    for (const [name, sep] of [['no-break spaces (\\xA0)', '\xa0'], ['vertical tabs (\\x0B)', '\x0b']] as const) {
+      it(`refuses a carrier whose object headers are separated by ${name}, which pdf.js's repair accepts`, async () => {
+        const forged = forgedPage();
+        const data = Buffer.concat([Buffer.from(`\n${forged.num}${sep}0${sep}obj\n`, 'latin1'), forged.body, Buffer.from('\n', 'latin1')]);
+        expect(data.includes('endobj')).toBe(false);
+        const bytes = writeClassic([...objects, { num: nextNumber(), body: streamBody(`<< /Length ${data.length} >>`, data) }], trailer);
+        await expectRefusedBeforeDigest(bytes, 'unreferenced_payload');
+      });
+    }
+
+    it('refuses a carrier hung off the trailer /Info, which the digest does not cover', async () => {
+      const info = (doc.context.trailerInfo.Info as PDFRef).objectNumber;
+      const note = nextNumber();
+      const bytes = writeClassic([
+        ...withBody(info, (b) => appendToDict(b, `/Note ${note} 0 R`)),
+        carrier(note, [bodyOf(catalogNumOf(doc)), forgedPage()]),
+      ], trailer);
+      await expectRefusedBeforeDigest(bytes, 'trailer_info');
+    });
+
+    it('refuses object syntax in a string of the trailer /Info', async () => {
+      const info = (doc.context.trailerInfo.Info as PDFRef).objectNumber;
+      const bytes = writeClassic(withBody(info, (b) => appendToDict(b, `/Note (\n${pageContentRef(doc).objectNumber} 0 obj)`)), trailer);
+      await expectRefusedBeforeDigest(bytes, 'unreferenced_payload');
+    });
+
+    it('refuses object syntax in the manifest attachment, which the seal adds after the digest', async () => {
+      const filespec = objects.find((o) => o.body.toString('latin1').includes('/Type /Filespec'))!;
+      // /Desc is a key the verifier allows on the manifest's file specification.
+      const desc = `/Desc (\n${pageContentRef(doc).objectNumber} 0 obj)`;
+      const bytes = writeClassic(withBody(filespec.num, (b) => appendToDict(edit(b, (t) => t.replace(/\/Desc <[0-9A-Fa-f]*>/, '')), desc)), trailer);
+      await expectRefusedBeforeDigest(bytes, 'unreferenced_payload');
+    });
+
+    it('refuses object syntax in an xref stream\'s dictionary', async () => {
+      const font = bodyOf(fontRef(doc).objectNumber);
+      const bytes = writeWithObjectStream(objects.filter((o) => o.num !== font.num), { num: nextNumber() + 1, members: [font] }, trailer, {
+        xrefDict: (d) => `${d} /Junk (\n${pageContentRef(doc).objectNumber} 0 obj)`,
+      });
+      expect((await verify(bytes)).code).toBe('unreferenced_payload');
     });
   });
 
