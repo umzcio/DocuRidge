@@ -93,7 +93,7 @@ export const CANONICAL_GROWTH_SLACK = 1024 * 1024;
  * did before the bound, so they get room up to a fixed size rather than a
  * multiple of the upload.
  */
-export const CANONICAL_CONTENT_CAP = 32 * 1024 * 1024;
+export const CANONICAL_CONTENT_CAP = 16 * 1024 * 1024;
 
 /**
  * Refuse a canonical copy that outgrows its upload: its content forms

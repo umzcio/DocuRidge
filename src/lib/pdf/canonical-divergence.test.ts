@@ -296,6 +296,7 @@ describe('a canonical copy stays a small multiple of its upload', () => {
   });
 
   it('refuses content forms past the cap with a message naming the cause, and other stream data past the bound', () => {
+    expect(CANONICAL_CONTENT_CAP).toBe(16 * 1024 * 1024);
     const upload = 100_000;
     const bound = CANONICAL_GROWTH_FACTOR * upload + CANONICAL_GROWTH_SLACK;
     const cost = (bytes: number) => ({ pages: 1, objects: 1, bytes });
