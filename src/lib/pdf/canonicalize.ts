@@ -28,7 +28,7 @@ import { SourcePolicyError, assertNoNeedAppearances, assertNoVisibleAnnotations,
 import { appendUprightPages } from './upright-page';
 import { streamsHoldInlineOptionalContent } from './optional-content-scan';
 import { UploadSyntaxError, withUploadSyntaxWatch } from './upload-syntax';
-import { UploadXrefError, assertXrefAgreement, withUploadXrefRecord } from './upload-xref';
+import { assertXrefAgreement, withUploadXrefRecord, type UploadParseRecord } from './upload-xref';
 import { CANONICAL_GROWTH_MESSAGE } from './canonical-result';
 
 export type CanonicalRefusalKey =
@@ -160,25 +160,31 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
  */
 async function loadSource(bytes: Uint8Array, ignoreEncryption: boolean): Promise<PDFDocument> {
   let source: PDFDocument;
+  let record: UploadParseRecord;
   try {
     // Names as pdf.js reads them; numbers pdf.js reads otherwise refused (upload-syntax.ts).
-    const { result, record } = await withUploadXrefRecord(() => withUploadSyntaxWatch(() => loadPdfWithDecodeLimits(bytes, {
+    ({ result: source, record } = await withUploadXrefRecord(() => withUploadSyntaxWatch(() => loadPdfWithDecodeLimits(bytes, {
       decodePageContents: true,
       ...(ignoreEncryption ? { ignoreEncryption: true } : {}),
-    })));
-    source = result;
-    await withPdfDecodeBudget(async () => assertXrefAgreement(bytes, source, record));
+    }))));
   } catch (err) {
     if (isLimitError(err)) return refuse('pdf_too_complex');
-    if (err instanceof UploadSyntaxError || err instanceof UploadXrefError) return refuse('unreadable_pdf');
+    if (err instanceof UploadSyntaxError) return refuse('unreadable_pdf');
     const message = err instanceof Error ? err.message : String(err);
     return refuse(/encrypt|password|decrypt/i.test(message) ? 'encrypted' : 'unreadable_pdf');
   }
   // `ignoreEncryption` only lets pdf-lib parse an encrypted file; it never
   // decrypts it, so its strings and streams are still ciphertext. Copying
   // those pages would make a canonical file of noise (or, from an unfiltered
-  // stream, of garbage that pdf-lib happily re-encodes). Decrypt first.
+  // stream, of garbage that pdf-lib happily re-encodes). Decrypt first (its
+  // object streams cannot be read yet either: the decrypted file is checked).
   if (source.isEncrypted) refuse('encrypted');
+  try {
+    await withPdfDecodeBudget(async () => assertXrefAgreement(bytes, source, record));
+  } catch (err) {
+    if (isLimitError(err)) return refuse('pdf_too_complex');
+    return refuse('unreadable_pdf');
+  }
   return source;
 }
 
