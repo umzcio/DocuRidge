@@ -19,9 +19,9 @@
  * duplicate_object, xref_mismatch, pdf_structure otherwise), written in
  * shapes pdf.js reads exactly as pdf-lib does (xref_malformed,
  * stream_framing, name_encoding, object_stream_layout, stream_filter,
- * object_framing, object_generation, number_encoding otherwise;
- * unreferenced_payload, trailer_info for object syntax outside the signed
- * graph), so that
+ * object_framing, object_generation, number_encoding otherwise; encrypted
+ * for an /Encrypt entry; unreferenced_payload, trailer_info for object syntax
+ * outside the signed graph), so that
  * what pdf-lib reads below is what a viewer renders. Then reads the embedded
  * `docuridge-manifest.json` from the sealed PDF, checks
  * that its signing key is the trusted one, walks the audit chain, recomputes

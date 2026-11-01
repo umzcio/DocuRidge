@@ -104,6 +104,11 @@
  *                         classic xref's subsection headers, object-stream
  *                         offset pairs and `startxref` must be plain digits
  *                         without leading zeros, as pdf-lib writes them
+ *   encrypted             an /Encrypt entry in a trailer or cross-reference
+ *                         stream dictionary: viewers would decrypt streams and
+ *                         strings the sealer wrote in plain, while pdf-lib
+ *                         (loading with ignoreEncryption) and so the digest
+ *                         read them as stored. The sealer never encrypts
  *
  * When all of that holds, the object pdf-lib holds for every number is the
  * one a conforming reader fetches through the xref, read the same way, so
@@ -164,6 +169,7 @@ export type PdfStructureCode =
   | 'object_framing'
   | 'object_generation'
   | 'number_encoding'
+  | 'encrypted'
   | 'unreferenced_payload'
   | 'trailer_info';
 
@@ -1022,6 +1028,16 @@ export async function checkPdfStructure(
     fail(`The file is not a well-formed PDF (${detail}).`, 'pdf_structure');
   }
   const layout = parsed.layout;
+
+  // 0. No /Encrypt (whatever its value, null included) in any trailer or
+  //    xref stream dictionary pdf-lib read, checked before anything else is
+  //    wrong with the file: the sealer never encrypts, and a viewer would
+  //    decrypt streams and strings that pdf-lib (which loads with
+  //    ignoreEncryption), and so the digest, read as stored.
+  const trailers = [...layout.trailerDicts, ...layout.xrefStreams.map((s) => s.stream.dict)];
+  if (layout.context.trailerInfo.Encrypt !== undefined || trailers.some((dict) => dict.get(PDFName.of('Encrypt'), true) !== undefined)) {
+    fail('The file carries an /Encrypt entry; a sealed PDF is never encrypted, and viewers would decrypt the plain content the digest covers into something else.', 'encrypted');
+  }
 
   // 1. One revision: one xref section, one startxref, nothing after %%EOF.
   const tailFrom = Math.max(0, bytes.length - 1024);

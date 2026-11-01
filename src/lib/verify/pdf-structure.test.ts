@@ -760,6 +760,32 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
     });
   });
 
+  describe('encryption (encrypted)', () => {
+    const O = '<' + '00'.repeat(32) + '>';
+    const ENCRYPT = `<< /Filter /Standard /V 1 /R 2 /O ${O} /U ${O} /P -4 >>`;
+    const ID = '[<00112233445566778899aabbccddeeff> <00112233445566778899aabbccddeeff>]';
+
+    it('refuses a trailer /Encrypt dictionary, which viewers apply to the plain streams', async () => {
+      await expectRefusedBeforeDigest(writeClassic(objects, `${trailer} /Encrypt ${ENCRYPT} /ID ${ID}`), 'encrypted');
+    });
+
+    it('refuses a trailer /Encrypt held in an indirect object', async () => {
+      const bytes = writeClassic([...objects, { num: nextNumber(), body: Buffer.from(ENCRYPT, 'latin1') }], `${trailer} /Encrypt ${nextNumber()} 0 R /ID ${ID}`);
+      await expectRefusedBeforeDigest(bytes, 'encrypted');
+    });
+
+    it('refuses /Encrypt in a cross-reference stream dictionary', async () => {
+      const font = bodyOf(fontRef(doc).objectNumber);
+      const bytes = writeWithObjectStream(objects.filter((o) => o.num !== font.num), { num: nextNumber(), members: [font] }, `${trailer} /Encrypt ${ENCRYPT} /ID ${ID}`);
+      await expectRefusedBeforeDigest(bytes, 'encrypted');
+    });
+
+    it('refuses /Encrypt whatever its value, and before any other structural problem', async () => {
+      expect((await verify(writeClassic(objects, `${trailer} /Encrypt null`))).code).toBe('encrypted');
+      const appended = Buffer.concat([Buffer.from(writeClassic(objects, `${trailer} /Encrypt ${ENCRYPT} /ID ${ID}`)), Buffer.from('\n1 0 obj\n(x)\nendobj\n', 'latin1')]);
+      expect((await verify(appended)).code).toBe('encrypted');
+    });
+  });
 });
 
 function catalogNumOf(doc: PDFDocument): number {
