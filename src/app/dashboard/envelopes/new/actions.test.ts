@@ -486,6 +486,29 @@ describe('a preview\'s copy', () => {
 });
 
 describe('the room a Save/Send request reserves', () => {
+  it('shrinks after each document to what could still come', async () => {
+    const MiB = 1024 * 1024;
+    const before = residentBytesHeld();
+    const reservedAtEach: number[] = [];
+    const sealBytes = [10 * MiB, 200 * MiB, 10 * MiB, 1];
+    auth.prepareUploadedPdf.mockImplementation(async (buffer: Buffer) => {
+      reservedAtEach.push((residentBytesHeld() - before) / MiB);
+      const bytes = sealBytes[reservedAtEach.length - 1]!;
+      return { buffer, canonical: { bytes: new Uint8Array(), sha256: REVIEWED, pageCount: 1, sealCost: { pages: 1, objects: 1, bytes } }, release: vi.fn() };
+    });
+    const data = submission({ intent: 'save' });
+    data.delete('document');
+    for (let i = 0; i < 4; i++) data.append('document', new File(['%PDF-test'], `d${i}.pdf`, { type: 'application/pdf' }));
+    data.set('documents', JSON.stringify([0, 1, 2, 3].map((i) => ({
+      clientId: i === 0 ? 'document' : `document-${i}`, filename: `d${i}.pdf`, order: i + 1, canonicalSha256: REVIEWED,
+    }))));
+    await expect(createAndSendEnvelopeAction({ ok: false }, data)).rejects.toThrow('REDIRECT:');
+    // 4 documents of at most 128 MiB, envelope cap 256 MiB: min(4 x 128, 256 + 128) = 384 up front;
+    // then min(3 x 128, 256 - 10 + 128) = 374; min(2 x 128, 256 - 210 + 128) = 174; min(128, 256 - 220 + 128) = 128.
+    expect(reservedAtEach).toEqual([384, 374, 174, 128]);
+    expect(residentBytesHeld()).toBe(before);
+  });
+
   it('is reserved for the whole request before any document is prepared, and refused as busy without holding anything', async () => {
     vi.stubEnv('PDF_RESIDENT_BYTES', String(residentBytesHeld() + 100));
     vi.stubEnv('PDF_WORKER_QUEUE_MS', '20');

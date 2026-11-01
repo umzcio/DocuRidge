@@ -390,12 +390,15 @@ async function createAndSend(
   // Room for the most it can hold at once (every document, or as many as
   // the envelope caps let through plus the one that passes them) is reserved
   // once, before the first, so it never waits for room while holding copies.
+  // After each document it shrinks to what is held plus what could still
+  // come, so a long request does not keep room it can no longer use.
   const maxCopyBytes = getPdfSealLimits().maxSealBytes;
+  const envelopeMaxBytes = getEnvelopeSealLimits().maxSealBytes;
+  const stillToCome = (remaining: number, costBytes: number) =>
+    remaining <= 0 ? 0 : Math.min(remaining * maxCopyBytes, Math.max(0, envelopeMaxBytes - costBytes) + maxCopyBytes);
+  let room = stillToCome(files.length, 0);
   try {
-    holding.group = await reserveResidentGroup(
-      Math.min(files.length * maxCopyBytes, getEnvelopeSealLimits().maxSealBytes + maxCopyBytes),
-      pdfWorkerQueueMs(),
-    );
+    holding.group = await reserveResidentGroup(room, pdfWorkerQueueMs());
   } catch (err) {
     if (!(err instanceof ResidentBytesBusyError)) throw err;
     log.warn('no room to prepare the documents');
@@ -425,6 +428,11 @@ async function createAndSend(
       log.warn({ document: i + 1 }, 'documents exceed the envelope-wide seal caps');
       return { ok: false, error: `${desc.filename}: ${err.message}` };
     }
+    room = Math.min(
+      room,
+      holding.group.held + stillToCome(files.length - i - 1, costs.reduce((sum, cost) => sum + cost.bytes, 0)),
+    );
+    holding.group.reserve(room);
   }
   // Nothing more will be prepared: only the copies still held count from here.
   holding.group.reserve(0);

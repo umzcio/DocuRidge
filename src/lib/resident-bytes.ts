@@ -140,6 +140,8 @@ export interface ResidentBytesGroup {
    * (the bytes exist), delaying later reservations.
    */
   lease(bytes: number): ResidentBytesLease;
+  /** Bytes its leases hold now. */
+  readonly held: number;
   /** Set the group's own reservation, e.g. to 0 once nothing more will be added. */
   reserve(bytes: number): void;
   /** Give back the reservation and whatever the leases still hold. Idempotent. */
@@ -154,6 +156,9 @@ export async function reserveResidentGroup(bytes: number, queueMs: number): Prom
   // The pool holds the larger of the reservation and what the leases hold.
   const update = () => contribution.resize(Math.max(floor, used));
   return {
+    get held() {
+      return used;
+    },
     lease(initial: number): ResidentBytesLease {
       let held = toBytes(initial);
       let released = false;

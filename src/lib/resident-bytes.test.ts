@@ -109,6 +109,7 @@ describe('reserveResidentGroup', () => {
     const b = group.lease(300);
     expect(residentBytesHeld()).toBe(600);
     // Past the reservation, and past the ceiling: counted, never waited for.
+    expect(group.held).toBe(600);
     const c = group.lease(500);
     expect(residentBytesHeld()).toBe(1100);
     c.release();
