@@ -103,7 +103,7 @@ async function gotoNextPage(page: import('@playwright/test').Page): Promise<bool
  * through until the row for `title` shows up and return it.
  */
 async function findRowAcrossPages(page: import('@playwright/test').Page, title: string) {
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 500; i++) { // up to the last page: a long-lived e2e database holds hundreds of envelopes
     const row = page.locator('tr', { hasText: title }).first();
     if (await row.count()) return row;
     if (!(await gotoNextPage(page))) break;
@@ -146,7 +146,7 @@ test.describe.serial('pipeline reporting', () => {
     // Status filter: COMPLETED drops our in-flight rows from every page.
     await page.getByRole('combobox', { name: 'Filter by status' }).click();
     await page.getByRole('option', { name: 'completed' }).click();
-    for (let i = 0; i < 15; i++) {
+    for (let i = 0; i < 500; i++) { // up to the last page: a long-lived e2e database holds hundreds of envelopes
       await expect(page.locator('tr', { hasText: titleA })).toHaveCount(0);
       await expect(page.locator('tr', { hasText: titleB })).toHaveCount(0);
       if (!(await gotoNextPage(page))) break;
