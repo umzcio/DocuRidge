@@ -1,0 +1,689 @@
+/**
+ * Refuse an upload whose objects pdf.js would read from other definitions
+ * than pdf-lib.
+ *
+ * pdf-lib 1.17.1 never reads the cross-reference data: it parses the file
+ * front to back and keeps, for each object, the LAST definition it met (a
+ * top-level `N G obj`, or an object-stream member, assigned when its stream
+ * is parsed). pdf.js 4.10 fetches each object where the cross-reference
+ * data says it is (`XRef.readXRef`: the section `startxref` names, then its
+ * /XRefStm and /Prev, the first entry for a number winning), and only when
+ * that data is unusable (no trailer, or a /Root or the first or last page
+ * it cannot fetch) rebuilds an index from the raw bytes
+ * (`XRef.indexObjects`). An object defined twice, or an entry pointing at a
+ * definition pdf-lib never parsed (one hidden in a stream's data), so gives
+ * the canonical copy content the sender never saw.
+ *
+ * `withUploadXrefRecord` records where pdf-lib took each object from while
+ * it loads the upload. `assertXrefAgreement` then reads the
+ * cross-reference data as pdf.js does and requires every object reachable
+ * from the catalog to resolve to the definition pdf-lib kept. An ordinary
+ * incremental update (a later revision redefining objects, its section
+ * naming the later definitions) agrees; so does a file whose
+ * cross-reference data pdf.js cannot use at all, when its rebuilt index
+ * names the definitions pdf-lib kept. Anything pdf.js would read
+ * otherwise, or that cannot be read as pdf.js reads it here (an
+ * unsupported cross-reference stream encoding, an entry pdf.js would fail
+ * to fetch while it still trusts the table), is refused.
+ *
+ * Worker-side: pdf-lib only. No prisma, env, crypto, audit or logger imports.
+ */
+
+import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  PDFArray, PDFContext, PDFDict, PDFName, PDFNumber, PDFObjectParser, PDFObjectStreamParser, PDFParser, PDFRawStream, PDFRef,
+  PDFStream, PDFXRefStreamParser, decodePDFRawStream, type PDFDocument, type PDFObject,
+} from 'pdf-lib';
+import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
+import { pdfJsNumberValue } from './upload-syntax';
+
+/** pdf.js would read some object of the upload from another definition than pdf-lib. */
+export class UploadXrefError extends Error {
+  readonly code = 'upload_xref';
+  constructor(message: string) {
+    super(message);
+    this.name = 'UploadXrefError';
+  }
+}
+
+/** Where pdf-lib took an object from: a top-level definition (its `N G obj` offset) or an object-stream member. */
+type Site =
+  | { kind: 'top'; offset: number }
+  | { kind: 'member'; stream: number; index: number; start: number; end: number };
+
+interface ObjectStreamRecord {
+  first: number;
+  pairs: { objectNumber: number; offset: number }[];
+}
+
+/** What pdf-lib's load of one upload read, by definition site. */
+export interface UploadParseRecord {
+  /** The site of the definition pdf-lib kept, by reference tag (`N G R`). */
+  kept: Map<string, Site>;
+  /** Every top-level object pdf-lib parsed, by the offset of its `N G obj`. */
+  tops: Map<number, { object: PDFObject; ref?: PDFRef }>;
+  /** Every object stream pdf-lib parsed, by the offset of its `N G obj`. */
+  objectStreams: Map<number, ObjectStreamRecord>;
+  /** References pdf-lib read more than one definition of (it kept the last). */
+  redefined: Set<string>;
+}
+
+interface Recording {
+  record: UploadParseRecord;
+  /** The offset of the top-level definition being parsed. */
+  top?: number;
+  /** The object stream being read into the context, if any. */
+  member?: { stream: number; index: number; depth: number; start: number; end: number };
+}
+
+const RECORDINGS = Symbol.for('docuridge.uploadXrefRecordings');
+const recordings: AsyncLocalStorage<Recording> = ((globalThis as Record<symbol, unknown>)[RECORDINGS] ??=
+  new AsyncLocalStorage<Recording>()) as AsyncLocalStorage<Recording>;
+const INSTALLED = Symbol.for('docuridge.uploadXrefRecord');
+
+interface ByteStreamLike {
+  offset(): number;
+}
+type Fn = (this: unknown, ...args: unknown[]) => unknown;
+
+function install(): void {
+  const parser = PDFParser.prototype as unknown as Record<PropertyKey, unknown>;
+  const context = PDFContext.prototype as unknown as Record<PropertyKey, unknown>;
+  const streamProto = PDFObjectStreamParser.prototype as unknown as Record<PropertyKey, unknown>;
+  const streamClass = PDFObjectStreamParser as unknown as Record<PropertyKey, unknown>;
+  const xrefClass = PDFXRefStreamParser as unknown as Record<PropertyKey, unknown>;
+  for (const [owner, name] of [
+    [parser, 'parseIndirectObject'], [parser, 'tryToParseInvalidIndirectObject'], [context, 'assign'],
+    [streamProto, 'parseIntoContext'], [streamProto, 'parseOffsetsAndObjectNumbers'], [streamProto, 'parseObject'],
+    [streamClass, 'forStream'], [xrefClass, 'forStream'],
+  ] as const) {
+    if (typeof owner[name] !== 'function') throw new Error(`pdf-lib ${String(name)} not found; uploads cannot be checked`);
+  }
+  if (parser[INSTALLED]) return;
+
+  const wrap = (owner: Record<PropertyKey, unknown>, name: string, make: (original: Fn) => Fn) => {
+    owner[name] = make(owner[name] as Fn);
+  };
+  const atTop = (original: Fn): Fn => function (this: unknown, ...args: unknown[]) {
+    const rec = recordings.getStore();
+    if (rec) rec.top = (this as { bytes: ByteStreamLike }).bytes.offset();
+    return original.apply(this, args);
+  };
+  wrap(parser, 'parseIndirectObject', atTop);
+  wrap(parser, 'tryToParseInvalidIndirectObject', atTop);
+
+  wrap(context, 'assign', (original) => function (this: unknown, ...args: unknown[]) {
+    const rec = recordings.getStore();
+    if (rec && rec.top !== undefined) {
+      const [ref, object] = args as [PDFRef, PDFObject];
+      if (rec.record.kept.has(ref.tag)) rec.record.redefined.add(ref.tag);
+      const m = rec.member;
+      if (m) {
+        rec.record.kept.set(ref.tag, { kind: 'member', stream: m.stream, index: m.index++, start: m.start, end: m.end });
+      } else {
+        rec.record.kept.set(ref.tag, { kind: 'top', offset: rec.top });
+        rec.record.tops.set(rec.top, { object, ref });
+      }
+    }
+    return original.apply(this, args);
+  });
+
+  // An object or xref stream is not assigned: it is recorded as it is read.
+  const streams = new WeakMap<object, number>();
+  wrap(streamClass, 'forStream', (original) => function (this: unknown, ...args: unknown[]) {
+    const created = original.apply(this, args) as object;
+    const rec = recordings.getStore();
+    if (rec && rec.top !== undefined) {
+      streams.set(created, rec.top);
+      rec.record.tops.set(rec.top, { object: args[0] as PDFObject });
+    }
+    return created;
+  });
+  wrap(xrefClass, 'forStream', (original) => function (this: unknown, ...args: unknown[]) {
+    const rec = recordings.getStore();
+    if (rec && rec.top !== undefined) rec.record.tops.set(rec.top, { object: args[0] as PDFObject });
+    return original.apply(this, args);
+  });
+  wrap(streamProto, 'parseOffsetsAndObjectNumbers', (original) => function (this: unknown, ...args: unknown[]) {
+    const pairs = original.apply(this, args) as ObjectStreamRecord['pairs'];
+    const rec = recordings.getStore();
+    const at = streams.get(this as object);
+    if (rec && at !== undefined) {
+      rec.record.objectStreams.set(at, { first: (this as { firstOffset: number }).firstOffset, pairs: pairs.map((p) => ({ ...p })) });
+    }
+    return pairs;
+  });
+  wrap(streamProto, 'parseIntoContext', (original) => async function (this: unknown, ...args: unknown[]) {
+    const rec = recordings.getStore();
+    const at = streams.get(this as object);
+    if (!rec || at === undefined) return original.apply(this, args);
+    const outer = rec.member;
+    rec.member = { stream: at, index: 0, depth: 0, start: 0, end: 0 };
+    try {
+      return await (original.apply(this, args) as Promise<unknown>);
+    } finally {
+      rec.member = outer;
+    }
+  });
+  wrap(streamProto, 'parseObject', (original) => function (this: unknown, ...args: unknown[]) {
+    const m = recordings.getStore()?.member;
+    if (!m || streams.get(this as object) !== m.stream) return original.apply(this, args);
+    const bytes = (this as { bytes: ByteStreamLike }).bytes;
+    const start = bytes.offset();
+    m.depth += 1;
+    try {
+      return original.apply(this, args);
+    } finally {
+      m.depth -= 1;
+      if (m.depth === 0) [m.start, m.end] = [start, bytes.offset()];
+    }
+  });
+  parser[INSTALLED] = true;
+}
+
+install();
+
+/** Run `fn` (the upload's `PDFDocument.load`) recording where pdf-lib takes each object from. */
+export async function withUploadXrefRecord<T>(fn: () => Promise<T>): Promise<{ result: T; record: UploadParseRecord }> {
+  const record: UploadParseRecord = { kept: new Map(), tops: new Map(), objectStreams: new Map(), redefined: new Set() };
+  const result = await recordings.run({ record }, fn);
+  return { result, record };
+}
+
+// ---------------------------------------------------------------------------
+// The raw bytes as pdf.js's lexer reads them.
+
+const isSpecial = (c: number | undefined) =>
+  c === 0x00 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d || c === 0x20 ||
+  c === 0x28 || c === 0x29 || c === 0x3c || c === 0x3e || c === 0x5b || c === 0x5d || c === 0x7b || c === 0x7d ||
+  c === 0x2f || c === 0x25;
+const isSpace = (c: number | undefined) => c === 0x00 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d || c === 0x20;
+const isDigit = (c: number | undefined) => c !== undefined && c >= 0x30 && c <= 0x39;
+
+/** The offset of the next token at or after `at`: whitespace and comments skipped. */
+function skipSpace(bytes: Uint8Array, at: number): number {
+  for (;;) {
+    while (at < bytes.length && isSpace(bytes[at])) at++;
+    if (bytes[at] !== 0x25) return at;
+    while (at < bytes.length && bytes[at] !== 0x0a && bytes[at] !== 0x0d) at++;
+  }
+}
+
+/** A regular token (a number or a keyword) at `at` (after skipSpace), and where it ends. */
+function token(bytes: Uint8Array, at: number): { text: string; end: number } {
+  let end = at;
+  while (end < bytes.length && !isSpecial(bytes[end])) end++;
+  return { text: Buffer.from(bytes.subarray(at, end)).toString('latin1'), end };
+}
+
+/**
+ * The token at `at` (after whitespace and comments) as pdf.js's parser
+ * reads a number or keyword: a number (pdf.js's value, `upload-syntax.ts`)
+ * or a keyword's text, and where it ends.
+ */
+function readToken(bytes: Uint8Array, at: number): { value: number | string; end: number } {
+  const t = token(bytes, skipSpace(bytes, at));
+  return { value: /^[+-]?(\d+\.?\d*|\.\d+)$/.test(t.text) ? pdfJsNumberValue(t.text) : t.text, end: t.end };
+}
+
+/** An integer token, as pdf.js's `Number.isInteger` checks one, or undefined. */
+function integerToken(bytes: Uint8Array, at: number): { value: number; end: number } | undefined {
+  const t = readToken(bytes, at);
+  return typeof t.value === 'number' && Number.isInteger(t.value) ? { value: t.value, end: t.end } : undefined;
+}
+
+/** `N G obj` at `at` (after whitespace and comments), as pdf.js checks a fetched entry: its offset, or undefined. */
+function objectHeaderAt(bytes: Uint8Array, at: number, num: number, gen: number): number | undefined {
+  const start = skipSpace(bytes, at);
+  const n = readToken(bytes, start);
+  const g = readToken(bytes, n.end);
+  const keyword = readToken(bytes, g.end);
+  return n.value === num && g.value === gen && keyword.value === 'obj' ? start : undefined;
+}
+
+function findLast(bytes: Uint8Array, text: string): number {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).lastIndexOf(text, undefined, 'latin1');
+}
+
+/** One object parsed with pdf-lib's own object parser at `at`. */
+function parseObjectAt(bytes: Uint8Array, at: number): PDFObject {
+  return PDFObjectParser.forBytes(bytes.subarray(at), PDFContext.create()).parseObject();
+}
+
+// ---------------------------------------------------------------------------
+// pdf.js's cross-reference reading (`XRef.readXRef` and friends).
+
+interface Entry {
+  free?: boolean;
+  uncompressed?: boolean;
+  offset: number;
+  gen: number;
+}
+
+class SectionError extends Error {}
+
+/** The decoded data of an xref stream as pdf.js decodes it, or undefined when that cannot be reproduced here. */
+function xrefStreamData(stream: PDFRawStream): Uint8Array | undefined {
+  const dict = stream.dict;
+  const filter = dict.lookup(PDFName.of('Filter'));
+  const filters = filter instanceof PDFArray ? filter.asArray().map((f) => dict.context.lookup(f)) : filter === undefined ? [] : [filter];
+  if (filters.length > 1 || (filters.length === 1 && filters[0] !== PDFName.of('FlateDecode'))) return undefined;
+  const raw = decodePDFRawStream(stream).decode();
+  let parms = dict.lookup(PDFName.of('DecodeParms'));
+  if (parms instanceof PDFArray) parms = parms.size() === 1 ? dict.context.lookup(parms.get(0)) : undefined;
+  if (parms === undefined) return raw;
+  if (!(parms instanceof PDFDict)) return undefined;
+  const int = (key: string, fallback: number) => {
+    const v = parms instanceof PDFDict ? parms.lookup(PDFName.of(key)) : undefined;
+    return v instanceof PDFNumber ? v.asNumber() : v === undefined ? fallback : NaN;
+  };
+  const predictor = int('Predictor', 1);
+  if (predictor === 1) return raw;
+  const [colors, bits, columns] = [int('Colors', 1), int('BitsPerComponent', 8), int('Columns', 1)];
+  if (predictor < 10 || predictor > 15 || colors !== 1 || bits !== 8 || !Number.isInteger(columns) || columns < 1) return undefined;
+  // PNG prediction, one byte per pixel (pdf.js's PredictorStream.readBlockPng).
+  const out: number[] = [];
+  let prior = new Uint8Array(columns);
+  for (let at = 0; at + columns < raw.length; at += columns + 1) {
+    const type = raw[at]!;
+    const row = new Uint8Array(columns);
+    for (let i = 0; i < columns; i++) {
+      const x = raw[at + 1 + i]!;
+      const left = i > 0 ? row[i - 1]! : 0;
+      const up = prior[i]!;
+      const upLeft = i > 0 ? prior[i - 1]! : 0;
+      let value: number;
+      if (type === 0) value = x;
+      else if (type === 1) value = x + left;
+      else if (type === 2) value = x + up;
+      else if (type === 3) value = x + ((left + up) >> 1);
+      else if (type === 4) {
+        const p = left + up - upLeft;
+        const [pa, pb, pc] = [Math.abs(p - left), Math.abs(p - up), Math.abs(p - upLeft)];
+        value = x + (pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft);
+      } else {
+        return undefined;
+      }
+      row[i] = value & 0xff;
+    }
+    for (const byte of row) out.push(byte);
+    prior = row;
+  }
+  return new Uint8Array(out);
+}
+
+interface XrefRead {
+  entries: Entry[];
+  topDict?: PDFDict;
+  /** Every trailer or xref-stream dictionary read, in order. */
+  dicts: PDFDict[];
+}
+
+/** An integer entry of a dictionary as pdf-lib parsed it (resolved), or undefined. */
+function lookupInt(dict: PDFDict, key: string): number | undefined {
+  const value = dict.lookup(PDFName.of(key));
+  return value instanceof PDFNumber && Number.isInteger(value.asNumber()) ? value.asNumber() : undefined;
+}
+
+function readTable(bytes: Uint8Array, at: number, read: XrefRead): PDFDict {
+  for (;;) {
+    at = skipSpace(bytes, at);
+    const t = readToken(bytes, at);
+    if (t.value === 'trailer') {
+      at = t.end;
+      break;
+    }
+    const first0 = integerToken(bytes, at);
+    const count = first0 && integerToken(bytes, first0.end);
+    if (!first0 || !count) throw new SectionError('subsection header');
+    at = count.end;
+    let first = first0.value;
+    for (let i = 0; i < count.value; i++) {
+      const offset = readToken(bytes, at);
+      const gen = readToken(bytes, offset.end);
+      const type = readToken(bytes, gen.end);
+      const ints = typeof offset.value === 'number' && Number.isInteger(offset.value) && typeof gen.value === 'number' && Number.isInteger(gen.value);
+      if (!ints || (type.value !== 'f' && type.value !== 'n')) throw new SectionError('entry');
+      at = type.end;
+      const entry: Entry = {
+        offset: offset.value as number, gen: gen.value as number, ...(type.value === 'f' ? { free: true } : { uncompressed: true }),
+      };
+      if (i === 0 && entry.free && first === 1) first = 0;
+      read.entries[i + first] ??= entry;
+    }
+  }
+  if (read.entries[0] && !read.entries[0].free) throw new SectionError('first object');
+  const dict = parseObjectAt(bytes, skipSpace(bytes, at));
+  if (!(dict instanceof PDFDict)) throw new SectionError('trailer');
+  return dict;
+}
+
+function readStream(stream: PDFRawStream, read: XrefRead): PDFDict {
+  const dict = stream.dict;
+  const w = dict.lookup(PDFName.of('W'));
+  const widths = w instanceof PDFArray ? w.asArray().map((x) => dict.context.lookup(x)) : [];
+  const [tw, ow, gw] = widths.map((x) => (x instanceof PDFNumber ? x.asNumber() : NaN));
+  const index = dict.lookup(PDFName.of('Index'));
+  const ranges = index instanceof PDFArray
+    ? index.asArray().map((x) => dict.context.lookup(x)).map((x) => (x instanceof PDFNumber ? x.asNumber() : NaN))
+    : [0, lookupInt(dict, 'Size') ?? NaN];
+  const data = xrefStreamData(stream);
+  if (!data) throw new UploadXrefError('A cross-reference stream is encoded in a way that cannot be checked here');
+  let pos = 0;
+  for (let r = 0; r < ranges.length; r += 2) {
+    const [first, n] = [ranges[r], ranges[r + 1]];
+    if (!Number.isInteger(first) || !Number.isInteger(n)) throw new SectionError('range');
+    if (![tw, ow, gw].every(Number.isInteger)) throw new SectionError('widths');
+    for (let i = 0; i < n!; i++) {
+      const field = (width: number) => {
+        let v = 0;
+        for (let j = 0; j < width; j++) {
+          if (pos >= data.length) throw new SectionError('short');
+          v = (v << 8) | data[pos++]!;
+        }
+        return v;
+      };
+      let type = field(tw!);
+      if (tw === 0) type = 1;
+      const offset = field(ow!);
+      const gen = field(gw!);
+      if (type > 2 || type < 0) throw new SectionError('type');
+      const entry: Entry = { offset, gen, ...(type === 0 ? { free: true } : type === 1 ? { uncompressed: true } : {}) };
+      read.entries[first! + i] ??= entry;
+    }
+  }
+  return dict;
+}
+
+/** pdf.js's `readXRef` from `startxref`: its entries, and its first trailer (`topDict`), if any. */
+function readXref(bytes: Uint8Array, start: number, startxref: number, record: UploadParseRecord): XrefRead {
+  const read: XrefRead = { entries: [], dicts: [] };
+  const queue = [startxref];
+  const parsed = new Set<number>();
+  const xrefStms = new Set<number>();
+  while (queue.length) {
+    const pos = queue.shift()!;
+    if (parsed.has(pos)) continue;
+    parsed.add(pos);
+    try {
+      const at = skipSpace(bytes, start + pos);
+      const first = token(bytes, at);
+      let dict: PDFDict;
+      if (first.text === 'xref') {
+        dict = readTable(bytes, first.end, read);
+        read.topDict ??= dict;
+        const stm = dict.get(PDFName.of('XRefStm'));
+        if (stm instanceof PDFNumber && Number.isInteger(stm.asNumber()) && !xrefStms.has(stm.asNumber())) {
+          xrefStms.add(stm.asNumber());
+          queue.push(stm.asNumber());
+        }
+      } else if (/^\d+$/.test(first.text)) {
+        // `N G obj` and a stream: pdf-lib must have parsed that definition.
+        const parsedTop = record.tops.get(at);
+        if (!parsedTop) throw new UploadXrefError('Cross-reference data the PDF library did not read');
+        if (!(parsedTop.object instanceof PDFRawStream)) throw new SectionError('not a stream');
+        dict = readStream(parsedTop.object, read);
+        read.topDict ??= dict;
+      } else {
+        throw new SectionError('header');
+      }
+      read.dicts.push(dict);
+      const prev = dict.get(PDFName.of('Prev'));
+      if (prev instanceof PDFNumber && Number.isInteger(prev.asNumber())) queue.push(prev.asNumber());
+      else if (prev instanceof PDFRef) queue.push(prev.objectNumber);
+    } catch (err) {
+      if (!(err instanceof SectionError)) throw err;
+    }
+  }
+  return read;
+}
+
+/** pdf.js's `XRef.indexObjects`: the index it rebuilds from the raw bytes, and the trailer dictionaries it finds. */
+function indexObjects(bytes: Uint8Array, start: number, record: UploadParseRecord): XrefRead {
+  const read: XrefRead = { entries: [], dicts: [] };
+  const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('latin1');
+  const endobj = /\b(endobj|\d+\s+\d+\s+obj|xref|trailer\s*<<)\b/g;
+  const startxrefRe = /\b(startxref|\d+\s+\d+\s+obj)\b/g;
+  const objRe = /^(\d+)\s+(\d+)\s+obj\b/;
+  const xrefStms: number[] = [];
+  const trailers: number[] = [];
+  const skipUntil = (from: number, what: string) => {
+    const i = text.indexOf(what, from);
+    return (i < 0 ? bytes.length : i) - from;
+  };
+  let position = start;
+  while (position < bytes.length) {
+    const ch = bytes[position];
+    if (ch === 0x09 || ch === 0x0a || ch === 0x0d || ch === 0x20) {
+      position++;
+      continue;
+    }
+    if (ch === 0x25) {
+      do position++; while (position < bytes.length && bytes[position] !== 0x0a && bytes[position] !== 0x0d);
+      continue;
+    }
+    let end = position;
+    while (end < bytes.length && bytes[end] !== 0x0a && bytes[end] !== 0x0d && bytes[end] !== 0x3c) end++;
+    const tok = text.slice(position, end);
+    let m: RegExpExecArray | null;
+    if (tok.startsWith('xref') && (tok.length === 4 || /\s/.test(tok[4]!))) {
+      position += skipUntil(position, 'trailer');
+      trailers.push(position);
+      position += skipUntil(position, 'startxref');
+    } else if ((m = objRe.exec(tok))) {
+      const [num, gen] = [Number(m[1]), Number(m[2])];
+      const existing = read.entries[num];
+      // A later definition replaces an earlier one of the same generation
+      // (pdf.js keeps the earlier only when the later cannot be parsed to
+      // its end, which pdf-lib refuses in any case).
+      if (!existing || existing.gen === gen) read.entries[num] = { offset: position - start, gen, uncompressed: true };
+      endobj.lastIndex = position + tok.length;
+      const match = endobj.exec(text);
+      let length: number;
+      if (match) {
+        length = endobj.lastIndex + 1 - position;
+        if (match[1] !== 'endobj') length -= match[1]!.length + 1;
+      } else {
+        length = bytes.length - position;
+      }
+      const content = text.slice(position, position + length);
+      const tag = content.indexOf('/XRef');
+      if (tag >= 0 && (content.charCodeAt(tag + 5) || 0) < 64) xrefStms.push(position - start);
+      position += length;
+    } else if (tok.startsWith('trailer') && (tok.length === 7 || /\s/.test(tok[7]!))) {
+      trailers.push(position);
+      startxrefRe.lastIndex = position + tok.length;
+      const match = startxrefRe.exec(text);
+      let length: number;
+      if (match) {
+        length = startxrefRe.lastIndex + 1 - position;
+        if (match[1] !== 'startxref') length -= match[1]!.length + 1;
+      } else {
+        length = bytes.length - position;
+      }
+      position += length;
+    } else {
+      position += tok.length + 1;
+    }
+  }
+  // Object streams' members fill the numbers no top-level definition has.
+  for (const at of xrefStms) {
+    const stream = readXref(bytes, start, at, record);
+    for (const [i, e] of stream.entries.entries()) if (e) read.entries[i] ??= e;
+    for (const dict of stream.dicts) read.dicts.push(dict);
+  }
+  for (const at of trailers) {
+    const t = skipSpace(bytes, at);
+    if (token(bytes, t).text !== 'trailer') continue;
+    try {
+      const dict = parseObjectAt(bytes, skipSpace(bytes, t + 'trailer'.length));
+      if (dict instanceof PDFDict) read.dicts.push(dict);
+    } catch {
+      // pdf.js skips a trailer it cannot parse.
+    }
+  }
+  return read;
+}
+
+// ---------------------------------------------------------------------------
+// Resolution and comparison.
+
+type Resolved = { kind: 'site'; site: Site } | { kind: 'none' } | { kind: 'fail'; why: string };
+
+const sameSite = (a: Site, b: Site) =>
+  a.kind === 'top' ? b.kind === 'top' && a.offset === b.offset : b.kind === 'member' && a.stream === b.stream && a.index === b.index;
+
+/** What pdf.js fetches for `ref` from `entries` (`XRef.fetch`): a definition site, nothing, or an error. */
+function resolve(bytes: Uint8Array, start: number, entries: Entry[], record: UploadParseRecord, ref: PDFRef, depth = 0): Resolved {
+  const e = entries[ref.objectNumber];
+  if (!e || e.free || !e.offset) return { kind: 'none' };
+  if (e.uncompressed) {
+    if (e.gen !== ref.generationNumber) return { kind: 'fail', why: 'generation' };
+    const header = objectHeaderAt(bytes, start + e.offset, ref.objectNumber, ref.generationNumber);
+    return header === undefined ? { kind: 'fail', why: 'no object at its offset' } : { kind: 'site', site: { kind: 'top', offset: header } };
+  }
+  if (depth > 0) return { kind: 'fail', why: 'object stream in an object stream' };
+  const container = resolve(bytes, start, entries, record, PDFRef.of(e.offset, 0), depth + 1);
+  if (container.kind !== 'site' || container.site.kind !== 'top') return { kind: 'fail', why: 'object stream not found' };
+  const objectStream = record.objectStreams.get(container.site.offset);
+  if (!objectStream) return { kind: 'fail', why: 'object stream the PDF library did not read as one' };
+  if (e.gen >= objectStream.pairs.length) return { kind: 'fail', why: 'member past the object stream' };
+  return { kind: 'site', site: { kind: 'member', stream: container.site.offset, index: e.gen, start: 0, end: 0 } };
+}
+
+/** Every reference reachable from the catalog in pdf-lib's parse (bounded). */
+function reachable(doc: PDFDocument): PDFRef[] {
+  const max = getPdfSealLimits().maxSealObjects;
+  const refs: PDFRef[] = [];
+  const seen = new Set<PDFObject>();
+  const pending: PDFObject[] = [doc.context.trailerInfo.Root as PDFObject];
+  let visits = 0;
+  while (pending.length) {
+    const object = pending.pop()!;
+    if (seen.has(object)) continue;
+    seen.add(object);
+    if (++visits > max) throw new PdfComplexityError('seal_objects', `PDF reaches more than ${max} objects`);
+    if (object instanceof PDFRef) {
+      refs.push(object);
+      const target = doc.context.lookup(object);
+      if (target) pending.push(target);
+    } else if (object instanceof PDFStream) {
+      pending.push(object.dict);
+    } else if (object instanceof PDFDict) {
+      for (const value of object.values()) pending.push(value);
+    } else if (object instanceof PDFArray) {
+      for (let i = 0, n = object.size(); i < n; i++) pending.push(object.get(i));
+    }
+  }
+  return refs;
+}
+
+/** Why pdf.js would read `ref` from another definition than pdf-lib kept, or undefined when they agree. */
+function disagreement(
+  bytes: Uint8Array, start: number, entries: Entry[], record: UploadParseRecord, doc: PDFDocument, ref: PDFRef,
+): string | undefined {
+  const kept = doc.context.lookup(ref) === undefined ? undefined : record.kept.get(ref.tag);
+  const read = resolve(bytes, start, entries, record, ref);
+  if (read.kind === 'fail') return kept ? `pdf.js cannot fetch object ${ref.tag} (${read.why})` : undefined;
+  if (read.kind === 'none') return kept ? `pdf.js reads object ${ref.tag} as missing` : undefined;
+  if (!kept) return `pdf.js reads object ${ref.tag} from a definition the PDF library did not read`;
+  if (!sameSite(kept, read.site)) return `pdf.js reads object ${ref.tag} from another definition than the PDF library`;
+  if (kept.kind === 'member') {
+    // pdf.js parses member i only up to member i + 1's offset.
+    const objectStream = record.objectStreams.get(kept.stream)!;
+    const next = objectStream.pairs[kept.index + 1];
+    if (next && kept.end > objectStream.first + next.offset) return `object ${ref.tag} runs past the next object in its object stream`;
+  }
+  return undefined;
+}
+
+/** pdf.js's `startXRef`: after the first `endobj` of a linearized file, else the number after the last `startxref`. */
+function startXref(bytes: Uint8Array, start: number, record: UploadParseRecord): number {
+  const firstAt = skipSpace(bytes, start);
+  const first = record.tops.get(firstAt)?.object;
+  const lin = first instanceof PDFDict ? first.get(PDFName.of('Linearized')) : undefined;
+  if (first instanceof PDFDict && lin instanceof PDFNumber && lin.asNumber() > 0) {
+    // Linearization.create: every parameter valid, or pdf.js reads the file as not linearized.
+    const int = (key: string, zero = false) => {
+      const v = first.get(PDFName.of(key));
+      return v instanceof PDFNumber && Number.isInteger(v.asNumber()) && (zero ? v.asNumber() >= 0 : v.asNumber() > 0);
+    };
+    const hints = first.get(PDFName.of('H'));
+    const hintsOk = hints instanceof PDFArray && (hints.size() === 2 || hints.size() === 4) &&
+      hints.asArray().every((h) => h instanceof PDFNumber && Number.isInteger(h.asNumber()) && h.asNumber() > 0);
+    const length = first.get(PDFName.of('L'));
+    const valid = length instanceof PDFNumber && length.asNumber() === bytes.length - start && hintsOk &&
+      int('O') && int('E') && int('N') && int('T') && (!first.has(PDFName.of('P')) || int('P', true));
+    if (valid) {
+      const window = Buffer.from(bytes.subarray(start, start + 1024)).toString('latin1');
+      const at = window.indexOf('endobj');
+      if (at < 0) return 0;
+      let pos = start + at + 6;
+      while (bytes[pos] === 0x20 || bytes[pos] === 0x09 || bytes[pos] === 0x0d || bytes[pos] === 0x0a) pos++;
+      return pos - start;
+    }
+  }
+  const at = findLast(bytes, 'startxref');
+  if (at < start) return 0;
+  let pos = at + 'startxref'.length;
+  while (bytes[pos] === 0x20 || bytes[pos] === 0x09 || bytes[pos] === 0x0d || bytes[pos] === 0x0a) pos++;
+  let digits = '';
+  while (pos < bytes.length && bytes[pos]! >= 0x20 && bytes[pos]! <= 0x39) digits += String.fromCharCode(bytes[pos++]!);
+  const value = Number.parseInt(digits, 10);
+  return Number.isNaN(value) ? 0 : value;
+}
+
+/**
+ * Throws UploadXrefError unless pdf.js would read every object reachable
+ * from the catalog of `doc` (just loaded from `bytes`, recorded by
+ * `withUploadXrefRecord`) from the definition pdf-lib kept, and use the
+ * same catalog. Returns how pdf.js finds the objects: through the file's
+ * cross-reference data (`table`) or an index rebuilt from its bytes.
+ */
+export function assertXrefAgreement(bytes: Uint8Array, doc: PDFDocument, record: UploadParseRecord): 'table' | 'rebuilt' {
+  const header = Buffer.from(bytes.subarray(0, 1024)).indexOf('%PDF-', 0, 'latin1');
+  const start = header < 0 ? 0 : header;
+  const rootRef = doc.context.trailerInfo.Root;
+  if (!(rootRef instanceof PDFRef)) throw new UploadXrefError('The trailer /Root is not a reference');
+  const refs = reachable(doc);
+
+  // pdf.js trusts the table when it finds a trailer whose /Root and that
+  // catalog's /Pages it can fetch as dictionaries (XRef.parse). It must
+  // then read pdf-lib's catalog, and every object as pdf-lib does.
+  const table = readXref(bytes, start, startXref(bytes, start, record), record);
+  if (table.topDict) {
+    const root = table.topDict.get(PDFName.of('Root'));
+    const catalog = root instanceof PDFRef ? resolve(bytes, start, table.entries, record, root) : undefined;
+    if (catalog?.kind === 'site') {
+      const kept = record.kept.get(rootRef.tag);
+      if ((root as PDFRef).tag !== rootRef.tag || !kept || !sameSite(kept, catalog.site)) {
+        throw new UploadXrefError('pdf.js uses another catalog than the PDF library');
+      }
+      const catalogObject = doc.context.lookup(rootRef);
+      const pages = catalogObject instanceof PDFDict ? catalogObject.get(PDFName.of('Pages')) : undefined;
+      const pagesRead = pages instanceof PDFRef ? resolve(bytes, start, table.entries, record, pages) : undefined;
+      if (pages instanceof PDFDict || pagesRead?.kind === 'site') {
+        for (const ref of refs) {
+          const why = disagreement(bytes, start, table.entries, record, doc, ref);
+          if (why) throw new UploadXrefError(why);
+        }
+        return 'table';
+      }
+    } else if (root !== undefined && !(root instanceof PDFRef)) {
+      throw new UploadXrefError('The trailer pdf.js reads holds its /Root directly');
+    }
+  }
+
+  // Otherwise pdf.js rebuilds its index from the raw bytes; every trailer it
+  // could then choose must name pdf-lib's catalog.
+  const index = indexObjects(bytes, start, record);
+  for (const dict of [...index.dicts, ...(table.topDict ? [table.topDict] : [])]) {
+    const root = dict.get(PDFName.of('Root'));
+    if (!(root instanceof PDFRef) || root.tag !== rootRef.tag) throw new UploadXrefError('pdf.js may use another catalog than the PDF library');
+  }
+  for (const ref of refs) {
+    const why = disagreement(bytes, start, index.entries, record, doc, ref);
+    if (why) throw new UploadXrefError(`${why} (rebuilt index)`);
+  }
+  return 'rebuilt';
+}

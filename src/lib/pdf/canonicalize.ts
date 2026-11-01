@@ -28,6 +28,7 @@ import { SourcePolicyError, assertNoNeedAppearances, assertNoVisibleAnnotations,
 import { appendUprightPages } from './upright-page';
 import { streamsHoldInlineOptionalContent } from './optional-content-scan';
 import { UploadSyntaxError, withUploadSyntaxWatch } from './upload-syntax';
+import { UploadXrefError, assertXrefAgreement, withUploadXrefRecord } from './upload-xref';
 import { CANONICAL_GROWTH_MESSAGE } from './canonical-result';
 
 export type CanonicalRefusalKey =
@@ -154,19 +155,22 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 /**
  * Step 1: parse under the decode and parse-object ceilings, walking the page
  * tree in source mode. An encrypted file is refused whatever `ignoreEncryption`
- * says.
+ * says. Every object reachable from the catalog must be the definition
+ * pdf.js reads through the cross-reference data (upload-xref.ts).
  */
 async function loadSource(bytes: Uint8Array, ignoreEncryption: boolean): Promise<PDFDocument> {
   let source: PDFDocument;
   try {
     // Names as pdf.js reads them; numbers pdf.js reads otherwise refused (upload-syntax.ts).
-    source = await withUploadSyntaxWatch(() => loadPdfWithDecodeLimits(bytes, {
+    const { result, record } = await withUploadXrefRecord(() => withUploadSyntaxWatch(() => loadPdfWithDecodeLimits(bytes, {
       decodePageContents: true,
       ...(ignoreEncryption ? { ignoreEncryption: true } : {}),
-    }));
+    })));
+    source = result;
+    await withPdfDecodeBudget(async () => assertXrefAgreement(bytes, source, record));
   } catch (err) {
     if (isLimitError(err)) return refuse('pdf_too_complex');
-    if (err instanceof UploadSyntaxError) return refuse('unreadable_pdf');
+    if (err instanceof UploadSyntaxError || err instanceof UploadXrefError) return refuse('unreadable_pdf');
     const message = err instanceof Error ? err.message : String(err);
     return refuse(/encrypt|password|decrypt/i.test(message) ? 'encrypted' : 'unreadable_pdf');
   }

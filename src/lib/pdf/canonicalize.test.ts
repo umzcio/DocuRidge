@@ -273,25 +273,12 @@ describe('canonicalizeUploadedPdf', () => {
     expect(await canonicalizeUploadedPdf(await pageTreeVariantPdf('untyped_kid'))).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 
-  it('duplicate object definition', async () => {
+  it('duplicate object definition whose table names the copy pdf-lib does not keep', async () => {
     const source = await duplicateObjectPdf();
     await expect(checkPdfStructure(source)).rejects.toMatchObject({ code: 'duplicate_object' });
-    const { bytes } = ok(await canonicalizeUploadedPdf(source));
-    await expect(checkPdfStructure(bytes)).resolves.toBeUndefined();
-    // One definition per object number...
-    const headers = [...Buffer.from(bytes).toString('latin1').matchAll(/(?:^|\n)(\d+) \d+ obj\b/g)].map((m) => m[1]);
-    expect(new Set(headers).size).toBe(headers.length);
-    // ...and the content is the copy pdf-lib read, drawn on the page, once;
-    // the forged copy is nowhere in the file, encoded or decoded.
-    const page = (await PDFDocument.load(bytes, { updateMetadata: false })).getPage(0);
-    expect(pageXObjectText(page)).toContain('GENUINE TERMS');
-    const streams = await decodedStreams(bytes);
-    expect(occurrences(streams, 'GENUINE TERMS')).toBe(1);
-    expect(streams).not.toContain('FORGED TERMS');
-    const forgedBody = forgedContentStream(await PDFDocument.load(source), 'FORGED TERMS');
-    const forgedData = forgedBody.subarray(forgedBody.indexOf('stream'));
-    expect(Buffer.from(source).includes(forgedData)).toBe(true);
-    expect(Buffer.from(bytes).includes(forgedData)).toBe(false);
+    // Viewers follow the table to the forged copy; pdf-lib keeps the other.
+    expect(await pageText(new Uint8Array(source))).toContain('FORGED TERMS');
+    expect(await canonicalizeUploadedPdf(source)).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 
   it('every indirect object in the canonical file is reachable from the trailer', async () => {

@@ -35,7 +35,9 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      appearance without /Resources runs against none; an appearance many
  *      widgets draw, and a /Contents many pages share, are written once;
  *      soft-mask /G streams are balance-checked; an upload's names are read
- *      as pdf.js reads them and numbers it reads otherwise refused; and a
+ *      as pdf.js reads them and numbers it reads otherwise refused; every
+ *      object must be the definition pdf.js reads through the
+ *      cross-reference data (upload-xref.ts); and a
  *      copy may hold at most CANONICAL_GROWTH_FACTOR times its upload in
  *      stream data besides its page content (CANONICAL_CONTENT_CAP).
  *      Copies of earlier versions never had their soft masks checked: the
