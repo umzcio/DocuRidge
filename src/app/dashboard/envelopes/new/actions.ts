@@ -25,6 +25,8 @@ import { ACCESS_CODE_PATTERN } from '@/lib/access-code';
 import { hashAccessCode } from '@/lib/access-code-server';
 import { checkFieldPattern } from '@/lib/fields/pattern';
 import { FieldCapError, assertFieldCaps } from '@/lib/envelopes/field-caps';
+import { EnvelopeNotSealableError, assertEnvelopeCostsSealable } from '@/lib/pdf/envelope-seal-check';
+import type { PdfSealCost } from '@/lib/pdf/seal-limits';
 
 export interface CreateEnvelopeState {
   ok: boolean;
@@ -327,6 +329,11 @@ async function createAndSend(
   // sender reviewed before anything is created, so a refusal leaves no draft
   // behind and the builder stays usable: the sender removes the document and
   // adds it again. addEnvelopeFile stores these same copies (no second job).
+  // The copies prepared so far are held until then, so their summed seal
+  // cost is checked against the envelope-wide caps after each one: the
+  // request stops (and lets them go) as soon as they could never be saved
+  // as one envelope, rather than after preparing every document.
+  const costs: PdfSealCost[] = [];
   for (let i = 0; i < files.length; i++) {
     const desc = parsedDocs[i]!;
     let copy: PreparedUpload;
@@ -341,6 +348,14 @@ async function createAndSend(
     if (copy.canonical.sha256 !== desc.canonicalSha256) {
       log.warn({ document: i + 1 }, 'canonical copy differs from the reviewed one');
       return { ok: false, error: `${desc.filename}: ${CHANGED_SINCE_REVIEW_MESSAGE}` };
+    }
+    costs.push(copy.canonical.sealCost);
+    try {
+      assertEnvelopeCostsSealable(costs);
+    } catch (err) {
+      if (!(err instanceof EnvelopeNotSealableError)) throw err;
+      log.warn({ document: i + 1 }, 'documents exceed the envelope-wide seal caps');
+      return { ok: false, error: `${desc.filename}: ${err.message}` };
     }
   }
 

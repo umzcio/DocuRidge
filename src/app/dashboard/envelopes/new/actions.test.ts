@@ -312,6 +312,8 @@ describe('previewDocumentAction', () => {
 });
 
 describe('what a builder request holds', () => {
+  const MiB = 1024 * 1024;
+
   /** `count` documents, each reviewed as REVIEWED, with one signature field on the first. */
   function documents(count: number) {
     const data = submission();
@@ -339,6 +341,23 @@ describe('what a builder request holds', () => {
     });
     return track;
   }
+
+  it('refuses 25 copies near the per-document cap once their sum passes the envelope cap, holding about two', async () => {
+    const track = trackCopies(120 * MiB);
+    const result = await createAndSendEnvelopeAction({ ok: false }, documents(25));
+
+    // 2 x 120 MiB fit the 256 MiB envelope cap; the third does not, and nothing more is prepared.
+    expect(auth.prepareUploadedPdf).toHaveBeenCalledTimes(3);
+    expect(track.peak).toBe(3);
+    expect(result).toEqual({
+      ok: false,
+      error: "d2.pdf: This envelope is too large to seal: The envelope's documents together reach more than 268435456 bytes of stream data. Remove documents or split them across several envelopes.",
+    });
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+    // Every copy it held is let go.
+    expect(track.held).toBe(0);
+    for (const release of track.releases) expect(release).toHaveBeenCalled();
+  });
 
   it('lets each copy go once addEnvelopeFile has stored it, and none is held at the redirect', async () => {
     const track = trackCopies(1);

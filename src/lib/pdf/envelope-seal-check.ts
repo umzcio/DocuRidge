@@ -103,6 +103,17 @@ export async function assertEnvelopeItemsSealable(
   return documents;
 }
 
+/**
+ * Throw `EnvelopeNotSealableError` unless documents with these seal costs fit
+ * the envelope-wide caps together (the same sums, and the same message, as
+ * `assertEnvelopeItemsSealable`). For costs not stored yet: the builder runs
+ * it after preparing each document, so a request stops holding canonical
+ * copies once they could never be saved as one envelope.
+ */
+export function assertEnvelopeCostsSealable(costs: readonly PdfSealCost[]): void {
+  envelopeCheck(() => assertEnvelopeSealCost(costs));
+}
+
 function envelopeCheck(check: () => unknown): void {
   try {
     check();
