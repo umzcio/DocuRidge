@@ -12,7 +12,7 @@ import {
 } from './pdf/canonical-result';
 import { getPdfSealLimits, type PdfSealCost } from './pdf/seal-limits';
 import { PdfWorkerError, pdfWorkerQueueMs, runPdfJob } from './pdf-worker/runner';
-import { ResidentBytesBusyError, reserveResidentBytes } from './resident-bytes';
+import { ResidentBytesBusyError, reserveResidentBytes, type ResidentBytesGroup } from './resident-bytes';
 
 /**
  * Local-FS storage for uploaded PDFs and sealed outputs. Phase 2 wires this
@@ -60,7 +60,7 @@ export async function runCanonicalizeJob(
   );
 }
 
-const BUSY_MESSAGE = 'DocuRidge is busy processing other documents. Try again in a minute.';
+export const BUSY_MESSAGE = 'DocuRidge is busy processing other documents. Try again in a minute.';
 
 /** Run the canonicalize job; a worker failure becomes the matching upload refusal. */
 export async function canonicalizeInWorker(
@@ -121,9 +121,14 @@ export interface PreparedUpload {
  * until the caller calls `release()`. Before the job runs, the most it can
  * return (PDF_MAX_SEAL_BYTES) is reserved; a reservation that does not fit
  * within PDF_WORKER_QUEUE_MS is refused as busy. A refusal or error releases
- * the reservation before it is thrown.
+ * the reservation before it is thrown. A caller that holds several copies at
+ * once passes its `group` (reserved up front), so it never waits here while
+ * holding the others.
  */
-export async function prepareUploadedPdf(buffer: Buffer): Promise<PreparedUpload> {
+export async function prepareUploadedPdf(
+  buffer: Buffer,
+  opts: { group?: ResidentBytesGroup } = {},
+): Promise<PreparedUpload> {
   const env = getEnv();
   if (!sniffPdf(buffer)) {
     throw new UploadValidationError('not_pdf', 'File does not look like a PDF.');
@@ -137,7 +142,9 @@ export async function prepareUploadedPdf(buffer: Buffer): Promise<PreparedUpload
   const maxCanonicalBytes = getPdfSealLimits().maxSealBytes;
   let lease: Awaited<ReturnType<typeof reserveResidentBytes>>;
   try {
-    lease = await reserveResidentBytes(maxCanonicalBytes, pdfWorkerQueueMs());
+    lease = opts.group
+      ? opts.group.lease(maxCanonicalBytes)
+      : await reserveResidentBytes(maxCanonicalBytes, pdfWorkerQueueMs());
   } catch (err) {
     if (err instanceof ResidentBytesBusyError) throw new UploadValidationError('busy', BUSY_MESSAGE);
     throw err;

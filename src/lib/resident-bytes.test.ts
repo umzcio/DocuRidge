@@ -4,6 +4,7 @@ import {
   ResidentBytesBusyError,
   pdfResidentBytesLimit,
   reserveResidentBytes,
+  reserveResidentGroup,
   residentBytesHeld,
 } from './resident-bytes';
 
@@ -97,5 +98,61 @@ describe('reserveResidentBytes', () => {
     a.release();
     a.resize(900);
     expect(residentBytesHeld()).toBe(0);
+  });
+});
+
+describe('reserveResidentGroup', () => {
+  it('lets its leases draw on its reservation without waiting, and counts what they hold beyond it', async () => {
+    const group = await reserveResidentGroup(600, 10);
+    expect(residentBytesHeld()).toBe(600);
+    const a = group.lease(300);
+    const b = group.lease(300);
+    expect(residentBytesHeld()).toBe(600);
+    // Past the reservation, and past the ceiling: counted, never waited for.
+    const c = group.lease(500);
+    expect(residentBytesHeld()).toBe(1100);
+    c.release();
+    a.resize(100);
+    expect(residentBytesHeld()).toBe(600);
+    // Nothing more will be added: only what the leases hold counts.
+    group.reserve(0);
+    expect(residentBytesHeld()).toBe(400);
+    b.release();
+    expect(residentBytesHeld()).toBe(100);
+    group.release();
+    group.release();
+    a.release();
+  });
+
+  it('never leaves requests that hold copies waiting on each other (the hold-and-wait the per-copy reservations allowed)', async () => {
+    // Three requests, each to hold up to three 120-byte copies of at most 128
+    // bytes, in a 768-byte budget: each reserves 3 x 128 up front.
+    process.env.PDF_RESIDENT_BYTES = '768';
+    const request = async () => {
+      const group = await reserveResidentGroup(3 * 128, 1000);
+      try {
+        const copies = [];
+        for (let i = 0; i < 3; i++) {
+          const lease = group.lease(128);
+          await new Promise((r) => setTimeout(r, 5));
+          lease.resize(120);
+          copies.push(lease);
+        }
+        for (const copy of copies) copy.release();
+        return 'done';
+      } finally {
+        group.release();
+      }
+    };
+    const t = Date.now();
+    expect(await Promise.all([request(), request(), request()])).toEqual(['done', 'done', 'done']);
+    expect(Date.now() - t).toBeLessThan(500);
+  });
+
+  it('is refused as busy, holding nothing, when its reservation does not fit in time', async () => {
+    const other = await reserveResidentBytes(900, 10);
+    await expect(reserveResidentGroup(200, 20)).rejects.toBeInstanceOf(ResidentBytesBusyError);
+    expect(residentBytesHeld()).toBe(900);
+    other.release();
   });
 });

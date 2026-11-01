@@ -16,10 +16,12 @@ import {
 import { sendEnvelope } from '@/lib/envelopes/lifecycle';
 import { prisma } from '@/lib/prisma';
 import { childLogger } from '@/lib/logger';
-import { CHANGED_SINCE_REVIEW_MESSAGE, prepareUploadedPdf, UploadValidationError, type PreparedUpload } from '@/lib/storage';
+import { BUSY_MESSAGE, CHANGED_SINCE_REVIEW_MESSAGE, prepareUploadedPdf, UploadValidationError, type PreparedUpload } from '@/lib/storage';
+import { ResidentBytesBusyError, reserveResidentGroup, type ResidentBytesGroup } from '@/lib/resident-bytes';
+import { pdfWorkerQueueMs } from '@/lib/pdf-worker/runner';
 import { can } from '@/lib/authz/can';
 import { checkRateLimit } from '@/lib/ratelimit';
-import { getEnvelopeSealLimits } from '@/lib/pdf/seal-limits';
+import { getEnvelopeSealLimits, getPdfSealLimits } from '@/lib/pdf/seal-limits';
 import { emailSchema, nameSchema } from '@/lib/auth/passwords';
 import { checkEmbeddableImage } from '@/lib/signing/signature-image';
 import { ACCESS_CODE_PATTERN } from '@/lib/access-code';
@@ -223,20 +225,30 @@ export async function createAndSendEnvelopeAction(
   // a thrown error or the redirect.
   const endWork = beginDocumentWork(session.user.id);
   if (!endWork) return { ok: false, error: DOCUMENT_WORK_BUSY_MESSAGE };
-  const held: Array<PreparedUpload | undefined> = [];
+  const holding: Holding = { copies: [] };
   try {
-    return await createAndSend(session, formData, held);
+    return await createAndSend(session, formData, holding);
   } finally {
-    for (const prepared of held) prepared?.release();
+    for (const prepared of holding.copies) prepared?.release();
+    holding.group?.release();
     endWork();
   }
+}
+
+/** What a Save/Send request holds in the resident-bytes budget, released when it ends. */
+interface Holding {
+  /** Its prepared copies, each until addEnvelopeFile has stored it. */
+  copies: Array<PreparedUpload | undefined>;
+  /** Its up-front reservation, which the copies draw on (resident-bytes.ts). */
+  group?: ResidentBytesGroup;
 }
 
 async function createAndSend(
   session: NonNullable<Awaited<ReturnType<typeof getSession>>>,
   formData: FormData,
-  prepared: Array<PreparedUpload | undefined>,
+  holding: Holding,
 ): Promise<CreateEnvelopeState> {
+  const prepared = holding.copies;
   const log = childLogger({ action: 'envelope_create_and_send' });
   const headerStore = await headers();
   const { ipAddress } = captureClientContext(headerStore);
@@ -374,12 +386,27 @@ async function createAndSend(
   // cost is checked against the envelope-wide caps after each one: the
   // request stops (and lets them go) as soon as they could never be saved
   // as one envelope, rather than after preparing every document.
+  //
+  // Room for the most it can hold at once (every document, or as many as
+  // the envelope caps let through plus the one that passes them) is reserved
+  // once, before the first, so it never waits for room while holding copies.
+  const maxCopyBytes = getPdfSealLimits().maxSealBytes;
+  try {
+    holding.group = await reserveResidentGroup(
+      Math.min(files.length * maxCopyBytes, getEnvelopeSealLimits().maxSealBytes + maxCopyBytes),
+      pdfWorkerQueueMs(),
+    );
+  } catch (err) {
+    if (!(err instanceof ResidentBytesBusyError)) throw err;
+    log.warn('no room to prepare the documents');
+    return { ok: false, error: BUSY_MESSAGE };
+  }
   const costs: PdfSealCost[] = [];
   for (let i = 0; i < files.length; i++) {
     const desc = parsedDocs[i]!;
     let copy: PreparedUpload;
     try {
-      copy = await prepareUploadedPdf(Buffer.from(await files[i]!.arrayBuffer()));
+      copy = await prepareUploadedPdf(Buffer.from(await files[i]!.arrayBuffer()), { group: holding.group });
     } catch (err) {
       if (!(err instanceof UploadValidationError)) throw err;
       log.warn({ code: err.code }, 'upload validation failed');
@@ -399,6 +426,8 @@ async function createAndSend(
       return { ok: false, error: `${desc.filename}: ${err.message}` };
     }
   }
+  // Nothing more will be prepared: only the copies still held count from here.
+  holding.group.reserve(0);
 
   let envelopeId: string | undefined;
   try {

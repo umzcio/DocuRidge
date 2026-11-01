@@ -125,6 +125,70 @@ export function reserveResidentBytes(bytes: number, queueMs: number): Promise<Re
   });
 }
 
+/**
+ * One reservation shared by everything a request will hold at once, taken
+ * before it holds anything. A request that prepares several documents and
+ * keeps them must not wait for room for the next while holding the earlier
+ * ones: several such requests could fill the budget between them and all
+ * wait until they time out. It reserves its worst case once, up front, and
+ * its documents' leases (`lease`) draw on that without ever waiting.
+ */
+export interface ResidentBytesGroup {
+  /**
+   * A lease inside the group: it never waits, and counts against the
+   * group's reservation; what the leases hold beyond it is counted as well
+   * (the bytes exist), delaying later reservations.
+   */
+  lease(bytes: number): ResidentBytesLease;
+  /** Set the group's own reservation, e.g. to 0 once nothing more will be added. */
+  reserve(bytes: number): void;
+  /** Give back the reservation and whatever the leases still hold. Idempotent. */
+  release(): void;
+}
+
+/** `reserveResidentBytes(bytes, queueMs)` for a ResidentBytesGroup. */
+export async function reserveResidentGroup(bytes: number, queueMs: number): Promise<ResidentBytesGroup> {
+  const contribution = await reserveResidentBytes(bytes, queueMs);
+  let floor = contribution.bytes;
+  let used = 0;
+  // The pool holds the larger of the reservation and what the leases hold.
+  const update = () => contribution.resize(Math.max(floor, used));
+  return {
+    lease(initial: number): ResidentBytesLease {
+      let held = toBytes(initial);
+      let released = false;
+      used += held;
+      update();
+      return {
+        get bytes() {
+          return held;
+        },
+        resize(next: number) {
+          if (released) return;
+          const n = toBytes(next);
+          used += n - held;
+          held = n;
+          update();
+        },
+        release() {
+          if (released) return;
+          released = true;
+          used -= held;
+          held = 0;
+          update();
+        },
+      };
+    },
+    reserve(next: number) {
+      floor = toBytes(next);
+      update();
+    },
+    release() {
+      contribution.release();
+    },
+  };
+}
+
 /** Bytes reserved right now, process-wide (tests and diagnostics). */
 export function residentBytesHeld(): number {
   return pool.held;

@@ -32,6 +32,7 @@ vi.mock('@/lib/logger', () => ({ childLogger: () => ({ warn: vi.fn(), error: vi.
 
 import { createAndSendEnvelopeAction, previewDocumentAction } from './actions';
 import { UploadValidationError } from '@/lib/storage';
+import { reserveResidentBytes, residentBytesHeld } from '@/lib/resident-bytes';
 
 /** The sha256 of the canonical copy the builder reviewed. */
 const REVIEWED = 'c'.repeat(64);
@@ -481,5 +482,36 @@ describe('a preview\'s copy', () => {
     expect(await previewDocumentAction(pdf())).toMatchObject({ ok: true });
     for (const fn of afterResponse) fn();
     expect(release).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('the room a Save/Send request reserves', () => {
+  it('is reserved for the whole request before any document is prepared, and refused as busy without holding anything', async () => {
+    vi.stubEnv('PDF_RESIDENT_BYTES', String(residentBytesHeld() + 100));
+    vi.stubEnv('PDF_WORKER_QUEUE_MS', '20');
+    const other = await reserveResidentBytes(50, 10);
+    try {
+      const result = await createAndSendEnvelopeAction({ ok: false }, submission());
+      expect(result).toEqual({ ok: false, error: 'DocuRidge is busy processing other documents. Try again in a minute.' });
+      expect(auth.prepareUploadedPdf).not.toHaveBeenCalled();
+      expect(mocks.createDraft).not.toHaveBeenCalled();
+    } finally {
+      other.release();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('covers every document it prepares, and is given back when the request ends', async () => {
+    const before = residentBytesHeld();
+    let during = 0;
+    auth.prepareUploadedPdf.mockImplementation(async (buffer: Buffer, opts: { group?: unknown }) => {
+      expect(opts.group).toBeDefined();
+      during = residentBytesHeld() - before;
+      return { buffer, canonical: { bytes: new Uint8Array(), sha256: REVIEWED, pageCount: 1, sealCost: { pages: 1, objects: 1, bytes: 1 } }, release: vi.fn() };
+    });
+    await expect(createAndSendEnvelopeAction({ ok: false }, submission())).rejects.toThrow('REDIRECT:');
+    // One document: the per-document maximum (128 MiB by default).
+    expect(during).toBe(128 * 1024 * 1024);
+    expect(residentBytesHeld()).toBe(before);
   });
 });
