@@ -25,6 +25,7 @@ import { ACCESS_CODE_PATTERN } from '@/lib/access-code';
 import { hashAccessCode } from '@/lib/access-code-server';
 import { checkFieldPattern } from '@/lib/fields/pattern';
 import { FieldCapError, assertFieldCaps } from '@/lib/envelopes/field-caps';
+import { DOCUMENT_WORK_BUSY_MESSAGE, beginDocumentWork } from '@/lib/envelopes/document-work';
 import { EnvelopeNotSealableError, assertEnvelopeCostsSealable } from '@/lib/pdf/envelope-seal-check';
 import type { PdfSealCost } from '@/lib/pdf/seal-limits';
 
@@ -164,6 +165,9 @@ export async function previewDocumentAction(formData: FormData): Promise<Documen
   }
   const file = formData.get('document');
   if (!(file instanceof File) || file.size === 0) return { ok: false, error: 'Attach a PDF.' };
+  // One at a time per user, with Save/Send and clones (document-work.ts).
+  const endWork = beginDocumentWork(ctx.userId);
+  if (!endWork) return { ok: false, error: DOCUMENT_WORK_BUSY_MESSAGE };
   try {
     const preview = await previewEnvelopeFile({ ctx, buffer: Buffer.from(await file.arrayBuffer()) });
     return { ok: true, canonical: new Uint8Array(preview.bytes), sha256: preview.sha256, pageCount: preview.pageCount };
@@ -174,6 +178,8 @@ export async function previewDocumentAction(formData: FormData): Promise<Documen
     }
     log.error({ err: err instanceof Error ? err.name : 'unknown' }, 'document preview failed');
     return { ok: false, error: 'This PDF could not be prepared for review. Try adding it again.' };
+  } finally {
+    endWork();
   }
 }
 
@@ -187,13 +193,17 @@ export async function createAndSendEnvelopeAction(
 ): Promise<CreateEnvelopeState> {
   const session = await getSession();
   if (!session) return { ok: false, error: 'Sign in required.' };
-  // Every canonical copy it prepared is released however it ends: a
-  // refusal, a thrown error or the redirect.
+  // One builder request per user at a time (with previews and clones), and
+  // every canonical copy it prepared released however it ends: a refusal,
+  // a thrown error or the redirect.
+  const endWork = beginDocumentWork(session.user.id);
+  if (!endWork) return { ok: false, error: DOCUMENT_WORK_BUSY_MESSAGE };
   const held: Array<PreparedUpload | undefined> = [];
   try {
     return await createAndSend(session, formData, held);
   } finally {
     for (const prepared of held) prepared?.release();
+    endWork();
   }
 }
 
@@ -324,6 +334,12 @@ async function createAndSend(
   }
 
   const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
+
+  // Each request prepares up to a full envelope of documents (one worker job each).
+  const limit = await checkRateLimit(`create:${ctx.orgId}:${ctx.userId}`, 'envelope_create');
+  if (!limit.allowed) {
+    return { ok: false, error: 'Too many envelopes saved or sent in a short time. Wait a minute, then try again.' };
+  }
 
   // Make each document's canonical copy and compare it with the one the
   // sender reviewed before anything is created, so a refusal leaves no draft

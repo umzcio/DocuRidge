@@ -14,6 +14,7 @@ import {
   retryEnvelopeSealing,
 } from '@/lib/envelopes/lifecycle';
 import { createDraft, addEnvelopeFile, addRecipient, addField } from '@/lib/envelopes/service';
+import { DOCUMENT_WORK_BUSY_MESSAGE, beginDocumentWork } from '@/lib/envelopes/document-work';
 import { commitWithEnvelopeEvents, recordEnvelopeEvent } from '@/lib/audit/envelope';
 import {
   CorrectEnvelopeSchema,
@@ -144,14 +145,29 @@ export async function cloneEnvelopeAction(
   _prev: CloneEnvelopeState,
   formData: FormData,
 ): Promise<CloneEnvelopeState> {
-  const log = childLogger({ action: 'envelope_clone' });
   const session = await getSession();
   if (!session) return { error: 'Sign in required.' };
   const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
   if (!can(ctx, 'envelope:create', { orgId: ctx.orgId, createdById: ctx.userId })) {
     return { error: 'You do not have permission to create envelopes.' };
   }
+  // A clone canonicalizes every document again (one worker job each): one
+  // at a time per user, with the builder's previews and saves.
+  const endWork = beginDocumentWork(ctx.userId);
+  if (!endWork) return { error: DOCUMENT_WORK_BUSY_MESSAGE };
+  try {
+    return await cloneEnvelope(session, ctx, formData);
+  } finally {
+    endWork();
+  }
+}
 
+async function cloneEnvelope(
+  session: NonNullable<Awaited<ReturnType<typeof getSession>>>,
+  ctx: { userId: string; orgId: string; role: NonNullable<Awaited<ReturnType<typeof getSession>>>['role'] },
+  formData: FormData,
+): Promise<CloneEnvelopeState> {
+  const log = childLogger({ action: 'envelope_clone' });
   const sourceId = String(formData.get('envelopeId') ?? '').trim();
   if (!sourceId) return { error: 'Envelope ID is required.' };
 

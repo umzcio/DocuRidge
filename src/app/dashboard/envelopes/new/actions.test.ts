@@ -395,4 +395,51 @@ describe('what a builder request holds', () => {
     auth.prepareUploadedPdf.mockImplementation(tracked);
     await expect(createAndSendEnvelopeAction({ ok: false }, documents(1))).rejects.toThrow('REDIRECT:');
   });
+
+  it('is rate-limited per user before preparing any document', async () => {
+    auth.checkRateLimit.mockResolvedValue({ allowed: false, count: 6, limit: 5, retryAfterSeconds: 20 });
+    const result = await createAndSendEnvelopeAction({ ok: false }, submission());
+    expect(result).toEqual({ ok: false, error: 'Too many envelopes saved or sent in a short time. Wait a minute, then try again.' });
+    expect(auth.checkRateLimit).toHaveBeenCalledWith('create:org:user', 'envelope_create');
+    expect(auth.prepareUploadedPdf).not.toHaveBeenCalled();
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it('runs one request per user at a time; a second (Save, Send or preview) is refused until it ends', async () => {
+    let finish!: () => void;
+    const gate = new Promise<void>((r) => { finish = r; });
+    trackCopies(1);
+    mocks.createDraft.mockImplementation(async () => { await gate; return { id: 'envelope' }; });
+
+    const first = createAndSendEnvelopeAction({ ok: false }, submission());
+    await new Promise((r) => setTimeout(r, 5));
+    const busy = 'Another of your documents is still being prepared. Wait for it to finish, then try again.';
+    expect(await createAndSendEnvelopeAction({ ok: false }, submission())).toEqual({ ok: false, error: busy });
+    const preview = new FormData();
+    preview.set('document', new File(['%PDF-original'], 'contract.pdf', { type: 'application/pdf' }));
+    expect(await previewDocumentAction(preview)).toEqual({ ok: false, error: busy });
+    expect(auth.prepareUploadedPdf).toHaveBeenCalledOnce();
+    expect(mocks.previewEnvelopeFile).not.toHaveBeenCalled();
+
+    // Another user is not held up.
+    auth.session = { user: { id: 'other' }, orgId: 'org', role: 'ADMIN' };
+    mocks.previewEnvelopeFile.mockResolvedValue({ bytes: Buffer.from('%PDF-canonical'), sha256: REVIEWED, pageCount: 1 });
+    expect(await previewDocumentAction(preview)).toMatchObject({ ok: true });
+
+    finish();
+    await expect(first).rejects.toThrow('REDIRECT:/dashboard/envelopes/envelope');
+    auth.session = { user: { id: 'user' }, orgId: 'org', role: 'ADMIN' };
+    expect(await previewDocumentAction(preview)).toMatchObject({ ok: true });
+  });
+
+  it('frees the user for the next request after a refusal or a thrown preview', async () => {
+    const preview = new FormData();
+    preview.set('document', new File(['%PDF-original'], 'contract.pdf', { type: 'application/pdf' }));
+    auth.checkRateLimit.mockResolvedValueOnce({ allowed: false, count: 31, limit: 30, retryAfterSeconds: 20 });
+    expect(await previewDocumentAction(preview)).toMatchObject({ ok: false });
+    mocks.previewEnvelopeFile.mockRejectedValueOnce(new Error('boom'));
+    expect(await previewDocumentAction(preview)).toMatchObject({ ok: false });
+    mocks.previewEnvelopeFile.mockResolvedValue({ bytes: Buffer.from('%PDF-canonical'), sha256: REVIEWED, pageCount: 1 });
+    expect(await previewDocumentAction(preview)).toMatchObject({ ok: true });
+  });
 });

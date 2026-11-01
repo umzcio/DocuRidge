@@ -17,6 +17,8 @@ export type Action =
   | 'ai_field_suggestions'
   /** A sender's look at the canonical copy of a PDF before saving it (one worker job each), per user. */
   | 'document_preview'
+  /** Builder Save/Send: one canonicalize job per document of the envelope, per user. */
+  | 'envelope_create'
   | 'share_view'
   /** Dashboard requests that append to an envelope's audit chain (audit JSON, comments), per user and envelope. */
   | 'envelope_event';
@@ -31,6 +33,8 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   ai_field_suggestions: () => 20,
   // Above an envelope's document cap (PDF_MAX_ENVELOPE_ITEMS, 25 by default), so one full envelope fits in a minute.
   document_preview: () => 30,
+  // Each request may prepare a full envelope (PDF_MAX_ENVELOPE_ITEMS documents): limited like bulk sends.
+  envelope_create: () => 5,
   share_view: () => getEnv().RL_SHARE_VIEW_PER_MIN,
   envelope_event: () => 10,
 };

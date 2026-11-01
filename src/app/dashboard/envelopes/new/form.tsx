@@ -78,12 +78,23 @@ interface DocumentDef {
 
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
 
+/** The last review requested; the next one starts after it settles. */
+let reviewQueue: Promise<unknown> = Promise.resolve();
+
 /**
  * Ask the server for the canonical copy of `file` (stored nothing). Throws an
  * Error whose message is shown to the sender: the save path's refusal, or a
- * fixed text when the request itself failed.
+ * fixed text when the request itself failed. One request at a time, however
+ * many files are added or edited at once: the server prepares one document
+ * per user at a time and refuses a second meanwhile.
  */
-async function reviewCopy(file: File): Promise<{ canonical: File; sha256: string; pageCount: number }> {
+function reviewCopy(file: File): Promise<{ canonical: File; sha256: string; pageCount: number }> {
+  const next = reviewQueue.then(() => requestReviewCopy(file));
+  reviewQueue = next.catch(() => undefined);
+  return next;
+}
+
+async function requestReviewCopy(file: File): Promise<{ canonical: File; sha256: string; pageCount: number }> {
   const data = new FormData();
   data.append('document', file, file.name);
   let result: Awaited<ReturnType<typeof previewDocumentAction>>;

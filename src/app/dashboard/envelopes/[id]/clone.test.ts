@@ -103,4 +103,25 @@ describe('cloneEnvelopeAction', () => {
     mocks.findFirst.mockResolvedValue(null);
     await expect(clone()).resolves.toEqual({ error: 'Envelope not found.' });
   });
+
+  it('runs one at a time per user, with the builder\'s document work, and frees the user however it ends', async () => {
+    let finish!: () => void;
+    mocks.addEnvelopeFile.mockImplementationOnce(async () => {
+      await new Promise<void>((r) => { finish = r; });
+      return { item: { id: 'item_2' } };
+    });
+    const first = clone();
+    await new Promise((r) => setTimeout(r, 5));
+    await expect(clone()).resolves.toEqual({
+      error: 'Another of your documents is still being prepared. Wait for it to finish, then try again.',
+    });
+    expect(mocks.createDraft).toHaveBeenCalledOnce();
+    finish();
+    await expect(first).rejects.toThrow('REDIRECT:/dashboard/envelopes/env_2');
+
+    // A thrown error frees the user too.
+    mocks.addEnvelopeFile.mockRejectedValueOnce(new Error('Storage unavailable'));
+    await expect(clone()).rejects.toThrow('Storage unavailable');
+    await expect(clone()).rejects.toThrow('REDIRECT:/dashboard/envelopes/env_2');
+  });
 });
