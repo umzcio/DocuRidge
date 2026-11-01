@@ -294,8 +294,11 @@ export async function flattenPdfFormAppearances(
   const annotationPages = indexAnnotationPages(doc, pages, limits);
   const flattened = new Set<PDFDict>();
   // A Form XObject is drawn through its existing reference, or registered
-  // once, so an appearance shared by many widgets is still written once.
+  // once; one that must be drawn from a copy has one copy. An appearance
+  // shared by many widgets is so written at most twice, and the canonical
+  // copy's size stays bounded by the upload's.
   const appearanceRefs = new Map<PDFStream, PDFRef>();
+  const copies = new Map<PDFStream, { ref: PDFRef; drawn: PDFStream; shown: number[]; clipped: boolean }>();
   for (const field of fields) {
     const widgets: PDFWidgetAnnotation[] = field.acroField.getWidgets();
     for (const widget of widgets) {
@@ -337,8 +340,8 @@ export async function flattenPdfFormAppearances(
           // enclosing form's resources when they have none of their own.
           // Where the /BBox would cut into /Rect (a zero-area box, a /Matrix
           // that is not axis-aligned), the appearance is drawn from a copy
-          // whose /BBox is the part of form space /Rect shows; one without
-          // /Resources, from a copy with an empty dictionary.
+          // whose /BBox takes in the part of form space /Rect shows; one
+          // without /Resources, from a copy with an empty dictionary.
           const inverse = invert([sx * a, sy * b, sx * c, sy * d, sx * e + tx, sy * f + ty]);
           if (!inverse) throw new Error('A PDF form field appearance has a singular /Matrix. Export a flattened PDF first.');
           const shown = bounds(inverse, [[left, bottom], [left, top], [right, bottom], [right, top]]);
@@ -352,20 +355,31 @@ export async function flattenPdfFormAppearances(
           );
           const notForm = appearance.stream.dict.lookup(PDFName.of('Subtype')) !== PDFName.of('Form');
           const ownResources = hasOwnResources(appearance.stream);
-          // A copy fitted to one /Rect is this widget's alone; any other
-          // appearance is written once however many widgets draw it.
-          const copied = notForm || !ownResources;
-          let ref = clipsRect ? undefined : copied ? appearanceRefs.get(appearance.stream) : appearance.ref ?? appearanceRefs.get(appearance.stream);
-          if (!ref) {
-            let drawn = appearance.stream;
-            if (clipsRect || copied) {
-              drawn = appearance.stream.clone();
+          let ref: PDFRef;
+          if (clipsRect || notForm || !ownResources) {
+            // One copy per appearance, however many widgets draw it. Once
+            // any of them would be clipped, the copy's /BBox is the union
+            // of what every widget drawing it shows: it then cuts into no
+            // widget's /Rect, and each widget's own clip to its /Rect does
+            // the rest, as pdf.js clips to /Rect only.
+            let copy = copies.get(appearance.stream);
+            if (!copy) {
+              const drawn = appearance.stream.clone();
               drawn.dict.set(PDFName.of('Subtype'), PDFName.of('Form'));
               if (!ownResources) drawn.dict.set(PDFName.of('Resources'), doc.context.obj({}));
-              if (clipsRect) drawn.dict.set(PDFName.of('BBox'), doc.context.obj(shown));
+              copy = { ref: doc.context.register(drawn), drawn, shown, clipped: false };
+              copies.set(appearance.stream, copy);
             }
-            ref = doc.context.register(drawn);
-            if (!clipsRect) appearanceRefs.set(appearance.stream, ref);
+            copy.shown = [
+              Math.min(copy.shown[0]!, shown[0]!), Math.min(copy.shown[1]!, shown[1]!),
+              Math.max(copy.shown[2]!, shown[2]!), Math.max(copy.shown[3]!, shown[3]!),
+            ];
+            copy.clipped ||= clipsRect;
+            if (copy.clipped) copy.drawn.dict.set(PDFName.of('BBox'), doc.context.obj(copy.shown));
+            ref = copy.ref;
+          } else {
+            ref = appearance.ref ?? appearanceRefs.get(appearance.stream) ?? doc.context.register(appearance.stream);
+            appearanceRefs.set(appearance.stream, ref);
           }
           keepInheritedAnnots(page);
           const key = page.node.newXObject('FlatWidget', ref);

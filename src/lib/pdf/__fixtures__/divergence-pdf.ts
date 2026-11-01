@@ -405,3 +405,42 @@ export async function nullFieldTypeButtonPdf(): Promise<Uint8Array> {
   doc.catalog.set(PDFName.of('AcroForm'), doc.context.obj({ Fields: [parent] } as never));
   return save(doc);
 }
+
+/**
+ * One page with four text fields of different sizes that all draw ONE
+ * appearance filling far past its /BBox, which clips every /Rect: a
+ * /BBox [0 0 0 0] (`zero_bbox`) or a 45-degree /Matrix (`rotated`). pdf.js
+ * fills each /Rect.
+ */
+export async function sharedAppearanceVariedRectsPdf(shape: 'zero_bbox' | 'rotated'): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const p = page(doc, stream(doc, ''));
+  const s = Math.SQRT1_2;
+  const appearance = stream(doc, '0 g -1000 -1000 2000 2000 re f', shape === 'zero_bbox'
+    ? { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 0, 0] }
+    : { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 100, 100], Matrix: [s, s, -s, s, 0, 0] });
+  const rects = [[50, 50, 70, 70], [100, 50, 140, 70], [200, 50, 220, 110], [300, 50, 360, 110]];
+  const widgets = rects.map((rect, i) => doc.context.register(doc.context.obj({
+    Type: 'Annot', Subtype: 'Widget', FT: 'Tx', T: PDFString.of(`f${i}`), V: PDFString.of('x'),
+    Rect: rect, F: 4, P: p.ref, AP: { N: appearance },
+  } as never)));
+  p.node.set(PDFName.of('Annots'), doc.context.obj(widgets));
+  doc.catalog.set(PDFName.of('AcroForm'), doc.context.obj({ Fields: widgets } as never));
+  return save(doc);
+}
+
+/**
+ * `pages` pages that all draw ONE content stream of about `contentBytes`
+ * (numbers that do not compress well). Each page has a /Resources
+ * dictionary of its own: all alike, or with `distinct`, each different (an
+ * unused /ProcSet name), so that no two pages run the content against the
+ * same resources.
+ */
+export async function sharedContentPagesPdf(pages: number, contentBytes: number, distinct = false): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  let content = '0 g\n';
+  for (let i = 0; content.length < contentBytes; i++) content += `${(i * 7919) % 600} ${(i * 104729) % 800} 1 1 re f\n`;
+  const shared = stream(doc, content);
+  for (let i = 0; i < pages; i++) page(doc, shared, distinct ? { ProcSet: ['PDF', `P${i}`] } : {});
+  return save(doc);
+}

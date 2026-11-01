@@ -101,15 +101,16 @@ const isPlainDict = (value: unknown): value is PDFDict => value instanceof PDFDi
  * The page's /Resources as pdf.js resolves them (`Page.resources`): the
  * nearest dictionary, plus, for each category it lacks, the nearest
  * ancestor's entry for that category. `key` names the dictionaries it was
- * made from, so pages that inherit the same ones share one; `ref` is the
- * nearest dictionary's own reference when it is used as it is. Undefined
- * when pdf.js sees none (no dictionary, or a nearest value that is not one).
+ * made from, so pages that inherit the same ones share one; `alike` is the
+ * same for pages whose dictionaries are written alike; `ref` is the nearest dictionary's own reference when it is used as it
+ * is. Undefined when pdf.js sees none (no dictionary, or a nearest value
+ * that is not one).
  */
 function pdfJsResources(
   doc: PDFDocument,
   leaf: PDFDict,
-  ids: Map<PDFDict, number>,
-): { key: string; dict: PDFDict; ref?: PDFRef } | undefined {
+  ids: ResourceIds,
+): { key: string; alike: string; dict: PDFDict; ref?: PDFRef } | undefined {
   const raws = inheritedPageValues(leaf, RESOURCES);
   const values = raws.map((raw) => doc.context.lookup(raw));
   // A nearest `null` is pdf.js's `Dict.empty`: nothing is inherited past it.
@@ -121,16 +122,42 @@ function pdfJsResources(
     for (const [key, value] of dict.entries()) if (!merged.has(key)) merged.set(key, value);
   }
   const widened = merged.size > nearest.entries().length;
-  const id = (dict: PDFDict) => {
-    let n = ids.get(dict);
-    if (n === undefined) ids.set(dict, (n = ids.size));
-    return n;
-  };
-  const key = (widened ? dicts : [nearest]).map(id).join(',');
-  if (!widened) return { key, dict: nearest, ...(raws[0] instanceof PDFRef ? { ref: raws[0] } : {}) };
+  const used = widened ? dicts : [nearest];
+  const key = used.map((dict) => ids.object(dict)).join(',');
+  const alike = used.map((dict) => ids.text(dict)).join(',');
+  if (!widened) return { key, alike, dict: nearest, ...(raws[0] instanceof PDFRef ? { ref: raws[0] } : {}) };
   const dict = doc.context.obj({});
   for (const [name, value] of merged) dict.set(name, value);
-  return { key, dict };
+  return { key, alike, dict };
+}
+
+/**
+ * Small ids for resource dictionaries: by the object, and by what it holds
+ * as written (its direct entries, references as references). Each
+ * dictionary is serialized once, so the cost is that of the file's own
+ * resource dictionaries, however many pages share them.
+ */
+class ResourceIds {
+  private readonly objects = new Map<PDFDict, number>();
+  private readonly texts = new Map<PDFDict, number>();
+  private readonly byText = new Map<string, number>();
+
+  object(dict: PDFDict): number {
+    let n = this.objects.get(dict);
+    if (n === undefined) this.objects.set(dict, (n = this.objects.size));
+    return n;
+  }
+
+  text(dict: PDFDict): number {
+    let n = this.texts.get(dict);
+    if (n === undefined) {
+      const text = dict.toString();
+      n = this.byText.get(text);
+      if (n === undefined) this.byText.set(text, (n = this.byText.size));
+      this.texts.set(dict, n);
+    }
+    return n;
+  }
 }
 
 /**
@@ -166,7 +193,10 @@ function mediaBox(doc: PDFDocument, leaf: PDFDict): number[] {
  * /Contents `/C Do`. The form's /BBox is the page's /MediaBox (`embedPages`
  * clips the page to its visible box anyway) and its /Matrix the identity,
  * so it draws exactly what the page drew. Resources several pages run
- * against are written once, by reference, as `embedPages` shared them.
+ * against are written once, by reference, as `embedPages` shared them, and
+ * so is the form of pages that run the same streams against the same
+ * resources in the same box: a /Contents many pages share is decoded and
+ * written once, not once per page.
  *
  * A page with no content gets an empty /Resources of its own. pdf-lib's
  * page normalization (when a flattened widget is drawn on the page) would
@@ -182,35 +212,50 @@ function mediaBox(doc: PDFDocument, leaf: PDFDict): number[] {
  * dictionary; the caller refuses the upload.
  */
 export function isolatePageContents(doc: PDFDocument, leaves: readonly PDFDict[]): void {
-  const ids = new Map<PDFDict, number>();
+  const ids = new ResourceIds();
+  const streamIds = new Map<PDFStream, number>();
   const pages = leaves.flatMap((leaf) => {
-    if (contentStreams(doc, leaf) === undefined) {
+    const streams = contentStreams(doc, leaf);
+    if (streams === undefined) {
       leaf.set(RESOURCES, doc.context.obj({}));
       return [];
     }
     const resources = pdfJsResources(doc, leaf, ids);
     if (resources) assertNormalizableResources(doc, resources.dict);
-    return [{ leaf, resources }];
+    const box = mediaBox(doc, leaf);
+    const contents = streams.map((stream) => {
+      let n = streamIds.get(stream);
+      if (n === undefined) streamIds.set(stream, (n = streamIds.size));
+      return n;
+    });
+    // Resources are compared as written, so pages that each hold an equal
+    // dictionary of their own still share the form.
+    return [{ leaf, resources, box, form: `${contents.join(' ')}|${resources?.alike ?? ''}|${box.join(' ')}` }];
   });
   const uses = new Map<string, number>();
   for (const { resources } of pages) if (resources) uses.set(resources.key, (uses.get(resources.key) ?? 0) + 1);
   const shared = new Map<string, PDFRef>();
-  for (const { leaf, resources } of pages) {
-    let value: PDFObject = doc.context.obj({});
-    if (resources?.ref) {
-      value = resources.ref;
-    } else if (resources && (uses.get(resources.key) ?? 0) < 2) {
-      value = resources.dict;
-    } else if (resources) {
-      let ref = shared.get(resources.key);
-      if (!ref) shared.set(resources.key, (ref = doc.context.register(resources.dict)));
-      value = ref;
+  const forms = new Map<string, PDFRef>();
+  for (const { leaf, resources, box, form: formKey } of pages) {
+    let form = forms.get(formKey);
+    if (!form) {
+      let value: PDFObject = doc.context.obj({});
+      if (resources?.ref) {
+        value = resources.ref;
+      } else if (resources && (uses.get(resources.key) ?? 0) < 2) {
+        value = resources.dict;
+      } else if (resources) {
+        let ref = shared.get(resources.key);
+        if (!ref) shared.set(resources.key, (ref = doc.context.register(resources.dict)));
+        value = ref;
+      }
+      form = doc.context.register(doc.context.flateStream(joinedPageContents(doc, leaf)!, {
+        Subtype: 'Form',
+        BBox: box,
+        Resources: value,
+      }));
+      forms.set(formKey, form);
     }
-    const form = doc.context.register(doc.context.flateStream(joinedPageContents(doc, leaf)!, {
-      Subtype: 'Form',
-      BBox: mediaBox(doc, leaf),
-      Resources: value,
-    }));
     leaf.set(RESOURCES, doc.context.obj({ XObject: { C: form } }));
     leaf.set(CONTENTS, doc.context.register(PDFContentStream.of(doc.context.obj({}), [drawObject('C')], false)));
   }

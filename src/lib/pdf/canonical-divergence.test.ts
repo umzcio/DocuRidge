@@ -6,7 +6,9 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { PDFDict, PDFDocument, PDFName, PDFStream } from 'pdf-lib';
-import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
+import {
+  CANONICAL_GROWTH_FACTOR, CANONICAL_GROWTH_SLACK, canonicalizeUploadedPdf, type CanonicalizeResult,
+} from './canonicalize';
 import { appendUprightPages } from './upright-page';
 import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
 import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
@@ -17,8 +19,9 @@ import {
   ANNOT_REGION, COMMENT_ACROSS_MEMBERS, CROPPED_ANNOT_REGION, ORIGIN_BOX_REGION, SECOND_ANNOT_REGION, SPLIT_OPERATOR,
   SQUARE_REGION, ancestorResourcesPdf, contentArrayPdf, inheritedAnnotsPdf, inheritedResourcesWidgetNamePdf,
   inheritedWidgetAndSquarePdf, nullAnnotsPdf, nullFieldTypeButtonPdf, nullPageBoxPdf, nullResourcesPdf,
-  resourcelessAppearancePdf, sharedWidgetPdf, softMaskRestorePdf, splitInlineOptionalContentPdf, surplusRestorePdf,
-  widgetAppearancePdf, widgetSurplusRestorePdf,
+  resourcelessAppearancePdf, sharedAppearanceVariedRectsPdf, sharedClippingAppearancePdf, sharedContentPagesPdf,
+  sharedWidgetPdf, softMaskRestorePdf, splitInlineOptionalContentPdf, surplusRestorePdf, widgetAppearancePdf,
+  widgetSurplusRestorePdf,
 } from './__fixtures__/divergence-pdf';
 
 function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true }> {
@@ -253,5 +256,37 @@ describe('a widget appearance without /Resources runs against none, as pdf.js dr
     const result = await canonicalizeUploadedPdf(await doc.save({ useObjectStreams: false, updateFieldAppearances: false }));
     expect(result).toMatchObject({ ok: false, key: 'unsupported_form' });
     expect(!result.ok && result.message).toMatch(/\/Resources/);
+  });
+});
+
+describe('a canonical copy stays a small multiple of its upload', () => {
+  it('writes an appearance 2,000 clipped widgets share once, not once per widget', async () => {
+    const original = await sharedClippingAppearancePdf(2000, 60 * 1024);
+    const { bytes, sealCost } = ok(await canonicalizeUploadedPdf(original));
+    expect(bytes.length).toBeLessThan(original.length);
+    expect(sealCost.bytes).toBeLessThan(2 * 60 * 1024);
+  });
+
+  it.each(['zero_bbox', 'rotated'] as const)(
+    'draws widgets of different sizes sharing one clipping appearance as pdf.js does (%s)',
+    async (shape) => {
+      const original = await sharedAppearanceVariedRectsPdf(shape);
+      const { bytes } = ok(await canonicalizeUploadedPdf(original));
+      const [a, b] = [await rasterPage(original), await rasterPage(bytes)];
+      expect(inkFraction(a)).toBeGreaterThan(0);
+      expect(b.dark.filter((dark, i) => dark !== a.dark[i]).length).toBe(0);
+    },
+  );
+
+  it('draws one content form for pages that share a /Contents and equal resources', async () => {
+    const original = await sharedContentPagesPdf(300, 30 * 1024);
+    const { sealCost } = ok(await canonicalizeUploadedPdf(original));
+    expect(sealCost.bytes).toBeLessThan(original.length);
+  });
+
+  it('refuses as too complex a copy whose stream data outgrows the upload past the bound', async () => {
+    const original = await sharedContentPagesPdf(300, 30 * 1024, true);
+    expect(CANONICAL_GROWTH_FACTOR * original.length + CANONICAL_GROWTH_SLACK).toBeLessThan(300 * 30 * 1024 / 4);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'pdf_too_complex' });
   });
 });

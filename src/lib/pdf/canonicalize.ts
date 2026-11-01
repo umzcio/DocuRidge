@@ -57,6 +57,27 @@ const refuse = (key: CanonicalRefusalKey | 'encrypted', message?: string): never
 
 const isLimitError = (err: unknown) => err instanceof PdfDecodeLimitError || err instanceof PdfComplexityError;
 
+/**
+ * The most stream data a canonical copy may hold per byte of its upload
+ * (its seal cost's `bytes`), above CANONICAL_GROWTH_SLACK. Canonicalization
+ * writes each stream it keeps at most twice (a widget appearance drawn from
+ * a copy, form-appearance.ts; a page's content re-encoded in its form), so
+ * an honest upload stays near 1: the largest in the production corpus when
+ * this was set was 0.97. A copy past the bound is a document built to grow
+ * (one stream drawn many times over), refused as too complex, so that what
+ * the server holds for an upload stays a small multiple of what was sent.
+ */
+export const CANONICAL_GROWTH_FACTOR = 4;
+/** Stream bytes any canonical copy may hold whatever its upload's size. */
+export const CANONICAL_GROWTH_SLACK = 1024 * 1024;
+
+function assertCanonicalGrowth(cost: PdfSealCost, uploadBytes: number): void {
+  const limit = CANONICAL_GROWTH_FACTOR * uploadBytes + CANONICAL_GROWTH_SLACK;
+  if (cost.bytes > limit) {
+    throw new PdfComplexityError('seal_bytes', `The canonical copy would hold more than ${limit} bytes of stream data`);
+  }
+}
+
 /** Fixed seed for the job's `Math.random`; any constant will do. */
 const RANDOM_SEED = 0x2f6b_d1a3;
 
@@ -241,8 +262,10 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
     if (err instanceof GraphicsStateError) refuse('unreadable_pdf');
     throw err;
   }
-  // 11. What sealing will copy out of the canonical file.
+  // 11. What sealing will copy out of the canonical file, which may not
+  // outgrow the upload (see CANONICAL_GROWTH_FACTOR).
   const sealCost = assertSealCost(canonical);
+  assertCanonicalGrowth(sealCost, bytes.length);
   return { ok: true, bytes: written, pageCount, sealCost };
 }
 
