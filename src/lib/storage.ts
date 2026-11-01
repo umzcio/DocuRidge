@@ -10,8 +10,9 @@ import {
   parseCanonicalizeResult,
   type CanonicalizeResult,
 } from './pdf/canonical-result';
-import type { PdfSealCost } from './pdf/seal-limits';
-import { PdfWorkerError, runPdfJob } from './pdf-worker/runner';
+import { getPdfSealLimits, type PdfSealCost } from './pdf/seal-limits';
+import { PdfWorkerError, pdfWorkerQueueMs, runPdfJob } from './pdf-worker/runner';
+import { ResidentBytesBusyError, reserveResidentBytes } from './resident-bytes';
 
 /**
  * Local-FS storage for uploaded PDFs and sealed outputs. Phase 2 wires this
@@ -59,6 +60,8 @@ export async function runCanonicalizeJob(
   );
 }
 
+const BUSY_MESSAGE = 'DocuRidge is busy processing other documents. Try again in a minute.';
+
 /** Run the canonicalize job; a worker failure becomes the matching upload refusal. */
 export async function canonicalizeInWorker(
   bytes: Uint8Array,
@@ -69,10 +72,7 @@ export async function canonicalizeInWorker(
   } catch (err) {
     if (err instanceof PdfWorkerError) {
       if (err.reason === 'busy' || err.reason === 'unavailable') {
-        throw new UploadValidationError(
-          'busy',
-          'DocuRidge is busy processing other documents. Try again in a minute.',
-        );
+        throw new UploadValidationError('busy', BUSY_MESSAGE);
       }
       return { ok: false, key: 'pdf_too_complex' };
     }
@@ -101,6 +101,13 @@ export interface PreparedUpload {
     pageCount: number;
     sealCost: PdfSealCost;
   };
+  /**
+   * Give back this upload's share of the process-wide budget on PDF bytes
+   * held in memory (resident-bytes.ts): its canonical copy, plus its
+   * decrypted copy if it had one. Call it once those bytes are stored or
+   * dropped, on every path; it is idempotent.
+   */
+  release(): void;
 }
 
 /**
@@ -109,6 +116,12 @@ export interface PreparedUpload {
  * they save it, the canonical copy it will store (the canonicalizer is
  * deterministic, so the same upload gives the same copy). Throws
  * UploadValidationError with the message a sender is shown.
+ *
+ * The bytes it returns count against the process-wide resident-bytes budget
+ * until the caller calls `release()`. Before the job runs, the most it can
+ * return (PDF_MAX_SEAL_BYTES) is reserved; a reservation that does not fit
+ * within PDF_WORKER_QUEUE_MS is refused as busy. A refusal or error releases
+ * the reservation before it is thrown.
  */
 export async function prepareUploadedPdf(buffer: Buffer): Promise<PreparedUpload> {
   const env = getEnv();
@@ -121,6 +134,32 @@ export async function prepareUploadedPdf(buffer: Buffer): Promise<PreparedUpload
       `File exceeds size limit of ${buffer.length}B vs cap ${env.MAX_UPLOAD_BYTES}B.`,
     );
   }
+  const maxCanonicalBytes = getPdfSealLimits().maxSealBytes;
+  let lease: Awaited<ReturnType<typeof reserveResidentBytes>>;
+  try {
+    lease = await reserveResidentBytes(maxCanonicalBytes, pdfWorkerQueueMs());
+  } catch (err) {
+    if (err instanceof ResidentBytesBusyError) throw new UploadValidationError('busy', BUSY_MESSAGE);
+    throw err;
+  }
+  try {
+    const prepared = await prepareHeld(buffer, (decrypted) => lease.resize(maxCanonicalBytes + decrypted.byteLength));
+    lease.resize(
+      prepared.canonical.bytes.byteLength + (prepared.buffer === buffer ? 0 : prepared.buffer.byteLength),
+    );
+    return { ...prepared, release: () => lease.release() };
+  } catch (err) {
+    lease.release();
+    throw err;
+  }
+}
+
+/** `prepareUploadedPdf` under its reservation; `onDecrypted` counts a decrypted copy as soon as it exists. */
+async function prepareHeld(
+  buffer: Buffer,
+  onDecrypted: (decrypted: Buffer) => void,
+): Promise<Omit<PreparedUpload, 'release'>> {
+  const env = getEnv();
   // Canonicalization (parse under the decode ceilings, apply the source
   // policy, flatten the form, lay the pages out as the seal does, measure the
   // seal cost) runs in the PDF worker: a disposable, capped child process.
@@ -155,16 +194,14 @@ export async function prepareUploadedPdf(buffer: Buffer): Promise<PreparedUpload
         );
       }
       if (decryptErr instanceof QpdfBusyError) {
-        throw new UploadValidationError(
-          'busy',
-          'DocuRidge is busy processing other documents. Try again in a minute.',
-        );
+        throw new UploadValidationError('busy', BUSY_MESSAGE);
       }
       throw new UploadValidationError(
         'unreadable_pdf',
         'Could not decrypt this PDF. Save a copy from your PDF tool without security restrictions and re-upload.',
       );
     }
+    onDecrypted(workingBuffer);
     result = await canonicalizeInWorker(workingBuffer);
   }
   if (!result.ok) {
@@ -198,8 +235,20 @@ export async function saveUploadedPdf(args: {
   /** `prepareUploadedPdf(buffer)`'s result when the caller already has it (one canonicalize job, not two). */
   prepared?: PreparedUpload;
 }): Promise<StoredFile & { canonical: StoredCanonical }> {
-  const env = getEnv();
   const prepared = args.prepared ?? await prepareUploadedPdf(args.buffer);
+  try {
+    return await storePrepared(args.orgId, prepared);
+  } finally {
+    // A caller that passed `prepared` releases it; one prepared here is done with.
+    if (!args.prepared) prepared.release();
+  }
+}
+
+async function storePrepared(
+  orgId: string,
+  prepared: PreparedUpload,
+): Promise<StoredFile & { canonical: StoredCanonical }> {
+  const env = getEnv();
   // From here on, work with the (possibly decrypted) buffer.
   // The hash + storage path is computed from this — re-uploading the same
   // encrypted source gives the same content-addressed path because the
@@ -207,16 +256,16 @@ export async function saveUploadedPdf(args: {
   const workingBuffer = prepared.buffer;
 
   const sha256 = createHash('sha256').update(workingBuffer).digest('hex');
-  const dir = orgUploadDir(env.UPLOADS_DIR, args.orgId);
+  const dir = orgUploadDir(env.UPLOADS_DIR, orgId);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   const storagePath = join(dir, `${sha256}.pdf`);
   if (!existsSync(storagePath)) {
     await writeFile(storagePath, workingBuffer, { mode: 0o600 });
   }
-  const canonical = await writeCanonicalPdf({ orgId: args.orgId, bytes: prepared.canonical.bytes });
+  const canonical = await writeCanonicalPdf({ orgId, bytes: prepared.canonical.bytes });
   return {
     storagePath,
-    relativePath: `${args.orgId}/${sha256}.pdf`,
+    relativePath: `${orgId}/${sha256}.pdf`,
     sizeBytes: workingBuffer.length,
     sha256,
     mimeType: 'application/pdf',

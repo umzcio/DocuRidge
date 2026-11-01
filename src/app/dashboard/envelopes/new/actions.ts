@@ -183,9 +183,24 @@ export async function createAndSendEnvelopeAction(
   _prev: CreateEnvelopeState,
   formData: FormData,
 ): Promise<CreateEnvelopeState> {
-  const log = childLogger({ action: 'envelope_create_and_send' });
   const session = await getSession();
   if (!session) return { ok: false, error: 'Sign in required.' };
+  // Every canonical copy it prepared is released however it ends: a
+  // refusal, a thrown error or the redirect.
+  const held: Array<PreparedUpload | undefined> = [];
+  try {
+    return await createAndSend(session, formData, held);
+  } finally {
+    for (const prepared of held) prepared?.release();
+  }
+}
+
+async function createAndSend(
+  session: NonNullable<Awaited<ReturnType<typeof getSession>>>,
+  formData: FormData,
+  prepared: Array<PreparedUpload | undefined>,
+): Promise<CreateEnvelopeState> {
+  const log = childLogger({ action: 'envelope_create_and_send' });
   const headerStore = await headers();
   const { ipAddress } = captureClientContext(headerStore);
 
@@ -312,17 +327,18 @@ export async function createAndSendEnvelopeAction(
   // sender reviewed before anything is created, so a refusal leaves no draft
   // behind and the builder stays usable: the sender removes the document and
   // adds it again. addEnvelopeFile stores these same copies (no second job).
-  const prepared: PreparedUpload[] = [];
   for (let i = 0; i < files.length; i++) {
     const desc = parsedDocs[i]!;
+    let copy: PreparedUpload;
     try {
-      prepared.push(await prepareUploadedPdf(Buffer.from(await files[i]!.arrayBuffer())));
+      copy = await prepareUploadedPdf(Buffer.from(await files[i]!.arrayBuffer()));
     } catch (err) {
       if (!(err instanceof UploadValidationError)) throw err;
       log.warn({ code: err.code }, 'upload validation failed');
       return { ok: false, error: `${desc.filename}: ${err.message}` };
     }
-    if (prepared[i]!.canonical.sha256 !== desc.canonicalSha256) {
+    prepared.push(copy);
+    if (copy.canonical.sha256 !== desc.canonicalSha256) {
       log.warn({ document: i + 1 }, 'canonical copy differs from the reviewed one');
       return { ok: false, error: `${desc.filename}: ${CHANGED_SINCE_REVIEW_MESSAGE}` };
     }
@@ -374,6 +390,9 @@ export async function createAndSendEnvelopeAction(
         reviewedCanonicalSha256: desc.canonicalSha256,
         prepared: prepared[i],
       });
+      // Stored: its canonical copy need not be held any longer.
+      prepared[i]?.release();
+      prepared[i] = undefined;
       itemByClientId.set(desc.clientId, item.id);
       pageCountByClientId.set(desc.clientId, item.pageCount);
     }

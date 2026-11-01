@@ -73,11 +73,17 @@ async function assertSealableWith(
  */
 export async function previewEnvelopeFile(args: { ctx: AuthnContext; buffer: Buffer }) {
   authorize(args.ctx, 'envelope:create', { orgId: args.ctx.orgId, createdById: args.ctx.userId });
-  const { canonical } = await prepareUploadedPdf(args.buffer);
-  // The envelope-wide caps on this document alone; the save checks it with
-  // the envelope's other documents.
-  await assertSealableWith([], canonical.sealCost);
-  return { bytes: canonical.bytes, sha256: canonical.sha256, pageCount: canonical.pageCount };
+  const prepared = await prepareUploadedPdf(args.buffer);
+  try {
+    const { canonical } = prepared;
+    // The envelope-wide caps on this document alone; the save checks it with
+    // the envelope's other documents.
+    await assertSealableWith([], canonical.sealCost);
+    return { bytes: canonical.bytes, sha256: canonical.sha256, pageCount: canonical.pageCount };
+  } finally {
+    // Counted until the copy is handed back; the caller's response holds it from here.
+    prepared.release();
+  }
 }
 
 export async function addEnvelopeFile(args: {
@@ -91,7 +97,10 @@ export async function addEnvelopeFile(args: {
    * When set, a stored copy with other bytes is refused before any row is written.
    */
   reviewedCanonicalSha256?: string;
-  /** `prepareUploadedPdf(buffer)`, when the caller already ran it (see `saveUploadedPdf`). */
+  /**
+   * `prepareUploadedPdf(buffer)`, when the caller already ran it (see
+   * `saveUploadedPdf`). The caller releases it, once this returns or throws.
+   */
   prepared?: PreparedUpload;
 }) {
   const env = await loadEnvelopeForMutation(args.ctx, args.envelopeId);

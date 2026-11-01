@@ -40,6 +40,7 @@ import { addEnvelopeFile, previewEnvelopeFile } from './service';
 import { CHANGED_SINCE_REVIEW_MESSAGE, UploadValidationError, prepareUploadedPdf, saveUploadedPdf } from '../storage';
 import { AuthorizationError } from '../authz/can';
 import { runPdfJob } from '../pdf-worker/runner';
+import { residentBytesHeld } from '../resident-bytes';
 
 const ctx = { userId: 'u1', orgId: 'org1', role: 'ADMIN' as const };
 const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
@@ -109,6 +110,15 @@ describe('previewEnvelopeFile', () => {
 
     expect(err).toBeInstanceOf(UploadValidationError);
     expect((err as UploadValidationError).code).toBe('envelope_too_complex');
+  });
+
+  it('holds nothing in the resident-bytes budget once it returns or refuses', async () => {
+    const before = residentBytesHeld();
+    await previewEnvelopeFile({ ctx, buffer: await contract() });
+    expect(residentBytesHeld()).toBe(before);
+    vi.stubEnv('PDF_MAX_ENVELOPE_PAGES', '1');
+    await expect(previewEnvelopeFile({ ctx, buffer: await contract(2) })).rejects.toBeInstanceOf(UploadValidationError);
+    expect(residentBytesHeld()).toBe(before);
   });
 });
 

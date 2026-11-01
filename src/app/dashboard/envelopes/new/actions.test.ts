@@ -56,6 +56,7 @@ beforeEach(() => {
   // The canonical copy made at save is the one the builder reviewed.
   auth.prepareUploadedPdf.mockImplementation(async (buffer: Buffer) => ({
     buffer, canonical: { bytes: new Uint8Array(), sha256: REVIEWED, pageCount: 1, sealCost: { pages: 1, objects: 1, bytes: 1 } },
+    release: vi.fn(),
   }));
   mocks.createDraft.mockResolvedValue({ id: 'envelope' });
   mocks.addEnvelopeFile.mockResolvedValue({ item: { id: 'item', pageCount: 1 } });
@@ -240,6 +241,7 @@ describe('the reviewed canonical copy', () => {
   it('refuses a copy other than the reviewed one before creating anything, and leaves the builder free to retry', async () => {
     auth.prepareUploadedPdf.mockImplementation(async (buffer: Buffer) => ({
       buffer, canonical: { bytes: new Uint8Array(), sha256: 'e'.repeat(64), pageCount: 1, sealCost: { pages: 1, objects: 1, bytes: 1 } },
+      release: vi.fn(),
     }));
     const result = await createAndSendEnvelopeAction({ ok: false }, submission());
     // No envelopeId: the builder does not block its Save/Send buttons.
@@ -306,5 +308,72 @@ describe('previewDocumentAction', () => {
   it('asks for a file when none was sent', async () => {
     expect(await previewDocumentAction(new FormData())).toEqual({ ok: false, error: 'Attach a PDF.' });
     expect(mocks.previewEnvelopeFile).not.toHaveBeenCalled();
+  });
+});
+
+describe('what a builder request holds', () => {
+  /** `count` documents, each reviewed as REVIEWED, with one signature field on the first. */
+  function documents(count: number) {
+    const data = submission();
+    data.delete('document');
+    for (let i = 0; i < count; i++) data.append('document', new File(['%PDF-test'], `d${i}.pdf`, { type: 'application/pdf' }));
+    data.set('documents', JSON.stringify(Array.from({ length: count }, (_, i) => ({
+      clientId: i === 0 ? 'document' : `document-${i}`, filename: `d${i}.pdf`, order: i + 1, canonicalSha256: REVIEWED,
+    }))));
+    return data;
+  }
+
+  /** Prepared copies of `bytes` seal bytes each, tracking how many are held (not yet released) at once. */
+  function trackCopies(bytes: number) {
+    const track = { held: 0, peak: 0, releases: [] as Array<ReturnType<typeof vi.fn>> };
+    auth.prepareUploadedPdf.mockImplementation(async (buffer: Buffer) => {
+      track.held++;
+      track.peak = Math.max(track.peak, track.held);
+      const release = vi.fn(() => { track.held--; });
+      track.releases.push(release);
+      return {
+        buffer,
+        canonical: { bytes: new Uint8Array(), sha256: REVIEWED, pageCount: 1, sealCost: { pages: 1, objects: 1, bytes } },
+        release,
+      };
+    });
+    return track;
+  }
+
+  it('lets each copy go once addEnvelopeFile has stored it, and none is held at the redirect', async () => {
+    const track = trackCopies(1);
+    let heldAtEachStore: number[] = [];
+    mocks.addEnvelopeFile.mockImplementation(async () => {
+      heldAtEachStore = [...heldAtEachStore, track.held];
+      return { item: { id: 'item', pageCount: 1 } };
+    });
+    await expect(createAndSendEnvelopeAction({ ok: false }, documents(3))).rejects.toThrow('REDIRECT:/dashboard/envelopes/envelope');
+    expect(heldAtEachStore).toEqual([3, 2, 1]);
+    expect(track.held).toBe(0);
+  });
+
+  it.each([
+    ['a refused copy', () => { mocks.addEnvelopeFile.mockRejectedValue(new UploadValidationError('unreadable_pdf', 'PDF unreadable')); }],
+    ['a thrown error', () => { mocks.addEnvelopeFile.mockRejectedValue(new Error('Storage unavailable')); }],
+    ['a draft that could not be created', () => { mocks.createDraft.mockRejectedValue(new Error('Database unavailable')); }],
+  ])('releases every copy after %s', async (_name, arrange) => {
+    const track = trackCopies(1);
+    arrange();
+    await createAndSendEnvelopeAction({ ok: false }, documents(3));
+    expect(track.held).toBe(0);
+  });
+
+  it('releases the copies already held when a later preparation throws', async () => {
+    const track = trackCopies(1);
+    const tracked = auth.prepareUploadedPdf.getMockImplementation()!;
+    auth.prepareUploadedPdf.mockImplementation(async (buffer: Buffer) => {
+      if (track.releases.length === 2) throw new TypeError('a bug');
+      return tracked(buffer);
+    });
+    await expect(createAndSendEnvelopeAction({ ok: false }, documents(3))).rejects.toThrow('a bug');
+    expect(track.held).toBe(0);
+    // The user may start another request.
+    auth.prepareUploadedPdf.mockImplementation(tracked);
+    await expect(createAndSendEnvelopeAction({ ok: false }, documents(1))).rejects.toThrow('REDIRECT:');
   });
 });

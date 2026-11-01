@@ -28,6 +28,7 @@ vi.mock('./pdf-worker/runner', async (orig) => {
 const { CanonicalIntegrityError, CanonicalUnavailableError, prepareUploadedPdf, readCanonicalPdf, saveUploadedPdf, UploadValidationError, writeCanonicalPdf } = await import('./storage');
 const { canonicalizeUploadedPdf } = await import('./pdf/canonicalize');
 const { runPdfJob, PdfWorkerError } = await import('./pdf-worker/runner');
+const { residentBytesHeld, reserveResidentBytes } = await import('./resident-bytes');
 const { createHash } = await import('node:crypto');
 
 const MiB = 1024 * 1024;
@@ -339,6 +340,105 @@ describe('prepareUploadedPdf (the canonical copy a sender reviews before saving)
       expect(existsSync(join(uploadsDir, 'org10'))).toBe(false);
       expect(await refusal(() => saveUploadedPdf({ orgId: 'org10', buffer, declaredMime: 'application/pdf' }))).toEqual(previewed);
     }
+  });
+});
+
+describe('the canonical bytes a process holds (resident-bytes.ts)', () => {
+  const saved = { resident: process.env.PDF_RESIDENT_BYTES, seal: process.env.PDF_MAX_SEAL_BYTES, queue: process.env.PDF_WORKER_QUEUE_MS };
+  const restore = (name: string, value: string | undefined) => {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  };
+  afterEach(() => {
+    restore('PDF_RESIDENT_BYTES', saved.resident);
+    restore('PDF_MAX_SEAL_BYTES', saved.seal);
+    restore('PDF_WORKER_QUEUE_MS', saved.queue);
+    mocks.decryptPdf.mockReset();
+    vi.mocked(runPdfJob).mockImplementation(realRun);
+  });
+  const realRun = vi.mocked(runPdfJob).getMockImplementation()!;
+  async function onePage(text: string): Promise<Buffer> {
+    const doc = await PDFDocument.create();
+    doc.addPage([612, 792]).drawText(text, { x: 50, y: 700 });
+    return Buffer.from(await doc.save());
+  }
+
+  it('counts a prepared copy until it is released, at its own size', async () => {
+    const before = residentBytesHeld();
+    const prepared = await prepareUploadedPdf(await onePage('held'));
+    expect(residentBytesHeld() - before).toBe(prepared.canonical.bytes.byteLength);
+    prepared.release();
+    prepared.release();
+    expect(residentBytesHeld()).toBe(before);
+  });
+
+  it('counts a decrypted copy too', async () => {
+    const before = residentBytesHeld();
+    const decrypted = await onePage('decrypted');
+    mocks.decryptPdf.mockResolvedValueOnce(decrypted);
+    const prepared = await prepareUploadedPdf(Buffer.from(await encryptedPdf('aes')));
+    expect(residentBytesHeld() - before).toBe(prepared.canonical.bytes.byteLength + decrypted.byteLength);
+    prepared.release();
+    expect(residentBytesHeld()).toBe(before);
+  });
+
+  it('releases on a refusal, on a worker failure, and after saveUploadedPdf stores its own copy', async () => {
+    const before = residentBytesHeld();
+    const { doc } = await opaqueSquareOverText();
+    await expect(prepareUploadedPdf(Buffer.from(await doc.save()))).rejects.toBeInstanceOf(UploadValidationError);
+    expect(residentBytesHeld()).toBe(before);
+    vi.mocked(runPdfJob).mockRejectedValueOnce(new PdfWorkerError('busy'));
+    await expect(prepareUploadedPdf(await onePage('busy'))).rejects.toMatchObject({ code: 'busy' });
+    expect(residentBytesHeld()).toBe(before);
+    vi.mocked(runPdfJob).mockRejectedValueOnce(new TypeError('a bug'));
+    await expect(prepareUploadedPdf(await onePage('bug'))).rejects.toMatchObject({ code: 'unreadable_pdf' });
+    expect(residentBytesHeld()).toBe(before);
+    await saveUploadedPdf({ orgId: 'org11', buffer: await onePage('saved'), declaredMime: 'application/pdf' });
+    expect(residentBytesHeld()).toBe(before);
+  });
+
+  it('reserves the largest copy a job may return before it runs, and refuses as busy when that does not fit in time', async () => {
+    process.env.PDF_MAX_SEAL_BYTES = String(MiB);
+    process.env.PDF_RESIDENT_BYTES = String(residentBytesHeld() + 2 * MiB);
+    process.env.PDF_WORKER_QUEUE_MS = '50';
+    const held = await reserveResidentBytes(1.5 * MiB, 10);
+    vi.mocked(runPdfJob).mockClear();
+    const err = await prepareUploadedPdf(await onePage('waits')).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(UploadValidationError);
+    expect(err).toMatchObject({ code: 'busy', message: 'DocuRidge is busy processing other documents. Try again in a minute.' });
+    // Refused before any job ran.
+    expect(runPdfJob).not.toHaveBeenCalled();
+    held.release();
+  });
+
+  it('keeps parallel preparations within the ceiling: the rest wait for a release', async () => {
+    process.env.PDF_MAX_SEAL_BYTES = String(MiB);
+    const base = residentBytesHeld();
+    process.env.PDF_RESIDENT_BYTES = String(base + 3 * MiB);
+    process.env.PDF_WORKER_QUEUE_MS = '5000';
+    let running = 0;
+    let peakRunning = 0;
+    let peakHeld = 0;
+    vi.mocked(runPdfJob).mockImplementation(async (...args) => {
+      running++;
+      peakRunning = Math.max(peakRunning, running);
+      peakHeld = Math.max(peakHeld, residentBytesHeld() - base);
+      try {
+        return await realRun(...args);
+      } finally {
+        running--;
+      }
+    });
+    const sources = await Promise.all(Array.from({ length: 8 }, (_, i) => onePage(`parallel ${i}`)));
+    // Each request holds its copy for a while, as the builder does, then lets it go.
+    await Promise.all(sources.map(async (source) => {
+      const prepared = await prepareUploadedPdf(source);
+      await new Promise((r) => setTimeout(r, 20));
+      prepared.release();
+    }));
+    expect(peakRunning).toBeLessThanOrEqual(3);
+    expect(peakHeld).toBeLessThanOrEqual(3 * MiB);
+    expect(residentBytesHeld()).toBe(base);
   });
 });
 
