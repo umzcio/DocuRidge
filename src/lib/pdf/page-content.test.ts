@@ -90,6 +90,59 @@ describe('assertGraphicsStateBalanced', () => {
     expect(() => assertGraphicsStateBalanced(d)).toThrow(GraphicsStateError);
   });
 
+  /** A page that sets an ExtGState whose /SMask /G (no /Subtype) holds `g`, reached as `path` says. */
+  const softMask = (g: string, path: 'page' | 'form' | 'glyph') => doc((d) => {
+    const group = d.context.register(d.context.stream(g, { BBox: [0, 0, 1, 1] }));
+    const extGState = { ExtGState: { GS0: { Type: 'ExtGState', SMask: { S: 'Luminosity', G: group } } } };
+    const page = d.addPage([100, 100]);
+    if (path === 'page') {
+      page.node.set(PDFName.of('Resources'), d.context.obj(extGState as never));
+      page.node.set(PDFName.of('Contents'), d.context.register(d.context.stream('/GS0 gs')));
+    } else if (path === 'form') {
+      const form = d.context.register(d.context.stream('/GS0 gs', {
+        Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 1, 1], Resources: extGState,
+      } as never));
+      page.node.set(PDFName.of('Resources'), d.context.obj({ XObject: { Fx: form } }));
+      page.node.set(PDFName.of('Contents'), d.context.register(d.context.stream('/Fx Do')));
+    } else {
+      const glyph = d.context.register(d.context.stream('10 0 d0 /GS0 gs'));
+      const font = d.context.register(d.context.obj({
+        Type: 'Font', Subtype: 'Type3', FontBBox: [0, 0, 10, 10], FontMatrix: [0.1, 0, 0, 0.1, 0, 0], Resources: extGState,
+        CharProcs: { a: glyph }, Encoding: { Type: 'Encoding', Differences: [97, 'a'] }, FirstChar: 97, LastChar: 97, Widths: [10],
+      } as never));
+      page.node.set(PDFName.of('Resources'), d.context.obj({ Font: { T3: font } }));
+      page.node.set(PDFName.of('Contents'), d.context.register(d.context.stream('BT /T3 12 Tf (a) Tj ET')));
+    }
+  });
+
+  it.each(['page', 'form', 'glyph'] as const)(
+    'refuses a soft mask /G, whatever its /Subtype, that restores a state it did not save (ExtGState of a %s)',
+    async (path) => {
+      const d = await softMask('Q Q 0 0 0 0 re W n', path);
+      expect(() => assertGraphicsStateBalanced(d)).toThrow(/soft mask restores/);
+    },
+  );
+
+  it('accepts a balanced soft mask /G', async () => {
+    const d = await softMask('q 0 g 0 0 1 1 re f Q', 'page');
+    expect(() => assertGraphicsStateBalanced(d)).not.toThrow();
+  });
+
+  it('ignores an image\'s /SMask, which is an image, not a form', async () => {
+    const d = await doc((d) => {
+      const mask = d.context.register(d.context.stream('\x00', {
+        Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8,
+      } as never));
+      const image = d.context.register(d.context.stream('\x00\x00\x00', {
+        Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, ColorSpace: 'DeviceRGB', BitsPerComponent: 8, SMask: mask,
+      } as never));
+      const page = d.addPage([100, 100]);
+      page.node.set(PDFName.of('Resources'), d.context.obj({ XObject: { Im: image } }));
+      page.node.set(PDFName.of('Contents'), d.context.register(d.context.stream('q 10 0 0 10 0 0 cm /Im Do Q')));
+    });
+    expect(() => assertGraphicsStateBalanced(d)).not.toThrow();
+  });
+
   it('refuses a Form XObject pdf-lib would decode otherwise than pdf.js (a /Predictor)', async () => {
     const d = await doc((d) => {
       const form = d.context.register(d.context.stream(deflateSync(Buffer.from('\x02q Q')), {

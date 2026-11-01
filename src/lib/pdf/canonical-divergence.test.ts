@@ -9,15 +9,16 @@ import { PDFDict, PDFDocument, PDFName, PDFStream } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import { appendUprightPages } from './upright-page';
 import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
-import { SealedContentStructureError } from './page-tree';
+import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
+import { isolatePageContents } from './page-content';
 import { pageInk, rasterPage, inkFraction } from './__fixtures__/raster';
 import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 import {
   ANNOT_REGION, COMMENT_ACROSS_MEMBERS, CROPPED_ANNOT_REGION, ORIGIN_BOX_REGION, SECOND_ANNOT_REGION, SPLIT_OPERATOR,
   SQUARE_REGION, ancestorResourcesPdf, contentArrayPdf, inheritedAnnotsPdf, inheritedResourcesWidgetNamePdf,
   inheritedWidgetAndSquarePdf, nullAnnotsPdf, nullFieldTypeButtonPdf, nullPageBoxPdf, nullResourcesPdf,
-  resourcelessAppearancePdf, sharedWidgetPdf, splitInlineOptionalContentPdf, surplusRestorePdf, widgetAppearancePdf,
-  widgetSurplusRestorePdf,
+  resourcelessAppearancePdf, sharedWidgetPdf, softMaskRestorePdf, splitInlineOptionalContentPdf, surplusRestorePdf,
+  widgetAppearancePdf, widgetSurplusRestorePdf,
 } from './__fixtures__/divergence-pdf';
 
 function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true }> {
@@ -63,15 +64,27 @@ describe('content that restores a graphics state it did not save is refused', ()
     expect(await canonicalizeUploadedPdf(await widgetSurplusRestorePdf())).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 
+  it.each([
+    ['an ExtGState /SMask /G with no /Subtype', {}],
+    ['a soft mask set inside another soft mask\'s /G', { nested: true }],
+  ])('in a soft mask pdf.js runs as a form: %s', async (_name, options) => {
+    expect(await canonicalizeUploadedPdf(await softMaskRestorePdf(options))).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
   it('accepts saves left open at the end (pdf.js closes them) and draws as before', async () => {
     const original = await contentArrayPdf(['q 0 0 0 rg', ' 100 100 200 200 re f q']);
     const { bytes } = ok(await canonicalizeUploadedPdf(original));
     expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
   });
 
-  /** A canonical copy as canonicalization wrote it before it checked this: the page embedded as it is. */
-  async function unbalancedCanonical(): Promise<Uint8Array> {
-    const source = await PDFDocument.load(await surplusRestorePdf('clip'));
+  /**
+   * A canonical copy as canonicalization wrote it before it checked this:
+   * the page embedded as it is (version 1) or, with `isolate`, from its
+   * content form (version 2).
+   */
+  async function unbalancedCanonical(original?: Uint8Array, isolate = false): Promise<Uint8Array> {
+    const source = await PDFDocument.load(original ?? await surplusRestorePdf('clip'));
+    if (isolate) isolatePageContents(source, pageTreeLeaves(source, { mode: 'source', maxPages: 10 }));
     const drawn = await PDFDocument.create({ updateMetadata: false });
     await appendUprightPages(drawn, source.getPages());
     const out = await PDFDocument.create({ updateMetadata: false });
@@ -79,8 +92,12 @@ describe('content that restores a graphics state it did not save is refused', ()
     return out.save({ useObjectStreams: false });
   }
 
-  it('refuses to seal a stored canonical copy whose content would clip away the stamps', async () => {
-    const bytes = await unbalancedCanonical();
+  it.each([
+    ['page content (version 1 copy)', () => unbalancedCanonical()],
+    ['a soft mask /G with no /Subtype (version 2 copy)', async () => unbalancedCanonical(await softMaskRestorePdf(), true)],
+    ['a soft mask in a soft mask\'s resources (version 2 copy)', async () => unbalancedCanonical(await softMaskRestorePdf({ nested: true }), true)],
+  ])('refuses to seal a stored canonical copy whose content would clip away the stamps: %s', async (_name, stored) => {
+    const bytes = await stored();
     const input: SealRenderInput = {
       fieldFont: 'sans',
       items: [{ bytes, fields: [{ type: 'SIGNATURE', page: 1, x: 0.1, y: 0.1, w: 0.3, h: 0.1, value: null, recipientId: 'r1' }] }],

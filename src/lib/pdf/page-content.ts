@@ -216,10 +216,19 @@ export function isolatePageContents(doc: PDFDocument, leaves: readonly PDFDict[]
   }
 }
 
-/** Every Type3 glyph procedure: a bounded walk over each object and the dictionaries and arrays nested in it. */
-function type3GlyphStreams(doc: PDFDocument): PDFStream[] {
+/**
+ * Every Type3 glyph procedure and every soft mask's /G: a bounded walk over
+ * each object and the dictionaries and arrays nested in it, so one in a
+ * form's, a glyph's or another soft mask's resources is found as well as
+ * one in a page's. A /G is taken from any dictionary whose /SMask is a
+ * dictionary (pdf.js reads an ExtGState's that way, `setGState`, and an
+ * image's /SMask is a stream), whatever the dictionary's /Type: checking a
+ * stream pdf.js never runs can only refuse more.
+ */
+function glyphAndSoftMaskStreams(doc: PDFDocument): { glyphs: PDFStream[]; softMasks: PDFStream[] } {
   const maxObjects = getPdfSealLimits().maxSealObjects;
   const glyphs: PDFStream[] = [];
+  const softMasks: PDFStream[] = [];
   const seen = new Set<PDFObject>();
   const pending: PDFObject[] = doc.context.enumerateIndirectObjects().map(([, object]) => object);
   let visits = 0;
@@ -240,20 +249,37 @@ function type3GlyphStreams(doc: PDFDocument): PDFStream[] {
         }
       }
     }
+    const softMask = dict?.lookup(PDFName.of('SMask'));
+    if (isPlainDict(softMask)) {
+      const group = softMask.lookup(PDFName.of('G'));
+      if (group instanceof PDFStream) softMasks.push(group);
+    }
     for (const child of children) if (child instanceof PDFDict || child instanceof PDFArray) pending.push(child);
   }
-  return glyphs;
+  return { glyphs, softMasks };
 }
 
 /**
  * Throws `GraphicsStateError` unless every content stream pdf.js could run
- * for `doc`'s pages keeps its `Q`s to its own `q`s and reads to its end
- * (content-lexer.ts): each page's `/Contents` joined as pdf.js joins them,
- * every stream whose /Subtype is /Form (pdf.js runs no other XObject as
- * content), and every Type3 glyph procedure. Tiling patterns are left out:
- * pdf.js draws each on a canvas of its own. A stream pdf-lib cannot decode
- * as pdf.js would is refused too, since it cannot be shown balanced.
- * Decodes every such stream: bound it with `withPdfDecodeBudget`.
+ * on a page's graphics-state stack for `doc`'s pages keeps its `Q`s to its
+ * own `q`s and reads to its end (content-lexer.ts): each page's `/Contents`
+ * joined as pdf.js joins them, every stream whose /Subtype is /Form (pdf.js
+ * runs no other XObject as content), every Type3 glyph procedure, and every
+ * soft mask's /G, which pdf.js runs as a form (`handleSMask`) whatever its
+ * /Subtype, in line with the content that set the ExtGState. Left out, as
+ * nothing they run can pop the page's stack:
+ *
+ *   - tiling patterns: pdf.js draws each cell with a CanvasGraphics of its
+ *     own (`TilingPattern.createPatternCanvas`), whose state stack is its
+ *     own;
+ *   - annotation appearances: a canonical or sealed page has no
+ *     annotations (canonicalization flattens or refuses them, and sealing
+ *     refuses a page with any, seal-render.ts); a flattened appearance is a
+ *     Form XObject, checked above.
+ *
+ * A stream pdf-lib cannot decode as pdf.js would is refused too, since it
+ * cannot be shown balanced. Decodes every such stream: bound it with
+ * `withPdfDecodeBudget`.
  */
 export function assertGraphicsStateBalanced(doc: PDFDocument): void {
   const check = (stream: PDFStream | PDFDict, what: string) => {
@@ -276,9 +302,12 @@ export function assertGraphicsStateBalanced(doc: PDFDocument): void {
     scanned.add(object);
     check(object, 'Form XObject');
   }
-  for (const glyph of type3GlyphStreams(doc)) {
-    if (scanned.has(glyph)) continue;
-    scanned.add(glyph);
-    check(glyph, 'Type3 glyph');
+  const { glyphs, softMasks } = glyphAndSoftMaskStreams(doc);
+  for (const [streams, what] of [[glyphs, 'Type3 glyph'], [softMasks, 'soft mask']] as const) {
+    for (const stream of streams) {
+      if (scanned.has(stream)) continue;
+      scanned.add(stream);
+      check(stream, what);
+    }
   }
 }
