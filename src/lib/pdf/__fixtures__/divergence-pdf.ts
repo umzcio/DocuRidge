@@ -430,6 +430,20 @@ export async function sharedAppearanceVariedRectsPdf(shape: 'zero_bbox' | 'rotat
 }
 
 /**
+ * `pages` pages whose /Contents is [shared, own]: one Flate-encoded stream
+ * of about `memberBytes` that all of them list (a letterhead), then a short
+ * one of each page's own.
+ */
+export async function sharedMemberPagesPdf(pages: number, memberBytes: number): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  let content = '0.5 w\n';
+  for (let i = 0; content.length < memberBytes; i++) content += `${(i * 7919) % 600} ${(i * 104729) % 800} m ${(i * 15485863) % 600} 400 l S\n`;
+  const shared = doc.context.register(doc.context.flateStream(content));
+  for (let i = 0; i < pages; i++) page(doc, [shared, stream(doc, `BT /F1 12 Tf 72 72 Td (Page ${i + 1}) Tj ET`)]);
+  return save(doc);
+}
+
+/**
  * `pages` pages that all draw ONE content stream of about `contentBytes`
  * (numbers that do not compress well). Each page has a /Resources
  * dictionary of its own: all alike, or with `distinct`, each different (an

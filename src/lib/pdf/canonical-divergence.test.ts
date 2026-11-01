@@ -7,8 +7,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { PDFDict, PDFDocument, PDFName, PDFStream } from 'pdf-lib';
 import {
-  CANONICAL_GROWTH_FACTOR, CANONICAL_GROWTH_SLACK, canonicalizeUploadedPdf, type CanonicalizeResult,
+  CANONICAL_CONTENT_CAP, CANONICAL_GROWTH_FACTOR, CANONICAL_GROWTH_SLACK, CanonicalizeRefusal, assertCanonicalGrowth,
+  canonicalizeUploadedPdf, type CanonicalizeResult,
 } from './canonicalize';
+import { CANONICAL_GROWTH_MESSAGE } from './canonical-result';
+import { PdfComplexityError } from './seal-limits';
 import { appendUprightPages } from './upright-page';
 import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
 import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
@@ -19,7 +22,7 @@ import {
   ANNOT_REGION, COMMENT_ACROSS_MEMBERS, CROPPED_ANNOT_REGION, ORIGIN_BOX_REGION, SECOND_ANNOT_REGION, SPLIT_OPERATOR,
   SQUARE_REGION, ancestorResourcesPdf, contentArrayPdf, inheritedAnnotsPdf, inheritedResourcesWidgetNamePdf,
   inheritedWidgetAndSquarePdf, nullAnnotsPdf, nullFieldTypeButtonPdf, nullPageBoxPdf, nullResourcesPdf,
-  resourcelessAppearancePdf, sharedAppearanceVariedRectsPdf, sharedClippingAppearancePdf, sharedContentPagesPdf,
+  resourcelessAppearancePdf, sharedAppearanceVariedRectsPdf, sharedClippingAppearancePdf, sharedContentPagesPdf, sharedMemberPagesPdf,
   sharedWidgetPdf, softMaskRestorePdf, splitInlineOptionalContentPdf, surplusRestorePdf, widgetAppearancePdf,
   widgetSurplusRestorePdf,
 } from './__fixtures__/divergence-pdf';
@@ -284,9 +287,28 @@ describe('a canonical copy stays a small multiple of its upload', () => {
     expect(sealCost.bytes).toBeLessThan(original.length);
   });
 
-  it('refuses as too complex a copy whose stream data outgrows the upload past the bound', async () => {
-    const original = await sharedContentPagesPdf(300, 30 * 1024, true);
-    expect(CANONICAL_GROWTH_FACTOR * original.length + CANONICAL_GROWTH_SLACK).toBeLessThan(300 * 30 * 1024 / 4);
-    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'pdf_too_complex' });
+  it('accepts pages that share one /Contents member, though each page\'s form repeats it', async () => {
+    const original = await sharedMemberPagesPdf(150, 96 * 1024);
+    const { sealCost } = ok(await canonicalizeUploadedPdf(original));
+    // Past the growth bound, under the content cap.
+    expect(sealCost.bytes).toBeGreaterThan(CANONICAL_GROWTH_FACTOR * original.length + CANONICAL_GROWTH_SLACK);
+    expect(sealCost.bytes).toBeLessThan(CANONICAL_CONTENT_CAP);
+  });
+
+  it('refuses content forms past the cap with a message naming the cause, and other stream data past the bound', () => {
+    const upload = 100_000;
+    const bound = CANONICAL_GROWTH_FACTOR * upload + CANONICAL_GROWTH_SLACK;
+    const cost = (bytes: number) => ({ pages: 1, objects: 1, bytes });
+    expect(() => assertCanonicalGrowth(cost(CANONICAL_CONTENT_CAP), CANONICAL_CONTENT_CAP, upload)).not.toThrow();
+    let refused: unknown;
+    try {
+      assertCanonicalGrowth(cost(CANONICAL_CONTENT_CAP + 1), CANONICAL_CONTENT_CAP + 1, upload);
+    } catch (err) {
+      refused = err;
+    }
+    expect(refused).toBeInstanceOf(CanonicalizeRefusal);
+    expect((refused as CanonicalizeRefusal).result).toEqual({ ok: false, key: 'pdf_too_complex', message: CANONICAL_GROWTH_MESSAGE });
+    expect(() => assertCanonicalGrowth(cost(bound + 10), 10, upload)).not.toThrow();
+    expect(() => assertCanonicalGrowth(cost(bound + 11), 10, upload)).toThrow(PdfComplexityError);
   });
 });

@@ -29,6 +29,13 @@ export const CANONICAL_REFUSAL_MESSAGES: Record<CanonicalRefusalKey, string> = {
     'This PDF is too large or complex for DocuRidge to process. Try re-saving or printing it to a new PDF and uploading again.',
 };
 
+/**
+ * Shown, in place of `pdf_too_complex`'s text, for a copy whose page content
+ * would outgrow the file (canonicalize.ts, CANONICAL_CONTENT_CAP).
+ */
+export const CANONICAL_GROWTH_MESSAGE =
+  'This PDF repeats the same drawing on many of its pages in a way that would make the copy for signing many times larger than the file. Print it to a new PDF and upload that instead.';
+
 /** The fixed text for a stored refusal; an unrecognised value reads as `unreadable_pdf`. */
 export function canonicalRefusalMessage(stored: string): string {
   return Object.prototype.hasOwnProperty.call(CANONICAL_REFUSAL_MESSAGES, stored)
@@ -68,7 +75,8 @@ const PDF_HEADER = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
  * from 1 to the page cap, and a seal cost within the caps that counts the
  * same pages. A refusal keeps only a known key, plus, on `unsupported_form`
  * alone, a short message naming a "flattened PDF" (the flattener's own text,
- * as upload inspection passes it through today). Anything else is refused as
+ * as upload inspection passes it through today), and on `pdf_too_complex`
+ * CANONICAL_GROWTH_MESSAGE exactly. Anything else is refused as
  * too complex, like a crashed worker.
  */
 export function parseCanonicalizeResult(x: unknown): CanonicalizeResult {
@@ -100,6 +108,7 @@ export function parseCanonicalizeResult(x: unknown): CanonicalizeResult {
     ) {
       return { ok: false, key, message: v.message };
     }
+    if (key === 'pdf_too_complex' && v.message === CANONICAL_GROWTH_MESSAGE) return { ok: false, key, message: v.message };
     return { ok: false, key };
   }
   return bad();

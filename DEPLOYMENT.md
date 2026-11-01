@@ -116,9 +116,11 @@ Flags:
   version: a copy an earlier version wrote is served, sent and sealed as it
   is. (Version 2 runs each page's content as pdf.js runs the original.
   Version 3 reads a `null` page attribute, a widget appearance without
-  resources and soft masks as pdf.js does, writes an appearance many widgets
-  share once, and refuses a copy whose stream data outgrows four times its
-  upload. A version 1 or 2 copy holding a soft mask that would hide the
+  resources, soft masks and an upload's names as pdf.js does, refuses
+  numbers pdf.js reads otherwise, writes an appearance many widgets share
+  once, and refuses a copy whose stream data outgrows four times its upload
+  (page content that many pages share, which each page's form repeats, up
+  to 32 MiB). A version 1 or 2 copy holding a soft mask that would hide the
   stamps is refused when it is sealed, by the seal's own check;
   `--recanonicalize` redoes a draft's copy, so that the refusal comes at send
   instead, before anyone signs.)

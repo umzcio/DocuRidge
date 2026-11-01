@@ -206,12 +206,16 @@ function mediaBox(doc: PDFDocument, leaf: PDFDict): number[] {
  * no such name.
  *
  * Call before flattening the form, whose operators then follow the `Do`.
+ * Returns the encoded bytes of the content forms written. A stream that
+ * pages share only as one member of their /Contents arrays is written into
+ * each page's form: pdf.js joins the members with nothing between them, so
+ * the page's content is one token stream that cannot be cut at a member.
  *
  * Throws when a page's content cannot be decoded as pdf.js decodes it, or
  * its resources hold a /Font, /XObject or /ExtGState that is not a
  * dictionary; the caller refuses the upload.
  */
-export function isolatePageContents(doc: PDFDocument, leaves: readonly PDFDict[]): void {
+export function isolatePageContents(doc: PDFDocument, leaves: readonly PDFDict[]): number {
   const ids = new ResourceIds();
   const streamIds = new Map<PDFStream, number>();
   const pages = leaves.flatMap((leaf) => {
@@ -236,6 +240,7 @@ export function isolatePageContents(doc: PDFDocument, leaves: readonly PDFDict[]
   for (const { resources } of pages) if (resources) uses.set(resources.key, (uses.get(resources.key) ?? 0) + 1);
   const shared = new Map<string, PDFRef>();
   const forms = new Map<string, PDFRef>();
+  let formBytes = 0;
   for (const { leaf, resources, box, form: formKey } of pages) {
     let form = forms.get(formKey);
     if (!form) {
@@ -249,16 +254,19 @@ export function isolatePageContents(doc: PDFDocument, leaves: readonly PDFDict[]
         if (!ref) shared.set(resources.key, (ref = doc.context.register(resources.dict)));
         value = ref;
       }
-      form = doc.context.register(doc.context.flateStream(joinedPageContents(doc, leaf)!, {
+      const stream = doc.context.flateStream(joinedPageContents(doc, leaf)!, {
         Subtype: 'Form',
         BBox: box,
         Resources: value,
-      }));
+      });
+      formBytes += stream.getContentsSize();
+      form = doc.context.register(stream);
       forms.set(formKey, form);
     }
     leaf.set(RESOURCES, doc.context.obj({ XObject: { C: form } }));
     leaf.set(CONTENTS, doc.context.register(PDFContentStream.of(doc.context.obj({}), [drawObject('C')], false)));
   }
+  return formBytes;
 }
 
 /**

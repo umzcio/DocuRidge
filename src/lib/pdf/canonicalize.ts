@@ -28,6 +28,7 @@ import { SourcePolicyError, assertNoNeedAppearances, assertNoVisibleAnnotations,
 import { appendUprightPages } from './upright-page';
 import { streamsHoldInlineOptionalContent } from './optional-content-scan';
 import { UploadSyntaxError, withUploadSyntaxWatch } from './upload-syntax';
+import { CANONICAL_GROWTH_MESSAGE } from './canonical-result';
 
 export type CanonicalRefusalKey =
   | 'need_appearances'
@@ -41,7 +42,7 @@ export type CanonicalRefusalKey =
 
 export type CanonicalizeResult =
   | { ok: true; bytes: Uint8Array; pageCount: number; sealCost: PdfSealCost }
-  /** `message` only on `unsupported_form`: the flattener's own "flattened PDF" text. */
+  /** `message` only on `unsupported_form` (the flattener's own "flattened PDF" text) and CANONICAL_GROWTH_MESSAGE. */
   | { ok: false; key: CanonicalRefusalKey | 'encrypted'; message?: string };
 
 /** Stops the pipeline with a refusal. */
@@ -52,6 +53,9 @@ class Refusal extends Error {
   }
 }
 
+/** Stops the pipeline with a refusal (exported for tests: it carries the refusal as `result`). */
+export { Refusal as CanonicalizeRefusal };
+
 const refuse = (key: CanonicalRefusalKey | 'encrypted', message?: string): never => {
   throw new Refusal({ ok: false, key, ...(message !== undefined ? { message } : {}) });
 };
@@ -60,21 +64,40 @@ const isLimitError = (err: unknown) => err instanceof PdfDecodeLimitError || err
 
 /**
  * The most stream data a canonical copy may hold per byte of its upload
- * (its seal cost's `bytes`), above CANONICAL_GROWTH_SLACK. Canonicalization
- * writes each stream it keeps at most twice (a widget appearance drawn from
- * a copy, form-appearance.ts; a page's content re-encoded in its form), so
- * an honest upload stays near 1: the largest in the production corpus when
- * this was set was 0.97. A copy past the bound is a document built to grow
- * (one stream drawn many times over), refused as too complex, so that what
- * the server holds for an upload stays a small multiple of what was sent.
+ * (its seal cost's `bytes`), above CANONICAL_GROWTH_SLACK, outside the
+ * pages' content forms. Canonicalization writes each other stream it keeps
+ * at most twice (a widget appearance drawn from a copy, form-appearance.ts),
+ * so an honest upload stays near 1: the largest in the production corpus
+ * when this was set was 0.97. A copy past the bound is a document built to
+ * grow, refused as too complex, so that what the server holds for an upload
+ * stays a small multiple of what was sent.
  */
 export const CANONICAL_GROWTH_FACTOR = 4;
 /** Stream bytes any canonical copy may hold whatever its upload's size. */
 export const CANONICAL_GROWTH_SLACK = 1024 * 1024;
+/**
+ * The pages' content forms may hold up to this much whatever the upload's
+ * size (or the bound above, when larger). Each page's content is written
+ * whole into its own form (page-content.ts), so a stream that many pages
+ * list among their /Contents (a letterhead or watermark beside each page's
+ * own text) is written once per page: honest files grow this way, as they
+ * did before the bound, so they get room up to a fixed size rather than a
+ * multiple of the upload.
+ */
+export const CANONICAL_CONTENT_CAP = 32 * 1024 * 1024;
 
-function assertCanonicalGrowth(cost: PdfSealCost, uploadBytes: number): void {
+/**
+ * Refuse a canonical copy that outgrows its upload: its content forms
+ * (`contentBytes`, from isolatePageContents) past the larger of the growth
+ * bound and CANONICAL_CONTENT_CAP, with a message naming the cause, or the
+ * rest of its stream data past the growth bound.
+ */
+export function assertCanonicalGrowth(cost: PdfSealCost, contentBytes: number, uploadBytes: number): void {
   const limit = CANONICAL_GROWTH_FACTOR * uploadBytes + CANONICAL_GROWTH_SLACK;
-  if (cost.bytes > limit) {
+  if (contentBytes > Math.max(limit, CANONICAL_CONTENT_CAP)) {
+    refuse('pdf_too_complex', CANONICAL_GROWTH_MESSAGE);
+  }
+  if (cost.bytes - contentBytes > limit) {
     throw new PdfComplexityError('seal_bytes', `The canonical copy would hold more than ${limit} bytes of stream data`);
   }
 }
@@ -153,13 +176,13 @@ async function loadSource(bytes: Uint8Array, ignoreEncryption: boolean): Promise
  * between them, against the /Resources merged from the page tree. A page
  * whose content cannot be decoded as pdf.js decodes it is unreadable.
  */
-async function isolateContents(source: PDFDocument): Promise<void> {
+async function isolateContents(source: PDFDocument): Promise<number> {
   const leaves = pageTreeLeaves(source, { mode: 'source', maxPages: getPdfSealLimits().maxPages });
   try {
-    await withPdfDecodeBudget(async () => isolatePageContents(source, leaves));
+    return await withPdfDecodeBudget(async () => isolatePageContents(source, leaves));
   } catch (err) {
     if (isLimitError(err)) throw err;
-    refuse('unreadable_pdf');
+    return refuse('unreadable_pdf');
   }
 }
 
@@ -232,9 +255,10 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
   // 3. Viewers would redraw the fields from /V; the flattener draws /AP.
   assertNoNeedAppearances(source);
 
+  let contentBytes = 0;
   const written = await withSeededRandom(async () => {
     // 4.
-    await isolateContents(source);
+    contentBytes = await isolateContents(source);
     await flattenForm(source);
     // 5. What is still on a page after flattening, or layered, the seal would not show alike.
     const leaves = pageTreeLeaves(source, { mode: 'source', maxPages: getPdfSealLimits().maxPages });
@@ -268,7 +292,7 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
   // 11. What sealing will copy out of the canonical file, which may not
   // outgrow the upload (see CANONICAL_GROWTH_FACTOR).
   const sealCost = assertSealCost(canonical);
-  assertCanonicalGrowth(sealCost, bytes.length);
+  assertCanonicalGrowth(sealCost, contentBytes, bytes.length);
   return { ok: true, bytes: written, pageCount, sealCost };
 }
 
