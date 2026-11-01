@@ -204,7 +204,7 @@ describe('buildSealedEnvelope envelope-wide limits', () => {
     const digest = await sealedContentDigestFromBytes(build.bytes);
     expect(digest).toEqual((build.manifest as { sealedContent: unknown }).sealedContent);
     await expect(checkPdfStructure(build.bytes)).resolves.toBeUndefined();
-  });
+  }, 30_000); // five 150k-object documents parsed several times over: about 6 s
 
   it('refuses an envelope whose documents together exceed the envelope seal-cost total', async () => {
     vi.stubEnv('PDF_MAX_ENVELOPE_SEAL_OBJECTS', '250000');
