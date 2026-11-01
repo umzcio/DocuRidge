@@ -432,6 +432,23 @@ describe('what a builder request holds', () => {
     expect(await previewDocumentAction(preview)).toMatchObject({ ok: true });
   });
 
+  it('takes the per-user slot before the rate limit, so a refused preview spends none of it', async () => {
+    let finish!: () => void;
+    mocks.createDraft.mockImplementation(async () => { await new Promise<void>((r) => { finish = r; }); return { id: 'envelope' }; });
+    const first = createAndSendEnvelopeAction({ ok: false }, submission());
+    await new Promise((r) => setTimeout(r, 5));
+    auth.checkRateLimit.mockClear();
+    const preview = new FormData();
+    preview.set('document', new File(['%PDF-original'], 'contract.pdf', { type: 'application/pdf' }));
+
+    expect(await previewDocumentAction(preview)).toEqual({
+      ok: false, error: 'Another of your documents is still being prepared. Wait for it to finish, then try again.',
+    });
+    expect(auth.checkRateLimit).not.toHaveBeenCalled();
+    finish();
+    await expect(first).rejects.toThrow('REDIRECT:');
+  });
+
   it('frees the user for the next request after a refusal or a thrown preview', async () => {
     const preview = new FormData();
     preview.set('document', new File(['%PDF-original'], 'contract.pdf', { type: 'application/pdf' }));

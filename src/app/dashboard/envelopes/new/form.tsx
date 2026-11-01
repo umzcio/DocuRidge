@@ -77,6 +77,7 @@ interface DocumentDef {
 }
 
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
+const DOCUMENTS_PENDING_MESSAGE = 'Wait until every document is prepared, then save or send.';
 
 /** The last review requested; the next one starts after it settles. */
 let reviewQueue: Promise<unknown> = Promise.resolve();
@@ -258,6 +259,20 @@ export function NewEnvelopeForm() {
   // fills them only if the sender has not typed one meanwhile.
   const latestMeta = useRef({ title, emailSubject });
   latestMeta.current = { title, emailSubject };
+  // Copies requested and not answered yet (added files and applied edits).
+  // Save/Send waits for them: the server prepares one document per user at a
+  // time and would refuse the save meanwhile, and the copy being reviewed is
+  // not part of the envelope yet.
+  const [reviewing, setReviewing] = useState(0);
+  const documentsPending = preparing.length > 0 || reviewing > 0;
+  async function trackedReviewCopy(file: File) {
+    setReviewing(n => n + 1);
+    try {
+      return await reviewCopy(file);
+    } finally {
+      setReviewing(n => n - 1);
+    }
+  }
   async function onFilesChosen(files: File[]) {
     if (!files.length) return;
     const queued = files.map(f => ({ id: crypto.randomUUID(), name: f.name, file: f }));
@@ -266,7 +281,7 @@ export function NewEnvelopeForm() {
     for (const { id, file: f } of queued) {
       try {
         if (f.size > MAX_PDF_BYTES) throw new Error('PDF exceeds the 25 MB upload limit.');
-        const copy = await reviewCopy(f);
+        const copy = await trackedReviewCopy(f);
         setDocuments(cur => [...cur, {
           clientId: crypto.randomUUID(), file: f, canonical: copy.canonical, canonicalSha256: copy.sha256,
           name: f.name, pageCount: copy.pageCount,
@@ -290,7 +305,7 @@ export function NewEnvelopeForm() {
     const after = remapFieldsForPages(before, pages);
     assertSafePageDeletion(fields, [...fields.filter(f => f.documentClientId !== documentId), ...after], recipients);
     // The edited file is a new upload: the sender goes on with its canonical copy.
-    const copy = await reviewCopy(file);
+    const copy = await trackedReviewCopy(file);
     if (copy.pageCount !== pages.length) throw new Error('The edited PDF could not be prepared. Try the edits again.');
     setDocuments(current => current.map(d => d.clientId === documentId
       ? { ...d, file, canonical: copy.canonical, canonicalSha256: copy.sha256, pageCount: copy.pageCount }
@@ -449,6 +464,10 @@ export function NewEnvelopeForm() {
       reject('Add at least one document.');
       return;
     }
+    if (documentsPending) {
+      reject(DOCUMENTS_PENDING_MESSAGE);
+      return;
+    }
     const submitter = (e.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
     const intent = submitter?.value === 'save' ? 'save' : 'send';
     // Drafts can be saved with no recipients yet; sending requires at least one.
@@ -528,7 +547,7 @@ export function NewEnvelopeForm() {
       {phase === 'prepare' && (
         <PreparePhase
           submissionError={errorBanner}
-          submitBlocked={!!(!state.ok && state.envelopeId) || (!!state.outcomeUnknown && !retryAcknowledged)}
+          submitBlocked={documentsPending || !!(!state.ok && state.envelopeId) || (!!state.outcomeUnknown && !retryAcknowledged)}
           title={title}
           setTitle={setTitle}
           documents={documents}

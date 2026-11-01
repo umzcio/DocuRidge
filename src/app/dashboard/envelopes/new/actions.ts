@@ -159,25 +159,28 @@ export async function previewDocumentAction(formData: FormData): Promise<Documen
   if (!can(ctx, 'envelope:create', { orgId: ctx.orgId, createdById: ctx.userId })) {
     return { ok: false, error: 'You do not have permission to prepare envelopes.' };
   }
-  const limit = await checkRateLimit(`preview:${ctx.orgId}:${ctx.userId}`, 'document_preview');
-  if (!limit.allowed) {
-    return { ok: false, error: 'Too many documents added in a short time. Wait a minute, then add this one again.' };
-  }
   const file = formData.get('document');
   if (!(file instanceof File) || file.size === 0) return { ok: false, error: 'Attach a PDF.' };
-  // One at a time per user, with Save/Send and clones (document-work.ts).
+  // One at a time per user, with Save/Send and clones (document-work.ts),
+  // taken before the rate limit so a refused request spends no slot of it.
   const endWork = beginDocumentWork(ctx.userId);
   if (!endWork) return { ok: false, error: DOCUMENT_WORK_BUSY_MESSAGE };
   try {
-    const preview = await previewEnvelopeFile({ ctx, buffer: Buffer.from(await file.arrayBuffer()) });
-    return { ok: true, canonical: new Uint8Array(preview.bytes), sha256: preview.sha256, pageCount: preview.pageCount };
-  } catch (err) {
-    if (err instanceof UploadValidationError) {
-      log.warn({ code: err.code }, 'document preview refused');
-      return { ok: false, error: err.message };
+    const limit = await checkRateLimit(`preview:${ctx.orgId}:${ctx.userId}`, 'document_preview');
+    if (!limit.allowed) {
+      return { ok: false, error: 'Too many documents added in a short time. Wait a minute, then add this one again.' };
     }
-    log.error({ err: err instanceof Error ? err.name : 'unknown' }, 'document preview failed');
-    return { ok: false, error: 'This PDF could not be prepared for review. Try adding it again.' };
+    try {
+      const preview = await previewEnvelopeFile({ ctx, buffer: Buffer.from(await file.arrayBuffer()) });
+      return { ok: true, canonical: new Uint8Array(preview.bytes), sha256: preview.sha256, pageCount: preview.pageCount };
+    } catch (err) {
+      if (err instanceof UploadValidationError) {
+        log.warn({ code: err.code }, 'document preview refused');
+        return { ok: false, error: err.message };
+      }
+      log.error({ err: err instanceof Error ? err.name : 'unknown' }, 'document preview failed');
+      return { ok: false, error: 'This PDF could not be prepared for review. Try adding it again.' };
+    }
   } finally {
     endWork();
   }

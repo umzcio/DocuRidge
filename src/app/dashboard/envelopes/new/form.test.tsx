@@ -162,4 +162,31 @@ describe('the envelope builder and the canonical copy', () => {
     expect(document.body.textContent).not.toContain('Preparing the copy recipients will see');
     expect(button(/Continue to prepare/).disabled).toBe(false);
   });
+
+  it('keeps Save and Send disabled while a document\'s copy is still being prepared', async () => {
+    mocks.preview.mockResolvedValueOnce(canonicalFor('%PDF-CANONICAL'));
+    await act(async () => root.render(<NewEnvelopeForm />));
+    await addFile(new File(['%PDF-ORIGINAL'], 'contract.pdf', { type: 'application/pdf' }));
+    await act(async () => button('Edit PDF').click());
+    await settle();
+    const apply = mocks.editorProps.at(-1)!.onApply;
+    await act(async () => button(/Continue to prepare/).click());
+    await settle();
+    expect(button(/Send for signature/).disabled).toBe(false);
+    expect(button(/Save draft/).disabled).toBe(false);
+
+    // An edit's copy is requested from the server and not answered yet.
+    let finish!: (value: unknown) => void;
+    mocks.preview.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    let applied!: Promise<void>;
+    await act(async () => { applied = apply(new File(['%PDF-EDITED'], 'contract.pdf'), [{ sourcePage: 1, rotation: 90 }]); });
+    await settle();
+    expect(button(/Send for signature/).disabled).toBe(true);
+    expect(button(/Save draft/).disabled).toBe(true);
+
+    await act(async () => { finish(canonicalFor('%PDF-EDITED-CANONICAL')); await applied; });
+    await settle();
+    expect(button(/Send for signature/).disabled).toBe(false);
+    expect(button(/Save draft/).disabled).toBe(false);
+  });
 });
