@@ -95,14 +95,34 @@ function reviewCopy(file: File): Promise<{ canonical: File; sha256: string; page
   return next;
 }
 
+/**
+ * How long the builder waits for one copy before giving up on it: a little
+ * over the server's longest preview with its default limits (room in the
+ * resident-bytes budget, a worker slot and a job, then for an encrypted
+ * upload qpdf's queue and run and a second slot and job: 7 x 30 s). A request
+ * that never settles would otherwise keep Save/Send disabled and every later
+ * file waiting until the page is reloaded.
+ */
+export const REVIEW_TIMEOUT_MS = 4 * 60_000;
+const REVIEW_TIMED_OUT_MESSAGE = 'Checking this PDF took too long. Add it again in a minute.';
+
 async function requestReviewCopy(file: File): Promise<{ canonical: File; sha256: string; pageCount: number }> {
   const data = new FormData();
   data.append('document', file, file.name);
   let result: Awaited<ReturnType<typeof previewDocumentAction>>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    result = await previewDocumentAction(data);
-  } catch {
+    result = await Promise.race([
+      previewDocumentAction(data),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(REVIEW_TIMED_OUT_MESSAGE)), REVIEW_TIMEOUT_MS);
+      }),
+    ]);
+  } catch (err) {
+    if (err instanceof Error && err.message === REVIEW_TIMED_OUT_MESSAGE) throw err;
     throw new Error('Unable to check this PDF. Check your connection and add it again.');
+  } finally {
+    clearTimeout(timer);
   }
   if (!result.ok) throw new Error(result.error);
   if (!result.pageCount || result.pageCount > 2000) throw new Error('PDF must contain between 1 and 2,000 pages.');

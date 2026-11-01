@@ -48,7 +48,7 @@ vi.mock('@/components/pdf/field-suggestions-dialog', () => ({
   FieldSuggestionsDialog: (props: (typeof mocks.suggestionProps)[number]) => { mocks.suggestionProps.push(props); return null; },
 }));
 
-import { NewEnvelopeForm } from './form';
+import { NewEnvelopeForm, REVIEW_TIMEOUT_MS } from './form';
 
 // form.tsx uses the classic JSX runtime without importing React.
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true, React });
@@ -161,6 +161,28 @@ describe('the envelope builder and the canonical copy', () => {
     await settle();
     expect(document.body.textContent).not.toContain('Preparing the copy recipients will see');
     expect(button(/Continue to prepare/).disabled).toBe(false);
+  });
+
+  it('gives up on a copy the server never answers, so the builder is not left waiting', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      mocks.preview.mockReturnValueOnce(new Promise(() => {}));
+      await act(async () => root.render(<NewEnvelopeForm />));
+      await addFile(new File(['%PDF-HANGS'], 'hangs.pdf', { type: 'application/pdf' }));
+      expect(document.body.textContent).toContain('Preparing the copy recipients will see');
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(REVIEW_TIMEOUT_MS + 1); });
+      await settle();
+      expect(mocks.toastError).toHaveBeenCalledWith('hangs.pdf: Checking this PDF took too long. Add it again in a minute.');
+      expect(document.body.textContent).not.toContain('Preparing the copy recipients will see');
+
+      // The next file is not stuck behind it.
+      mocks.preview.mockResolvedValueOnce(canonicalFor('%PDF-CANONICAL'));
+      await addFile(new File(['%PDF-ORIGINAL'], 'contract.pdf', { type: 'application/pdf' }));
+      expect(button(/Continue to prepare/).disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps Save and Send disabled while a document\'s copy is still being prepared', async () => {
