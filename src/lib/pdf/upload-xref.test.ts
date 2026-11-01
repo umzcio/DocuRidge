@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import { PDFDocument, PDFName } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import { assertXrefAgreement, withUploadXrefRecord } from './upload-xref';
@@ -282,4 +283,196 @@ describe('cross-reference shapes pdf.js reads in ways not followed here are refu
     const bytes = new Uint8Array(Buffer.concat(parts));
     expect(await canonicalizeUploadedPdf(bytes, { ignoreEncryption: true })).toEqual({ ok: false, key: 'encrypted' });
   });
+});
+
+describe('the first object pdf.js reads as a linearization dictionary', () => {
+  /** Object 10 first (its text given), the section after it naming page 7 as /O, then the tree with page 3. */
+  function withFirst(first: (end: number) => string): Uint8Array {
+    let offsets = new Map<number, number>();
+    let length = 0;
+    for (let pass = 0; pass < 4; pass++) {
+      const parts: string[] = ['%PDF-1.7\n'];
+      const next = new Map<number, number>();
+      const at = () => parts.join('').length;
+      const obj = (num: number, body: string) => {
+        next.set(num, at());
+        parts.push(`${num} 0 obj\n${body}\nendobj\n`);
+      };
+      obj(10, first(length));
+      const xref = at();
+      const nums = [1, 2, 3, 4, 7, 8, 10];
+      parts.push(`xref\n0 1\n0000000000 65535 f \n${nums.map((n) => `${n} 1\n${String(offsets.get(n) ?? 0).padStart(10, '0')} 00000 n \n`).join('')}`);
+      parts.push('trailer\n<< /Size 11 /Root 1 0 R >>\n');
+      obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+      obj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
+      obj(3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>');
+      obj(4, `<< /Length ${RIGHT_SQUARE.length} >>\nstream\n${RIGHT_SQUARE}\nendstream`);
+      obj(7, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 8 0 R >>');
+      obj(8, `<< /Length ${LEFT_SQUARE.length} >>\nstream\n${LEFT_SQUARE}\nendstream`);
+      parts.push(`startxref\n${xref}\n%%EOF\n`);
+      const text = parts.join('');
+      const settled = text.length === length && [...next].every(([n, o]) => offsets.get(n) === o);
+      offsets = next;
+      length = text.length;
+      if (settled) return new Uint8Array(Buffer.from(text, 'latin1'));
+    }
+    throw new Error('the fixture did not settle');
+  }
+
+  it.each([
+    ['a stream (pdf.js reads its dictionary)', (end: number) => `<< /Linearized 1 /L ${end} /H [1 1] /O 7 /E 1 /N 1 /T 1 /Length 1 >>\nstream\n \nendstream`],
+    ['a dictionary pdf-lib cannot parse (pdf.js keeps the keys before the fault)', (end: number) => `<< /Linearized 1 /L ${end} /H [1 1] /O 7 /E 1 /N 1 /T 1 /Foo >>`],
+  ])('refuses a first object naming /Linearized that pdf-lib did not parse as a dictionary: %s', async (_name, first) => {
+    const bytes = withFirst(first);
+    expect(await inks(bytes)).toEqual([1, 0]);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('accepts a first object that is not a dictionary and does not name /Linearized', async () => {
+    const bytes = withFirst(() => `<< /Length 1 >>\nstream\n \nendstream`);
+    expect(await inks(bytes)).toEqual([0, 1]);
+    expect(await inks(ok(await canonicalizeUploadedPdf(bytes)).bytes)).toEqual([0, 1]);
+  });
+
+  it('refuses a reachable object pdf-lib could not parse (pdf.js may read it)', async () => {
+    const w = new Writer();
+    const entries = base(w, '5 0 R');
+    entries.set(4, w.stream(4, RIGHT_SQUARE));
+    entries.set(5, w.obj(5, '<< /XObject << >> /Foo >>'));
+    const bytes = w.end(w.xref(entries, '/Size 6 /Root 1 0 R'));
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+});
+
+/** RC4 (OpenSSL 3 no longer offers it by default). */
+function rc4(key: Uint8Array, data: Uint8Array): Buffer {
+  const s = Array.from({ length: 256 }, (_, i) => i);
+  for (let i = 0, j = 0; i < 256; i++) {
+    j = (j + s[i]! + key[i % key.length]!) & 255;
+    [s[i], s[j]] = [s[j]!, s[i]!];
+  }
+  const out = Buffer.alloc(data.length);
+  for (let n = 0, i = 0, j = 0; n < data.length; n++) {
+    i = (i + 1) & 255;
+    j = (j + s[i]!) & 255;
+    [s[i], s[j]] = [s[j]!, s[i]!];
+    out[n] = data[n]! ^ s[(s[i]! + s[j]!) & 255]!;
+  }
+  return out;
+}
+
+/**
+ * An encrypted original (RC4 40-bit, empty user password) whose page's
+ * /Resources is object 6, compressed in object stream 5 next to object 9:
+ * the dictionary at member 0 names the left square's form, the one at
+ * member 1 the right square's. The table puts 6 at index 0 and 9 at index
+ * 1; with `swapped`, the stream's header numbers its members 9 then 6, so
+ * pdf.js (by index) reads 6 as the left one and qpdf (by header) as the right.
+ */
+function encryptedObjectStreamPdf(swapped: boolean): Uint8Array {
+  const md5 = (...parts: Buffer[]) => createHash('md5').update(Buffer.concat(parts)).digest();
+  const PAD = Buffer.from('28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A', 'hex');
+  const id = Buffer.from(Array.from({ length: 16 }, (_, i) => i));
+  const o = rc4(md5(PAD).subarray(0, 5), PAD);
+  const p = Buffer.alloc(4);
+  p.writeInt32LE(-4);
+  const key = md5(PAD, o, p, id).subarray(0, 5);
+  const u = rc4(key, PAD);
+  const objectKey = (num: number) => md5(key, Buffer.from([num & 255, (num >> 8) & 255, 0, 0, 0])).subarray(0, 10);
+  const parts: Buffer[] = [Buffer.from('%PDF-1.7\n', 'latin1')];
+  const at: number[] = [];
+  const size = () => parts.reduce((n, b) => n + b.length, 0);
+  const obj = (num: number, body: string) => {
+    at[num] = size();
+    parts.push(Buffer.from(`${num} 0 obj\n${body}\nendobj\n`, 'latin1'));
+  };
+  const stream = (num: number, dict: string, data: string) => {
+    at[num] = size();
+    const sealed = rc4(objectKey(num), Buffer.from(data, 'latin1'));
+    parts.push(Buffer.from(`${num} 0 obj\n<< ${dict} /Length ${sealed.length} >>\nstream\n`, 'latin1'), sealed, Buffer.from('\nendstream\nendobj\n', 'latin1'));
+  };
+  obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+  obj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
+  obj(3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources 6 0 R /Contents 4 0 R >>');
+  stream(4, '', '/X Do');
+  const [left, right] = ['<< /XObject << /X 7 0 R >> >>', '<< /XObject << /X 8 0 R >> >>'];
+  const header = swapped ? `9 0 6 ${left.length + 1}` : `6 0 9 ${left.length + 1}`;
+  const first = header.length + 1;
+  stream(5, `/Type /ObjStm /N 2 /First ${first}`, `${header}\n${left}\n${right}`);
+  stream(7, '/Type /XObject /Subtype /Form /BBox [0 0 612 792]', LEFT_SQUARE);
+  stream(8, '/Type /XObject /Subtype /Form /BBox [0 0 612 792]', RIGHT_SQUARE);
+  const xrefAt = size();
+  const rows: [number, number, number][] = [
+    [0, 0, 255], [1, at[1]!, 0], [1, at[2]!, 0], [1, at[3]!, 0], [1, at[4]!, 0], [1, at[5]!, 0], [2, 5, 0],
+    [1, at[7]!, 0], [1, at[8]!, 0], [2, 5, 1], [1, xrefAt, 0],
+  ];
+  const data = Buffer.from(rows.flatMap(([t, off, g]) => [t, (off >> 8) & 255, off & 255, g]));
+  const encrypt = `/Encrypt << /Filter /Standard /V 1 /R 2 /Length 40 /P -4 /O <${o.toString('hex')}> /U <${u.toString('hex')}> >>`;
+  parts.push(
+    Buffer.from(`10 0 obj\n<< /Type /XRef /Size 11 /W [1 2 1] /Root 1 0 R ${encrypt} /ID [<${id.toString('hex')}> <${id.toString('hex')}>] /Length ${data.length} >>\nstream\n`, 'latin1'),
+    data, Buffer.from(`\nendstream\nendobj\nstartxref\n${xrefAt}\n%%EOF\n`, 'latin1'),
+  );
+  return new Uint8Array(Buffer.concat(parts));
+}
+
+describe('an encrypted original is checked before qpdf rewrites it', () => {
+  it('sends an encrypted original whose object streams list what the table names on to be decrypted', async () => {
+    const bytes = encryptedObjectStreamPdf(false);
+    expect(await inks(bytes)).toEqual([1, 0]);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'encrypted' });
+  });
+
+  it('refuses one whose object stream numbers a member otherwise than the table (pdf.js and qpdf part ways)', async () => {
+    const bytes = encryptedObjectStreamPdf(true);
+    expect(await inks(bytes)).toEqual([1, 0]);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it.each([
+    ['an encrypted original with a /Prev by reference', 'prevref'],
+    ['an encrypted original whose linearization /O is not the tree\'s first page', 'linearized'],
+  ])('refuses %s instead of decrypting it', async (_name, shape) => {
+    const plain = shape === 'prevref'
+      ? (() => {
+        const w = new Writer();
+        const entries = base(w);
+        entries.set(4, w.stream(4, RIGHT_SQUARE));
+        const prev = w.xref(new Map([[4, entries.get(4)!]]), '/Size 5 /Root 1 0 R');
+        w.obj(9, String(prev));
+        return w.end(w.xref(entries, '/Size 10 /Root 1 0 R /Prev 9 0 R /Encrypt << /Filter /Standard /V 1 /R 2 /O <00> /U <00> /P -4 >> /ID [<00> <00>]'));
+      })()
+      : withLinearizedEncrypt();
+    expect(await canonicalizeUploadedPdf(plain)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  /** The linearized /O fixture with an /Encrypt dictionary in its trailer. */
+  function withLinearizedEncrypt(): Uint8Array {
+    let offsets = new Map<number, number>();
+    let length = 0;
+    for (let pass = 0; pass < 4; pass++) {
+      const parts: string[] = ['%PDF-1.7\n'];
+      const next = new Map<number, number>();
+      const at = () => parts.join('').length;
+      const obj = (num: number, body: string) => {
+        next.set(num, at());
+        parts.push(`${num} 0 obj\n${body}\nendobj\n`);
+      };
+      obj(10, `<< /Linearized 1 /L ${length} /H [1 1] /O 7 /E 1 /N 1 /T 1 >>`);
+      const xref = at();
+      const nums = [1, 2, 3, 7, 10];
+      parts.push(`xref\n0 1\n0000000000 65535 f \n${nums.map((n) => `${n} 1\n${String(offsets.get(n) ?? 0).padStart(10, '0')} 00000 n \n`).join('')}`);
+      parts.push('trailer\n<< /Size 11 /Root 1 0 R /Encrypt << /Filter /Standard /V 1 /R 2 /O <00> /U <00> /P -4 >> /ID [<00> <00>] >>\n');
+      obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+      obj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
+      obj(3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>');
+      obj(7, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>');
+      parts.push(`startxref\n${xref}\n%%EOF\n`);
+      const text = parts.join('');
+      const settled = text.length === length && [...next].every(([n, o]) => offsets.get(n) === o);
+      offsets = next;
+      length = text.length;
+      if (settled) return new Uint8Array(Buffer.from(text, 'latin1'));
+    }
+    throw new Error('the fixture did not settle');
+  }
 });

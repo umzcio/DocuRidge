@@ -31,11 +31,13 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
-  PDFArray, PDFContext, PDFDict, PDFName, PDFNumber, PDFObjectParser, PDFObjectStreamParser, PDFParser, PDFRawStream, PDFRef,
+  PDFArray, PDFContext, PDFDict, PDFInvalidObject, PDFName, PDFNumber, PDFObjectParser, PDFObjectStreamParser, PDFParser,
+  PDFRawStream, PDFRef,
   PDFStream, PDFXRefStreamParser, decodePDFRawStream, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
-import { pdfJsNumberValue } from './upload-syntax';
+import { emptyPasswordStreams, firstId } from './standard-security';
+import { pdfJsNameValue, pdfJsNumberValue } from './upload-syntax';
 
 /** pdf.js would read some object of the upload from another definition than pdf-lib. */
 export class UploadXrefError extends Error {
@@ -93,7 +95,7 @@ function install(): void {
   const streamClass = PDFObjectStreamParser as unknown as Record<PropertyKey, unknown>;
   const xrefClass = PDFXRefStreamParser as unknown as Record<PropertyKey, unknown>;
   for (const [owner, name] of [
-    [parser, 'parseIndirectObject'], [parser, 'tryToParseInvalidIndirectObject'], [context, 'assign'],
+    [parser, 'parseDocument'], [parser, 'parseIndirectObject'], [parser, 'tryToParseInvalidIndirectObject'], [context, 'assign'],
     [streamProto, 'parseIntoContext'], [streamProto, 'parseOffsetsAndObjectNumbers'], [streamProto, 'parseObject'],
     [streamClass, 'forStream'], [xrefClass, 'forStream'],
   ] as const) {
@@ -109,6 +111,16 @@ function install(): void {
     if (rec) rec.top = (this as { bytes: ByteStreamLike }).bytes.offset();
     return original.apply(this, args);
   };
+  // Only what the parse itself assigns is recorded: not the objects
+  // `PDFDocument` registers once it has parsed (an /Info it creates, say).
+  wrap(parser, 'parseDocument', (original) => async function (this: unknown, ...args: unknown[]) {
+    try {
+      return await (original.apply(this, args) as Promise<unknown>);
+    } finally {
+      const rec = recordings.getStore();
+      if (rec) rec.top = undefined;
+    }
+  });
   wrap(parser, 'parseIndirectObject', atTop);
   wrap(parser, 'tryToParseInvalidIndirectObject', atTop);
 
@@ -261,6 +273,14 @@ interface Entry {
 
 class SectionError extends Error {}
 
+/** An entry as pdf.js records it: the first for its number wins; every one is kept in `all`. */
+function note(read: XrefRead, num: number, entry: Entry): void {
+  read.entries[num] ??= entry;
+  let list = read.all.get(num);
+  if (!list) read.all.set(num, (list = []));
+  list.push(entry);
+}
+
 /** The decoded data of an xref stream as pdf.js decodes it, or undefined when that cannot be reproduced here. */
 function xrefStreamData(stream: PDFRawStream): Uint8Array | undefined {
   const dict = stream.dict;
@@ -316,6 +336,8 @@ function xrefStreamData(stream: PDFRawStream): Uint8Array | undefined {
 
 interface XrefRead {
   entries: Entry[];
+  /** Every entry read for each number, in the order pdf.js reads them. */
+  all: Map<number, Entry[]>;
   topDict?: PDFDict;
   /** Every trailer or xref-stream dictionary read, in order. */
   dicts: PDFDict[];
@@ -369,7 +391,7 @@ function readTable(bytes: Uint8Array, at: number, read: XrefRead): PDFDict {
         offset: offset.value as number, gen: gen.value as number, ...(type.value === 'f' ? { free: true } : { uncompressed: true }),
       };
       if (i === 0 && entry.free && first === 1) first = 0;
-      read.entries[i + first] ??= entry;
+      note(read, i + first, entry);
     }
   }
   if (read.entries[0] && !read.entries[0].free) throw new SectionError('first object');
@@ -406,7 +428,7 @@ function readStream(stream: PDFRawStream, read: XrefRead): PDFDict {
       const gen = field(gw!);
       if (type > 2 || type < 0) throw new SectionError('type');
       const entry: Entry = { offset, gen, ...(type === 0 ? { free: true } : type === 1 ? { uncompressed: true } : {}) };
-      read.entries[first! + i] ??= entry;
+      note(read, first! + i, entry);
     }
   }
   return dict;
@@ -414,7 +436,7 @@ function readStream(stream: PDFRawStream, read: XrefRead): PDFDict {
 
 /** pdf.js's `readXRef` from `startxref`: its entries, and its first trailer (`topDict`), if any. */
 function readXref(bytes: Uint8Array, start: number, startxref: number, record: UploadParseRecord): XrefRead {
-  const read: XrefRead = { entries: [], dicts: [] };
+  const read: XrefRead = { entries: [], all: new Map(), dicts: [] };
   const queue = [startxref];
   const parsed = new Set<number>();
   const xrefStms = new Set<number>();
@@ -459,7 +481,7 @@ function readXref(bytes: Uint8Array, start: number, startxref: number, record: U
 
 /** pdf.js's `XRef.indexObjects`: the index it rebuilds from the raw bytes, and the trailer dictionaries it finds. */
 function indexObjects(bytes: Uint8Array, start: number, record: UploadParseRecord): XrefRead {
-  const read: XrefRead = { entries: [], dicts: [] };
+  const read: XrefRead = { entries: [], all: new Map(), dicts: [] };
   const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('latin1');
   const endobj = /\b(endobj|\d+\s+\d+\s+obj|xref|trailer\s*<<)\b/g;
   const startxrefRe = /\b(startxref|\d+\s+\d+\s+obj)\b/g;
@@ -611,6 +633,8 @@ function disagreement(
   if (read.kind === 'none') return kept ? `pdf.js reads object ${ref.tag} as missing` : undefined;
   if (!kept) return `pdf.js reads object ${ref.tag} from a definition the PDF library did not read`;
   if (!sameSite(kept, read.site)) return `pdf.js reads object ${ref.tag} from another definition than the PDF library`;
+  // pdf-lib could not parse it (and kept a placeholder); pdf.js may parse it.
+  if (doc.context.lookup(ref) instanceof PDFInvalidObject) return `the PDF library cannot parse object ${ref.tag}`;
   if (kept.kind === 'member') {
     // pdf.js parses member i only up to member i + 1's offset.
     const objectStream = record.objectStreams.get(kept.stream)!;
@@ -629,14 +653,73 @@ interface Linearization {
   pageFirst: number;
 }
 
+/** How far into the first object a /Linearized name is looked for; a dictionary not closed by then counts as naming it. */
+const LINEARIZED_SCAN = 1024 * 1024;
+
+/**
+ * Whether the first object, as pdf.js's `Linearization.create` lexes it
+ * (`N G obj` then a dictionary, read with no table and no streams), names
+ * /Linearized anywhere up to the dictionary's end: a cheap token scan
+ * (strings, hex strings and comments skipped, names decoded as pdf.js
+ * decodes them), not a parse.
+ */
+function namesLinearized(bytes: Uint8Array, start: number): boolean {
+  const n = readToken(bytes, skipSpace(bytes, start));
+  const g = readToken(bytes, n.end);
+  const keyword = readToken(bytes, g.end);
+  if (typeof n.value !== 'number' || typeof g.value !== 'number' || keyword.value !== 'obj') return false;
+  let at = skipSpace(bytes, keyword.end);
+  if (bytes[at] !== 0x3c || bytes[at + 1] !== 0x3c) return false;
+  const limit = Math.min(bytes.length, at + LINEARIZED_SCAN);
+  let depth = 0;
+  while (at < limit) {
+    const c = bytes[at]!;
+    if (c === 0x3c && bytes[at + 1] === 0x3c) {
+      depth++;
+      at += 2;
+    } else if (c === 0x3e && bytes[at + 1] === 0x3e) {
+      if (--depth === 0) return false;
+      at += 2;
+    } else if (c === 0x25) {
+      while (at < limit && bytes[at] !== 0x0a && bytes[at] !== 0x0d) at++;
+    } else if (c === 0x28) {
+      let nesting = 0;
+      for (; at < limit; at++) {
+        if (bytes[at] === 0x5c) at++;
+        else if (bytes[at] === 0x28) nesting++;
+        else if (bytes[at] === 0x29 && --nesting === 0) break;
+      }
+      at++;
+    } else if (c === 0x3c) {
+      while (at < limit && bytes[at] !== 0x3e) at++;
+      at++;
+    } else if (c === 0x2f) {
+      const name = token(bytes, at + 1);
+      if (pdfJsNameValue(name.text) === 'Linearized') return true;
+      at = Math.max(name.end, at + 1);
+    } else {
+      at++;
+    }
+  }
+  return true;
+}
+
 /**
  * pdf.js's `Linearization.create` on the file's first object (parsed with
  * no table, so a reference is never a valid value): its parameters when it
- * accepts the dictionary, else undefined.
+ * accepts the dictionary, else undefined. pdf.js reads that object without
+ * streams and recovers what it can of a dictionary pdf-lib cannot parse, so
+ * a first object that names /Linearized and that pdf-lib did not parse as
+ * a plain dictionary (a stream, an invalid object) is refused.
  */
 function linearization(bytes: Uint8Array, start: number, record: UploadParseRecord): Linearization | undefined {
   const first = record.tops.get(skipSpace(bytes, start))?.object;
-  if (!(first instanceof PDFDict) || first instanceof PDFStream) return undefined;
+  if (!(first instanceof PDFDict) || first instanceof PDFStream) {
+    if (namesLinearized(bytes, start)) {
+      throw new UploadXrefError('The first object names /Linearized, but is not a dictionary the PDF library parsed');
+    }
+    return undefined;
+  }
   const lin = first.get(PDFName.of('Linearized'));
   if (!(lin instanceof PDFNumber && lin.asNumber() > 0)) return undefined;
   const int = (key: string, zero = false) => {
@@ -737,4 +820,157 @@ export function assertXrefAgreement(bytes: Uint8Array, doc: PDFDocument, record:
     if (why) throw new UploadXrefError(`${why} (rebuilt index)`);
   }
   return 'rebuilt';
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted originals.
+
+const sameEntry = (a: Entry, b: Entry) =>
+  a.offset === b.offset && a.gen === b.gen && !!a.free === !!b.free && !!a.uncompressed === !!b.uncompressed;
+
+/** pdf.js's page tree from the catalog, through `entries` and pdf-lib's top-level objects: each leaf's reference, or a reason it cannot be read here. */
+function pageLeaves(bytes: Uint8Array, start: number, entries: Entry[], record: UploadParseRecord, root: PDFRef): PDFRef[] | string {
+  const maxPages = getPdfSealLimits().maxPages;
+  const objectAt = (ref: PDFRef): PDFDict | undefined => {
+    const read = resolve(bytes, start, entries, record, ref);
+    const object = read.kind === 'site' && read.site.kind === 'top' ? record.tops.get(read.site.offset)?.object : undefined;
+    return object instanceof PDFDict && !(object instanceof PDFStream) ? object : undefined;
+  };
+  const catalog = objectAt(root);
+  const pages = catalog?.get(PDFName.of('Pages'));
+  if (!(pages instanceof PDFRef)) return 'the catalog or its /Pages is not an uncompressed object';
+  const leaves: PDFRef[] = [];
+  const seen = new Set<string>();
+  const walk = (ref: PDFRef, depth: number): string | undefined => {
+    if (seen.has(ref.tag) || depth > 64 || leaves.length > maxPages) return 'the page tree is not a tree';
+    seen.add(ref.tag);
+    const node = objectAt(ref);
+    if (!node) return 'a page tree node is not an uncompressed dictionary';
+    const kids = node.get(PDFName.of('Kids'));
+    if (kids === undefined) {
+      leaves.push(ref);
+      return undefined;
+    }
+    if (!(kids instanceof PDFArray)) return 'a page tree node\'s /Kids is not a direct array';
+    for (const kid of kids.asArray()) {
+      if (!(kid instanceof PDFRef)) return 'a page tree node\'s kid is not a reference';
+      const why = walk(kid, depth + 1);
+      if (why) return why;
+    }
+    return undefined;
+  };
+  return walk(pages, 0) ?? leaves;
+}
+
+/**
+ * For an encrypted original, which qpdf rewrites (decrypted) before the
+ * upload is canonicalized: throws UploadXrefError unless the objects qpdf
+ * keeps are the ones pdf.js reads from the original. The checks that need
+ * no decryption run on the original as pdf-lib parsed it with
+ * `ignoreEncryption` (`doc`, recorded by `withUploadXrefRecord`):
+ *
+ *   - its cross-reference chain reads cleanly as pdf.js reads it (E1, E2),
+ *     with no rebuilt index;
+ *   - no object number has two different in-use entries in the chain, nor
+ *     a free entry read before an in-use one (qpdf lets an /XRefStm entry
+ *     replace a table's free entry; pdf.js does not);
+ *   - every in-use entry is an `N G obj` at its offset (qpdf, like pdf.js,
+ *     takes the entry; a broken one makes qpdf rebuild the table);
+ *   - a linearization dictionary pdf.js accepts names the page tree's page
+ *     /P and page count, the tree read through uncompressed objects;
+ *   - each object stream the table points into is decrypted (empty user
+ *     password: qpdf decrypts nothing else) and its header must list, at
+ *     the index the table gives, the object the table puts there, once:
+ *     pdf.js takes a member by index, qpdf by the number in the header.
+ */
+export function assertEncryptedOriginalAgreement(bytes: Uint8Array, doc: PDFDocument, record: UploadParseRecord): void {
+  const header = Buffer.from(bytes.subarray(0, 1024)).indexOf('%PDF-', 0, 'latin1');
+  const start = header < 0 ? 0 : header;
+  const table = readXref(bytes, start, startXref(bytes, start, record), record);
+  if (!table.topDict) throw new UploadXrefError('pdf.js would rebuild the cross-reference data of this encrypted file');
+  const lookupDirect = (value: PDFObject | undefined): PDFObject | undefined => {
+    if (!(value instanceof PDFRef)) return value;
+    const read = resolve(bytes, start, table.entries, record, value);
+    return read.kind === 'site' && read.site.kind === 'top' ? record.tops.get(read.site.offset)?.object : undefined;
+  };
+
+  for (const [num, list] of table.all) {
+    if (num === 0) continue;
+    const inUse = list.filter((e) => !e.free);
+    if (inUse.some((e) => !sameEntry(e, inUse[0]!))) throw new UploadXrefError(`Object ${num} has two entries in the cross-reference data`);
+    if (list[0]!.free && inUse.length > 0) throw new UploadXrefError(`Object ${num} is free in one cross-reference section and in use in an older one`);
+  }
+  const compressed = new Map<number, { num: number; index: number }[]>();
+  for (const [num, e] of table.entries.entries()) {
+    if (!e || e.free || num === 0) continue;
+    if (e.uncompressed) {
+      if (!e.offset || objectHeaderAt(bytes, start + e.offset, num, e.gen) === undefined) {
+        throw new UploadXrefError(`The cross-reference entry for object ${num} does not point at it`);
+      }
+    } else {
+      let members = compressed.get(e.offset);
+      if (!members) compressed.set(e.offset, (members = []));
+      members.push({ num, index: e.gen });
+    }
+  }
+
+  const root = table.topDict.get(PDFName.of('Root'));
+  if (!(root instanceof PDFRef)) throw new UploadXrefError('The trailer /Root is not a reference');
+  const lin = linearization(bytes, start, record);
+  if (lin) {
+    const leaves = pageLeaves(bytes, start, table.entries, record, root);
+    if (typeof leaves === 'string') throw new UploadXrefError(`A linearized encrypted file whose ${leaves}`);
+    const ref = leaves[lin.pageFirst];
+    if (lin.numPages !== leaves.length || ref?.objectNumber !== lin.objectNumberFirst || ref.generationNumber !== 0) {
+      throw new UploadXrefError('The linearization dictionary names another first page or page count than the page tree');
+    }
+  }
+  if (compressed.size === 0) return;
+
+  const encrypt = lookupDirect(table.topDict.get(PDFName.of('Encrypt')));
+  if (!(encrypt instanceof PDFDict)) throw new UploadXrefError('The encryption dictionary is not an uncompressed object');
+  const decrypt = emptyPasswordStreams(encrypt, firstId(lookupDirect(table.topDict.get(PDFName.of('ID')))), lookupDirect);
+  // A user password: qpdf will not decrypt the file, which is refused then.
+  if (decrypt === 'password') return;
+  if (typeof decrypt === 'string') throw new UploadXrefError(`An encrypted file with object streams and ${decrypt}`);
+
+  for (const [streamNum, members] of compressed) {
+    const container = table.entries[streamNum];
+    if (!container?.uncompressed || container.gen !== 0) throw new UploadXrefError(`Object stream ${streamNum} is not an uncompressed object`);
+    const at = objectHeaderAt(bytes, start + container.offset, streamNum, 0);
+    if (at === undefined) throw new UploadXrefError(`The cross-reference entry for object stream ${streamNum} does not point at it`);
+    const keyword = readToken(bytes, readToken(bytes, readToken(bytes, at).end).end);
+    const raw = parseObjectAt(bytes, skipSpace(bytes, keyword.end));
+    if (!(raw instanceof PDFRawStream)) throw new UploadXrefError(`Object ${streamNum} is not a stream`);
+    for (const key of ['N', 'First', 'Filter', 'DecodeParms', 'Length']) direct(raw.dict, key);
+    const filter = raw.dict.get(PDFName.of('Filter'));
+    if ((filter !== undefined && filter !== PDFName.of('FlateDecode')) || raw.dict.has(PDFName.of('DecodeParms'))) {
+      throw new UploadXrefError(`Object stream ${streamNum} is encoded in a way that cannot be checked here`);
+    }
+    const decrypted = decrypt(streamNum, 0, raw.contents);
+    if (!decrypted) throw new UploadXrefError(`Object stream ${streamNum} cannot be decrypted here`);
+    let data: Uint8Array;
+    try {
+      data = decodePDFRawStream(PDFRawStream.of(raw.dict, decrypted)).decode();
+    } catch {
+      throw new UploadXrefError(`Object stream ${streamNum} cannot be decoded`);
+    }
+    const int = (key: string) => {
+      const value = raw.dict.get(PDFName.of(key));
+      return value instanceof PDFNumber && Number.isSafeInteger(value.asNumber()) && value.asNumber() >= 0 ? value.asNumber() : undefined;
+    };
+    const n = int('N');
+    const first = int('First');
+    if (n === undefined || first === undefined || first > data.length) throw new UploadXrefError(`Object stream ${streamNum} has no usable /N or /First`);
+    const tokens = Buffer.from(data.subarray(0, first)).toString('latin1').split(/[\x00\x09\x0a\x0c\x0d\x20]+/).filter((t) => t !== '');
+    if (tokens.length !== 2 * n || !tokens.every((t) => /^\d+$/.test(t))) {
+      throw new UploadXrefError(`Object stream ${streamNum}'s header is not ${n} number pairs`);
+    }
+    const numbers = tokens.filter((_t, i) => i % 2 === 0).map(Number);
+    for (const { num, index } of members) {
+      if (numbers[index] !== num || numbers.filter((x) => x === num).length !== 1) {
+        throw new UploadXrefError(`Object ${num} is not the member of object stream ${streamNum} the cross-reference data names`);
+      }
+    }
+  }
 }

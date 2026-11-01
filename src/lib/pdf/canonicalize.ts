@@ -28,7 +28,10 @@ import { SourcePolicyError, assertNoNeedAppearances, assertNoVisibleAnnotations,
 import { appendUprightPages } from './upright-page';
 import { streamsHoldInlineOptionalContent } from './optional-content-scan';
 import { UploadSyntaxError, withUploadSyntaxWatch } from './upload-syntax';
-import { assertXrefAgreement, withUploadXrefRecord, type UploadParseRecord } from './upload-xref';
+import {
+  assertEncryptedOriginalAgreement, assertXrefAgreement, withUploadXrefRecord, type UploadParseRecord,
+} from './upload-xref';
+import { assertParseObjectCeiling, getParseObjectCeiling, withParseObjectCeiling } from './object-ceiling';
 import { CANONICAL_GROWTH_MESSAGE } from './canonical-result';
 
 export type CanonicalRefusalKey =
@@ -171,14 +174,16 @@ async function loadSource(bytes: Uint8Array, ignoreEncryption: boolean): Promise
     if (isLimitError(err)) return refuse('pdf_too_complex');
     if (err instanceof UploadSyntaxError) return refuse('unreadable_pdf');
     const message = err instanceof Error ? err.message : String(err);
-    return refuse(/encrypt|password|decrypt/i.test(message) ? 'encrypted' : 'unreadable_pdf');
+    if (/encrypt|password|decrypt/i.test(message)) return refuseEncrypted(bytes);
+    return refuse('unreadable_pdf');
   }
   // `ignoreEncryption` only lets pdf-lib parse an encrypted file; it never
   // decrypts it, so its strings and streams are still ciphertext. Copying
   // those pages would make a canonical file of noise (or, from an unfiltered
-  // stream, of garbage that pdf-lib happily re-encodes). Decrypt first (its
-  // object streams cannot be read yet either: the decrypted file is checked).
-  if (source.isEncrypted) refuse('encrypted');
+  // stream, of garbage that pdf-lib happily re-encodes). Decrypt first (qpdf,
+  // in the parent): `encrypted`, once the original passes what can be
+  // checked without decrypting it.
+  if (source.isEncrypted) return refuseEncrypted(bytes, { source, record });
   try {
     await withPdfDecodeBudget(async () => assertXrefAgreement(bytes, source, record));
   } catch (err) {
@@ -186,6 +191,36 @@ async function loadSource(bytes: Uint8Array, ignoreEncryption: boolean): Promise
     return refuse('unreadable_pdf');
   }
   return source;
+}
+
+/**
+ * Refuse an encrypted upload as `encrypted` (the parent decrypts it with
+ * qpdf and canonicalizes the result), or, when pdf.js would read the
+ * ORIGINAL otherwise than qpdf rewrites it, as `unreadable_pdf`: the checks
+ * that need no decryption run on the original here
+ * (assertEncryptedOriginalAgreement), since qpdf's output no longer carries
+ * its cross-reference data or linearization dictionary.
+ */
+async function refuseEncrypted(
+  bytes: Uint8Array, loaded?: { source: PDFDocument; record: UploadParseRecord },
+): Promise<never> {
+  try {
+    await withPdfDecodeBudget(async () => {
+      let parsed = loaded;
+      if (!parsed) {
+        const max = getParseObjectCeiling();
+        assertParseObjectCeiling(bytes, max);
+        const { result, record } = await withUploadXrefRecord(() => withUploadSyntaxWatch(() =>
+          withParseObjectCeiling(() => PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false }), max)));
+        parsed = { source: result, record };
+      }
+      assertEncryptedOriginalAgreement(bytes, parsed.source, parsed.record);
+    });
+  } catch (err) {
+    if (isLimitError(err)) return refuse('pdf_too_complex');
+    return refuse('unreadable_pdf');
+  }
+  return refuse('encrypted');
 }
 
 /**
