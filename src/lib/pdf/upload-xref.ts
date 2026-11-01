@@ -229,6 +229,10 @@ function skipSpace(bytes: Uint8Array, at: number): number {
   }
 }
 
+/** Whether pdf.js's lexer reads a number from a token starting with `c` (a digit, sign or point). */
+const isNumberStart = (c: number | undefined) =>
+  c !== undefined && ((c >= 0x30 && c <= 0x39) || c === 0x2b || c === 0x2d || c === 0x2e);
+
 /** A regular token (a number or a keyword) at `at` (after skipSpace), and where it ends. */
 function token(bytes: Uint8Array, at: number): { text: string; end: number } {
   let end = at;
@@ -469,9 +473,12 @@ function readXref(
     read.current = -1;
     const isFirst = first;
     first = false;
+    const at = skipSpace(bytes, start + pos);
+    const head = token(bytes, at);
+    // pdf.js's parser reads `xref` here as a command and anything that
+    // starts like a number as one (then `N G obj` and a stream).
+    const pdfJsMayRead = head.text === 'xref' || isNumberStart(bytes[at]);
     try {
-      const at = skipSpace(bytes, start + pos);
-      const head = token(bytes, at);
       let dict: PDFDict;
       if (head.text === 'xref') {
         dict = readTable(bytes, head.end, read);
@@ -500,8 +507,11 @@ function readXref(
       // half-read state into the next one (`tableState`): not followed here.
       // Only when the section `startxref` names cannot be read at all does
       // pdf.js have no trailer and rebuild its index (XRef.parse), so the
-      // caller may follow it there.
-      if (err instanceof SectionError && isFirst && options.firstMayFail) return { ...read, entries: [], topDict: undefined };
+      // caller may follow it there: when it begins as neither a table nor
+      // an object. One that begins as either and cannot be read here is
+      // refused, since pdf.js may still read it (a stream whose dictionary
+      // pdf-lib cannot parse, say) and trust it.
+      if (err instanceof SectionError && isFirst && options.firstMayFail && !pdfJsMayRead) return { ...read, entries: [], topDict: undefined };
       if (err instanceof SectionError) throw new UploadXrefError(`A cross-reference section cannot be read cleanly (${err.message})`);
       throw err;
     }
@@ -874,6 +884,13 @@ function startXref(bytes: Uint8Array, start: number, record: UploadParseRecord):
  * cross-reference data (`table`) or an index rebuilt from its bytes.
  */
 export function assertXrefAgreement(bytes: Uint8Array, doc: PDFDocument, record: UploadParseRecord): 'table' | 'rebuilt' {
+  // An object pdf-lib cannot parse may be one pdf.js reads (a dictionary
+  // with a token pdf-lib refuses, say), and it may be where pdf.js takes
+  // its cross-reference data from: refused, reached or not. (Encrypted
+  // originals are not checked here: their object streams are ciphertext.)
+  for (const [offset, { object }] of record.tops) {
+    if (object instanceof PDFInvalidObject) throw new UploadXrefError(`The PDF library cannot parse the object at offset ${offset}`);
+  }
   const header = Buffer.from(bytes.subarray(0, 1024)).indexOf('%PDF-', 0, 'latin1');
   const start = header < 0 ? 0 : header;
   const rootRef = doc.context.trailerInfo.Root;

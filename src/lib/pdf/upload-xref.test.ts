@@ -551,6 +551,77 @@ describe('when pdf.js rebuilds its index, and files ordinary writers make', () =
     expect(await inks(ok(await canonicalizeUploadedPdf(off)).bytes)).toEqual([0, 1]);
   });
 
+  /** `bytes` with `tail` appended and startxref pointed at its offset plus `skip`. */
+  const pointed = (bytes: Uint8Array, tail: string, skip = 0) => {
+    const t = text(bytes);
+    const end = t.lastIndexOf('startxref');
+    return new Uint8Array(Buffer.from(`${t.slice(0, end)}${tail}startxref\n${end + skip}\n%%EOF\n`, 'latin1'));
+  };
+
+  it('refuses an xref stream pdf.js reads whose dictionary the PDF library cannot parse (no rebuild followed)', async () => {
+    // pdf.js never checks /Type /XRef and reads `{` as a command; pdf-lib keeps an invalid
+    // object, and the rebuild scan finds no /XRef. pdf.js trusts the stream: the left square.
+    let t = '%PDF-1.7\n';
+    const at = new Map<number, number>();
+    const obj = (num: number, body: string) => {
+      if (!at.has(num)) at.set(num, t.length);
+      t += `${num} 0 obj\n${body}\nendobj\n`;
+    };
+    obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+    obj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
+    obj(3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>');
+    obj(4, `<< /Length ${LEFT_SQUARE.length} >>\nstream\n${LEFT_SQUARE}\nendstream`);
+    obj(4, `<< /Length ${RIGHT_SQUARE.length} >>\nstream\n${RIGHT_SQUARE}\nendstream`);
+    const x = t.length;
+    const rows: Array<[number, number, number]> = [[0, 0, 65535], [1, at.get(1)!, 0], [1, at.get(2)!, 0], [1, at.get(3)!, 0], [1, at.get(4)!, 0], [1, x, 0]];
+    const data = rows.map(([type, o, g]) => String.fromCharCode(type, (o >> 24) & 255, (o >> 16) & 255, (o >> 8) & 255, o & 255, g >> 8, g & 255)).join('');
+    t += `5 0 obj\n<< /W [1 4 2] /Size 6 /Root 1 0 R /Foo { /Length ${data.length} >>\nstream\n${data}\nendstream\nendobj\n`;
+    t += `startxref\n${x}\n%%EOF\n`;
+    const bytes = new Uint8Array(Buffer.from(t, 'latin1'));
+    expect(await inks(bytes)).toEqual([1, 0]);
+    await expect(mode(bytes)).rejects.toThrow(/cannot parse/);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('refuses when startxref names an object that is not a stream, rather than follow a rebuild', async () => {
+    const bytes = pointed(await simple(), '9 0 obj\n<< /Size 10 >>\nendobj\n');
+    await expect(mode(bytes)).rejects.toThrow(/cannot be read cleanly \(not a stream\)/);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('refuses when startxref names a table that cannot be read, rather than follow a rebuild', async () => {
+    const original = await simple();
+    const root = /\/Root (\d+ \d+ R)/.exec(text(original))![1];
+    // A first entry in use: pdf-lib reads past it, the check here cannot.
+    const bytes = pointed(original, `xref\n0 1\n0000000009 00000 n \ntrailer\n<< /Size 10 /Root ${root} >>\n`);
+    await expect(mode(bytes)).rejects.toThrow(/cannot be read cleanly \(first object\)/);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('refuses when startxref names what pdf.js reads as a number but not an object header', async () => {
+    const bytes = pointed(await simple(), '% x\n+9 0 obj\n<< /Size 10 >>\nendobj\n');
+    await expect(mode(bytes)).rejects.toThrow(/cannot be read cleanly \(header\)/);
+  });
+
+  it('still follows the rebuild when startxref names neither a table nor an object', async () => {
+    const bytes = pointed(await simple(), 'trailer\n<< /Size 10 >>\n');
+    expect(await mode(bytes)).toBe('rebuilt');
+    expect(await inks(ok(await canonicalizeUploadedPdf(bytes)).bytes)).toEqual([0, 1]);
+  });
+
+  it('refuses an unencrypted file with any object the PDF library cannot parse, reached or not', async () => {
+    const make = (extra: boolean) => {
+      const w = new Writer();
+      const entries = base(w);
+      entries.set(4, w.stream(4, RIGHT_SQUARE));
+      if (extra) entries.set(9, w.obj(9, '<< /Foo { /Bar 1 >>'));
+      return w.end(w.xref(entries, '/Size 10 /Root 1 0 R'));
+    };
+    expect(await inks(ok(await canonicalizeUploadedPdf(make(false))).bytes)).toEqual([0, 1]);
+    await expect(mode(make(true))).rejects.toThrow(/cannot parse the object at offset/);
+    expect(await canonicalizeUploadedPdf(make(true))).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
   /** `simple()` with object `num`'s table entry moved `by` bytes. */
   async function misplaced(num: number, by: number): Promise<Uint8Array> {
     const t = text(await simple());
