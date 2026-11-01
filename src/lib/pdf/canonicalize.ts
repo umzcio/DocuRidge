@@ -29,7 +29,7 @@ import { appendUprightPages } from './upright-page';
 import { streamsHoldInlineOptionalContent } from './optional-content-scan';
 import { UploadSyntaxError, withUploadSyntaxWatch } from './upload-syntax';
 import {
-  assertEncryptedOriginalAgreement, assertXrefAgreement, withUploadXrefRecord, type UploadParseRecord,
+  UploadPasswordError, assertEncryptedOriginalAgreement, assertXrefAgreement, withUploadXrefRecord, type UploadParseRecord,
 } from './upload-xref';
 import { assertParseObjectCeiling, getParseObjectCeiling, withParseObjectCeiling } from './object-ceiling';
 import { CANONICAL_GROWTH_MESSAGE } from './canonical-result';
@@ -42,7 +42,8 @@ export type CanonicalRefusalKey =
   | 'unsupported_form'
   | 'no_pages'
   | 'unreadable_pdf'
-  | 'pdf_too_complex';
+  | 'pdf_too_complex'
+  | 'password_protected';
 
 /**
  * The version of this canonicalizer, which the worker reports with every
@@ -218,6 +219,7 @@ async function refuseEncrypted(
     });
   } catch (err) {
     if (isLimitError(err)) return refuse('pdf_too_complex');
+    if (err instanceof UploadPasswordError) return refuse('password_protected');
     return refuse('unreadable_pdf');
   }
   return refuse('encrypted');

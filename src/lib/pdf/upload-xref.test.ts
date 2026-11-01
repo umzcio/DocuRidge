@@ -257,7 +257,7 @@ describe('cross-reference shapes pdf.js reads in ways not followed here are refu
     expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 
-  it('reports an encrypted file as encrypted before reading its object streams (they are ciphertext until decrypted)', async () => {
+  it('checks an encrypted file without reading its object streams with pdf-lib (they are ciphertext until decrypted)', async () => {
     // Object 6, compressed in object stream 5 whose data is not readable, is reachable.
     const parts: Buffer[] = [Buffer.from('%PDF-1.7\n', 'latin1')];
     const at: number[] = [];
@@ -281,7 +281,8 @@ describe('cross-reference shapes pdf.js reads in ways not followed here are refu
     ]));
     add(Buffer.from(`startxref\n${xrefAt}\n%%EOF\n`, 'latin1'));
     const bytes = new Uint8Array(Buffer.concat(parts));
-    expect(await canonicalizeUploadedPdf(bytes, { ignoreEncryption: true })).toEqual({ ok: false, key: 'encrypted' });
+    // Its encryption dictionary is a placeholder the empty user password does not open.
+    expect(await canonicalizeUploadedPdf(bytes, { ignoreEncryption: true })).toEqual({ ok: false, key: 'password_protected' });
   });
 });
 
@@ -328,6 +329,17 @@ describe('the first object pdf.js reads as a linearization dictionary', () => {
     expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 
+  it('refuses /Linearized after a key with no value (pdf.js takes the `>>` as its value and reads on)', async () => {
+    const bytes = withFirst((end) => `<< /Foo >> /Linearized 1 /L ${end} /H [1 1] /O 7 /E 1 /N 1 /T 1 >>`);
+    expect(await inks(bytes)).toEqual([1, 0]);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('refuses a first object that names /Linearized other than as its dictionary\'s key', async () => {
+    const bytes = withFirst(() => '<< /Note (/Lineari#7aed) /Kind /Linearized >>');
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
   it('accepts a first object that is not a dictionary and does not name /Linearized', async () => {
     const bytes = withFirst(() => `<< /Length 1 >>\nstream\n \nendstream`);
     expect(await inks(bytes)).toEqual([0, 1]);
@@ -369,14 +381,16 @@ function rc4(key: Uint8Array, data: Uint8Array): Buffer {
  * 1; with `swapped`, the stream's header numbers its members 9 then 6, so
  * pdf.js (by index) reads 6 as the left one and qpdf (by header) as the right.
  */
-function encryptedObjectStreamPdf(swapped: boolean): Uint8Array {
+function encryptedObjectStreamPdf(swapped: boolean, options: { userPassword?: string; trailer?: string; twice?: boolean } = {}): Uint8Array {
   const md5 = (...parts: Buffer[]) => createHash('md5').update(Buffer.concat(parts)).digest();
   const PAD = Buffer.from('28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A', 'hex');
   const id = Buffer.from(Array.from({ length: 16 }, (_, i) => i));
-  const o = rc4(md5(PAD).subarray(0, 5), PAD);
+  // /R 2: O from the (empty) owner password over the padded user password.
+  const user = Buffer.concat([Buffer.from(options.userPassword ?? '', 'latin1'), PAD]).subarray(0, 32);
+  const o = rc4(md5(PAD).subarray(0, 5), user);
   const p = Buffer.alloc(4);
   p.writeInt32LE(-4);
-  const key = md5(PAD, o, p, id).subarray(0, 5);
+  const key = md5(user, o, p, id).subarray(0, 5);
   const u = rc4(key, PAD);
   const objectKey = (num: number) => md5(key, Buffer.from([num & 255, (num >> 8) & 255, 0, 0, 0])).subarray(0, 10);
   const parts: Buffer[] = [Buffer.from('%PDF-1.7\n', 'latin1')];
@@ -394,6 +408,7 @@ function encryptedObjectStreamPdf(swapped: boolean): Uint8Array {
   obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
   obj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
   obj(3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources 6 0 R /Contents 4 0 R >>');
+  if (options.twice) stream(4, '', '/X Do');
   stream(4, '', '/X Do');
   const [left, right] = ['<< /XObject << /X 7 0 R >> >>', '<< /XObject << /X 8 0 R >> >>'];
   const header = swapped ? `9 0 6 ${left.length + 1}` : `6 0 9 ${left.length + 1}`;
@@ -409,7 +424,7 @@ function encryptedObjectStreamPdf(swapped: boolean): Uint8Array {
   const data = Buffer.from(rows.flatMap(([t, off, g]) => [t, (off >> 8) & 255, off & 255, g]));
   const encrypt = `/Encrypt << /Filter /Standard /V 1 /R 2 /Length 40 /P -4 /O <${o.toString('hex')}> /U <${u.toString('hex')}> >>`;
   parts.push(
-    Buffer.from(`10 0 obj\n<< /Type /XRef /Size 11 /W [1 2 1] /Root 1 0 R ${encrypt} /ID [<${id.toString('hex')}> <${id.toString('hex')}>] /Length ${data.length} >>\nstream\n`, 'latin1'),
+    Buffer.from(`10 0 obj\n<< /Type /XRef ${options.trailer ?? '/Size 11'} /W [1 2 1] /Root 1 0 R ${encrypt} /ID [<${id.toString('hex')}> <${id.toString('hex')}>] /Length ${data.length} >>\nstream\n`, 'latin1'),
     data, Buffer.from(`\nendstream\nendobj\nstartxref\n${xrefAt}\n%%EOF\n`, 'latin1'),
   );
   return new Uint8Array(Buffer.concat(parts));
@@ -426,6 +441,20 @@ describe('an encrypted original is checked before qpdf rewrites it', () => {
     const bytes = encryptedObjectStreamPdf(true);
     expect(await inks(bytes)).toEqual([1, 0]);
     expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('refuses as password protected an original only its user password opens, though qpdf would open it with the empty owner password', async () => {
+    const bytes = encryptedObjectStreamPdf(false, { userPassword: 'x' });
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'password_protected' });
+  });
+
+  it.each([
+    ['an object defined twice', { twice: true }],
+    ['no /Size', { trailer: '' }],
+    ['a /Size by reference', { trailer: '/Size 2 0 R' }],
+    ['an entry past /Size', { trailer: '/Size 10 /Index [0 11]' }],
+  ])('refuses an encrypted original that qpdf would treat as damaged and rebuild: %s', async (_name, options) => {
+    expect(await canonicalizeUploadedPdf(encryptedObjectStreamPdf(false, options))).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 
   it.each([

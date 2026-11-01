@@ -39,6 +39,15 @@ import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { emptyPasswordStreams, firstId } from './standard-security';
 import { pdfJsNameValue, pdfJsNumberValue } from './upload-syntax';
 
+/** An encrypted upload the empty user password does not open: pdf.js shows it only with its password. */
+export class UploadPasswordError extends Error {
+  readonly code = 'upload_password';
+  constructor() {
+    super('The PDF opens only with a password');
+    this.name = 'UploadPasswordError';
+  }
+}
+
 /** pdf.js would read some object of the upload from another definition than pdf-lib. */
 export class UploadXrefError extends Error {
   readonly code = 'upload_xref';
@@ -276,6 +285,7 @@ class SectionError extends Error {}
 /** An entry as pdf.js records it: the first for its number wins; every one is kept in `all`. */
 function note(read: XrefRead, num: number, entry: Entry): void {
   read.entries[num] ??= entry;
+  if (!entry.free) read.highest = Math.max(read.highest, num);
   let list = read.all.get(num);
   if (!list) read.all.set(num, (list = []));
   list.push(entry);
@@ -338,6 +348,8 @@ interface XrefRead {
   entries: Entry[];
   /** Every entry read for each number, in the order pdf.js reads them. */
   all: Map<number, Entry[]>;
+  /** The highest number any section listed. */
+  highest: number;
   topDict?: PDFDict;
   /** Every trailer or xref-stream dictionary read, in order. */
   dicts: PDFDict[];
@@ -436,7 +448,7 @@ function readStream(stream: PDFRawStream, read: XrefRead): PDFDict {
 
 /** pdf.js's `readXRef` from `startxref`: its entries, and its first trailer (`topDict`), if any. */
 function readXref(bytes: Uint8Array, start: number, startxref: number, record: UploadParseRecord): XrefRead {
-  const read: XrefRead = { entries: [], all: new Map(), dicts: [] };
+  const read: XrefRead = { entries: [], all: new Map(), highest: -1, dicts: [] };
   const queue = [startxref];
   const parsed = new Set<number>();
   const xrefStms = new Set<number>();
@@ -481,7 +493,7 @@ function readXref(bytes: Uint8Array, start: number, startxref: number, record: U
 
 /** pdf.js's `XRef.indexObjects`: the index it rebuilds from the raw bytes, and the trailer dictionaries it finds. */
 function indexObjects(bytes: Uint8Array, start: number, record: UploadParseRecord): XrefRead {
-  const read: XrefRead = { entries: [], all: new Map(), dicts: [] };
+  const read: XrefRead = { entries: [], all: new Map(), highest: -1, dicts: [] };
   const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('latin1');
   const endobj = /\b(endobj|\d+\s+\d+\s+obj|xref|trailer\s*<<)\b/g;
   const startxrefRe = /\b(startxref|\d+\s+\d+\s+obj)\b/g;
@@ -653,55 +665,31 @@ interface Linearization {
   pageFirst: number;
 }
 
-/** How far into the first object a /Linearized name is looked for; a dictionary not closed by then counts as naming it. */
+/** How far past the first object's start /Linearized is looked for when no `endobj` comes sooner. */
 const LINEARIZED_SCAN = 1024 * 1024;
 
 /**
- * Whether the first object, as pdf.js's `Linearization.create` lexes it
- * (`N G obj` then a dictionary, read with no table and no streams), names
- * /Linearized anywhere up to the dictionary's end: a cheap token scan
- * (strings, hex strings and comments skipped, names decoded as pdf.js
- * decodes them), not a parse.
+ * Whether the first object, when pdf.js's `Linearization.create` would lex
+ * it as one (`N G obj`), holds the name /Linearized (decoded as pdf.js
+ * decodes names) anywhere from its start to the first `endobj`, or within
+ * LINEARIZED_SCAN bytes when there is none. No parse: pdf.js reads the
+ * dictionary its own way (a key with no value takes the `>>` as its value
+ * and reads on, a key that is not a name is skipped), so any mention counts.
  */
 function namesLinearized(bytes: Uint8Array, start: number): boolean {
-  const n = readToken(bytes, skipSpace(bytes, start));
+  const from = skipSpace(bytes, start);
+  const n = readToken(bytes, from);
   const g = readToken(bytes, n.end);
   const keyword = readToken(bytes, g.end);
   if (typeof n.value !== 'number' || typeof g.value !== 'number' || keyword.value !== 'obj') return false;
-  let at = skipSpace(bytes, keyword.end);
-  if (bytes[at] !== 0x3c || bytes[at + 1] !== 0x3c) return false;
-  const limit = Math.min(bytes.length, at + LINEARIZED_SCAN);
-  let depth = 0;
-  while (at < limit) {
-    const c = bytes[at]!;
-    if (c === 0x3c && bytes[at + 1] === 0x3c) {
-      depth++;
-      at += 2;
-    } else if (c === 0x3e && bytes[at + 1] === 0x3e) {
-      if (--depth === 0) return false;
-      at += 2;
-    } else if (c === 0x25) {
-      while (at < limit && bytes[at] !== 0x0a && bytes[at] !== 0x0d) at++;
-    } else if (c === 0x28) {
-      let nesting = 0;
-      for (; at < limit; at++) {
-        if (bytes[at] === 0x5c) at++;
-        else if (bytes[at] === 0x28) nesting++;
-        else if (bytes[at] === 0x29 && --nesting === 0) break;
-      }
-      at++;
-    } else if (c === 0x3c) {
-      while (at < limit && bytes[at] !== 0x3e) at++;
-      at++;
-    } else if (c === 0x2f) {
-      const name = token(bytes, at + 1);
-      if (pdfJsNameValue(name.text) === 'Linearized') return true;
-      at = Math.max(name.end, at + 1);
-    } else {
-      at++;
-    }
+  const endobj = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).indexOf('endobj', keyword.end, 'latin1');
+  const limit = endobj < 0 ? Math.min(bytes.length, from + LINEARIZED_SCAN) : endobj;
+  for (let at = keyword.end; at < limit; at++) {
+    if (bytes[at] !== 0x2f) continue;
+    const name = token(bytes, at + 1);
+    if (pdfJsNameValue(name.text) === 'Linearized') return true;
   }
-  return true;
+  return false;
 }
 
 /**
@@ -714,12 +702,14 @@ function namesLinearized(bytes: Uint8Array, start: number): boolean {
  */
 function linearization(bytes: Uint8Array, start: number, record: UploadParseRecord): Linearization | undefined {
   const first = record.tops.get(skipSpace(bytes, start))?.object;
-  if (!(first instanceof PDFDict) || first instanceof PDFStream) {
-    if (namesLinearized(bytes, start)) {
-      throw new UploadXrefError('The first object names /Linearized, but is not a dictionary the PDF library parsed');
-    }
-    return undefined;
+  const named = namesLinearized(bytes, start);
+  const plain = first instanceof PDFDict && !(first instanceof PDFStream);
+  // A mention pdf-lib did not parse as a plain dictionary's own /Linearized
+  // entry may still be one to pdf.js: refused.
+  if (named && !(plain && first.has(PDFName.of('Linearized')))) {
+    throw new UploadXrefError('The first object names /Linearized, but not as a key of a dictionary the PDF library parsed');
   }
+  if (!plain) return undefined;
   const lin = first.get(PDFName.of('Linearized'));
   if (!(lin instanceof PDFNumber && lin.asNumber() > 0)) return undefined;
   const int = (key: string, zero = false) => {
@@ -888,6 +878,18 @@ export function assertEncryptedOriginalAgreement(bytes: Uint8Array, doc: PDFDocu
   const start = header < 0 ? 0 : header;
   const table = readXref(bytes, start, startXref(bytes, start, record), record);
   if (!table.topDict) throw new UploadXrefError('pdf.js would rebuild the cross-reference data of this encrypted file');
+  // What qpdf treats as damage, and rebuilds from the raw bytes (keeping
+  // the last definition of an object) where pdf.js trusts the table: an
+  // object defined twice, a missing or unusable /Size, an entry past it.
+  if (record.redefined.size > 0) throw new UploadXrefError('An encrypted file defines an object more than once');
+  for (const dict of table.dicts) {
+    const size = direct(dict, 'Size');
+    if (!(size instanceof PDFNumber && Number.isSafeInteger(size.asNumber()) && size.asNumber() >= 0)) {
+      throw new UploadXrefError('An encrypted file\'s cross-reference /Size is not a direct non-negative integer');
+    }
+  }
+  const size = (table.topDict.get(PDFName.of('Size')) as PDFNumber).asNumber();
+  if (table.highest >= size) throw new UploadXrefError('An encrypted file lists an object past its /Size');
   const lookupDirect = (value: PDFObject | undefined): PDFObject | undefined => {
     if (!(value instanceof PDFRef)) return value;
     const read = resolve(bytes, start, table.entries, record, value);
@@ -925,14 +927,15 @@ export function assertEncryptedOriginalAgreement(bytes: Uint8Array, doc: PDFDocu
       throw new UploadXrefError('The linearization dictionary names another first page or page count than the page tree');
     }
   }
-  if (compressed.size === 0) return;
-
+  // pdf.js opens the file only with its user password; qpdf, given none,
+  // also tries the empty password as the OWNER password, and would decrypt
+  // a file the sender could not have read without its password.
   const encrypt = lookupDirect(table.topDict.get(PDFName.of('Encrypt')));
   if (!(encrypt instanceof PDFDict)) throw new UploadXrefError('The encryption dictionary is not an uncompressed object');
   const decrypt = emptyPasswordStreams(encrypt, firstId(lookupDirect(table.topDict.get(PDFName.of('ID')))), lookupDirect);
-  // A user password: qpdf will not decrypt the file, which is refused then.
-  if (decrypt === 'password') return;
-  if (typeof decrypt === 'string') throw new UploadXrefError(`An encrypted file with object streams and ${decrypt}`);
+  if (decrypt === 'password') throw new UploadPasswordError();
+  if (typeof decrypt === 'string') throw new UploadXrefError(`An encrypted file with ${decrypt}`);
+  if (compressed.size === 0) return;
 
   for (const [streamNum, members] of compressed) {
     const container = table.entries[streamNum];

@@ -113,6 +113,7 @@ describe('canonical refusal table', () => {
       no_pages: 'unreadable_pdf',
       unreadable_pdf: 'unreadable_pdf',
       pdf_too_complex: 'pdf_too_complex',
+      password_protected: 'password_protected',
     };
     for (const [key, code] of Object.entries(codes)) {
       expect(canonicalRefusalUploadCode(key as CanonicalRefusalKey)).toBe(code);

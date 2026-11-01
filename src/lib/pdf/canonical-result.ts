@@ -62,6 +62,8 @@ export const CANONICAL_REFUSAL_MESSAGES: Record<CanonicalRefusalKey, string> = {
   unreadable_pdf: 'PDF file looks corrupted or unreadable. Try re-saving from your PDF tool and uploading again.',
   pdf_too_complex:
     'This PDF is too large or complex for DocuRidge to process. Try re-saving or printing it to a new PDF and uploading again.',
+  password_protected:
+    'This PDF requires a password to open. Open it in a PDF reader, save a copy without the password, and re-upload.',
 };
 
 /**
@@ -87,6 +89,7 @@ const UPLOAD_CODES: Record<CanonicalRefusalKey, UploadValidationCode> = {
   no_pages: 'unreadable_pdf',
   unreadable_pdf: 'unreadable_pdf',
   pdf_too_complex: 'pdf_too_complex',
+  password_protected: 'password_protected',
 };
 
 /** The upload error code a refusal is reported under. */
