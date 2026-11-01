@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { deflateSync } from 'node:zlib';
-import { PDFDict, PDFDocument, PDFName, PDFRef } from 'pdf-lib';
+import { PDFDict, PDFDocument, PDFName, PDFNumber, PDFRef } from 'pdf-lib';
 import { verifySealedPdf } from './sealed-pdf';
 import { checkPdfStructure } from './pdf-structure';
 import { sealedContentDigestFromBytes } from '../pdf/content-digest';
@@ -636,6 +636,130 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
       expect(result.reason).toContain(`${fontRef(doc).objectNumber} 1 R`);
     });
   });
+
+  describe('number spelling (number_encoding)', () => {
+    /** The page with its first content reference spelled `spelled 0 R`. */
+    const respelledContents = (spelled: string): ObjectBody[] => {
+      const content = pageContentRef(doc).objectNumber;
+      return withBody(doc.getPage(0).ref.objectNumber, (b) => edit(b, (t) => {
+        const out = t.replace(new RegExp(`(?<![\\d.])${content} 0 R`), `${spelled} 0 R`);
+        expect(out).not.toBe(t);
+        return out;
+      }));
+    };
+    /** Replace `from` with `to` (same length, so every offset stays put) once in the written file. */
+    const patch = (bytes: Uint8Array, from: string, to: string): Uint8Array => {
+      expect(to.length).toBe(from.length);
+      const text = Buffer.from(bytes).toString('latin1');
+      expect(text.indexOf(from)).toBeGreaterThanOrEqual(0);
+      return Buffer.from(text.replace(from, to), 'latin1');
+    };
+
+    it('refuses a /Contents reference respelled N.00000000000000000000001 0 R, which pdf.js drops from the page', async () => {
+      // pdf-lib reads the token with Number() and resolves object N, so the
+      // digest is the genuine one; pdf.js reads a non-integer, makes no
+      // reference of it, and draws nothing of that stream.
+      const content = pageContentRef(doc).objectNumber;
+      await expectRefusedBeforeDigest(writeClassic(respelledContents(`${content}.00000000000000000000001`), trailer), 'number_encoding');
+    });
+
+    const RESPELLINGS: [string, (n: number) => string][] = [
+      ['N.0', (n) => `${n}.0`],
+      ['+N', (n) => `+${n}`],
+      ['0N', (n) => `0${n}`],
+      ['N.', (n) => `${n}.`],
+    ];
+    for (const [name, spelled] of RESPELLINGS) {
+      it(`refuses a reference whose object number is not plain digits: ${name} 0 R`, async () => {
+        await expectRefusedBeforeDigest(writeClassic(respelledContents(spelled(pageContentRef(doc).objectNumber)), trailer), 'number_encoding');
+      });
+    }
+
+    it('refuses a reference to a negative object number', async () => {
+      const result = await verify(writeClassic(respelledContents(`-${pageContentRef(doc).objectNumber}`), trailer));
+      expect(result.code).toBe('number_encoding');
+      expect(result.reason).toMatch(/plain digits/);
+    });
+
+    it('refuses a reference whose generation is spelled 0.0', async () => {
+      const content = pageContentRef(doc).objectNumber;
+      const bytes = writeClassic(withBody(doc.getPage(0).ref.objectNumber, (b) => edit(b, (t) => t.replace(new RegExp(`(?<![\\d.])${content} 0 R`), `${content} 0.0 R`))), trailer);
+      await expectRefusedBeforeDigest(bytes, 'number_encoding');
+    });
+
+    it('refuses a respelled reference inside an object stream', async () => {
+      const page = doc.getPage(0).ref.objectNumber;
+      const member = respelledContents(`${pageContentRef(doc).objectNumber}.00000000000000000000001`).find((o) => o.num === page)!;
+      const bytes = writeWithObjectStream(objects.filter((o) => o.num !== page), { num: nextNumber(), members: [member] }, trailer);
+      await expectRefusedBeforeDigest(bytes, 'number_encoding');
+    });
+
+    it('refuses /Rotate 89.999999999999993, which pdf-lib reads as 90 and pdf.js as a non-multiple of 90 (so 0)', async () => {
+      const page = doc.getPage(0).ref.objectNumber;
+      const rotated = (value: string) => writeClassic(withBody(page, (b) => appendToDict(b, `/Rotate ${value}`)), trailer);
+      expect(await sealedContentDigestFromBytes(rotated('89.999999999999993'))).toEqual(await sealedContentDigestFromBytes(rotated('90')));
+      const result = await verify(rotated('89.999999999999993'));
+      expect(result.code).toBe('number_encoding');
+      expect(result.checks).toEqual([]);
+    });
+
+    it('refuses a number pdf-lib writes as is but pdf.js reads as an integer (0.9999999999999999 is 1 to pdf.js)', async () => {
+      const catalog = catalogNumOf(doc);
+      const result = await verify(writeClassic(withBody(catalog, (b) => appendToDict(b, '/X 0.9999999999999999')), trailer));
+      expect(result.code).toBe('number_encoding');
+      expect(result.reason).toMatch(/pdf\.js reads the number 0\.9999999999999999 as 1/);
+    });
+
+    it('accepts every number as pdf-lib writes it: fractions, negatives, and its rescaled tiny and huge values', async () => {
+      // pdf-lib rescales values String() would write with an exponent, and
+      // those digits need not be the shortest spelling of the double read back.
+      const values = [0.5, -3, -0.25, 612, 0.30000000000000004, -103.33519282824753, -3.4101423812216147e-10, 1.5e-7];
+      const spelled = values.map((v) => serialize(PDFNumber.of(v)).toString('latin1'));
+      expect(spelled).toContain('-0.0000000003410142381221615');
+      expect(PDFNumber.of(Number('-0.0000000003410142381221615')).toString()).not.toBe('-0.0000000003410142381221615');
+      const bytes = writeClassic(withBody(catalogNumOf(doc), (b) => appendToDict(b, `/X [${spelled.join(' ')}]`)), trailer);
+      await expect(checkPdfStructure(bytes)).resolves.toBeUndefined();
+    });
+
+    it('refuses a leading zero in an object header', async () => {
+      const catalog = catalogNumOf(doc);
+      const bytes = patch(writeClassic(objects, trailer), `\n${catalog} 0 obj\n`, `\n0${catalog} 0 obj`);
+      const result = await verify(bytes);
+      expect(result.code).toBe('number_encoding');
+      expect(result.reason).toMatch(/object header/);
+    });
+
+    it('refuses a leading zero in startxref', async () => {
+      const bytes = writeClassic(objects, trailer);
+      const at = /startxref\n(\d+)\n%%EOF\n$/.exec(Buffer.from(bytes).toString('latin1'))!;
+      const result = await verify(patch(bytes, `startxref\n${at[1]}\n%%EOF\n`, `startxref\n0${at[1]}\n%%EOF`));
+      expect(result.code).toBe('number_encoding');
+      expect(result.reason).toMatch(/startxref/);
+    });
+
+    it('refuses a leading zero in a cross-reference subsection header', async () => {
+      const result = await verify(writeClassic(objects, trailer, { xrefHeader: `00 ${nextNumber()}` }));
+      expect(result.code).toBe('number_encoding');
+      expect(result.reason).toMatch(/subsection header/);
+    });
+
+    it('refuses a leading zero in an object stream\'s offset pairs', async () => {
+      const font = bodyOf(fontRef(doc).objectNumber);
+      const bytes = writeWithObjectStream(objects.filter((o) => o.num !== font.num), { num: nextNumber(), members: [font] }, trailer);
+      const result = await verify(patch(bytes, `stream\n${font.num} 0 `, `stream\n${font.num} 00`));
+      expect(result.code).toBe('number_encoding');
+      expect(result.reason).toMatch(/object stream/);
+    });
+
+    it('refuses a respelled /Length or /W, which both readers must take as the same integer', async () => {
+      const font = bodyOf(fontRef(doc).objectNumber);
+      const bytes = writeWithObjectStream(objects.filter((o) => o.num !== font.num), { num: nextNumber(), members: [font] }, trailer, {
+        xrefDict: (d) => d.replace('/W [1 4 2]', '/W [1 4.0 2]'),
+      });
+      expect((await verify(bytes)).code).toBe('number_encoding');
+    });
+  });
+
 });
 
 function catalogNumOf(doc: PDFDocument): number {

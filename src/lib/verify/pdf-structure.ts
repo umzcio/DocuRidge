@@ -89,6 +89,21 @@
  *                         other than 0: pdf.js fetches an object stream only
  *                         as generation 0 (pdf-lib takes it at any), and the
  *                         sealer writes only generation 0
+ *   number_encoding       a number not spelled exactly as pdf-lib writes its
+ *                         value (`7.0`, `+7`, `07`, `.5`,
+ *                         `89.999999999999993`), one pdf.js's digit-by-digit
+ *                         arithmetic reads as another integer or as an
+ *                         integer where pdf-lib reads a fraction (or the
+ *                         reverse), or a reference whose object or
+ *                         generation number is not a plain digit string:
+ *                         pdf-lib reads every number with Number(), pdf.js
+ *                         accumulates digits and makes a reference only of
+ *                         integer tokens, so `7.00000000000000000000001 0 R`
+ *                         is object 7 to pdf-lib (and the digest) and no
+ *                         object at all to a viewer. Object headers, the
+ *                         classic xref's subsection headers, object-stream
+ *                         offset pairs and `startxref` must be plain digits
+ *                         without leading zeros, as pdf-lib writes them
  *
  * When all of that holds, the object pdf-lib holds for every number is the
  * one a conforming reader fetches through the xref, read the same way, so
@@ -148,11 +163,12 @@ export type PdfStructureCode =
   | 'stream_filter'
   | 'object_framing'
   | 'object_generation'
+  | 'number_encoding'
   | 'unreferenced_payload'
   | 'trailer_info';
 
 /** Codes recorded while parsing (the first problem of each is reported). */
-type ParseProblemCode = 'stream_framing' | 'name_encoding' | 'object_stream_layout' | 'object_framing' | 'object_generation';
+type ParseProblemCode = 'stream_framing' | 'name_encoding' | 'object_stream_layout' | 'object_framing' | 'object_generation' | 'number_encoding';
 
 export class PdfStructureError extends Error {
   constructor(
@@ -192,6 +208,8 @@ interface ObjectParserInternals {
   parseDict(): PDFDict;
   parseDictOrStream(): PDFObject;
   parseName(): PDFName;
+  parseNumberOrRef(): PDFObject;
+  parseRawNumber(): number;
   skipComment(): boolean;
 }
 
@@ -251,6 +269,7 @@ interface ParsedLayout {
 
 const PDF_WHITESPACE = '[\\x00\\x09\\x0a\\x0c\\x0d\\x20]';
 const TAIL = new RegExp(`startxref${PDF_WHITESPACE}+(\\d+)${PDF_WHITESPACE}+%%EOF${PDF_WHITESPACE}*$`);
+const OBJECT_HEADER = new RegExp(`^(\\d+)${PDF_WHITESPACE}+(\\d+)${PDF_WHITESPACE}+obj`);
 const CR = 0x0d;
 const LF = 0x0a;
 
@@ -292,6 +311,93 @@ function directInteger(value: PDFObject | undefined): number | undefined {
 }
 
 /**
+ * Whether bytes[start, end) are an optional `-` and at most 15 digits without
+ * a leading zero (not `-0`): an integer as pdf-lib writes it, which pdf.js
+ * reads alike. The common case, checked without building a string.
+ */
+function integerAt(bytes: Uint8Array, start: number, end: number): boolean {
+  const from = bytes[start] === 0x2d ? start + 1 : start;
+  const digits = end - from;
+  if (digits < 1 || digits > 15 || (bytes[from] === 0x30 && (digits > 1 || from > start))) return false;
+  for (let i = from; i < end; i++) if (bytes[i]! < 0x30 || bytes[i]! > 0x39) return false;
+  return true;
+}
+
+/** A non-negative integer spelled as pdf-lib writes one: plain digits, no leading zero, in the safe range. */
+function isPlainInteger(raw: string): boolean {
+  return /^(?:0|[1-9]\d*)$/.test(raw) && Number.isSafeInteger(Number(raw));
+}
+
+/** The double `steps` units in the last place from `x` (away from zero for positive steps). */
+function ulpStep(x: number, steps: number): number {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, x);
+  view.setBigInt64(0, view.getBigInt64(0) + BigInt(steps));
+  return view.getFloat64(0);
+}
+
+/**
+ * Whether pdf-lib writes some value as exactly `raw` (`PDFNumber`'s
+ * numberToString: shortest round-trip decimal, never an exponent). Where
+ * String() would use an exponent (below 1e-6 or from 1e21), numberToString
+ * rescales, and its digits can belong to a double a unit or two in the last
+ * place from the one Number() reads back (never more than 2 in 700,000
+ * random values), so neighbours up to 4 units away count too.
+ */
+function writtenByPdfLib(raw: string, value: number): boolean {
+  const plain = String(value);
+  if (!plain.includes('e')) return plain === raw; // numberToString is String() here
+  if (PDFNumber.of(value).toString() === raw) return true;
+  for (let steps = 1; steps <= 4; steps++) {
+    if (PDFNumber.of(ulpStep(value, steps)).toString() === raw || PDFNumber.of(ulpStep(value, -steps)).toString() === raw) return true;
+  }
+  return false;
+}
+
+/**
+ * The value pdf.js's lexer (`Lexer.getNumber`) gives `raw`, for the spellings
+ * `writtenByPdfLib` accepts (`-?digits[.digits]`): it accumulates every digit
+ * into one double and divides once by a power of ten, so past 2^53 its value
+ * can differ from Number()'s.
+ */
+function pdfJsNumber(raw: string): number {
+  const sign = raw.startsWith('-') ? -1 : 1;
+  let base = 0;
+  let divideBy = 0;
+  for (let i = sign < 0 ? 1 : 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c === 0x2e) {
+      divideBy = 1;
+    } else {
+      if (divideBy !== 0) divideBy *= 10;
+      base = base * 10 + (c - 0x30);
+    }
+  }
+  return sign * (divideBy !== 0 ? base / divideBy : base);
+}
+
+/**
+ * What is wrong with the number pdf-lib read as `value` from `raw`, or
+ * undefined. It must be spelled as pdf-lib writes numbers, and pdf.js must
+ * not read it differently where that matters: as an integer where pdf-lib
+ * reads a fraction or the reverse, or as another integer (`0.9999999999999999`
+ * is 1 to pdf.js). A difference in the last place of a fraction is not
+ * refused: pdf-lib's own output has those, and they change nothing a viewer
+ * draws.
+ */
+function numberProblem(raw: string, value: number): string | undefined {
+  if (!writtenByPdfLib(raw, value)) {
+    return `The number ${shownName(raw)} is not written the way pdf-lib writes ${PDFNumber.of(value).toString()}`;
+  }
+  // Up to 15 characters hold at most 15 digits, which pdf.js accumulates exactly.
+  const viewer = raw.length > 15 ? pdfJsNumber(raw) : value;
+  if (viewer !== value && (Number.isInteger(viewer) || Number.isInteger(value))) {
+    return `pdf.js reads the number ${raw} as ${viewer}, pdf-lib as ${value}`;
+  }
+  return undefined;
+}
+
+/**
  * `stream` then exactly CRLF or LF, then `/Length` bytes of data, an optional
  * EOL, `endstream`, whitespace and `endobj`: the one framing on which pdf.js
  * (data after the first EOL, length from /Length) and pdf-lib (data right
@@ -330,9 +436,10 @@ interface SyntaxWatch {
  * Instrument one pdf-lib parser instance (the file's, or an object
  * stream's): every name it reads must be spelled exactly as pdf-lib writes
  * that name (`asString()`: `#xx` with upper-case hex, only for characters
- * that need it), every dictionary must spell each key once, every reference
- * must be to generation 0, no comment may sit inside an object, and each
- * stream's data range is reported.
+ * that need it), every dictionary must spell each key once, every number
+ * must be spelled as pdf-lib writes it and read alike by pdf.js, every
+ * reference must be two plain digit strings and to generation 0, no comment
+ * may sit inside an object, and each stream's data range is reported.
  *
  * pdf-lib skips a comment wherever it skips whitespace, so a comment inside a
  * signed object leaves the digest unchanged; pdf.js's raw-bytes repair reads
@@ -388,6 +495,37 @@ function watchObjectSyntax(parser: ObjectParserInternals, watch: SyntaxWatch): v
       frame.keys.add(name);
     }
     return name;
+  };
+
+  // Every number is read by parseRawNumber; parseNumberOrRef reads one, or two
+  // and an `R` for a reference, whose extents are kept to check both.
+  const extents: number[] = [];
+  const parseRawNumber = parser.parseRawNumber.bind(parser);
+  parser.parseRawNumber = (): number => {
+    const start = parser.bytes.offset();
+    const value = parseRawNumber();
+    const end = parser.bytes.offset();
+    extents.push(start, end);
+    if (!integerAt(parser.bytes.bytes, start, end)) {
+      const wrong = numberProblem(latin1(parser.bytes.bytes, start, end), value);
+      if (wrong) watch.problem('number_encoding', `${wrong}; pdf-lib and viewers can read different values, or different objects, from it.`);
+    }
+    return value;
+  };
+  const parseNumberOrRef = parser.parseNumberOrRef.bind(parser);
+  parser.parseNumberOrRef = (): PDFObject => {
+    extents.length = 0;
+    const object = parseNumberOrRef();
+    if (object instanceof PDFRef) {
+      const [num, gen] = [latin1(parser.bytes.bytes, extents[0]!, extents[1]!), latin1(parser.bytes.bytes, extents[2]!, extents[3]!)];
+      if (!isPlainInteger(num) || !isPlainInteger(gen)) {
+        watch.problem(
+          'number_encoding',
+          `The reference ${shownName(`${num} ${gen}`)} R does not spell its object and generation numbers as plain digits; pdf.js makes a reference only of integer tokens, so a viewer drops the object pdf-lib resolves.`,
+        );
+      }
+    }
+    return object;
   };
 
   const skipComment = parser.skipComment.bind(parser);
@@ -534,6 +672,11 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
     const inner = assigned;
     assigned = undefined;
     define(ref.objectNumber, { kind: 'top', gen: ref.generationNumber, offset });
+    // pdf-lib reads `N G obj` with parseRawInt (digits only); it writes no leading zeros.
+    const header = OBJECT_HEADER.exec(latin1(bytes, offset, Math.min(bytes.length, offset + 64)));
+    if (header && !(isPlainInteger(header[1]!) && isPlainInteger(header[2]!))) {
+      problem('number_encoding', `The object header ${shownName(header[0])} is not written as pdf-lib writes one (plain digits, no leading zeros).`);
+    }
     // pdf-lib reads on when `endobj` is missing: it must follow the body
     // after nothing but whitespace, and end where pdf-lib stopped.
     const end = parser.bytes.offset();
@@ -809,6 +952,34 @@ function interObjectProblem(bytes: Uint8Array, layout: ParsedLayout, tailStart: 
 }
 
 /**
+ * The integers pdf-lib reads outside any object (with parseRawInt, digits
+ * only): `startxref`, the classic table's subsection headers, and each
+ * object stream's object-number/offset pairs. pdf-lib writes them as plain
+ * digits without leading zeros (the table's 20-byte entries are zero-padded
+ * by design and checked with the table). Returns what is wrong, or undefined.
+ */
+function headerNumberProblem(bytes: Uint8Array, layout: ParsedLayout, startxref: string): string | undefined {
+  if (!isPlainInteger(startxref)) return `startxref ${shownName(startxref)}`;
+  const [section] = layout.classicSections;
+  if (section) {
+    const table = latin1(bytes, section.offset, layout.trailerEnds[0] ?? bytes.length);
+    const end = table.indexOf('trailer');
+    for (const line of table.slice('xref'.length, end < 0 ? table.length : end).split(/\r\n|\r|\n/)) {
+      const tokens = line.split(' ').filter((t) => t !== '');
+      if (tokens.length === 2 && !tokens.every(isPlainInteger)) return `the cross-reference subsection header ${shownName(line)}`;
+    }
+  }
+  for (const { data, dict, stream } of layout.objectStreams) {
+    const first = directInteger(dict.get(PDFName.of('First')));
+    if (first === undefined) continue;
+    const tokens = latin1(data, 0, Math.min(first, data.length)).split(new RegExp(`${PDF_WHITESPACE}+`)).filter((t) => t !== '');
+    const wrong = tokens.find((t) => !isPlainInteger(t));
+    if (wrong !== undefined) return `the number ${shownName(wrong)} in the header of object stream ${stream}`;
+  }
+  return undefined;
+}
+
+/**
  * Throws `PdfStructureError` unless `bytes` is a single-revision PDF whose
  * cross-reference data resolves every object to the one pdf-lib parsed.
  *
@@ -886,7 +1057,15 @@ export async function checkPdfStructure(
   const generation = layout.problems.get('object_generation');
   if (generation) fail(generation, 'object_generation');
 
-  // 4. Every object is written in a shape pdf.js reads as pdf-lib does, and
+  // 4. Every number is spelled as pdf-lib writes it, and every reference is
+  //    two plain digit strings: pdf.js makes a reference only of integer
+  //    tokens, and reads some spellings pdf-lib takes for an integer otherwise.
+  const numbers = layout.problems.get('number_encoding');
+  if (numbers) fail(numbers, 'number_encoding');
+  const header = headerNumberProblem(bytes, layout, tail[1]!);
+  if (header) fail(`The file is not written as pdf-lib writes one (${header} is not plain digits without leading zeros).`, 'number_encoding');
+
+  // 5. Every object is written in a shape pdf.js reads as pdf-lib does, and
   //    nothing but whitespace lies between objects.
   for (const code of ['stream_framing', 'name_encoding', 'object_stream_layout', 'object_framing'] as const) {
     const message = layout.problems.get(code);
@@ -928,7 +1107,7 @@ export async function checkPdfStructure(
     fail('The trailer /Root is not the catalog pdf-lib resolves.', 'xref_mismatch');
   }
 
-  // 5. The xref resolves every object to exactly the definition pdf-lib holds,
+  // 6. The xref resolves every object to exactly the definition pdf-lib holds,
   //    and lists every object pdf-lib holds.
   const listed = new Set<number>();
   for (const entry of xref.entries) {
@@ -956,7 +1135,7 @@ export async function checkPdfStructure(
     fail(`Object ${n} is defined in the file but not resolved by the cross-reference table.`, 'xref_mismatch');
   }
 
-  // 6. (Sealed PDFs only.) Nothing outside the signed document can stand in for it.
+  // 7. (Sealed PDFs only.) Nothing outside the signed document can stand in for it.
   if (options.unreferencedPayloads) {
     const info = trailerInfoProblem(layout.context, xref.dict);
     if (info) fail(`The trailer /Info ${info}; it may hold only plain values.`, 'trailer_info');
@@ -977,7 +1156,6 @@ export async function checkPdfStructure(
  */
 const REPAIR_SPACE = '[\\x00\\x09-\\x0d\\x20\\xa0]';
 const RECOVERY_TOKEN = new RegExp(`\\d${REPAIR_SPACE}+\\d+${REPAIR_SPACE}+obj|endobj|xref|trailer`);
-const OBJECT_HEADER = new RegExp(`^\\d+${PDF_WHITESPACE}+\\d+${PDF_WHITESPACE}+obj`);
 
 /** True when `value` holds a reference at any depth. */
 function holdsReference(value: PDFObject): boolean {
