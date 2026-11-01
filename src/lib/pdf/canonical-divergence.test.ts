@@ -5,7 +5,7 @@
  * pdf.js on a canvas, as the builder and the signing page do.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDict, PDFDocument, PDFName, PDFStream } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import { appendUprightPages } from './upright-page';
 import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
@@ -13,10 +13,11 @@ import { SealedContentStructureError } from './page-tree';
 import { pageInk, rasterPage, inkFraction } from './__fixtures__/raster';
 import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 import {
-  ANNOT_REGION, COMMENT_ACROSS_MEMBERS, ORIGIN_BOX_REGION, SECOND_ANNOT_REGION, SPLIT_OPERATOR, SQUARE_REGION,
-  ancestorResourcesPdf, contentArrayPdf, inheritedAnnotsPdf, inheritedResourcesWidgetNamePdf, inheritedWidgetAndSquarePdf,
-  nullAnnotsPdf, nullFieldTypeButtonPdf, nullPageBoxPdf, nullResourcesPdf, sharedWidgetPdf, splitInlineOptionalContentPdf,
-  surplusRestorePdf, widgetAppearancePdf, widgetSurplusRestorePdf,
+  ANNOT_REGION, COMMENT_ACROSS_MEMBERS, CROPPED_ANNOT_REGION, ORIGIN_BOX_REGION, SECOND_ANNOT_REGION, SPLIT_OPERATOR,
+  SQUARE_REGION, ancestorResourcesPdf, contentArrayPdf, inheritedAnnotsPdf, inheritedResourcesWidgetNamePdf,
+  inheritedWidgetAndSquarePdf, nullAnnotsPdf, nullFieldTypeButtonPdf, nullPageBoxPdf, nullResourcesPdf,
+  resourcelessAppearancePdf, sharedWidgetPdf, splitInlineOptionalContentPdf, surplusRestorePdf, widgetAppearancePdf,
+  widgetSurplusRestorePdf,
 } from './__fixtures__/divergence-pdf';
 
 function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true }> {
@@ -213,5 +214,27 @@ describe('a null inheritable page attribute is the nearest value, as pdf.js read
     expect(await pageInk(original, ANNOT_REGION)).toBe(0);
     const { bytes } = ok(await canonicalizeUploadedPdf(original));
     expect(await pageInk(bytes, ANNOT_REGION)).toBe(0);
+  });
+});
+
+describe('a widget appearance without /Resources runs against none, as pdf.js draws it', () => {
+  it.each([
+    ['the page\'s content form /C, reaching above the /CropBox', 'outside_crop', CROPPED_ANNOT_REGION],
+    ['an off-page sibling widget\'s /FlatWidget-N', 'sibling', ANNOT_REGION],
+  ] as const)('draws nothing for a name only the canonical copy defines: %s', async (_name, shape, region) => {
+    const original = await resourcelessAppearancePdf(shape);
+    expect(await pageInk(original, region)).toBe(0);
+    const { bytes } = ok(await canonicalizeUploadedPdf(original));
+    expect(await pageInk(bytes, region)).toBe(0);
+  });
+
+  it('refuses an appearance whose /Resources is neither a dictionary nor absent', async () => {
+    const doc = await PDFDocument.load(await resourcelessAppearancePdf('outside_crop'));
+    const widget = doc.getForm().getFields()[0]!.acroField.getWidgets()[0]!;
+    const appearance = widget.dict.lookup(PDFName.of('AP'), PDFDict).lookup(PDFName.of('N'), PDFStream);
+    appearance.dict.set(PDFName.of('Resources'), doc.context.obj(5));
+    const result = await canonicalizeUploadedPdf(await doc.save({ useObjectStreams: false, updateFieldAppearances: false }));
+    expect(result).toMatchObject({ ok: false, key: 'unsupported_form' });
+    expect(!result.ok && result.message).toMatch(/\/Resources/);
   });
 });

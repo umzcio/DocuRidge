@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PDFDocument, PDFName, PDFRawStream } from 'pdf-lib';
+import { PDFDict, PDFDocument, PDFName, PDFRawStream } from 'pdf-lib';
 import { flattenPdfFormAppearances } from './form-appearance';
 import { PdfComplexityError, getPdfSealLimits, type PdfComplexityLimit } from './seal-limits';
 import {
@@ -66,13 +66,17 @@ describe('seal-time form flattening is bounded', () => {
     const doc = await PDFDocument.load(await wideFormPdf(40, `${marker}\n0 0 0 rg 0 0 10 10 re f`));
     await flattenPdfFormAppearances(doc);
     const out = Buffer.from(await doc.save({ useObjectStreams: false })).toString('latin1');
-    expect(out.split(marker).length - 1).toBe(1);
+    // The appearance has no /Resources, so it is drawn from one copy that
+    // has an empty dictionary; the original stays, drawn by nothing.
+    expect(out.split(marker).length - 1).toBe(2);
     const page = doc.getPage(0);
     expect(page.node.Annots()?.size() ?? 0).toBe(0);
     const xobjects = page.node.normalizedEntries().XObject;
     const refs = new Set(xobjects.keys().map((key) => xobjects.get(key)));
     expect(xobjects.keys()).toHaveLength(40);
     expect(refs.size).toBe(1);
-    expect(doc.context.lookup([...refs][0]!)).toBeInstanceOf(PDFRawStream);
+    const drawn = doc.context.lookup([...refs][0]!);
+    expect(drawn).toBeInstanceOf(PDFRawStream);
+    expect((drawn as PDFRawStream).dict.lookup(PDFName.of('Resources'))).toBeInstanceOf(PDFDict);
   });
 });

@@ -161,6 +161,22 @@ function indexAnnotationPages(doc: PDFDocument, pages: PDFPage[], limits: PdfSea
   return index;
 }
 
+/**
+ * Whether an appearance stream has /Resources of its own. pdf.js's
+ * annotation renderer runs an appearance without them (absent, `null`, or a
+ * reference to nothing) against none (`Dict.empty`, `loadResources`); a
+ * Form XObject without them, drawn through `Do`, runs against the enclosing
+ * form's (`buildFormXObject`), which in the canonical copy hold the page's
+ * content form /C and every other flattened widget. Any value pdf.js would
+ * not read as a dictionary or as none is refused.
+ */
+function hasOwnResources(stream: PDFStream): boolean {
+  const resources = stream.dict.lookup(PDFName.of('Resources'));
+  if (resources === undefined) return false;
+  if (resources instanceof PDFDict) return true;
+  throw new Error('A PDF form field appearance has /Resources that are not a dictionary. Export a flattened PDF first.');
+}
+
 /** A 2D affine matrix [a b c d e f] inverted, or undefined when it is singular. */
 function invert([a, b, c, d, e, f]: number[]): number[] | undefined {
   const det = a! * d! - b! * c!;
@@ -315,11 +331,14 @@ export async function flattenPdfFormAppearances(
           const ty = degenerate ? bottom : bottom - minY * sy;
           if (![sx, sy, tx, ty].every(Number.isFinite)) throw new Error('Invalid PDF form appearance transform.');
           // pdf.js runs the appearance's operators under [sx 0 0 sy tx ty] x
-          // /Matrix, clipped to /Rect only; drawn as a Form XObject, they are
-          // also clipped to /BBox, and drawn at all only with /Subtype /Form.
+          // /Matrix, clipped to /Rect only, against its own /Resources or
+          // none; drawn as a Form XObject, they are also clipped to /BBox,
+          // drawn at all only with /Subtype /Form, and run against the
+          // enclosing form's resources when they have none of their own.
           // Where the /BBox would cut into /Rect (a zero-area box, a /Matrix
           // that is not axis-aligned), the appearance is drawn from a copy
-          // whose /BBox is the part of form space /Rect shows.
+          // whose /BBox is the part of form space /Rect shows; one without
+          // /Resources, from a copy with an empty dictionary.
           const inverse = invert([sx * a, sy * b, sx * c, sy * d, sx * e + tx, sy * f + ty]);
           if (!inverse) throw new Error('A PDF form field appearance has a singular /Matrix. Export a flattened PDF first.');
           const shown = bounds(inverse, [[left, bottom], [left, top], [right, bottom], [right, top]]);
@@ -332,14 +351,17 @@ export async function flattenPdfFormAppearances(
             box[0]! > shown[0]! + slack || box[1]! > shown[1]! + slack || box[2]! < shown[2]! - slack || box[3]! < shown[3]! - slack
           );
           const notForm = appearance.stream.dict.lookup(PDFName.of('Subtype')) !== PDFName.of('Form');
+          const ownResources = hasOwnResources(appearance.stream);
           // A copy fitted to one /Rect is this widget's alone; any other
           // appearance is written once however many widgets draw it.
-          let ref = clipsRect ? undefined : notForm ? appearanceRefs.get(appearance.stream) : appearance.ref ?? appearanceRefs.get(appearance.stream);
+          const copied = notForm || !ownResources;
+          let ref = clipsRect ? undefined : copied ? appearanceRefs.get(appearance.stream) : appearance.ref ?? appearanceRefs.get(appearance.stream);
           if (!ref) {
             let drawn = appearance.stream;
-            if (clipsRect || notForm) {
+            if (clipsRect || copied) {
               drawn = appearance.stream.clone();
               drawn.dict.set(PDFName.of('Subtype'), PDFName.of('Form'));
+              if (!ownResources) drawn.dict.set(PDFName.of('Resources'), doc.context.obj({}));
               if (clipsRect) drawn.dict.set(PDFName.of('BBox'), doc.context.obj(shown));
             }
             ref = doc.context.register(drawn);
