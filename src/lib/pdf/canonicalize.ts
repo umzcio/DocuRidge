@@ -27,6 +27,7 @@ import { PdfComplexityError, assertSealCost, getPdfSealLimits, type PdfSealCost 
 import { SourcePolicyError, assertNoNeedAppearances, assertNoVisibleAnnotations, optionalContentPolicy } from './source-policy';
 import { appendUprightPages } from './upright-page';
 import { streamsHoldInlineOptionalContent } from './optional-content-scan';
+import { UploadSyntaxError, withUploadSyntaxWatch } from './upload-syntax';
 
 export type CanonicalRefusalKey =
   | 'need_appearances'
@@ -127,12 +128,14 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
 async function loadSource(bytes: Uint8Array, ignoreEncryption: boolean): Promise<PDFDocument> {
   let source: PDFDocument;
   try {
-    source = await loadPdfWithDecodeLimits(bytes, {
+    // Names as pdf.js reads them; numbers pdf.js reads otherwise refused (upload-syntax.ts).
+    source = await withUploadSyntaxWatch(() => loadPdfWithDecodeLimits(bytes, {
       decodePageContents: true,
       ...(ignoreEncryption ? { ignoreEncryption: true } : {}),
-    });
+    }));
   } catch (err) {
     if (isLimitError(err)) return refuse('pdf_too_complex');
+    if (err instanceof UploadSyntaxError) return refuse('unreadable_pdf');
     const message = err instanceof Error ? err.message : String(err);
     return refuse(/encrypt|password|decrypt/i.test(message) ? 'encrypted' : 'unreadable_pdf');
   }
