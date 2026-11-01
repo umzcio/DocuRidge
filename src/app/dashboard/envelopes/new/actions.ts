@@ -2,6 +2,7 @@
 
 import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
+import { after } from 'next/server';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { getSession, captureClientContext } from '@/lib/auth/session';
@@ -163,6 +164,8 @@ export async function previewDocumentAction(formData: FormData): Promise<Documen
   if (!(file instanceof File) || file.size === 0) return { ok: false, error: 'Attach a PDF.' };
   // One at a time per user, with Save/Send and clones (document-work.ts),
   // taken before the rate limit so a refused request spends no slot of it.
+  // Released when this returns: the builder sends its next preview only
+  // after this response arrives, so holding it longer would refuse that one.
   const endWork = beginDocumentWork(ctx.userId);
   if (!endWork) return { ok: false, error: DOCUMENT_WORK_BUSY_MESSAGE };
   try {
@@ -172,6 +175,7 @@ export async function previewDocumentAction(formData: FormData): Promise<Documen
     }
     try {
       const preview = await previewEnvelopeFile({ ctx, buffer: Buffer.from(await file.arrayBuffer()) });
+      releaseAfterResponse(preview.release);
       return { ok: true, canonical: new Uint8Array(preview.bytes), sha256: preview.sha256, pageCount: preview.pageCount };
     } catch (err) {
       if (err instanceof UploadValidationError) {
@@ -183,6 +187,24 @@ export async function previewDocumentAction(formData: FormData): Promise<Documen
     }
   } finally {
     endWork();
+  }
+}
+
+/** Longest a preview's copy stays counted if Next never runs its `after` callback. */
+const PREVIEW_RELEASE_FALLBACK_MS = 2 * 60_000;
+
+/**
+ * Keep a preview's canonical copy counted in the resident-bytes budget until
+ * Next has sent the response that carries it (`after`), not just until the
+ * action returns. A timer releases it anyway should that callback never run,
+ * and outside a request (where `after` throws) it is released at once.
+ */
+function releaseAfterResponse(release: () => void): void {
+  setTimeout(release, PREVIEW_RELEASE_FALLBACK_MS).unref?.();
+  try {
+    after(release);
+  } catch {
+    release();
   }
 }
 

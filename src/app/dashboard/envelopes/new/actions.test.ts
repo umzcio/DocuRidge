@@ -12,6 +12,8 @@ const auth = vi.hoisted(() => ({
 }));
 vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
 vi.mock('next/navigation', () => ({ redirect: (url: string) => { throw new Error(`REDIRECT:${url}`); } }));
+const afterResponse = vi.hoisted(() => [] as Array<() => void>);
+vi.mock('next/server', () => ({ after: (fn: () => void) => { afterResponse.push(fn); } }));
 vi.mock('@/lib/auth/session', () => ({
   getSession: async () => auth.session,
   captureClientContext: () => ({ ipAddress: '127.0.0.1' }),
@@ -270,7 +272,7 @@ describe('previewDocumentAction', () => {
   };
 
   it('returns the canonical bytes, sha256 and page count for the uploaded file', async () => {
-    mocks.previewEnvelopeFile.mockResolvedValue({ bytes: Buffer.from('%PDF-canonical'), sha256: REVIEWED, pageCount: 3 });
+    mocks.previewEnvelopeFile.mockResolvedValue({ bytes: Buffer.from('%PDF-canonical'), sha256: REVIEWED, pageCount: 3, release: vi.fn() });
     const result = await previewDocumentAction(pdf());
     expect(result).toEqual({ ok: true, canonical: new Uint8Array(Buffer.from('%PDF-canonical')), sha256: REVIEWED, pageCount: 3 });
     expect(mocks.previewEnvelopeFile).toHaveBeenCalledWith({
@@ -423,7 +425,7 @@ describe('what a builder request holds', () => {
 
     // Another user is not held up.
     auth.session = { user: { id: 'other' }, orgId: 'org', role: 'ADMIN' };
-    mocks.previewEnvelopeFile.mockResolvedValue({ bytes: Buffer.from('%PDF-canonical'), sha256: REVIEWED, pageCount: 1 });
+    mocks.previewEnvelopeFile.mockResolvedValue({ bytes: Buffer.from('%PDF-canonical'), sha256: REVIEWED, pageCount: 1, release: vi.fn() });
     expect(await previewDocumentAction(preview)).toMatchObject({ ok: true });
 
     finish();
@@ -456,7 +458,28 @@ describe('what a builder request holds', () => {
     expect(await previewDocumentAction(preview)).toMatchObject({ ok: false });
     mocks.previewEnvelopeFile.mockRejectedValueOnce(new Error('boom'));
     expect(await previewDocumentAction(preview)).toMatchObject({ ok: false });
-    mocks.previewEnvelopeFile.mockResolvedValue({ bytes: Buffer.from('%PDF-canonical'), sha256: REVIEWED, pageCount: 1 });
+    mocks.previewEnvelopeFile.mockResolvedValue({ bytes: Buffer.from('%PDF-canonical'), sha256: REVIEWED, pageCount: 1, release: vi.fn() });
     expect(await previewDocumentAction(preview)).toMatchObject({ ok: true });
+  });
+});
+
+describe('a preview\'s copy', () => {
+  const pdf = () => {
+    const data = new FormData();
+    data.set('document', new File(['%PDF-original'], 'contract.pdf', { type: 'application/pdf' }));
+    return data;
+  };
+
+  it('stays counted until the response has been sent, and the user is free at once', async () => {
+    afterResponse.length = 0;
+    const release = vi.fn();
+    mocks.previewEnvelopeFile.mockResolvedValue({ bytes: Buffer.from('%PDF-canonical'), sha256: REVIEWED, pageCount: 1, release });
+
+    expect(await previewDocumentAction(pdf())).toMatchObject({ ok: true });
+    expect(release).not.toHaveBeenCalled();
+    // The next preview is not refused meanwhile.
+    expect(await previewDocumentAction(pdf())).toMatchObject({ ok: true });
+    for (const fn of afterResponse) fn();
+    expect(release).toHaveBeenCalledTimes(2);
   });
 });

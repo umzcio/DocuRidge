@@ -112,9 +112,11 @@ describe('previewEnvelopeFile', () => {
     expect((err as UploadValidationError).code).toBe('envelope_too_complex');
   });
 
-  it('holds nothing in the resident-bytes budget once it returns or refuses', async () => {
+  it('keeps its copy counted until the caller releases it, and holds nothing after a refusal', async () => {
     const before = residentBytesHeld();
-    await previewEnvelopeFile({ ctx, buffer: await contract() });
+    const preview = await previewEnvelopeFile({ ctx, buffer: await contract() });
+    expect(residentBytesHeld() - before).toBe(preview.bytes.byteLength);
+    preview.release();
     expect(residentBytesHeld()).toBe(before);
     vi.stubEnv('PDF_MAX_ENVELOPE_PAGES', '1');
     await expect(previewEnvelopeFile({ ctx, buffer: await contract(2) })).rejects.toBeInstanceOf(UploadValidationError);

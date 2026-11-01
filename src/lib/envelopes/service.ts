@@ -70,6 +70,10 @@ async function assertSealableWith(
  * (its concurrency limits included), with nothing stored. Throws
  * UploadValidationError with the save path's message, and AuthorizationError
  * for a role that cannot create envelopes.
+ *
+ * The copy stays counted in the resident-bytes budget until the caller calls
+ * `release` (once its response has carried the bytes out); a refusal releases
+ * it before it is thrown.
  */
 export async function previewEnvelopeFile(args: { ctx: AuthnContext; buffer: Buffer }) {
   authorize(args.ctx, 'envelope:create', { orgId: args.ctx.orgId, createdById: args.ctx.userId });
@@ -79,10 +83,10 @@ export async function previewEnvelopeFile(args: { ctx: AuthnContext; buffer: Buf
     // The envelope-wide caps on this document alone; the save checks it with
     // the envelope's other documents.
     await assertSealableWith([], canonical.sealCost);
-    return { bytes: canonical.bytes, sha256: canonical.sha256, pageCount: canonical.pageCount };
-  } finally {
-    // Counted until the copy is handed back; the caller's response holds it from here.
+    return { bytes: canonical.bytes, sha256: canonical.sha256, pageCount: canonical.pageCount, release: prepared.release };
+  } catch (err) {
     prepared.release();
+    throw err;
   }
 }
 
