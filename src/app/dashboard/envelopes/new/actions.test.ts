@@ -465,6 +465,24 @@ describe('what a builder request holds', () => {
 });
 
 describe('a preview\'s copy', () => {
+  it('is released after two minutes even if the response never finishes', async () => {
+    vi.useFakeTimers();
+    try {
+      afterResponse.length = 0;
+      const release = vi.fn();
+      mocks.previewEnvelopeFile.mockResolvedValue({ bytes: Buffer.from('%PDF-canonical'), sha256: REVIEWED, pageCount: 1, release });
+      const data = new FormData();
+      data.set('document', new File(['%PDF-original'], 'contract.pdf', { type: 'application/pdf' }));
+      expect(await previewDocumentAction(data)).toMatchObject({ ok: true });
+      vi.advanceTimersByTime(2 * 60_000 - 1);
+      expect(release).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(release).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   const pdf = () => {
     const data = new FormData();
     data.set('document', new File(['%PDF-original'], 'contract.pdf', { type: 'application/pdf' }));

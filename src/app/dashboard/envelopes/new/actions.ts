@@ -200,6 +200,12 @@ const PREVIEW_RELEASE_FALLBACK_MS = 2 * 60_000;
  * Next has sent the response that carries it (`after`), not just until the
  * action returns. A timer releases it anyway should that callback never run,
  * and outside a request (where `after` throws) it is released at once.
+ *
+ * The per-user slot is released when the action returns, so a copy can stay
+ * counted after it: as long as the client takes to read the response, at most
+ * PREVIEW_RELEASE_FALLBACK_MS. A user could hold several copies that way
+ * only by reading responses slowly; behind nginx, which buffers the whole
+ * response, the copy is released as soon as nginx has it.
  */
 function releaseAfterResponse(release: () => void): void {
   setTimeout(release, PREVIEW_RELEASE_FALLBACK_MS).unref?.();
