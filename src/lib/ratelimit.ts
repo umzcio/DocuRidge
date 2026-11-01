@@ -33,8 +33,10 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   ai_field_suggestions: () => 20,
   // Above an envelope's document cap (PDF_MAX_ENVELOPE_ITEMS, 25 by default), so one full envelope fits in a minute.
   document_preview: () => 30,
-  // Each request may prepare a full envelope (PDF_MAX_ENVELOPE_ITEMS documents): limited like bulk sends.
-  envelope_create: () => 5,
+  // Each request may prepare a full envelope (PDF_MAX_ENVELOPE_ITEMS documents), but a user runs one
+  // request at a time (document-work.ts), so this bounds sustained use while leaving room for a
+  // sender who saves or sends several small envelopes in a row.
+  envelope_create: () => 20,
   share_view: () => getEnv().RL_SHARE_VIEW_PER_MIN,
   envelope_event: () => 10,
 };
