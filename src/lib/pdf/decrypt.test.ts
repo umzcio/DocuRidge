@@ -120,6 +120,19 @@ describe('decryptPdf with a stand-in qpdf', () => {
     await expect(decryptPdf(input, { maxOutputBytes: 64 * KiB })).rejects.toBeInstanceOf(QpdfPasswordError);
   });
 
+  it('refuses when qpdf exits 3 with a warning, even with an output written', async () => {
+    // qpdf runs without --warning-exit-0, so a warning (a damaged file it rebuilt) is exit 3.
+    stub('in=""; for a; do [ "$a" = "$out" ] || in="$a"; done; cat "$in" > "$out"; echo "WARNING: file is damaged; reconstructing xref table" >&2; exit 3');
+    const before = tmpBefore();
+    const err = await decryptPdf(input, { maxOutputBytes: 64 * KiB }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(QpdfPasswordError);
+    expect(err).toMatchObject({ code: 3 });
+    expect(vi.mocked(readFile)).not.toHaveBeenCalled();
+    expect(tmpBefore()).toEqual(before);
+    expect(readFileSync(log, 'utf8')).not.toContain('--warning-exit-0');
+  });
+
   it('maps a missing qpdf to QpdfMissingError', async () => {
     vi.stubEnv('PATH', mkdtempSync(join(work, 'empty-')));
     await expect(decryptPdf(input, { maxOutputBytes: 64 * KiB })).rejects.toBeInstanceOf(QpdfMissingError);

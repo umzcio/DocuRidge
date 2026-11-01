@@ -560,13 +560,80 @@ describe('when pdf.js rebuilds its index, and files ordinary writers make', () =
     return new Uint8Array(Buffer.from(t.slice(0, line) + String(entry + by).padStart(10, '0') + t.slice(line + 10), 'latin1'));
   }
 
-  it('follows pdf.js to its rebuilt index when the entry of a node on the way to the first page is wrong', async () => {
+  it('refuses a wrong entry for a node on the way to the first page (whether pdf.js rebuilds is not followed)', async () => {
     const doc = await PDFDocument.load(await simple());
     const pageNum = doc.getPage(0).ref.objectNumber;
-    const bytes = await misplaced(pageNum, 2);
-    expect(await inks(bytes)).toEqual([0, 1]);
-    expect(await mode(bytes)).toBe('rebuilt');
-    expect(await inks(ok(await canonicalizeUploadedPdf(bytes)).bytes)).toEqual([0, 1]);
+    expect(await canonicalizeUploadedPdf(await misplaced(pageNum, 2))).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  /** Objects written in order with their offsets, then `tail(offsets)` appended. */
+  function assemble(objects: Array<[number, string]>, tail: (at: Map<number, number>, end: number) => string): Uint8Array {
+    let text = '%PDF-1.7\n';
+    const at = new Map<number, number>();
+    for (const [num, body] of objects) {
+      if (!at.has(num)) at.set(num, text.length);
+      text += `${num} 0 obj\n${body}\nendobj\n`;
+    }
+    return new Uint8Array(Buffer.from(text + tail(at, text.length), 'latin1'));
+  }
+  const streamBody = (data: string) => `<< /Length ${data.length} >>\nstream\n${data}\nendstream`;
+
+  it('refuses a linearized file whose page tree pdf.js never walks, when a node on it is listed wrongly', async () => {
+    // pdf.js takes page 1 from /O 3 and, with /N 1, walks no tree; node 5's entry points at the
+    // catalog; object 4 is defined twice and the table names the first (left square).
+    const row = (n?: number) => (n === undefined ? '0000000000 65535 f \n' : `${String(n).padStart(10, '0')} 00000 n \n`);
+    let offsets = new Map<number, number>();
+    let length = 0;
+    for (let pass = 0; pass < 6; pass++) {
+      let text = '%PDF-1.7\n';
+      const next = new Map<number, number>();
+      const obj = (num: number, body: string) => {
+        if (!next.has(num)) next.set(num, text.length);
+        text += `${num} 0 obj\n${body}\nendobj\n`;
+      };
+      obj(10, `<< /Linearized 1 /L ${length} /H [1 1] /O 3 /E 1 /N 1 /T 1 >>`);
+      const xref = text.length;
+      text += `xref\n0 11\n${row()}${row(offsets.get(1))}${row(offsets.get(2))}${row(offsets.get(3))}${row(offsets.get(4))}${row(offsets.get(1))}`;
+      text += `${row()}${row()}${row()}${row()}${row(offsets.get(10))}trailer\n<< /Size 11 /Root 1 0 R >>\nstartxref\n0\n%%EOF\n`;
+      obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+      obj(2, '<< /Type /Pages /Kids [5 0 R] /Count 1 >>');
+      obj(5, '<< /Type /Pages /Parent 2 0 R /Kids [3 0 R] /Count 1 >>');
+      obj(3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>');
+      obj(4, streamBody(LEFT_SQUARE));
+      obj(4, streamBody(RIGHT_SQUARE));
+      text += `startxref\n${xref}\n%%EOF\n`;
+      const settled = text.length === length && [...next].every(([n, o]) => offsets.get(n) === o);
+      offsets = next;
+      length = text.length;
+      if (settled) {
+        const bytes = new Uint8Array(Buffer.from(text, 'latin1'));
+        expect(await inks(bytes)).toEqual([1, 0]);
+        expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+        return;
+      }
+    }
+    throw new Error('the fixture did not settle');
+  });
+
+  it('refuses a node on the way to the last page listed in a free object stream (pdf.js does not rebuild for that)', async () => {
+    const bytes = assemble([
+      [1, '<< /Type /Catalog /Pages 2 0 R >>'], [2, '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>'],
+      [3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>'],
+      [4, streamBody(LEFT_SQUARE)], [4, streamBody(RIGHT_SQUARE)],
+      [5, '<< /Type /Pages /Parent 2 0 R /Kids [6 0 R] /Count 1 >>'],
+      [6, '<< /Type /Page /Parent 5 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 7 0 R >>'],
+      [7, streamBody('')],
+    ], (at, end) => {
+      const rows: Array<[number, number, number, number]> = [
+        [0, 0, 0, 65535], [1, 1, at.get(1)!, 0], [2, 1, at.get(2)!, 0], [3, 1, at.get(3)!, 0], [4, 1, at.get(4)!, 0],
+        [5, 2, 9, 0], [6, 1, at.get(6)!, 0], [7, 1, at.get(7)!, 0], [10, 1, end, 0],
+      ];
+      const data = rows.map(([, t, o, g]) => String.fromCharCode(t, (o >> 24) & 255, (o >> 16) & 255, (o >> 8) & 255, o & 255, g >> 8, g & 255)).join('');
+      const index = rows.map(([n]) => `${n} 1`).join(' ');
+      return `10 0 obj\n<< /Type /XRef /Size 11 /Index [${index}] /W [1 4 2] /Root 1 0 R /Length ${data.length} >>\nstream\n${data}\nendstream\nendobj\nstartxref\n${end}\n%%EOF\n`;
+    });
+    expect(await inks(bytes)).toEqual([1, 0]);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 
   it('refuses a wrong entry pdf.js only fails to fetch (it does not rebuild for it)', async () => {

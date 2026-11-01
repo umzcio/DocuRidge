@@ -65,6 +65,14 @@ export const QPDF_MAX_MEMORY_KIB = 1024 * 1024;
  * small stream that decodes to gigabytes stays small. Object streams are
  * still rewritten uncompressed, so the output can outgrow the input; the
  * file-size limit and the stat below bound that.
+ *
+ * There is deliberately no `--warning-exit-0`: qpdf exits 3 on any warning,
+ * including when it finds the file damaged and rebuilds its xref, and any
+ * non-zero exit refuses the upload. The check of encrypted originals in
+ * upload-xref.ts accepts incremental updates on the strength of this: if qpdf
+ * reads a file other than the way pdf.js does and says so, nothing is kept.
+ * Do not add `--warning-exit-0` (or treat exit 3 as success) without
+ * revisiting that check.
  */
 const QPDF_ARGS = ['--stream-data=preserve', '--decrypt'];
 

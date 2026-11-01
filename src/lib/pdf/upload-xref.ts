@@ -625,87 +625,6 @@ function resolve(bytes: Uint8Array, start: number, entries: Entry[], record: Upl
   return { kind: 'site', site: { kind: 'member', stream: container.site.offset, index: e.gen, start: 0, end: 0 } };
 }
 
-/**
- * Whether pdf.js fails a fetch (XRefEntryException) while it walks the page
- * tree to the first and then the last page (`Catalog.getPageDict` from
- * checkFirstPage and checkLastPage, one kid-count cache across both, the
- * page count read from /Pages /Count), which makes it rebuild its index.
- * The objects are pdf-lib's: where pdf.js would fetch them from another
- * definition, the agreement check refuses the file in any case.
- */
-function pageWalksFail(
-  bytes: Uint8Array, start: number, entries: Entry[], record: UploadParseRecord, doc: PDFDocument, pagesRaw: PDFObject | undefined,
-): boolean {
-  const fails = (ref: PDFRef) => resolve(bytes, start, entries, record, ref).kind === 'fail';
-  const pages = pagesRaw instanceof PDFRef ? doc.context.lookup(pagesRaw) : pagesRaw;
-  if (!(pages instanceof PDFDict)) return false;
-  let countRaw = pages.get(PDFName.of('Count'));
-  if (countRaw instanceof PDFRef) {
-    if (fails(countRaw)) return true;
-    countRaw = doc.context.lookup(countRaw);
-  }
-  const numPages = countRaw instanceof PDFNumber && Number.isInteger(countRaw.asNumber()) ? countRaw.asNumber() : 0;
-  const counts = new Map<string, number>();
-  const maxSteps = getPdfSealLimits().maxSealObjects;
-  let steps = 0;
-  const walk = (pageIndex: number): boolean => {
-    type Node = { ref?: PDFRef; dict?: PDFDict; tag?: string };
-    const stack: Node[] = [{ dict: pages, tag: pagesRaw instanceof PDFRef ? pagesRaw.tag : undefined }];
-    const visited = new Set<string>(pagesRaw instanceof PDFRef ? [pagesRaw.tag] : []);
-    let current = 0;
-    while (stack.length) {
-      if (++steps > maxSteps) return false;
-      const node = stack.pop()!;
-      if (node.ref) {
-        const cached = counts.get(node.ref.tag);
-        if (cached !== undefined && current + cached <= pageIndex) {
-          current += cached;
-          continue;
-        }
-        if (visited.has(node.ref.tag)) return false;
-        visited.add(node.ref.tag);
-        if (fails(node.ref)) return true;
-        const object = doc.context.lookup(node.ref);
-        if (!(object instanceof PDFDict) || object instanceof PDFStream) return false;
-        if (object.get(PDFName.of('Type')) === PDFName.of('Page') || !object.has(PDFName.of('Kids'))) {
-          if (!counts.has(node.ref.tag)) counts.set(node.ref.tag, 1);
-          if (current === pageIndex) return false;
-          current++;
-          continue;
-        }
-        stack.push({ dict: object, tag: node.ref.tag });
-        continue;
-      }
-      const dict = node.dict!;
-      let count = dict.get(PDFName.of('Count'));
-      if (count instanceof PDFRef) {
-        if (fails(count)) return true;
-        count = doc.context.lookup(count);
-      }
-      if (count instanceof PDFNumber && Number.isInteger(count.asNumber()) && count.asNumber() >= 0) {
-        if (node.tag && !counts.has(node.tag)) counts.set(node.tag, count.asNumber());
-        if (current + count.asNumber() <= pageIndex) {
-          current += count.asNumber();
-          continue;
-        }
-      }
-      let kids = dict.get(PDFName.of('Kids'));
-      if (kids instanceof PDFRef) {
-        if (fails(kids)) return true;
-        kids = doc.context.lookup(kids);
-      }
-      if (!(kids instanceof PDFArray)) return false;
-      for (let i = kids.size() - 1; i >= 0; i--) {
-        const kid = kids.get(i);
-        if (!(kid instanceof PDFRef)) return false;
-        stack.push({ ref: kid });
-      }
-    }
-    return false;
-  };
-  return walk(0) || (numPages > 1 && walk(numPages - 1));
-}
-
 /** Every reference reachable from the catalog in pdf-lib's parse (bounded). */
 function reachable(doc: PDFDocument): PDFRef[] {
   const max = getPdfSealLimits().maxSealObjects;
@@ -987,16 +906,14 @@ export function assertXrefAgreement(bytes: Uint8Array, doc: PDFDocument, record:
       const pages = catalogObject instanceof PDFDict ? catalogObject.get(PDFName.of('Pages')) : undefined;
       const pagesRead = pages instanceof PDFRef ? resolve(bytes, start, table.entries, record, pages) : undefined;
       if (pages instanceof PDFDict || pagesRead?.kind === 'site') {
-        // A fetch pdf.js fails on its way to the first or last page sends it
-        // to its rebuilt index (checkFirstPage, checkLastPage); one it fails
-        // anywhere else only loses that object, and is refused below.
-        if (!pageWalksFail(bytes, start, table.entries, record, doc, pages)) {
-          for (const ref of refs) {
-            const why = disagreement(bytes, start, table.entries, record, doc, ref);
-            if (why) throw new UploadXrefError(why);
-          }
-          return 'table';
+        // Any reachable object pdf.js would fail to fetch is refused, on the
+        // page walk or not: whether pdf.js then rebuilds its index is not
+        // emulated (it depends on linearization and on which fetch fails).
+        for (const ref of refs) {
+          const why = disagreement(bytes, start, table.entries, record, doc, ref);
+          if (why) throw new UploadXrefError(why);
         }
+        return 'table';
       }
     } else if (root !== undefined && !(root instanceof PDFRef)) {
       throw new UploadXrefError('The trailer pdf.js reads holds its /Root directly');

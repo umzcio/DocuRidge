@@ -210,6 +210,18 @@ describe('saveUploadedPdf worker integration', () => {
     expect(existsSync(join(uploadsDir, 'orgbig'))).toBe(false);
   });
 
+  it('a qpdf warning exit (3) refuses the upload as unreadable and stores nothing', async () => {
+    // What execFile rejects with when qpdf warns (e.g. it rebuilt a damaged xref) and exits 3.
+    mocks.decryptPdf.mockRejectedValue(
+      Object.assign(new Error('Command failed: qpdf'), { code: 3, stderr: 'WARNING: file is damaged; reconstructing xref table\n' }),
+    );
+    const err = await saveUploadedPdf({ orgId: 'orgwarn', buffer: Buffer.from(await encryptedPdf('aes')), declaredMime: 'application/pdf' })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(UploadValidationError);
+    expect((err as InstanceType<typeof UploadValidationError>).code).toBe('unreadable_pdf');
+    expect(existsSync(join(uploadsDir, 'orgwarn'))).toBe(false);
+  });
+
   it('a full qpdf queue is refused as busy', async () => {
     const { QpdfBusyError } = await import('./pdf/decrypt');
     mocks.decryptPdf.mockRejectedValue(new QpdfBusyError());
