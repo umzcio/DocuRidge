@@ -31,8 +31,17 @@ import type { PdfSealCost } from './seal-limits';
  *   2. Each page's content in a Form XObject of its own, read as pdf.js
  *      reads the original (page-content.ts), and widget appearances fitted
  *      to their /Rect where their /BBox would clip them.
+ *   3. Inherited page attributes stop at a `null`, as in pdf.js; a widget
+ *      appearance without /Resources runs against none; an appearance many
+ *      widgets draw, and a /Contents many pages share, are written once;
+ *      soft-mask /G streams are balance-checked; and a copy may hold at
+ *      most CANONICAL_GROWTH_FACTOR times its upload in stream data.
+ *      Copies of earlier versions never had their soft masks checked: the
+ *      seal's own graphics-state check (seal-render.ts) must keep running
+ *      on them, and refuses one whose soft mask would pop the stamps'
+ *      state.
  */
-export const CURRENT_CANONICAL_VERSION = 2;
+export const CURRENT_CANONICAL_VERSION = 3;
 
 export interface CanonicalDocument {
   documentFileId: string;

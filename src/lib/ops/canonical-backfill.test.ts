@@ -6,6 +6,7 @@ import { Prisma } from '@prisma/client';
 import { PDFDocument } from 'pdf-lib';
 import { optionalContentPdf } from '../pdf/__fixtures__/policy-pdfs';
 import { encryptedPdf } from '../pdf/__fixtures__/encrypted-pdf';
+import { softMaskRestorePdf } from '../pdf/__fixtures__/divergence-pdf';
 import { seedCanonicalDocument, seedLegacyDocument, type Row } from '../documents/__fixtures__/stored-documents';
 
 const uploadsDir = mkdtempSync(join(tmpdir(), 'docuridge-backfill-test-'));
@@ -228,6 +229,22 @@ describe('canonical backfill', () => {
     expect(status).toEqual({ old: 'ok', new: 'already' });
     expect(db.files.get('old')!.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
     expect(vi.mocked(runPdfJob)).toHaveBeenCalledTimes(1);
+  });
+
+  it('--recanonicalize refuses a draft\'s earlier copy whose original the current canonicalizer refuses', async () => {
+    // A version 2 copy of a file whose soft mask pops the stamps' graphics
+    // state: version 3 refuses the original.
+    const { row } = await seedCanonicalDocument(db.files, uploadsDir, 'old', await pages(1, 'Old'));
+    writeFileSync(join(uploadsDir, row.storagePath as string), await softMaskRestorePdf());
+    row.canonicalVersion = CURRENT_CANONICAL_VERSION - 1;
+    addItem(row, 'i1', 'e1', 'DRAFT', 1);
+
+    const { lines } = await run('--recanonicalize');
+
+    expect(lines[0]).toMatchObject({ documentFileId: 'old', status: 'refused', key: 'unreadable_pdf' });
+    expect(db.files.get('old')).toMatchObject({
+      canonicalSha256: null, canonicalRefusal: 'unreadable_pdf', canonicalVersion: CURRENT_CANONICAL_VERSION,
+    });
   });
 
   it('--recanonicalize does not clear a row whose draft is sent after its items were read', async () => {

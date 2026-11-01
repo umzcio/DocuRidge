@@ -114,7 +114,14 @@ Flags:
   envelope sent meanwhile keeps its copy: those are reported as
   `skipped_in_use`, with the envelopes in `inUse`. Nothing else reads the
   version: a copy an earlier version wrote is served, sent and sealed as it
-  is. (Version 2 runs each page's content as pdf.js runs the original.)
+  is. (Version 2 runs each page's content as pdf.js runs the original.
+  Version 3 reads a `null` page attribute, a widget appearance without
+  resources and soft masks as pdf.js does, writes an appearance many widgets
+  share once, and refuses a copy whose stream data outgrows four times its
+  upload. A version 1 or 2 copy holding a soft mask that would hide the
+  stamps is refused when it is sealed, by the seal's own check;
+  `--recanonicalize` redoes a draft's copy, so that the refusal comes at send
+  instead, before anyone signs.)
 - `--verify`: instead of canonicalizing, reads every stored canonical copy
   and checks it against the sha256 its row records. Rows without a copy are
   counted as `unsettled` and not listed. It never changes a row.
