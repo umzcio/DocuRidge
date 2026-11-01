@@ -68,7 +68,7 @@ export interface PdfJobInputMap {
 
 /** Job output by kind; see PdfJobInputMap. */
 export interface PdfJobOutputMap {
-  canonicalize: CanonicalizeResult;
+  canonicalize: CanonicalizeResult & { version: number };
   seal: SealJobOutput;
   ping: typeof PING_REPLY;
   diagnostic: DiagnosticOutput;

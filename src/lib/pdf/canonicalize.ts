@@ -40,6 +40,14 @@ export type CanonicalRefusalKey =
   | 'unreadable_pdf'
   | 'pdf_too_complex';
 
+/**
+ * The version of this canonicalizer, which the worker reports with every
+ * result (jobs.ts). It must equal CURRENT_CANONICAL_VERSION
+ * (canonical-result.ts), which the parent stamps on rows and checks each
+ * reported version against: bump both together.
+ */
+export const CANONICALIZER_VERSION = 3;
+
 export type CanonicalizeResult =
   | { ok: true; bytes: Uint8Array; pageCount: number; sealCost: PdfSealCost }
   /** `message` only on `unsupported_form` (the flattener's own "flattened PDF" text) and CANONICAL_GROWTH_MESSAGE. */

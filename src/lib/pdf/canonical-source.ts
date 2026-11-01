@@ -18,30 +18,10 @@ import { PdfWorkerError } from '../pdf-worker/runner';
 import { CANONICAL_REFUSAL_MESSAGES, type CanonicalRefusalKey, type CanonicalizeResult } from './canonical-result';
 import type { PdfSealCost } from './seal-limits';
 
-/**
- * The canonicalizer's output version, stored with every canonical copy and
- * refusal. Bump it only when the canonical output changes on purpose. A row
- * with a lower version keeps its copy here (a signer may already have seen
- * those bytes); only the backfill's `--recanonicalize` redoes it, and only
- * for a row no sent, in-progress or finished envelope (or template) uses.
- * Nothing that serves or sends a document reads the version; the seal reads
- * it only to skip re-checking the content of a current-version copy (seal.ts).
- *
- *   1. The first canonical copies.
- *   2. Each page's content in a Form XObject of its own, read as pdf.js
- *      reads the original (page-content.ts), and widget appearances fitted
- *      to their /Rect where their /BBox would clip them.
- *   3. Inherited page attributes stop at a `null`, as in pdf.js; a widget
- *      appearance without /Resources runs against none; an appearance many
- *      widgets draw, and a /Contents many pages share, are written once;
- *      soft-mask /G streams are balance-checked; and a copy may hold at
- *      most CANONICAL_GROWTH_FACTOR times its upload in stream data.
- *      Copies of earlier versions never had their soft masks checked: the
- *      seal's own graphics-state check (seal-render.ts) must keep running
- *      on them, and refuses one whose soft mask would pop the stamps'
- *      state.
- */
-export const CURRENT_CANONICAL_VERSION = 3;
+// The canonicalizer version, defined beside the check that the worker
+// reports it (canonical-result.ts).
+import { CURRENT_CANONICAL_VERSION } from './canonical-result';
+export { CURRENT_CANONICAL_VERSION };
 
 export interface CanonicalDocument {
   documentFileId: string;

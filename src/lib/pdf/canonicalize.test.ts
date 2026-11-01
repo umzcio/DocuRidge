@@ -25,7 +25,7 @@ import { needAppearancesForm, opaqueSquareOverText, optionalContentPdf, type Pol
 import { forgedContentStream, pageContentRef, rewriteSingleRevision } from '../verify/__fixtures__/pdf-surgery';
 import { checkPdfStructure } from '../verify/pdf-structure';
 import { parseCanonicalizeResult } from './canonical-result';
-import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
+import { CANONICALIZER_VERSION, canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import { assertSealCost } from './seal-limits';
 import { runPdfJob } from '../pdf-worker/runner';
 
@@ -394,7 +394,7 @@ describe('canonicalizeUploadedPdf', () => {
 
   it('every result passes parseCanonicalizeResult unchanged', async () => {
     const result = await canonicalizeUploadedPdf(await textPdf(2));
-    expect(parseCanonicalizeResult(result)).toEqual(result);
+    expect(parseCanonicalizeResult({ ...result, version: CANONICALIZER_VERSION })).toEqual(result);
   });
 });
 

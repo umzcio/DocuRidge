@@ -7,10 +7,43 @@
  */
 
 import type { UploadValidationCode } from '../storage';
+import { PdfWorkerError } from '../pdf-worker/errors';
 import type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
 import { getPdfSealLimits } from './seal-limits';
 
 export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
+
+/**
+ * The canonicalizer's output version, stored with every canonical copy and
+ * refusal. Bump it only when the canonical output changes on purpose. A row
+ * with a lower version keeps its copy here (a signer may already have seen
+ * those bytes); only the backfill's `--recanonicalize` redoes it, and only
+ * for a row no sent, in-progress or finished envelope (or template) uses.
+ * Nothing that serves or sends a document reads the version; the seal reads
+ * it only to skip re-checking the content of a current-version copy (seal.ts).
+ *
+ * The worker reports the version it was built with (CANONICALIZER_VERSION,
+ * canonicalize.ts) with every result, and parseCanonicalizeResult accepts
+ * a result only when that is this version: a row stamped with it was made
+ * by a canonicalizer of this version, not by a stale worker bundle.
+ *
+ *   1. The first canonical copies.
+ *   2. Each page's content in a Form XObject of its own, read as pdf.js
+ *      reads the original (page-content.ts), and widget appearances fitted
+ *      to their /Rect where their /BBox would clip them.
+ *   3. Inherited page attributes stop at a `null`, as in pdf.js; a widget
+ *      appearance without /Resources runs against none; an appearance many
+ *      widgets draw, and a /Contents many pages share, are written once;
+ *      soft-mask /G streams are balance-checked; an upload's names are read
+ *      as pdf.js reads them and numbers it reads otherwise refused; and a
+ *      copy may hold at most CANONICAL_GROWTH_FACTOR times its upload in
+ *      stream data besides its page content (CANONICAL_CONTENT_CAP).
+ *      Copies of earlier versions never had their soft masks checked: the
+ *      seal's own graphics-state check (seal-render.ts) must keep running
+ *      on them, and refuses one whose soft mask would pop the stamps'
+ *      state.
+ */
+export const CURRENT_CANONICAL_VERSION = 3;
 
 /** Shown to the sender for each refusal; the child's own text never is (but see parseCanonicalizeResult). */
 export const CANONICAL_REFUSAL_MESSAGES: Record<CanonicalRefusalKey, string> = {
@@ -78,11 +111,23 @@ const PDF_HEADER = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
  * as upload inspection passes it through today), and on `pdf_too_complex`
  * CANONICAL_GROWTH_MESSAGE exactly. Anything else is refused as
  * too complex, like a crashed worker.
+ *
+ * Every output must also carry `version` CURRENT_CANONICAL_VERSION, the
+ * canonicalizer version the worker was built with (jobs.ts). Any other, or
+ * none (a worker bundle older than this check), throws PdfWorkerError
+ * `unavailable`: a deployment fault, so nothing is stored and the upload is
+ * asked to try again, as when the worker is missing.
  */
 export function parseCanonicalizeResult(x: unknown): CanonicalizeResult {
   const bad = (): CanonicalizeResult => ({ ok: false, key: 'pdf_too_complex' });
   if (typeof x !== 'object' || x === null) return bad();
   const v = x as Record<string, unknown>;
+  if (v.version !== CURRENT_CANONICAL_VERSION) {
+    throw new PdfWorkerError(
+      'unavailable',
+      `The PDF worker runs canonicalizer version ${String(v.version)}, not ${CURRENT_CANONICAL_VERSION}; rebuild and restart it`,
+    );
+  }
   const limits = getPdfSealLimits();
   if (v.ok === true) {
     const { bytes, pageCount, sealCost } = v;

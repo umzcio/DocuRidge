@@ -8,6 +8,7 @@ import { sharedImagePdf } from './pdf/__fixtures__/shared-resource-pdf';
 import { sharedAnnotsPdf, sharedKidsFormPdf, wideFormPdf } from './pdf/__fixtures__/hostile-form-pdf';
 import { encryptedPdf } from './pdf/__fixtures__/encrypted-pdf';
 import { opaqueSquareOverText } from './pdf/__fixtures__/policy-pdfs';
+import { CURRENT_CANONICAL_VERSION } from './pdf/canonical-result';
 
 const uploadsDir = mkdtempSync(join(tmpdir(), 'docuridge-storage-test-'));
 
@@ -220,7 +221,7 @@ describe('saveUploadedPdf worker integration', () => {
 
   it('decrypted bytes that still report encrypted get the old unreadable text', async () => {
     mocks.decryptPdf.mockResolvedValue(await ordinary());
-    vi.mocked(runPdfJob).mockResolvedValue({ ok: false, key: 'encrypted' });
+    vi.mocked(runPdfJob).mockResolvedValue({ ok: false, key: 'encrypted', version: CURRENT_CANONICAL_VERSION });
     const err = await saveUploadedPdf({ orgId: 'org4', buffer: await ordinary(), declaredMime: 'application/pdf' }).catch((e: unknown) => e);
     expect((err as InstanceType<typeof UploadValidationError>).code).toBe('unreadable_pdf');
     expect((err as Error).message).toBe('PDF file looks corrupted or unreadable. Try re-saving from your PDF tool and uploading again.');
@@ -229,15 +230,15 @@ describe('saveUploadedPdf worker integration', () => {
   const okCost = { pages: 1, objects: 5, bytes: 100 };
   const okBytes = new Uint8Array(Buffer.from('%PDF-1.7\n%%EOF\n'));
   it.each([
-    ['a missing sealCost', { ok: true, bytes: okBytes, pageCount: 1 }],
-    ['missing bytes', { ok: true, pageCount: 1, sealCost: okCost }],
-    ['bytes that are not a PDF', { ok: true, bytes: new Uint8Array([1, 2, 3]), pageCount: 1, sealCost: okCost }],
-    ['a negative cost', { ok: true, bytes: okBytes, pageCount: 1, sealCost: { ...okCost, bytes: -1 } }],
-    ['a NaN cost', { ok: true, bytes: okBytes, pageCount: 1, sealCost: { ...okCost, objects: NaN } }],
-    ['pageCount 0', { ok: true, bytes: okBytes, pageCount: 0, sealCost: { ...okCost, pages: 0 } }],
-    ['pages not matching pageCount', { ok: true, bytes: okBytes, pageCount: 2, sealCost: okCost }],
-    ['an over-cap forged cost', { ok: true, bytes: okBytes, pageCount: 1, sealCost: { ...okCost, bytes: 1e12 } }],
-    ['an unknown key', { ok: false, key: 'weird', message: 'boo' }],
+    ['a missing sealCost', { ok: true, bytes: okBytes, pageCount: 1, version: CURRENT_CANONICAL_VERSION }],
+    ['missing bytes', { ok: true, pageCount: 1, sealCost: okCost, version: CURRENT_CANONICAL_VERSION }],
+    ['bytes that are not a PDF', { ok: true, bytes: new Uint8Array([1, 2, 3]), pageCount: 1, sealCost: okCost, version: CURRENT_CANONICAL_VERSION }],
+    ['a negative cost', { ok: true, bytes: okBytes, pageCount: 1, sealCost: { ...okCost, bytes: -1 }, version: CURRENT_CANONICAL_VERSION }],
+    ['a NaN cost', { ok: true, bytes: okBytes, pageCount: 1, sealCost: { ...okCost, objects: NaN }, version: CURRENT_CANONICAL_VERSION }],
+    ['pageCount 0', { ok: true, bytes: okBytes, pageCount: 0, sealCost: { ...okCost, pages: 0 }, version: CURRENT_CANONICAL_VERSION }],
+    ['pages not matching pageCount', { ok: true, bytes: okBytes, pageCount: 2, sealCost: okCost, version: CURRENT_CANONICAL_VERSION }],
+    ['an over-cap forged cost', { ok: true, bytes: okBytes, pageCount: 1, sealCost: { ...okCost, bytes: 1e12 }, version: CURRENT_CANONICAL_VERSION }],
+    ['an unknown key', { ok: false, key: 'weird', message: 'boo', version: CURRENT_CANONICAL_VERSION }],
     ['a non-object', 'ok'],
   ])('refuses %s from the worker as too complex', async (_n, out) => {
     vi.mocked(runPdfJob).mockResolvedValue(out as never);
@@ -247,11 +248,11 @@ describe('saveUploadedPdf worker integration', () => {
   });
 
   it('never shows a forged worker message', async () => {
-    vi.mocked(runPdfJob).mockResolvedValue({ ok: false, key: 'unreadable_pdf', message: 'FORGED' } as never);
+    vi.mocked(runPdfJob).mockResolvedValue({ ok: false, key: 'unreadable_pdf', message: 'FORGED', version: CURRENT_CANONICAL_VERSION } as never);
     const err = await saveUploadedPdf({ orgId: 'org4', buffer: await ordinary(), declaredMime: 'application/pdf' }).catch((e: unknown) => e);
     expect((err as Error).message).not.toContain('FORGED');
     expect((err as Error).message).toMatch(/corrupted or unreadable/);
-    vi.mocked(runPdfJob).mockResolvedValue({ ok: false, key: 'unsupported_form', message: 'FORGED '.repeat(100) + 'flattened PDF' });
+    vi.mocked(runPdfJob).mockResolvedValue({ ok: false, key: 'unsupported_form', message: 'FORGED '.repeat(100) + 'flattened PDF', version: CURRENT_CANONICAL_VERSION });
     const err2 = await saveUploadedPdf({ orgId: 'org4', buffer: await ordinary(), declaredMime: 'application/pdf' }).catch((e: unknown) => e);
     expect((err2 as Error).message).not.toContain('FORGED');
   });
@@ -274,7 +275,7 @@ describe('saveUploadedPdf worker integration', () => {
   });
 
   it('keeps a short flattened-PDF form message', async () => {
-    vi.mocked(runPdfJob).mockResolvedValue({ ok: false, key: 'unsupported_form', message: 'Use a flattened PDF please' });
+    vi.mocked(runPdfJob).mockResolvedValue({ ok: false, key: 'unsupported_form', message: 'Use a flattened PDF please', version: CURRENT_CANONICAL_VERSION });
     const err = await saveUploadedPdf({ orgId: 'org4', buffer: await ordinary(), declaredMime: 'application/pdf' }).catch((e: unknown) => e);
     expect((err as Error).message).toBe('Use a flattened PDF please');
   });

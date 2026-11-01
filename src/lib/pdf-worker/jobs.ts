@@ -4,7 +4,7 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { canonicalizeUploadedPdf } from '../pdf/canonicalize';
+import { CANONICALIZER_VERSION, canonicalizeUploadedPdf } from '../pdf/canonicalize';
 import { runSealJob } from '../pdf/seal-render';
 import { PING_REPLY, type DiagnosticInput, type DiagnosticOutput, type PdfJobContext, type PdfJobHandler, type PdfJobKind } from './protocol';
 
@@ -12,7 +12,12 @@ type HandlerTable = { [K in PdfJobKind]?: PdfJobHandler<K> };
 
 /** Production handlers. Tasks that add a kind register it here. */
 const HANDLERS: HandlerTable = {
-  canonicalize: (input) => canonicalizeUploadedPdf(input.bytes, { ignoreEncryption: input.ignoreEncryption === true }),
+  // With the version this worker was built with: the parent refuses any
+  // other (canonical-result.ts), so a stale bundle stamps no row.
+  canonicalize: async (input) => ({
+    ...(await canonicalizeUploadedPdf(input.bytes, { ignoreEncryption: input.ignoreEncryption === true })),
+    version: CANONICALIZER_VERSION,
+  }),
   seal: (input, ctx) => runSealJob(input, ctx),
   // Registered in production too: /readyz uses it as a smoke test.
   ping: async () => PING_REPLY,

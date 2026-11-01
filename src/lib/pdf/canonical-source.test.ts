@@ -102,6 +102,21 @@ afterAll(() => {
 });
 
 describe('ensureCanonicalDocument', () => {
+  it('stores nothing from a worker built with another canonicalizer version', async () => {
+    legacyRow('df1', await pages(1));
+    const before = structuredClone(db.rows.get('df1'));
+    for (const version of [undefined, CURRENT_CANONICAL_VERSION - 1]) {
+      vi.mocked(runPdfJob).mockImplementation(async (kind, input, opts) => {
+        const output = await realRun(kind, input, opts) as Record<string, unknown>;
+        return { ...output, version } as never;
+      });
+      const err = await ensureCanonicalDocument('df1').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PdfWorkerError);
+      expect((err as InstanceType<typeof PdfWorkerError>).reason).toBe('unavailable');
+      expect(db.rows.get('df1')).toEqual(before);
+    }
+  });
+
   it('canonicalizes a legacy row on demand and stores the columns', async () => {
     const original = await pages(2);
     legacyRow('df1', original);
