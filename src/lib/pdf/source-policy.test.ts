@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { PDFArray, PDFDict, PDFDocument, PDFName } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNull } from 'pdf-lib';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { reviveError } from '../pdf-worker/errors';
 import { serializeError } from '../pdf-worker/protocol';
 import {
-  SourcePolicyError, assertNoNeedAppearances, assertNoVisibleAnnotations, optionalContentPolicy,
+  SourcePolicyError, assertNoNeedAppearances, assertNoVisibleAnnotations, inheritedPageValues, optionalContentPolicy, pageAnnots,
   type SourcePolicyReason,
 } from './source-policy';
 import {
@@ -78,6 +78,41 @@ describe('assertNoVisibleAnnotations', () => {
     }
     expect(caught).toBeInstanceOf(PdfComplexityError);
     expect((caught as PdfComplexityError).limit).toBe('annotations');
+  });
+});
+
+describe('inherited page attributes stop at a null, as pdf.js reads them', () => {
+  /** A page under a root /Pages node that lists one annotation in /Annots, with `own` as the page's /Annots. */
+  async function pageUnderRoot(own: 'null' | 'absent' | 'empty') {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([100, 100]);
+    const square = doc.context.obj({ Type: 'Annot', Subtype: 'Square', Rect: [0, 0, 10, 10], AP: { N: {} } } as never);
+    const root = doc.catalog.lookup(PDFName.of('Pages'), PDFDict);
+    root.set(PDFName.of('Annots'), doc.context.obj([square]));
+    if (own === 'null') page.node.set(PDFName.of('Annots'), PDFNull);
+    if (own === 'empty') page.node.set(PDFName.of('Annots'), doc.context.obj([]));
+    return { doc, leaf: page.node, root };
+  }
+
+  it('inheritedPageValues lists a present null as the nearest value', async () => {
+    const { leaf, root } = await pageUnderRoot('null');
+    const values = inheritedPageValues(leaf, PDFName.of('Annots'));
+    expect(values).toEqual([PDFNull, root.get(PDFName.of('Annots'))]);
+  });
+
+  it('pageAnnots reads a page\'s own null /Annots, not the ancestor\'s array', async () => {
+    expect(pageAnnots((await pageUnderRoot('null')).leaf)).toBe(PDFNull);
+    expect(pageAnnots((await pageUnderRoot('absent')).leaf)).toBeInstanceOf(PDFArray);
+  });
+
+  it('assertNoVisibleAnnotations reads a null /Annots as none, and still sees an inherited array', async () => {
+    const check = async (own: 'null' | 'absent' | 'empty') => {
+      const { doc, leaf } = await pageUnderRoot(own);
+      return reasonOf(() => assertNoVisibleAnnotations(doc, [leaf]));
+    };
+    expect(await check('null')).toBeUndefined();
+    expect(await check('empty')).toBeUndefined();
+    expect(await check('absent')).toBe('visible_annotations');
   });
 });
 

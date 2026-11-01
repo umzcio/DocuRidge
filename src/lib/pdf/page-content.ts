@@ -40,10 +40,10 @@ import {
 import { graphicsStateBalance } from './content-lexer';
 import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
+import { inheritedPageValues } from './source-policy';
 
 const CONTENTS = PDFName.of('Contents');
 const RESOURCES = PDFName.of('Resources');
-const PARENT = PDFName.of('Parent');
 const SUBTYPE = PDFName.of('Subtype');
 
 /** A content stream pdf.js would run so that it pops a graphics state saved before it. */
@@ -95,26 +95,6 @@ export function joinedPageContents(doc: PDFDocument, leaf: PDFDict): Uint8Array 
   return streams && concat(streams.map((stream) => decodedBytes(doc, stream)));
 }
 
-/**
- * The raw values of `key` on `leaf` and up its `/Parent` chain, nearest
- * first: pdf.js's getInheritableProperty with `stopWhenFound: false` (a
- * reference to a missing object still counts: pdf.js reads it as null). The
- * chain is the one `pageTreeLeaves` bounded (source mode); a node seen twice
- * ends it.
- */
-function inheritedValues(leaf: PDFDict, key: PDFName): PDFObject[] {
-  const values: PDFObject[] = [];
-  const seen = new Set<PDFDict>();
-  for (let node: PDFDict | undefined = leaf; node && !seen.has(node);) {
-    seen.add(node);
-    const value = node.get(key);
-    if (value !== undefined) values.push(value);
-    const parent: PDFObject | undefined = node.lookup(PARENT);
-    node = parent instanceof PDFDict ? parent : undefined;
-  }
-  return values;
-}
-
 const isPlainDict = (value: unknown): value is PDFDict => value instanceof PDFDict && !(value instanceof PDFStream);
 
 /**
@@ -130,8 +110,9 @@ function pdfJsResources(
   leaf: PDFDict,
   ids: Map<PDFDict, number>,
 ): { key: string; dict: PDFDict; ref?: PDFRef } | undefined {
-  const raws = inheritedValues(leaf, RESOURCES);
+  const raws = inheritedPageValues(leaf, RESOURCES);
   const values = raws.map((raw) => doc.context.lookup(raw));
+  // A nearest `null` is pdf.js's `Dict.empty`: nothing is inherited past it.
   const nearest = values[0];
   if (!isPlainDict(nearest)) return undefined;
   const dicts = values.filter(isPlainDict);
@@ -168,11 +149,12 @@ function assertNormalizableResources(doc: PDFDocument, resources: PDFDict): void
 
 /** The page's /MediaBox, corners in order: the bound of its content form. */
 function mediaBox(doc: PDFDocument, leaf: PDFDict): number[] {
-  const box = doc.context.lookup(inheritedValues(leaf, PDFName.of('MediaBox'))[0]);
+  const box = doc.context.lookup(inheritedPageValues(leaf, PDFName.of('MediaBox'))[0]);
   const numbers = box instanceof PDFArray
     ? box.asArray().map((value) => doc.context.lookup(value)).map((value) => (value instanceof PDFNumber ? value.asNumber() : NaN))
     : [];
-  // Load-time checks (assertDrawableSourcePage) guarantee a usable box.
+  // Load-time checks (assertDrawableSourcePage) guarantee a usable box, or
+  // a nearest `null`, which pdf.js reads as Letter, as `pageBoxes` does.
   const [x1, y1, x2, y2] = numbers.length === 4 && numbers.every(Number.isFinite) ? (numbers as number[]) : [0, 0, 612, 792];
   return [Math.min(x1!, x2!), Math.min(y1!, y2!), Math.max(x1!, x2!), Math.max(y1!, y2!)];
 }
@@ -185,6 +167,14 @@ function mediaBox(doc: PDFDocument, leaf: PDFDict): number[] {
  * clips the page to its visible box anyway) and its /Matrix the identity,
  * so it draws exactly what the page drew. Resources several pages run
  * against are written once, by reference, as `embedPages` shared them.
+ *
+ * A page with no content gets an empty /Resources of its own. pdf-lib's
+ * page normalization (when a flattened widget is drawn on the page) would
+ * otherwise adopt, and add the widget's XObject to, the nearest ancestor's
+ * dictionary, which another page's content form may run against by
+ * reference: that content could then draw the widget, where pdf.js finds
+ * no such name.
+ *
  * Call before flattening the form, whose operators then follow the `Do`.
  *
  * Throws when a page's content cannot be decoded as pdf.js decodes it, or
@@ -194,7 +184,10 @@ function mediaBox(doc: PDFDocument, leaf: PDFDict): number[] {
 export function isolatePageContents(doc: PDFDocument, leaves: readonly PDFDict[]): void {
   const ids = new Map<PDFDict, number>();
   const pages = leaves.flatMap((leaf) => {
-    if (contentStreams(doc, leaf) === undefined) return [];
+    if (contentStreams(doc, leaf) === undefined) {
+      leaf.set(RESOURCES, doc.context.obj({}));
+      return [];
+    }
     const resources = pdfJsResources(doc, leaf, ids);
     if (resources) assertNormalizableResources(doc, resources.dict);
     return [{ leaf, resources }];

@@ -5,7 +5,7 @@
  * inks something, it is the square `100 100 200 200 re` (SQUARE_REGION in
  * page pixels) unless it says otherwise.
  */
-import { PDFDict, PDFDocument, PDFName, PDFString, type PDFRef } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNull, PDFString, type PDFRef } from 'pdf-lib';
 
 /** The square `100 100 200 200 re` on a 600x800 page, in page pixels from the top-left. */
 export const SQUARE_REGION = { x: 100, y: 500, width: 200, height: 200 };
@@ -175,5 +175,233 @@ export async function widgetSurplusRestorePdf(): Promise<Uint8Array> {
   } as never));
   p.node.set(PDFName.of('Annots'), doc.context.obj([widget]));
   doc.catalog.set(PDFName.of('AcroForm'), doc.context.obj({ Fields: [widget] } as never));
+  return save(doc);
+}
+
+/**
+ * Moves every page under one intermediate /Pages node below the root, and
+ * returns that node.
+ */
+function intermediatePagesNode(doc: PDFDocument): PDFDict {
+  const rootRef = doc.catalog.get(PDFName.of('Pages')) as PDFRef;
+  const root = doc.context.lookup(rootRef, PDFDict);
+  const kids = root.lookup(PDFName.of('Kids'), PDFArray);
+  const mid = doc.context.obj({ Type: 'Pages', Kids: kids.asArray(), Count: kids.size(), Parent: rootRef } as never) as unknown as PDFDict;
+  const midRef = doc.context.register(mid);
+  for (const kid of kids.asArray()) doc.context.lookup(kid, PDFDict).set(PDFName.of('Parent'), midRef);
+  root.set(PDFName.of('Kids'), doc.context.obj([midRef]));
+  return mid;
+}
+
+/**
+ * Like `ancestorResourcesPdf`, but the page's nearest /Resources is `null`:
+ * the page's own entry (`page`), or, on a page with none, an intermediate
+ * /Pages node's (`intermediate`). pdf.js stops at the `null` and runs the
+ * page with no resources, so `/Fx Do` draws nothing and `/GS0 gs` is
+ * skipped (the square is opaque).
+ */
+export async function nullResourcesPdf(category: 'xobject' | 'extgstate', where: 'page' | 'intermediate'): Promise<Uint8Array> {
+  const doc = await PDFDocument.load(await ancestorResourcesPdf(category));
+  const leaf = doc.getPage(0).node;
+  if (where === 'page') {
+    leaf.set(PDFName.of('Resources'), PDFNull);
+  } else {
+    leaf.delete(PDFName.of('Resources'));
+    intermediatePagesNode(doc).set(PDFName.of('Resources'), PDFNull);
+  }
+  return save(doc);
+}
+
+/**
+ * A page whose own /MediaBox, /CropBox or /Rotate is `null`, under a root
+ * /Pages node that sets it: /MediaBox [0 0 300 400], /CropBox [0 0 150 150]
+ * or /Rotate 90. pdf.js stops at the `null`: a Letter page (612x792), the
+ * whole /MediaBox, no rotation. The page inks the square.
+ */
+export async function nullPageBoxPdf(key: 'MediaBox' | 'CropBox' | 'Rotate'): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const p = page(doc, stream(doc, '0 0 0 rg 100 100 200 200 re f'));
+  p.node.set(PDFName.of(key), PDFNull);
+  const root = doc.catalog.lookup(PDFName.of('Pages'), PDFDict);
+  const inherited = { MediaBox: [0, 0, 300, 400], CropBox: [0, 0, 150, 150], Rotate: 90 }[key];
+  root.set(PDFName.of(key), doc.context.obj(inherited as never));
+  return save(doc);
+}
+
+/**
+ * A page whose own /Annots is `null`, under a root /Pages node whose /Annots
+ * lists a visible annotation at [100 600 200 650]: a text field's widget
+ * (also in /AcroForm /Fields) or a Square. pdf.js reads the page's `null`
+ * and draws no annotation on it.
+ */
+export async function nullAnnotsPdf(listed: 'widget' | 'square'): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const p = page(doc, stream(doc, ''));
+  p.node.set(PDFName.of('Annots'), PDFNull);
+  const annot = doc.context.register(doc.context.obj((listed === 'widget'
+    ? {
+      Type: 'Annot', Subtype: 'Widget', FT: 'Tx', T: PDFString.of('name'), V: PDFString.of('x'),
+      Rect: [100, 600, 200, 650], F: 4, AP: { N: blackBox(doc) },
+    }
+    : { Type: 'Annot', Subtype: 'Square', Rect: [100, 600, 200, 650], F: 4, AP: { N: blackBox(doc) } }) as never));
+  doc.catalog.lookup(PDFName.of('Pages'), PDFDict).set(PDFName.of('Annots'), doc.context.obj([annot]));
+  if (listed === 'widget') doc.catalog.set(PDFName.of('AcroForm'), doc.context.obj({ Fields: [annot] } as never));
+  return save(doc);
+}
+
+/** The rectangle [300 600 400 650] the Square in `inheritedWidgetAndSquarePdf` covers, in page pixels. */
+export const SECOND_ANNOT_REGION = { x: 300, y: 150, width: 100, height: 50 };
+
+/**
+ * A page with no /Annots of its own; the root /Pages node lists a text
+ * field's widget at [100 600 200 650] and a visible Square at
+ * [300 600 400 650]. pdf.js draws both on the page.
+ */
+export async function inheritedWidgetAndSquarePdf(): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  page(doc, stream(doc, ''));
+  const widget = doc.context.register(doc.context.obj({
+    Type: 'Annot', Subtype: 'Widget', FT: 'Tx', T: PDFString.of('name'), V: PDFString.of('x'),
+    Rect: [100, 600, 200, 650], F: 4, AP: { N: blackBox(doc) },
+  } as never));
+  const square = doc.context.register(doc.context.obj({
+    Type: 'Annot', Subtype: 'Square', Rect: [300, 600, 400, 650], F: 4, AP: { N: blackBox(doc) },
+  } as never));
+  doc.catalog.lookup(PDFName.of('Pages'), PDFDict).set(PDFName.of('Annots'), doc.context.obj([widget, square]));
+  doc.catalog.set(PDFName.of('AcroForm'), doc.context.obj({ Fields: [widget] } as never));
+  return save(doc);
+}
+
+/**
+ * The name pdf-lib 1.17.1 gives the `n`th XObject (1-based) it adds to a
+ * loaded document: `tag-` and ten digits from the document's own generator
+ * (SimpleRNG, seed 1), so a file can name a flattened widget in advance.
+ */
+export function pdfLibXObjectName(tag: string, n: number): string {
+  const x = Math.sin(n) * 10000;
+  return `${tag}-${Math.floor((x - Math.floor(x)) * 10 ** 10)}`;
+}
+
+/** The widget rectangle [100 600 200 650] of `resourcelessAppearancePdf('outside_crop')`, on its 600x700 visible page. */
+export const CROPPED_ANNOT_REGION = { x: 100, y: 50, width: 100, height: 50 };
+
+/**
+ * A text field at [100 600 200 650] whose appearance has no /Resources and
+ * draws a name the canonical copy defines around it. pdf.js gives such an
+ * appearance no resources, so it draws nothing:
+ *
+ *   - `outside_crop`: `/C Do` (the page's content form), shifted so that a
+ *     black box the page draws above its /CropBox [0 0 600 700] lands in
+ *     the widget;
+ *   - `sibling`: the first flattened widget's XObject, which is another
+ *     field's black box placed off the page.
+ */
+export async function resourcelessAppearancePdf(shape: 'outside_crop' | 'sibling'): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const p = page(doc, stream(doc, shape === 'outside_crop' ? '0 g 100 720 100 50 re f' : ''));
+  if (shape === 'outside_crop') p.node.set(PDFName.of('CropBox'), doc.context.obj([0, 0, 600, 700]));
+  const content = shape === 'outside_crop' ? '1 0 0 1 -100 -720 cm /C Do' : `/${pdfLibXObjectName('FlatWidget', 1)} Do`;
+  const appearance = stream(doc, content, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 100, 50] });
+  const field = (name: string, rect: number[], ap: PDFRef) => doc.context.register(doc.context.obj({
+    Type: 'Annot', Subtype: 'Widget', FT: 'Tx', T: PDFString.of(name), V: PDFString.of('x'),
+    Rect: rect, F: 4, P: p.ref, AP: { N: ap },
+  } as never));
+  const widgets = shape === 'sibling'
+    ? [field('offpage', [700, 600, 800, 650], blackBox(doc)), field('name', [100, 600, 200, 650], appearance)]
+    : [field('name', [100, 600, 200, 650], appearance)];
+  p.node.set(PDFName.of('Annots'), doc.context.obj(widgets));
+  doc.catalog.set(PDFName.of('AcroForm'), doc.context.obj({ Fields: widgets } as never));
+  return save(doc);
+}
+
+/**
+ * A page that inks the square after `/GS0 gs`, GS0 an ExtGState whose
+ * /SMask /G stream has no /Subtype and restores eight graphics states it
+ * never saved, then clips everything away. pdf.js runs /G as a form on the
+ * page's own graphics-state stack whatever its /Subtype. With `nested`, /G
+ * is balanced but sets an ExtGState of its own resources whose /SMask /G
+ * does the restoring.
+ */
+export async function softMaskRestorePdf(options: { nested?: boolean } = {}): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const restoring = stream(doc, 'Q Q Q Q Q Q Q Q 0 0 0 0 re W n', { BBox: [0, 0, 1, 1] });
+  const g = options.nested
+    ? stream(doc, '/GS1 gs', {
+      BBox: [0, 0, 1, 1], Resources: { ExtGState: { GS1: { Type: 'ExtGState', SMask: { S: 'Alpha', G: restoring } } } },
+    })
+    : restoring;
+  page(doc, stream(doc, '/GS0 gs 0 0 0 rg 100 100 200 200 re f'), {
+    ExtGState: { GS0: { Type: 'ExtGState', SMask: { S: 'Alpha', G: g } } },
+  });
+  return save(doc);
+}
+
+/**
+ * One page with `widgets` text fields at distinct small rectangles, all
+ * drawing ONE unfiltered appearance of about `appearanceBytes` whose
+ * /BBox [0 0 0 0] clips every /Rect.
+ */
+export async function sharedClippingAppearancePdf(widgets: number, appearanceBytes: number): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const p = page(doc, stream(doc, ''));
+  const line = '0 g 0 0 10 10 re f\n';
+  const appearance = stream(doc, line.repeat(Math.ceil(appearanceBytes / line.length)), {
+    Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 0, 0],
+  });
+  const refs: PDFRef[] = [];
+  for (let i = 0; i < widgets; i++) {
+    const x = 10 + (i % 50) * 11, y = 10 + Math.floor(i / 50) * 11;
+    refs.push(doc.context.register(doc.context.obj({
+      Type: 'Annot', Subtype: 'Widget', FT: 'Tx', T: PDFString.of(`f${i}`), V: PDFString.of('x'),
+      Rect: [x, y, x + 10, y + 10], F: 4, P: p.ref, AP: { N: appearance },
+    } as never)));
+  }
+  p.node.set(PDFName.of('Annots'), doc.context.obj(refs));
+  doc.catalog.set(PDFName.of('AcroForm'), doc.context.obj({ Fields: refs } as never));
+  return save(doc);
+}
+
+/** Where the 100x50 black box a widget appearance holds lands when a page draws it at the origin, in page pixels. */
+export const ORIGIN_BOX_REGION = { x: 0, y: 750, width: 100, height: 50 };
+
+/**
+ * Two pages under a root /Pages node whose /Resources both inherit. Page 1
+ * draws the name pdf-lib gives the first flattened widget (`/FlatWidget-…
+ * Do`), which it does not define, so pdf.js draws nothing; page 2 has no
+ * content and a text field whose appearance is a black box.
+ */
+export async function inheritedResourcesWidgetNamePdf(): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const first = page(doc, stream(doc, `/${pdfLibXObjectName('FlatWidget', 1)} Do`));
+  const second = doc.addPage([600, 800]);
+  for (const p of [first, second]) p.node.delete(PDFName.of('Resources'));
+  doc.catalog.lookup(PDFName.of('Pages'), PDFDict).set(PDFName.of('Resources'), doc.context.obj({ ProcSet: ['PDF'] } as never));
+  const widget = doc.context.register(doc.context.obj({
+    Type: 'Annot', Subtype: 'Widget', FT: 'Tx', T: PDFString.of('name'), V: PDFString.of('x'),
+    Rect: [100, 600, 200, 650], F: 4, P: second.ref, AP: { N: blackBox(doc) },
+  } as never));
+  second.node.set(PDFName.of('Annots'), doc.context.obj([widget]));
+  doc.catalog.set(PDFName.of('AcroForm'), doc.context.obj({ Fields: [widget] } as never));
+  return save(doc);
+}
+
+/**
+ * A button widget whose own /FT is `null`, under a parent field with
+ * /FT /Btn and /V /Yes, with an /AP /N state dictionary holding only a /Yes
+ * black box and no /AS. pdf.js stops at the `null`: no field type, so a
+ * plain widget that draws only the state /AS selects, which is none.
+ * pdf-lib reads past it and sees a check box that is on.
+ */
+export async function nullFieldTypeButtonPdf(): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const p = page(doc, stream(doc, ''));
+  const parent = doc.context.register(doc.context.obj({ FT: 'Btn', T: PDFString.of('box'), V: 'Yes' } as never));
+  const widget = doc.context.register(doc.context.obj({
+    Type: 'Annot', Subtype: 'Widget', FT: null, Parent: parent,
+    Rect: [100, 600, 200, 650], F: 4, P: p.ref, AP: { N: { Yes: blackBox(doc) } },
+  } as never));
+  doc.context.lookup(parent, PDFDict).set(PDFName.of('Kids'), doc.context.obj([widget]));
+  p.node.set(PDFName.of('Annots'), doc.context.obj([widget]));
+  doc.catalog.set(PDFName.of('AcroForm'), doc.context.obj({ Fields: [parent] } as never));
   return save(doc);
 }

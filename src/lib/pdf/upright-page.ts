@@ -1,4 +1,7 @@
-import { PDFDict, PDFDocument, PDFName, PDFNumber, PDFPage, PDFRef, PDFStream, degrees } from 'pdf-lib';
+import {
+  PDFArray, PDFDict, PDFDocument, PDFName, PDFNull, PDFNumber, PDFPage, PDFRef, PDFStream, degrees, type PDFObject,
+} from 'pdf-lib';
+import { inheritedPageValues } from './source-policy';
 
 interface UprightLayout {
   box: { left: number; bottom: number; right: number; top: number };
@@ -19,10 +22,50 @@ function normalBox(box: { x: number; y: number; width: number; height: number })
   return { left: Math.min(x1, x2), bottom: Math.min(y1, y2), right: Math.max(x1, x2), top: Math.max(y1, y2) };
 }
 
+type Rectangle = { x: number; y: number; width: number; height: number };
+
+/** pdf.js's page size when the nearest /MediaBox is `null` (LETTER_SIZE_MEDIABOX). */
+const LETTER: Rectangle = { x: 0, y: 0, width: 612, height: 792 };
+
+/**
+ * The nearest value of an inheritable page attribute, resolved, read as
+ * pdf.js reads the page tree (`inheritedPageValues`): a `null` on the page
+ * or an intermediate node stops the walk and is returned as PDFNull, where
+ * pdf-lib's getters would pass it and take an ancestor's value. Undefined
+ * when no node has the key.
+ */
+function nearest(source: PDFPage, key: string): PDFObject | undefined {
+  const raw = inheritedPageValues(source.node, PDFName.of(key))[0];
+  return raw === undefined ? undefined : source.node.context.lookup(raw);
+}
+
+/**
+ * The page's /MediaBox and /CropBox as pdf-lib reads a box (`asRectangle`,
+ * which throws on anything but four numbers), taken from the nearest entry
+ * as pdf.js takes it: a `null` /MediaBox is pdf.js's Letter box, a `null`
+ * or absent /CropBox is the /MediaBox. A /MediaBox found nowhere, or one
+ * whose reference leads to nothing, throws, as pdf-lib's `getMediaBox` did.
+ */
+function pageBoxes(source: PDFPage): { media: Rectangle; crop: Rectangle } {
+  const rawMedia = nearest(source, 'MediaBox');
+  const media = rawMedia === PDFNull ? LETTER : source.node.context.lookup(rawMedia, PDFArray).asRectangle();
+  const rawCrop = nearest(source, 'CropBox');
+  const crop = rawCrop === undefined || rawCrop === PDFNull ? media : source.node.context.lookup(rawCrop, PDFArray).asRectangle();
+  return { media, crop };
+}
+
+/** The page's /Rotate as pdf-lib reads it, from the nearest entry (a `null` is 0, as in pdf.js). */
+function pageRotation(source: PDFPage): number {
+  const rotate = nearest(source, 'Rotate');
+  if (rotate === undefined || rotate === PDFNull) return 0;
+  return source.node.context.lookup(rotate, PDFNumber).asNumber();
+}
+
 /** The visible box of `source` and the unrotated size it is drawn at. */
 function uprightLayout(source: PDFPage, clockwiseDelta: number): UprightLayout {
-  const media = normalBox(source.getMediaBox());
-  const crop = normalBox(source.getCropBox());
+  const boxes = pageBoxes(source);
+  const media = normalBox(boxes.media);
+  const crop = normalBox(boxes.crop);
   let left = Math.max(media.left, crop.left);
   let bottom = Math.max(media.bottom, crop.bottom);
   let right = Math.min(media.right, crop.right);
@@ -37,7 +80,7 @@ function uprightLayout(source: PDFPage, clockwiseDelta: number): UprightLayout {
   if (![left, bottom, right, top, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
     throw new Error('PDF page has invalid dimensions.');
   }
-  const intrinsic = source.getRotation().angle;
+  const intrinsic = pageRotation(source);
   const rotation = (((intrinsic % 90 === 0 ? intrinsic : 0) + clockwiseDelta) % 360 + 360) % 360;
   return { box: { left, bottom, right, top }, width, height, rotation };
 }
@@ -49,9 +92,10 @@ function isUsableBox(box: { x: number; y: number; width: number; height: number 
 
 /**
  * Throws unless `appendUprightPages` can lay `source` out: every attribute
- * it reads, resolved the way it reads them (pdf-lib, through `/Parent` for
- * the inheritable ones). `/MediaBox` must resolve to a 4-number box with a
- * non-zero width and height; `/CropBox`, when present, must read as a
+ * it reads, resolved the way it reads them (through `/Parent` for the
+ * inheritable ones, stopping at a `null` as pdf.js does: `pageBoxes`).
+ * `/MediaBox` must resolve to a 4-number box with a non-zero width and
+ * height, or be `null` (Letter); `/CropBox`, when present, must read as a
  * rectangle (any area: an empty crop falls back to `/MediaBox`); `/Rotate`
  * and `/UserUnit`, when present, must have their types, as must `/Resources`
  * on a page with `/Contents` (only those pages are embedded); and the
@@ -61,12 +105,15 @@ function isUsableBox(box: { x: number; y: number; width: number; height: number 
  * with its corners reversed is read as pdf.js reads it (see `normalBox`).
  */
 export function assertDrawableSourcePage(source: PDFPage): void {
-  if (!isUsableBox(source.getMediaBox())) throw new Error('its /MediaBox has no area');
+  if (!isUsableBox(pageBoxes(source).media)) throw new Error('its /MediaBox has no area');
   // /CropBox needs no area: a crop that leaves nothing visible falls back to
   // /MediaBox, in uprightLayout as in pdf.js. One pdf-lib cannot read as a
   // rectangle still throws there, below.
   // Only a page with /Contents is embedded, and only embedding reads /Resources.
-  if (source.node.Contents()) source.node.Resources();
+  if (source.node.Contents()) {
+    const resources = nearest(source, 'Resources');
+    if (resources !== undefined && resources !== PDFNull) source.node.context.lookup(resources, PDFDict);
+  }
   uprightLayout(source, 0);
 }
 

@@ -13,9 +13,10 @@ import { SealedContentStructureError } from './page-tree';
 import { pageInk, rasterPage, inkFraction } from './__fixtures__/raster';
 import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 import {
-  ANNOT_REGION, COMMENT_ACROSS_MEMBERS, SPLIT_OPERATOR, SQUARE_REGION, ancestorResourcesPdf, contentArrayPdf,
-  inheritedAnnotsPdf, sharedWidgetPdf, splitInlineOptionalContentPdf, surplusRestorePdf, widgetAppearancePdf,
-  widgetSurplusRestorePdf,
+  ANNOT_REGION, COMMENT_ACROSS_MEMBERS, ORIGIN_BOX_REGION, SECOND_ANNOT_REGION, SPLIT_OPERATOR, SQUARE_REGION,
+  ancestorResourcesPdf, contentArrayPdf, inheritedAnnotsPdf, inheritedResourcesWidgetNamePdf, inheritedWidgetAndSquarePdf,
+  nullAnnotsPdf, nullFieldTypeButtonPdf, nullPageBoxPdf, nullResourcesPdf, sharedWidgetPdf, splitInlineOptionalContentPdf,
+  surplusRestorePdf, widgetAppearancePdf, widgetSurplusRestorePdf,
 } from './__fixtures__/divergence-pdf';
 
 function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true }> {
@@ -147,4 +148,70 @@ describe('annotations and widgets are read where pdf.js reads them', () => {
       expect(await pageInk(bytes, ANNOT_REGION)).toBeGreaterThan(0.99);
     },
   );
+});
+
+describe('a null inheritable page attribute is the nearest value, as pdf.js reads it', () => {
+  /** Page 1 of both files renders to the same size and the same dark pixels under pdf.js. */
+  async function sameRaster(a: Uint8Array, b: Uint8Array) {
+    const [ra, rb] = [await rasterPage(a), await rasterPage(b)];
+    expect([rb.width, rb.height]).toEqual([ra.width, ra.height]);
+    expect(rb.dark.filter((dark, i) => dark !== ra.dark[i]).length).toBe(0);
+  }
+
+  it.each([
+    ['xobject', 'page'], ['xobject', 'intermediate'], ['extgstate', 'page'], ['extgstate', 'intermediate'],
+  ] as const)('runs a page whose nearest /Resources is null with none (%s only on the root; null on the %s)', async (category, where) => {
+    const original = await nullResourcesPdf(category, where);
+    // No resources: the root's XObject is not drawn, its transparent ExtGState not applied.
+    const expected = category === 'xobject' ? 0 : 1;
+    expect(await pageInk(original, SQUARE_REGION)).toBe(expected);
+    const { bytes } = ok(await canonicalizeUploadedPdf(original));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBe(expected);
+  });
+
+  it.each(['MediaBox', 'CropBox', 'Rotate'] as const)(
+    'lays out a page whose own /%s is null as pdf.js does, not with the root\'s',
+    async (key) => {
+      const original = await nullPageBoxPdf(key);
+      const { bytes } = ok(await canonicalizeUploadedPdf(original));
+      await sameRaster(original, bytes);
+    },
+  );
+
+  it('draws no widget for a page whose /Annots is null, though the root /Annots lists it', async () => {
+    const original = await nullAnnotsPdf('widget');
+    expect(await pageInk(original, ANNOT_REGION)).toBe(0);
+    // The widget is then on no page, which is refused as before.
+    const result = await canonicalizeUploadedPdf(original);
+    expect(result).toMatchObject({ ok: false, key: 'unsupported_form' });
+    expect(!result.ok && result.message).toMatch(/has no page/);
+  });
+
+  it('reads a null /Annots as no annotations, not as the root\'s', async () => {
+    const original = await nullAnnotsPdf('square');
+    expect(await pageInk(original, ANNOT_REGION)).toBe(0);
+    const { bytes } = ok(await canonicalizeUploadedPdf(original));
+    expect(await pageInk(bytes, ANNOT_REGION)).toBe(0);
+  });
+
+  it('still refuses a visible annotation inherited alongside a widget it flattens', async () => {
+    const original = await inheritedWidgetAndSquarePdf();
+    expect(await pageInk(original, SECOND_ANNOT_REGION)).toBe(1);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'visible_annotations' });
+  });
+
+  it('does not let a page\'s content draw a widget flattened onto another page sharing its resources', async () => {
+    const original = await inheritedResourcesWidgetNamePdf();
+    expect(await inkPerPage(original, ORIGIN_BOX_REGION, 2)).toEqual([0, 0]);
+    const { bytes } = ok(await canonicalizeUploadedPdf(original));
+    expect(await inkPerPage(bytes, ORIGIN_BOX_REGION, 2)).toEqual([0, 0]);
+    expect(await inkPerPage(bytes, ANNOT_REGION, 2)).toEqual([0, 1]);
+  });
+
+  it('reads a button widget\'s null /FT as no field type, as pdf.js does', async () => {
+    const original = await nullFieldTypeButtonPdf();
+    expect(await pageInk(original, ANNOT_REGION)).toBe(0);
+    const { bytes } = ok(await canonicalizeUploadedPdf(original));
+    expect(await pageInk(bytes, ANNOT_REGION)).toBe(0);
+  });
 });

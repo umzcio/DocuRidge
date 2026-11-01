@@ -1,12 +1,12 @@
 import {
-  PDFArray, PDFCheckBox, PDFDict, PDFDocument, PDFName, PDFNumber, PDFPage, PDFRadioGroup, PDFRef,
+  PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFPage, PDFRef,
   PDFStream, PDFString, PDFHexString,
   clip, concatTransformationMatrix, drawObject, endPath, popGraphicsState,
   pushGraphicsState, rectangle,
-  type PDFField, type PDFObject, type PDFWidgetAnnotation,
+  type PDFObject, type PDFWidgetAnnotation,
 } from 'pdf-lib';
 import { PdfComplexityError, getPdfSealLimits, type PdfSealLimits } from './seal-limits';
-import { annotationFlags, pageAnnots } from './source-policy';
+import { annotationFlags, inheritedPageValues, pageAnnots } from './source-policy';
 
 /** The widget's displayed normal appearance, with the reference it is stored under. */
 function appearanceFor(widget: PDFDict): { stream: PDFStream; ref?: PDFRef } | undefined {
@@ -121,6 +121,21 @@ function annotsOf(page: PDFPage): PDFArray | undefined {
 }
 
 /**
+ * Give a page that inherits its /Annots the inherited array as its own
+ * entry, before pdf-lib first draws on it. Page normalization (`newXObject`,
+ * `pushOperators`) sets a page with no /Annots array of its own to a new
+ * empty one, which would hide every inherited annotation from the sweep
+ * below and from the checks after flattening, though pdf.js still draws
+ * them on the page.
+ */
+function keepInheritedAnnots(page: PDFPage): void {
+  const ANNOTS = PDFName.of('Annots');
+  if (page.node.get(ANNOTS, true) !== undefined) return;
+  const nearest = inheritedPageValues(page.node, ANNOTS)[0];
+  if (nearest !== undefined) page.node.set(ANNOTS, nearest);
+}
+
+/**
  * Map each annotation dictionary to the page listing it, or to `null` when it
  * is listed more than once (on several pages, or twice on one), scanning
  * every page's /Annots once (not once per widget), inherited ones included,
@@ -170,15 +185,23 @@ function formValue(value: PDFObject | undefined): string | string[] | null {
   return null;
 }
 
-/** An attribute of a widget or one of its ancestor fields, nearest first. */
+/**
+ * An attribute of a widget or one of its ancestor fields, resolved, from the
+ * nearest node that holds the key, as pdf.js's `getInheritableProperty`
+ * reads it: a `null` there is PDFNull and ends the walk (pdf-lib's own
+ * field inheritance passes it and takes an ancestor's value).
+ */
 function inherited(widget: PDFDict, key: string): PDFObject | undefined {
   let node: PDFDict | undefined = widget;
   for (let steps = 0; node && steps <= 64; steps++, node = parentOf(node)) {
-    const value = node.lookup(PDFName.of(key));
-    if (value !== undefined) return value;
+    const value = node.get(PDFName.of(key), true);
+    if (value !== undefined) return widget.context.lookup(value);
   }
   return undefined;
 }
+
+const FIELD_FLAG_RADIO = 1 << 15;
+const FIELD_FLAG_PUSHBUTTON = 1 << 16;
 
 /**
  * Whether pdf.js 4.10 draws anything for a check box or radio button widget
@@ -187,11 +210,16 @@ function inherited(widget: PDFDict, key: string): PDFObject | undefined {
  * picks the "on" or "Off" appearance from the field's value, and makes up a
  * check mark or a disc when the "on" one is missing. The canonical file
  * cannot reproduce that choice faithfully, so such a widget is refused
- * rather than dropped.
+ * rather than dropped. Whether the widget is a check box or a radio button
+ * is decided from its inherited /FT and /Ff as pdf.js reads them, not from
+ * pdf-lib's field class, which reads past a `null`.
  */
-function buttonDrawsWithoutState(field: PDFField, widget: PDFDict): boolean {
-  const checkBox = field instanceof PDFCheckBox;
-  if (!checkBox && !(field instanceof PDFRadioGroup)) return false;
+function buttonDrawsWithoutState(widget: PDFDict): boolean {
+  if (inherited(widget, 'FT') !== PDFName.of('Btn')) return false;
+  const ff = inherited(widget, 'Ff');
+  const flags = ff instanceof PDFNumber && Number.isInteger(ff.asNumber()) && ff.asNumber() > 0 ? ff.asNumber() : 0;
+  if (flags & FIELD_FLAG_PUSHBUTTON) return false;
+  const checkBox = !(flags & FIELD_FLAG_RADIO);
   const ap = widget.lookup(PDFName.of('AP'));
   const normal = ap instanceof PDFDict ? ap.lookup(PDFName.of('N')) : undefined;
   if (!(normal instanceof PDFDict) || normal instanceof PDFStream) return false;
@@ -266,7 +294,7 @@ export async function flattenPdfFormAppearances(
           throw new Error('This PDF has form visibility or rotation settings that cannot be preserved. Export a flattened PDF first.');
         }
         const appearance = appearanceFor(widget.dict);
-        if (!appearance && buttonDrawsWithoutState(field, widget.dict)) {
+        if (!appearance && buttonDrawsWithoutState(widget.dict)) {
           throw new Error('A PDF check box or radio button has no appearance for its state. Export a flattened PDF first.');
         }
         const rect = appearance ? numbers(widget.dict, 'Rect', [0, 0, 0, 0]) : [0, 0, 0, 0];
@@ -317,6 +345,7 @@ export async function flattenPdfFormAppearances(
             ref = doc.context.register(drawn);
             if (!clipsRect) appearanceRefs.set(appearance.stream, ref);
           }
+          keepInheritedAnnots(page);
           const key = page.node.newXObject('FlatWidget', ref);
           // The Form XObject applies its own Matrix; the outer matrix fits its
           // transformed bounds to Rect, and the widget rectangle clips overflow.

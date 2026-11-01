@@ -11,7 +11,9 @@
  * and no file reads.
  */
 
-import { PDFArray, PDFBool, PDFDict, PDFName, PDFNumber, PDFRef, PDFStream, type PDFDocument, type PDFObject } from 'pdf-lib';
+import {
+  PDFArray, PDFBool, PDFDict, PDFName, PDFNull, PDFNumber, PDFRef, PDFStream, type PDFDocument, type PDFObject,
+} from 'pdf-lib';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 
 export type SourcePolicyReason = 'need_appearances' | 'visible_annotations' | 'hidden_layers';
@@ -68,22 +70,40 @@ function hasNormalAppearance(annot: PDFDict): boolean {
 }
 
 /**
- * The /Annots pdf.js reads for a page (`Page.annotations`): the page's own
- * entry, or else the nearest one up its /Parent chain, so an array on a
- * /Pages node is every page's below it that has none of its own. pdf-lib's
- * `Annots()` reads the page's own entry only. Undefined when there is none;
- * a node met twice on the chain ends it.
+ * The raw values of an inheritable page attribute (`key`) on `leaf` and up
+ * its /Parent chain, nearest first, as pdf.js's `getInheritableProperty`
+ * finds them: a node has the key when it holds it with any value, `null`
+ * included. pdf-lib's `get`, `has` and `lookup` read a `null` as absent, so
+ * its own inheritance (`getInheritableAttribute`, behind `MediaBox()`,
+ * `Resources()`, `getRotation()` ...) passes a page's `null` and takes an
+ * ancestor's value, where pdf.js stops. A reference to a missing object
+ * counts too (pdf.js reads it as `null`). A /Parent that is not a
+ * dictionary, or a node met twice, ends the chain.
  */
-export function pageAnnots(leaf: PDFDict): PDFObject | undefined {
-  const ANNOTS = PDFName.of('Annots');
+export function inheritedPageValues(leaf: PDFDict, key: PDFName): PDFObject[] {
+  const values: PDFObject[] = [];
   const seen = new Set<PDFDict>();
   for (let node: PDFDict | undefined = leaf; node && !seen.has(node);) {
     seen.add(node);
-    if (node.get(ANNOTS) !== undefined) return node.lookup(ANNOTS);
+    const value = node.get(key, true);
+    if (value !== undefined) values.push(value);
     const parent: PDFObject | undefined = node.lookup(PDFName.of('Parent'));
     node = isPlainDict(parent) ? parent : undefined;
   }
-  return undefined;
+  return values;
+}
+
+/**
+ * The /Annots pdf.js reads for a page (`Page.annotations`), resolved: the
+ * nearest entry on the page or up its /Parent chain (`inheritedPageValues`),
+ * so an array on a /Pages node is every page's below it that has none of
+ * its own, and a page's own `null` (PDFNull) stops the walk: pdf.js draws no
+ * annotations for it. pdf-lib's `Annots()` reads the page's own entry only.
+ * Undefined when there is none.
+ */
+export function pageAnnots(leaf: PDFDict): PDFObject | undefined {
+  const nearest = inheritedPageValues(leaf, PDFName.of('Annots'))[0];
+  return nearest === undefined ? undefined : leaf.context.lookup(nearest);
 }
 
 /**
@@ -101,7 +121,8 @@ export function assertNoVisibleAnnotations(_doc: PDFDocument, leaves: PDFDict[])
   const SUBTYPE = PDFName.of('Subtype');
   for (const leaf of leaves) {
     const annots = pageAnnots(leaf);
-    if (annots === undefined) continue;
+    // pdf.js reads a `null` /Annots as none.
+    if (annots === undefined || annots === PDFNull) continue;
     if (!(annots instanceof PDFArray)) throw new SourcePolicyError('visible_annotations');
     for (let i = 0, n = annots.size(); i < n; i++) {
       if (++scanned > limit) {
