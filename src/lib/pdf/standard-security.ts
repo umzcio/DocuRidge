@@ -7,7 +7,7 @@
  *
  * Supports what pdf.js's CipherTransformFactory and qpdf both read: /V 1, 2
  * (RC4) with /R 2 to 4; /V 4 with a /StmF crypt filter of /V2 (RC4),
- * /AESV2 or /None, or /Identity; /V 5 /R 6 (AES-256). Anything else, or a
+ * /AESV2 or /None, or /Identity; /V 5 /R 5 and /R 6 (AES-256). Anything else, or a
  * user password that is not empty, is reported, not guessed at.
  *
  * Worker-side: node's hash and cipher primitives and pdf-lib objects only.
@@ -142,11 +142,13 @@ export function emptyPasswordStreams(
       for (let i = 1; i <= 19; i++) check = rc4(Buffer.from(key.map((b) => b ^ i)), check);
       if (!check.subarray(0, 16).equals(u.subarray(0, 16))) return 'password';
     }
-  } else if (r === 6 && v === 5) {
+  } else if ((r === 5 || r === 6) && v === 5) {
+    // pdf.js: PDF20 for /R 6 (algorithm 2.B), PDF17 for /R 5 (one SHA-256).
+    const hash = (salt: Uint8Array) => (r === 6 ? hash2B(salt, Buffer.alloc(0)) : createHash('sha256').update(salt).digest());
     const ue = bytesOf(get(encrypt, 'UE'));
     if (u.length < 48 || !ue || ue.length < 32) return 'an incomplete encryption dictionary';
-    if (!hash2B(u.subarray(32, 40), Buffer.alloc(0)).equals(u.subarray(0, 32))) return 'password';
-    const decipher = createDecipheriv('aes-256-cbc', hash2B(u.subarray(40, 48), Buffer.alloc(0)), Buffer.alloc(16));
+    if (!hash(u.subarray(32, 40)).equals(u.subarray(0, 32))) return 'password';
+    const decipher = createDecipheriv('aes-256-cbc', hash(u.subarray(40, 48)), Buffer.alloc(16));
     decipher.setAutoPadding(false);
     key = Buffer.concat([decipher.update(ue.subarray(0, 32)), decipher.final()]);
   } else {

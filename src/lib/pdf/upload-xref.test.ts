@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
-import { PDFDocument, PDFName } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFRef } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import { assertXrefAgreement, withUploadXrefRecord } from './upload-xref';
 import { rasterPage, inkFraction } from './__fixtures__/raster';
@@ -329,6 +329,21 @@ describe('the first object pdf.js reads as a linearization dictionary', () => {
     expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 
+  it.each([
+    ['inside a string', (end: number) => `<< /S (endobj) /Foo >> /Linearized 1 /L ${end} /H [1 1] /O 7 /E 1 /N 1 /T 1 >>`],
+    ['inside a comment', (end: number) => `%endobj\n<< /Foo >> /Linearized 1 /L ${end} /H [1 1] /O 7 /E 1 /N 1 /T 1 >>`],
+    ['inside a string that goes on with a table', (end: number) =>
+      `<< /S (endobj\nxref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 11 /Root 1 0 R >>\n) /Foo >> /Linearized 1 /L ${end} /H [1 1] /O 7 /E 1 /N 1 /T 1 >>`],
+  ])('reads past `endobj` bytes %s, as pdf.js does, to a /Linearized beyond them', async (_name, first) => {
+    expect(await canonicalizeUploadedPdf(withFirst(first))).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('refuses a linearization dictionary pdf.js would accept whose first `endobj` bytes are not its end', async () => {
+    // pdf-lib parses a plain dictionary; the string holds the bytes pdf.js's startXRef stops at.
+    const bytes = withFirst((end) => `<< /Linearized 1 /L ${end} /H [1 1] /O 3 /E 1 /N 1 /T 1 /S (endobj) >>`);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
   it('refuses /Linearized after a key with no value (pdf.js takes the `>>` as its value and reads on)', async () => {
     const bytes = withFirst((end) => `<< /Foo >> /Linearized 1 /L ${end} /H [1 1] /O 7 /E 1 /N 1 /T 1 >>`);
     expect(await inks(bytes)).toEqual([1, 0]);
@@ -381,7 +396,7 @@ function rc4(key: Uint8Array, data: Uint8Array): Buffer {
  * 1; with `swapped`, the stream's header numbers its members 9 then 6, so
  * pdf.js (by index) reads 6 as the left one and qpdf (by header) as the right.
  */
-function encryptedObjectStreamPdf(swapped: boolean, options: { userPassword?: string; trailer?: string; twice?: boolean } = {}): Uint8Array {
+function encryptedObjectStreamPdf(swapped: boolean, options: { userPassword?: string; trailer?: string; twice?: 'first' | 'last' } = {}): Uint8Array {
   const md5 = (...parts: Buffer[]) => createHash('md5').update(Buffer.concat(parts)).digest();
   const PAD = Buffer.from('28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A', 'hex');
   const id = Buffer.from(Array.from({ length: 16 }, (_, i) => i));
@@ -408,8 +423,11 @@ function encryptedObjectStreamPdf(swapped: boolean, options: { userPassword?: st
   obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
   obj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
   obj(3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources 6 0 R /Contents 4 0 R >>');
-  if (options.twice) stream(4, '', '/X Do');
   stream(4, '', '/X Do');
+  const firstContent = at[4]!;
+  if (options.twice) stream(4, '', '/X Do');
+  // The table names the first definition, or the last (as an incremental update does).
+  if (options.twice === 'first') at[4] = firstContent;
   const [left, right] = ['<< /XObject << /X 7 0 R >> >>', '<< /XObject << /X 8 0 R >> >>'];
   const header = swapped ? `9 0 6 ${left.length + 1}` : `6 0 9 ${left.length + 1}`;
   const first = header.length + 1;
@@ -443,13 +461,17 @@ describe('an encrypted original is checked before qpdf rewrites it', () => {
     expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 
+  it('sends an encrypted original whose table names the last of two definitions on to be decrypted (an incremental update)', async () => {
+    expect(await canonicalizeUploadedPdf(encryptedObjectStreamPdf(false, { twice: 'last' }))).toEqual({ ok: false, key: 'encrypted' });
+  });
+
   it('refuses as password protected an original only its user password opens, though qpdf would open it with the empty owner password', async () => {
     const bytes = encryptedObjectStreamPdf(false, { userPassword: 'x' });
     expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'password_protected' });
   });
 
   it.each([
-    ['an object defined twice', { twice: true }],
+    ['an object defined twice, the table naming the first definition', { twice: 'first' as const }],
     ['no /Size', { trailer: '' }],
     ['a /Size by reference', { trailer: '/Size 2 0 R' }],
     ['an entry past /Size', { trailer: '/Size 10 /Index [0 11]' }],
@@ -504,4 +526,100 @@ describe('an encrypted original is checked before qpdf rewrites it', () => {
     }
     throw new Error('the fixture did not settle');
   }
+});
+
+describe('when pdf.js rebuilds its index, and files ordinary writers make', () => {
+  /** A one-page file drawing `square`, as pdf-lib writes it (classic table). */
+  async function simple(square = RIGHT_SQUARE): Promise<Uint8Array> {
+    const doc = await PDFDocument.create();
+    doc.addPage([612, 792]).node.set(PDFName.of('Contents'), doc.context.register(doc.context.stream(square)));
+    return doc.save({ useObjectStreams: false });
+  }
+  const text = (bytes: Uint8Array) => Buffer.from(bytes).toString('latin1');
+  const mode = async (bytes: Uint8Array) => {
+    const { result, record } = await withUploadXrefRecord(() => PDFDocument.load(bytes, { updateMetadata: false }));
+    return assertXrefAgreement(bytes, result, record);
+  };
+
+  it('follows pdf.js to its rebuilt index when startxref points nowhere usable', async () => {
+    const bytes = await simple();
+    const at = text(bytes).lastIndexOf('startxref');
+    const offset = Number(/startxref\s+(\d+)/.exec(text(bytes).slice(at))![1]);
+    const off = new Uint8Array(Buffer.from(text(bytes).slice(0, at) + `startxref\n${offset + 3}\n%%EOF\n`, 'latin1'));
+    expect(await inks(off)).toEqual([0, 1]);
+    expect(await mode(off)).toBe('rebuilt');
+    expect(await inks(ok(await canonicalizeUploadedPdf(off)).bytes)).toEqual([0, 1]);
+  });
+
+  /** `simple()` with object `num`'s table entry moved `by` bytes. */
+  async function misplaced(num: number, by: number): Promise<Uint8Array> {
+    const t = text(await simple());
+    const xref = t.lastIndexOf('xref\n0 ');
+    const line = xref + 'xref\n0 N\n'.length + String(/xref\n0 (\d+)/.exec(t.slice(xref))![1]).length - 1 + 20 * num;
+    const entry = Number(t.slice(line, line + 10));
+    return new Uint8Array(Buffer.from(t.slice(0, line) + String(entry + by).padStart(10, '0') + t.slice(line + 10), 'latin1'));
+  }
+
+  it('follows pdf.js to its rebuilt index when the entry of a node on the way to the first page is wrong', async () => {
+    const doc = await PDFDocument.load(await simple());
+    const pageNum = doc.getPage(0).ref.objectNumber;
+    const bytes = await misplaced(pageNum, 2);
+    expect(await inks(bytes)).toEqual([0, 1]);
+    expect(await mode(bytes)).toBe('rebuilt');
+    expect(await inks(ok(await canonicalizeUploadedPdf(bytes)).bytes)).toEqual([0, 1]);
+  });
+
+  it('refuses a wrong entry pdf.js only fails to fetch (it does not rebuild for it)', async () => {
+    const doc = await PDFDocument.load(await simple());
+    const contents = doc.getPage(0).node.get(PDFName.of('Contents')) as PDFRef;
+    const bytes = await misplaced(contents.objectNumber, 2);
+    // pdf.js draws nothing of it (the page fails to render).
+    expect(await inks(bytes).catch(() => [0, 0])).toEqual([0, 0]);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('keeps the rebuilt-index check linear in the number of chained cross-reference streams', async () => {
+    const w = new Writer();
+    const entries = base(w);
+    entries.set(4, w.stream(4, LEFT_SQUARE));
+    let prev: number | undefined;
+    for (let i = 0; i < 4000; i++) {
+      const at = w.obj(10 + i, `<< /Type /XRef /Size 0 /W [1 1 1] /Length 0${prev === undefined ? '' : ` /Prev ${prev}`} >>\nstream\n\nendstream`);
+      prev = at;
+    }
+    entries.set(1, entries.get(2)!); // a wrong catalog entry: pdf.js rebuilds
+    const bytes = w.end(w.xref(entries, '/Size 5 /Root 1 0 R'));
+    const started = Date.now();
+    await canonicalizeUploadedPdf(bytes);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it('reads a hybrid file (an empty newest table, its /XRefStm naming compressed objects, an older table listing them free)', async () => {
+    const parts: string[] = ['%PDF-1.7\n'];
+    const at: number[] = [];
+    const size = () => parts.join('').length;
+    const obj = (num: number, body: string) => {
+      at[num] = size();
+      parts.push(`${num} 0 obj\n${body}\nendobj\n`);
+    };
+    obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+    obj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
+    obj(3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources 6 0 R /Contents 4 0 R >>');
+    obj(4, `<< /Length 5 >>\nstream\n/X Do\nendstream`);
+    const member = '<< /XObject << /X 7 0 R >> >>';
+    obj(5, `<< /Type /ObjStm /N 1 /First 4 /Length ${4 + member.length} >>\nstream\n6 0 ${member}\nendstream`);
+    obj(7, `<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Length ${RIGHT_SQUARE.length} >>\nstream\n${RIGHT_SQUARE}\nendstream`);
+    const main = size();
+    const row = (n: number | 'f') => (n === 'f' ? '0000000000 65535 f \n' : `${String(n).padStart(10, '0')} 00000 n \n`);
+    parts.push(`xref\n0 8\n${row('f')}${row(at[1]!)}${row(at[2]!)}${row(at[3]!)}${row(at[4]!)}${row(at[5]!)}${row('f')}${row(at[7]!)}`);
+    parts.push('trailer\n<< /Size 9 /Root 1 0 R >>\n');
+    const stm = size();
+    const data = String.fromCharCode(2, 0, 5, 0);
+    parts.push(`8 0 obj\n<< /Type /XRef /Size 9 /W [1 2 1] /Index [6 1] /Length 4 >>\nstream\n${data}\nendstream\nendobj\n`);
+    const newest = size();
+    parts.push(`xref\n0 0\ntrailer\n<< /Size 9 /Root 1 0 R /Prev ${main} /XRefStm ${stm} >>\nstartxref\n${newest}\n%%EOF\n`);
+    const bytes = new Uint8Array(Buffer.from(parts.join(''), 'latin1'));
+    expect(await inks(bytes)).toEqual([0, 1]);
+    expect(await inks(ok(await canonicalizeUploadedPdf(bytes)).bytes)).toEqual([0, 1]);
+  });
 });
