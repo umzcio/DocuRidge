@@ -61,6 +61,10 @@ vi.mock('./decrypt', async (orig) => ({
   ...(await orig<typeof import('./decrypt')>()),
   decryptPdf: vi.fn(),
 }));
+vi.mock('./page-content', async (orig) => {
+  const actual = await orig<typeof import('./page-content')>();
+  return { ...actual, assertGraphicsStateBalanced: vi.fn(actual.assertGraphicsStateBalanced) };
+});
 
 const { buildSealedEnvelope } = await import('./seal');
 const { SealedContentStructureError } = await import('./page-tree');
@@ -74,6 +78,11 @@ const { appendIncrementalUpdate } = await import('../verify/__fixtures__/pdf-sur
 const { geometryPdf } = await import('./__fixtures__/geometry-pdf');
 const { encryptedPdf } = await import('./__fixtures__/encrypted-pdf');
 const { opaqueSquareOverText } = await import('./__fixtures__/policy-pdfs');
+const { surplusRestorePdf } = await import('./__fixtures__/divergence-pdf');
+const { appendUprightPages } = await import('./upright-page');
+const { assertGraphicsStateBalanced } = await import('./page-content');
+const { CURRENT_CANONICAL_VERSION } = await import('./canonical-source');
+const { writeCanonicalPdf } = await import('../storage');
 
 const realRun = vi.mocked(runPdfJob).getMockImplementation()!;
 const SIGNATURE_PNG = solidPng(10, 20, 30, 8).toString('base64');
@@ -334,5 +343,106 @@ describe('sealing from the canonical copy', () => {
     expect(err).toBeInstanceOf(PdfWorkerError);
     expect((err as InstanceType<typeof PdfWorkerError>).reason).toBe('unavailable');
     expect((row as Row).canonicalRefusal).toBeNull();
+  });
+});
+
+describe('the seal-time content re-check', () => {
+  /** The `contentChecked` flag each item of the one seal job carried. */
+  const sealItemFlags = () => {
+    const call = vi.mocked(runPdfJob).mock.calls.find((c) => c[0] === 'seal');
+    return (call![1] as { items: Array<{ contentChecked?: boolean }> }).items.map((item) => item.contentChecked);
+  };
+
+  /**
+   * A canonical copy as canonicalization wrote it before it checked graphics
+   * states: the page embedded as it is, with a surplus `Q` that pops the
+   * seal's wrappers and leaves its clip over the stamps.
+   */
+  async function unbalancedCanonical(): Promise<Uint8Array> {
+    const source = await PDFDocument.load(await surplusRestorePdf('clip'));
+    const drawn = await PDFDocument.create({ updateMetadata: false });
+    await appendUprightPages(drawn, source.getPages());
+    const out = await PDFDocument.create({ updateMetadata: false });
+    for (const page of await out.copyPages(drawn, drawn.getPageIndices())) out.addPage(page);
+    return out.save({ useObjectStreams: false });
+  }
+
+  /** Point `row` at `bytes` as its stored canonical copy, recorded with `version`. */
+  async function recordCopy(row: Row, bytes: Uint8Array, version: number | null) {
+    const written = await writeCanonicalPdf({ orgId: row.orgId as string, bytes });
+    Object.assign(row, {
+      canonicalStoragePath: written.relativePath, canonicalSha256: written.sha256, canonicalVersion: version,
+    });
+  }
+
+  it('does not decode and lex the content of copies the current canonicalizer checked', async () => {
+    const ids = Array.from({ length: 25 }, (_, i) => `df${i}`);
+    for (const id of ids) await seedCanonicalDocument(state.rows, uploadsDir, id, await textPdf(1, id));
+    state.envelope = envelopeOver(ids, [{ id: 'sig', type: 'SIGNATURE', page: 1, x: 0.1, y: 0.8, w: 0.2, h: 0.1 }]);
+    vi.mocked(assertGraphicsStateBalanced).mockClear();
+
+    const build = await buildSealedEnvelope({ envelopeId: 'env1' });
+
+    expect(sealItemFlags()).toEqual(ids.map(() => true));
+    expect(assertGraphicsStateBalanced).not.toHaveBeenCalled();
+    expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
+  });
+
+  it('checks a copy recorded with an older canonical version again, and refuses one that would clip the stamps', async () => {
+    const { row: current } = await seedCanonicalDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'CURRENT'));
+    const older = seedLegacyDocument(state.rows, uploadsDir, 'df2', await textPdf(1, 'OLDER'));
+    await recordCopy(older, await unbalancedCanonical(), CURRENT_CANONICAL_VERSION - 1);
+    Object.assign(older, { canonicalPageCount: 1, canonicalSealCost: current.canonicalSealCost });
+    state.envelope = envelopeOver(['df1', 'df2']);
+    vi.mocked(assertGraphicsStateBalanced).mockClear();
+
+    const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
+
+    expect(sealItemFlags()).toEqual([true, undefined]);
+    expect(assertGraphicsStateBalanced).toHaveBeenCalledOnce();
+    expect(err).toBeInstanceOf(SealedContentStructureError);
+    expect((err as Error).message).toBe(
+      "A document's canonical copy has content that would hide or move the signatures and field values drawn on it, so it cannot be sealed.",
+    );
+    expect(signHex).not.toHaveBeenCalled();
+  });
+
+  it('checks a copy whose row has no canonical version, or one made while sealing', async () => {
+    const { row: unversioned } = await seedCanonicalDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'NOVERSION'));
+    unversioned.canonicalVersion = null;
+    seedLegacyDocument(state.rows, uploadsDir, 'df2', await textPdf(1, 'LEGACY'));
+    state.envelope = envelopeOver(['df1', 'df2']);
+    vi.mocked(assertGraphicsStateBalanced).mockClear();
+
+    await buildSealedEnvelope({ envelopeId: 'env1' });
+
+    expect(sealItemFlags()).toEqual([undefined, undefined]);
+    // Once when the legacy copy was made, then once per document in the seal.
+    expect(assertGraphicsStateBalanced).toHaveBeenCalledTimes(3);
+  });
+
+  it('never skips the check for bytes other than the ones the current-version row names', async () => {
+    const { row } = await seedCanonicalDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'TERMS'));
+    // The file on disk is replaced with an unbalanced copy; the row still says current version.
+    writeFileSync(join(uploadsDir, row.canonicalStoragePath as string), await unbalancedCanonical());
+    state.envelope = envelopeOver(['df1']);
+
+    const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(CanonicalSealSourceError);
+    expect(runPdfJob).not.toHaveBeenCalled();
+  });
+
+  it('checks a copy when the row the envelope was read with names other bytes than the one sealed', async () => {
+    const { row } = await seedCanonicalDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'TERMS'));
+    state.envelope = envelopeOver(['df1']);
+    // The row changed after the envelope was read: its copy is another file, still at the current version.
+    await recordCopy(row, await unbalancedCanonical(), CURRENT_CANONICAL_VERSION);
+
+    const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
+
+    expect(sealItemFlags()).toEqual([undefined]);
+    expect(err).toBeInstanceOf(SealedContentStructureError);
+    expect(signHex).not.toHaveBeenCalled();
   });
 });

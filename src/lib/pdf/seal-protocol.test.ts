@@ -27,6 +27,7 @@ vi.mock('../storage', () => ({
   stageSealedPdf: vi.fn(),
 }));
 vi.mock('./canonical-source', () => ({
+  CURRENT_CANONICAL_VERSION: 2,
   CanonicalRefusedError: class CanonicalRefusedError extends Error {},
   ensureCanonicalDocument: async (documentFileId: string) => ({
     documentFileId, storagePath: `org/canonical/${'c'.repeat(64)}.pdf`, sha256: 'c'.repeat(64),

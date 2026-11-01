@@ -15,7 +15,12 @@ import { sha256Hex } from '../util';
 import { childLogger } from '../logger';
 import { getOrCreateOrgKey, signHex } from '../crypto/org-key';
 import { PdfWorkerError, runPdfJob } from '../pdf-worker/runner';
-import { CanonicalRefusedError, ensureCanonicalDocument, type CanonicalDocument } from './canonical-source';
+import {
+  CURRENT_CANONICAL_VERSION,
+  CanonicalRefusedError,
+  ensureCanonicalDocument,
+  type CanonicalDocument,
+} from './canonical-source';
 import { CURRENT_SEALED_CONTENT_DIGEST_VERSION, type SealedContentDigest } from './content-digest';
 import { QpdfMissingError } from './decrypt';
 import { PdfComplexityError, assertEnvelopeItemCount, getEnvelopeSealLimits } from './seal-limits';
@@ -207,7 +212,10 @@ interface SealSource {
   title: string;
   org: { name: string; defaultFieldFont?: string | null } | null;
   createdBy: { name: string | null; email: string | null } | null;
-  items: Array<{ id: string; title: string; documentFileId: string; documentFile: { sha256: string } }>;
+  items: Array<{
+    id: string; title: string; documentFileId: string;
+    documentFile: { sha256: string; canonicalSha256?: string | null; canonicalVersion?: number | null };
+  }>;
   recipients: Array<{
     id: string; name: string; email: string; signingStatus: string; signedAt: Date | null;
     signatures: Array<{ imagePngBase64: string | null; typedSignature: string | null; fieldId: string | null }>;
@@ -270,6 +278,7 @@ async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInpu
     items.push({
       bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
       fields: env.fields.filter((f) => f.envelopeItemId === item.id).map(renderField),
+      ...(checkedWhenCanonicalized(item.documentFile, document) ? { contentChecked: true } : {}),
     });
   }
   const fieldsById: Record<string, { type: string }> = {};
@@ -314,6 +323,27 @@ async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInpu
     auditPage,
   };
   return { input, documents };
+}
+
+/**
+ * Whether the seal may skip re-checking this copy's content (seal-render.ts
+ * `contentChecked`): its row, as this process read it from the database,
+ * records the current canonical version, and the copy `canonicalSealSource`
+ * read is the one that row names. Its bytes were checked against that same
+ * sha256 when read (`readCanonicalPdf`), so the current canonicalizer wrote
+ * these exact bytes and ran the same check on them. A copy of an older
+ * version, a row with no version, or one canonicalized during this seal is
+ * checked again.
+ */
+function checkedWhenCanonicalized(
+  row: SealSource['items'][number]['documentFile'],
+  document: CanonicalDocument,
+): boolean {
+  return (
+    row.canonicalVersion === CURRENT_CANONICAL_VERSION &&
+    typeof row.canonicalSha256 === 'string' &&
+    row.canonicalSha256 === document.sha256
+  );
 }
 
 function renderField(f: SealSource['fields'][number]): SealRenderField {

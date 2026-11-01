@@ -24,7 +24,8 @@ import type { PdfSealCost } from './seal-limits';
  * with a lower version keeps its copy here (a signer may already have seen
  * those bytes); only the backfill's `--recanonicalize` redoes it, and only
  * for a row no sent, in-progress or finished envelope (or template) uses.
- * Nothing that serves, sends or seals a document reads the version.
+ * Nothing that serves or sends a document reads the version; the seal reads
+ * it only to skip re-checking the content of a current-version copy (seal.ts).
  *
  *   1. The first canonical copies.
  *   2. Each page's content in a Form XObject of its own, read as pdf.js

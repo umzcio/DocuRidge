@@ -83,7 +83,19 @@ export interface SealRenderInput {
   /** Org default font for typed field text; the audit page always uses Helvetica. */
   fieldFont: 'sans' | 'serif' | 'mono';
   /** The envelope's documents in order: each canonical copy's bytes and the fields placed on them. */
-  items: Array<{ bytes: Uint8Array; fields: SealRenderField[] }>;
+  items: Array<{
+    bytes: Uint8Array;
+    fields: SealRenderField[];
+    /**
+     * Set by the parent only for a copy the current canonicalizer wrote and
+     * checked: its row records CURRENT_CANONICAL_VERSION and these bytes
+     * are the ones the row names (seal.ts). Its content was checked for
+     * graphics-state balance when it was made, the same check on the same
+     * bytes, so the seal does not decode and lex it again. Unset, the copy
+     * is checked here.
+     */
+    contentChecked?: boolean;
+  }>;
   recipients: SealRenderRecipient[];
   /**
    * Every field on the envelope, keyed by id. Used to resolve which Signature
@@ -161,7 +173,10 @@ export async function renderSealedEnvelope(
   // the copied content would pop those brackets and leave its clip or
   // transform over the stamps. Each copy is checked for that before it is
   // copied (assertGraphicsStateBalanced), including copies made before
-  // canonicalization refused such content.
+  // canonicalization refused such content. A copy the current canonicalizer
+  // made (`contentChecked`) passed that same check when it was written; it
+  // is not run again, so one seal job never decodes and lexes every
+  // document's content in turn (a sent envelope must still seal in time).
   // Envelope-wide caps (seal-limits.ts): the documents' summed seal cost is
   // bounded as at upload and send, checked before each document is copied.
   assertEnvelopeItemCount(input.items.length);
@@ -180,10 +195,12 @@ export async function renderSealedEnvelope(
       loadPdfWithDecodeLimits(item.bytes, { pageTreeMode: 'sealed', maxParseObjects: sealedMaxParseObjects() }),
     );
     await sourceStep(async () => assertCanonicalPages(source), CANONICAL_STRUCTURE_MESSAGE);
-    await sourceStep(
-      () => withPdfDecodeBudget(async () => assertGraphicsStateBalanced(source)),
-      CANONICAL_GRAPHICS_STATE_MESSAGE,
-    );
+    if (item.contentChecked !== true) {
+      await sourceStep(
+        () => withPdfDecodeBudget(async () => assertGraphicsStateBalanced(source)),
+        CANONICAL_GRAPHICS_STATE_MESSAGE,
+      );
+    }
     // Every field must land on a page of its document. Send checks this
     // against the canonical page count; a field that still misses (a row
     // changed since) fails the seal rather than vanishing from it.
