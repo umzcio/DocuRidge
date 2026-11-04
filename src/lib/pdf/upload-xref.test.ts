@@ -960,19 +960,44 @@ describe('stream data pdf.js takes from the same bytes as pdf-lib', () => {
     }
   });
 
-  it('refuses a filtered stream one EOL short for pdf-lib: that byte is decoder input (it completes an LZW code drawing the square)', async () => {
-    // LZW codes (9 bits, MSB first) spelling a comment and an unpainted
-    // path, one bit short of a byte: the LF pdf-lib drops before endstream
-    // completes code 266, "f\n" (made from the comment), which paints it.
+  /** An LZW content stream one bit short of a byte: the LF pdf-lib drops before endstream completes code 266, "f\\n", which paints the square. */
+  function lzwShortByLf(): string {
     let text = `%abcdefgf\n${RIGHT_SQUARE.replace(/ f$/, '')}\n`;
     while (text.length % 8 !== 7) text += ' ';
     const bits = [...text].flatMap((c) => Array.from({ length: 9 }, (_, i) => (c.charCodeAt(0) >> (8 - i)) & 1)).concat(1);
     const lzw = Buffer.alloc(bits.length / 8);
     bits.forEach((bit, i) => { lzw[i >> 3]! |= bit << (7 - (i & 7)); });
-    const data = lzw.toString('latin1');
+    return lzw.toString('latin1');
+  }
+
+  it('gives a filtered stream the line end pdf-lib drops before endstream, which is decoder input (it completes an LZW code)', async () => {
+    const data = lzwShortByLf();
     const bytes = page(`<< /Filter /LZWDecode /Length 5 0 R >>\nstream\n${data}\nendstream`, withLength(data.length + 1));
     expect(await inks(bytes)).toEqual([0, 1]);
-    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+    expect(await inks(ok(await canonicalizeUploadedPdf(bytes)).bytes)).toEqual([0, 1]);
+  });
+
+  it('gives a raw image the line end pdf-lib drops before endstream: a 1x1 white mask whose one byte is LF still covers the clause', async () => {
+    const w = new Writer();
+    const entries = base(w, '<< /XObject << /Im 5 0 R >> >>');
+    const cover = `${RIGHT_SQUARE} q 1 1 1 rg 200 0 0 200 350 100 cm /Im Do Q`;
+    entries.set(4, w.stream(4, cover));
+    entries.set(5, w.obj(5, '<< /Type /XObject /Subtype /Image /ImageMask true /Width 1 /Height 1 /BitsPerComponent 1 /Length 6 0 R >>\nstream\n\nendstream'));
+    entries.set(6, w.obj(6, '1'));
+    const bytes = w.end(w.xref(entries, '/Size 7 /Root 1 0 R'));
+    expect(await inks(bytes)).toEqual([0, 0]);
+    expect(await inks(ok(await canonicalizeUploadedPdf(bytes)).bytes)).toEqual([0, 0]);
+  });
+
+  it('refuses a filtered object stream pdf-lib read one line end short (it parsed the members from those bytes)', async () => {
+    const w = new Writer();
+    const entries: Map<number, number | 'f'> = base(w, '<< >>');
+    entries.set(4, w.stream(4, RIGHT_SQUARE));
+    const members = '9 0 << /X 1 >>';
+    const flate = (globalThis as unknown as { Buffer: typeof Buffer }).Buffer.from(members, 'latin1');
+    entries.set(5, w.obj(5, `<< /Type /ObjStm /N 1 /First 4 /Filter /ASCIIHexDecode /Length 6 0 R >>\nstream\n${flate.toString('hex')}\nendstream`));
+    entries.set(6, w.obj(6, String(flate.length * 2 + 1)));
+    expect(await canonicalizeUploadedPdf(w.end(w.xref(entries, '/Size 7 /Root 1 0 R')))).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 
   it('refuses an indirect /Length past a `% endstream` comment, where pdf-lib\'s scan stops (it drops the second square)', async () => {

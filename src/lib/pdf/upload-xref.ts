@@ -945,8 +945,8 @@ const startsWith = (bytes: Uint8Array, at: number, text: string) =>
   Buffer.from(bytes.subarray(at, at + text.length)).toString('latin1') === text;
 
 /**
- * Refuses a stream whose data pdf.js takes from other bytes than pdf-lib
- * (`entries`: the cross-reference data pdf.js uses). pdf.js
+ * Gives every stream pdf-lib parsed the data pdf.js takes, or refuses the
+ * upload (`entries`: the cross-reference data pdf.js uses). pdf.js
  * (`Parser.makeStream`) starts the data after the end of the line the
  * `stream` keyword is on, takes /Length bytes (a reference fetched through
  * its table; anything but an integer is 0), and needs `endstream` right
@@ -954,16 +954,20 @@ const startsWith = (bytes: Uint8Array, at: number, text: string) =>
  * here, so refused). pdf-lib starts right after `stream` and one of the
  * four line ends it knows, and, unless /Length is a direct number landing
  * on `endstream`, scans for one, counting each `stream` it passes as a
- * nested stream (a `% endstream` comment ends its data early). The data
- * of an unfiltered stream may stop short of pdf.js's by the line end
- * before `endstream` only, which a /Length may count; a filtered stream's
- * (/Filter or /F, which pdf.js reads in its place) must be pdf.js's to
- * the byte, since that byte is decoder input (it can complete an LZW
- * code). A stream pdf-lib read other than as the body
+ * nested stream (a `% endstream` comment ends its data early). When
+ * pdf-lib's data stops short of pdf.js's by the line end before
+ * `endstream` only (a /Length may count it, or it may be data: a
+ * Ghostscript Flate stream whose last byte is 0x0a, a raw image mask's
+ * last row), the stream is given pdf.js's bytes: the canonical copy is
+ * written from them. An object or xref stream has been read already, so
+ * one that is filtered (that byte is decoder input) must be pdf.js's to
+ * the byte; an unfiltered one's line end is whitespace between its
+ * objects, or bytes past the entries the check read. Anything else is
+ * refused. A stream pdf-lib read other than as the body
  * of a top-level object (inside an array or dictionary, or an object
  * stream) is refused: only an indirect object may be one.
  */
-function assertStreamFraming(bytes: Uint8Array, start: number, entries: Entry[], record: UploadParseRecord, doc: PDFDocument): void {
+function framePdfJsStreams(bytes: Uint8Array, start: number, entries: Entry[], record: UploadParseRecord, doc: PDFDocument): void {
   for (const [stream, frame] of record.frames) {
     const where = `in the object at offset ${frame.top}`;
     if (frame.inObjectStream || record.tops.get(frame.top)?.object !== stream) throw new UploadXrefError(`A stream is nested inside another object (${where})`);
@@ -986,11 +990,18 @@ function assertStreamFraming(bytes: Uint8Array, start: number, entries: Entry[],
     if (n < 0 || end > bytes.length || token(bytes, skipSpace(bytes, end)).text !== 'endstream') {
       throw new UploadXrefError(`The /Length of the stream ${where} does not end its data at endstream; pdf.js would search for one`);
     }
-    const short = Buffer.from(bytes.subarray(data + stream.contents.length, end)).toString('latin1');
-    const filtered = stream.dict.get(PDFName.of('Filter'), true) !== undefined || stream.dict.get(PDFName.of('F'), true) !== undefined;
-    if (stream.contents.length > n || !(short === '' || (!filtered && ['\n', '\r', '\r\n'].includes(short)))) {
+    const short = stream.contents.length <= n ? Buffer.from(bytes.subarray(data + stream.contents.length, end)).toString('latin1') : undefined;
+    if (short === '') continue;
+    if (short === undefined || !['\n', '\r', '\r\n'].includes(short)) {
       throw new UploadXrefError(`The PDF library reads ${stream.contents.length} bytes of data for the stream ${where}, pdf.js ${n}`);
     }
+    // Object and xref streams are not assigned to a reference (record.tops has none).
+    if (!record.tops.get(frame.top)!.ref) {
+      const filtered = stream.dict.get(PDFName.of('Filter'), true) !== undefined || stream.dict.get(PDFName.of('F'), true) !== undefined;
+      if (filtered) throw new UploadXrefError(`The PDF library read the object or xref stream ${where} one line end short of pdf.js`);
+      continue;
+    }
+    (stream as unknown as { contents: Uint8Array }).contents = bytes.slice(data, end);
   }
 }
 
@@ -1077,7 +1088,7 @@ export function assertXrefAgreement(bytes: Uint8Array, doc: PDFDocument, record:
           const why = disagreement(bytes, start, table.entries, record, doc, ref);
           if (why) throw new UploadXrefError(why);
         }
-        assertStreamFraming(bytes, start, table.entries, record, doc);
+        framePdfJsStreams(bytes, start, table.entries, record, doc);
         return 'table';
       }
     } else if (root !== undefined && !(root instanceof PDFRef)) {
@@ -1096,7 +1107,7 @@ export function assertXrefAgreement(bytes: Uint8Array, doc: PDFDocument, record:
     const why = disagreement(bytes, start, index.entries, record, doc, ref);
     if (why) throw new UploadXrefError(`${why} (rebuilt index)`);
   }
-  assertStreamFraming(bytes, start, index.entries, record, doc);
+  framePdfJsStreams(bytes, start, index.entries, record, doc);
   return 'rebuilt';
 }
 
