@@ -27,8 +27,14 @@ function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true 
  * offset, or 'f' for free) and a trailer, and returns the section's offset.
  */
 class Writer {
-  private parts: string[] = ['%PDF-1.7\n'];
-  private pos = this.parts[0]!.length;
+  private parts: string[];
+  private pos: number;
+
+  /** `header` starts the file: offsets count from its first byte. */
+  constructor(header = '%PDF-1.7\n') {
+    this.parts = [header];
+    this.pos = header.length;
+  }
 
   private add(text: string): number {
     const at = this.pos;
@@ -57,6 +63,11 @@ class Writer {
 
   end(startxref: number): Uint8Array {
     this.add(`startxref\n${startxref}\n%%EOF\n`);
+    return this.bytes();
+  }
+
+  /** What has been written, with no `startxref`. */
+  bytes(): Uint8Array {
     return new Uint8Array(Buffer.from(this.parts.join(''), 'latin1'));
   }
 }
@@ -288,11 +299,11 @@ describe('cross-reference shapes pdf.js reads in ways not followed here are refu
 
 describe('the first object pdf.js reads as a linearization dictionary', () => {
   /** Object 10 first (its text given), the section after it naming page 7 as /O, then the tree with page 3. */
-  function withFirst(first: (end: number) => string): Uint8Array {
+  function withFirst(first: (end: number) => string, header = '%PDF-1.7\n'): Uint8Array {
     let offsets = new Map<number, number>();
     let length = 0;
     for (let pass = 0; pass < 4; pass++) {
-      const parts: string[] = ['%PDF-1.7\n'];
+      const parts: string[] = [header];
       const next = new Map<number, number>();
       const at = () => parts.join('').length;
       const obj = (num: number, body: string) => {
@@ -342,6 +353,19 @@ describe('the first object pdf.js reads as a linearization dictionary', () => {
     // pdf-lib parses a plain dictionary; the string holds the bytes pdf.js's startXRef stops at.
     const bytes = withFirst((end) => `<< /Linearized 1 /L ${end} /H [1 1] /O 3 /E 1 /N 1 /T 1 /S (endobj) >>`);
     expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('reads a first object on the header line, where pdf.js\'s lexer starts after the version', async () => {
+    const bytes = withFirst((end) => `<< /Linearized 1 /L ${end} /H [1 1] /O 7 /E 1 /N 1 /T 1 >>`, '%PDF-1.7 ');
+    expect(await inks(bytes)).toEqual([1, 0]);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('does not read a first object pdf.js never reaches, after a version longer than the 7 bytes it reads', async () => {
+    // pdf.js reads `1.7AAAA`, drops the next byte, and lexes `A` where the object should start.
+    const bytes = withFirst((end) => `<< /Linearized 1 /L ${end} /H [1 1] /O 7 /E 1 /N 1 /T 1 >>`, '%PDF-1.7AAAAAA\n');
+    expect(await inks(bytes)).toEqual([0, 1]);
+    expect(await inks(ok(await canonicalizeUploadedPdf(bytes)).bytes)).toEqual([0, 1]);
   });
 
   it('refuses /Linearized after a key with no value (pdf.js takes the `>>` as its value and reads on)', async () => {
@@ -396,7 +420,13 @@ function rc4(key: Uint8Array, data: Uint8Array): Buffer {
  * 1; with `swapped`, the stream's header numbers its members 9 then 6, so
  * pdf.js (by index) reads 6 as the left one and qpdf (by header) as the right.
  */
-function encryptedObjectStreamPdf(swapped: boolean, options: { userPassword?: string; trailer?: string; twice?: 'first' | 'last' } = {}): Uint8Array {
+function encryptedObjectStreamPdf(swapped: boolean, options: {
+  userPassword?: string; trailer?: string; twice?: 'first' | 'last';
+  /** More keys for object stream 5's dictionary. */
+  objectStream?: string;
+  /** End with a classic table whose /XRefStm is the xref stream (`prev`: which has a /Prev). */
+  hybrid?: 'plain' | 'prev';
+} = {}): Uint8Array {
   const md5 = (...parts: Buffer[]) => createHash('md5').update(Buffer.concat(parts)).digest();
   const PAD = Buffer.from('28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A', 'hex');
   const id = Buffer.from(Array.from({ length: 16 }, (_, i) => i));
@@ -431,7 +461,7 @@ function encryptedObjectStreamPdf(swapped: boolean, options: { userPassword?: st
   const [left, right] = ['<< /XObject << /X 7 0 R >> >>', '<< /XObject << /X 8 0 R >> >>'];
   const header = swapped ? `9 0 6 ${left.length + 1}` : `6 0 9 ${left.length + 1}`;
   const first = header.length + 1;
-  stream(5, `/Type /ObjStm /N 2 /First ${first}`, `${header}\n${left}\n${right}`);
+  stream(5, `/Type /ObjStm /N 2 /First ${first} ${options.objectStream ?? ''}`, `${header}\n${left}\n${right}`);
   stream(7, '/Type /XObject /Subtype /Form /BBox [0 0 612 792]', LEFT_SQUARE);
   stream(8, '/Type /XObject /Subtype /Form /BBox [0 0 612 792]', RIGHT_SQUARE);
   const xrefAt = size();
@@ -441,10 +471,18 @@ function encryptedObjectStreamPdf(swapped: boolean, options: { userPassword?: st
   ];
   const data = Buffer.from(rows.flatMap(([t, off, g]) => [t, (off >> 8) & 255, off & 255, g]));
   const encrypt = `/Encrypt << /Filter /Standard /V 1 /R 2 /Length 40 /P -4 /O <${o.toString('hex')}> /U <${u.toString('hex')}> >>`;
+  const ids = `/ID [<${id.toString('hex')}> <${id.toString('hex')}>]`;
+  const prev = options.hybrid === 'prev' ? ` /Prev ${xrefAt}` : '';
   parts.push(
-    Buffer.from(`10 0 obj\n<< /Type /XRef ${options.trailer ?? '/Size 11'} /W [1 2 1] /Root 1 0 R ${encrypt} /ID [<${id.toString('hex')}> <${id.toString('hex')}>] /Length ${data.length} >>\nstream\n`, 'latin1'),
-    data, Buffer.from(`\nendstream\nendobj\nstartxref\n${xrefAt}\n%%EOF\n`, 'latin1'),
+    Buffer.from(`10 0 obj\n<< /Type /XRef ${options.trailer ?? '/Size 11'}${prev} /W [1 2 1] /Root 1 0 R ${encrypt} ${ids} /Length ${data.length} >>\nstream\n`, 'latin1'),
+    data, Buffer.from('\nendstream\nendobj\n', 'latin1'),
   );
+  let startxref = xrefAt;
+  if (options.hybrid) {
+    startxref = size();
+    parts.push(Buffer.from(`xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 11 /Root 1 0 R ${encrypt} ${ids} /XRefStm ${xrefAt} >>\n`, 'latin1'));
+  }
+  parts.push(Buffer.from(`startxref\n${startxref}\n%%EOF\n`, 'latin1'));
   return new Uint8Array(Buffer.concat(parts));
 }
 
@@ -468,6 +506,17 @@ describe('an encrypted original is checked before qpdf rewrites it', () => {
   it('refuses as password protected an original only its user password opens, though qpdf would open it with the empty owner password', async () => {
     const bytes = encryptedObjectStreamPdf(false, { userPassword: 'x' });
     expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'password_protected' });
+  });
+
+  it.each([
+    ['/DP << /Predictor 12 /Columns 40 >>'], ['/F /FlateDecode'], ['/DP null'], ['/FDecodeParms << >>'], ['/DecodeParms null'],
+  ])('refuses an encrypted original whose object stream carries %s (pdf.js decodes by it, qpdf does not)', async (keys) => {
+    expect(await canonicalizeUploadedPdf(encryptedObjectStreamPdf(false, { objectStream: keys }))).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('sends a hybrid encrypted original on to be decrypted, but not one whose /XRefStm stream has a /Prev (qpdf does not follow it)', async () => {
+    expect(await canonicalizeUploadedPdf(encryptedObjectStreamPdf(false, { hybrid: 'plain' }))).toEqual({ ok: false, key: 'encrypted' });
+    expect(await canonicalizeUploadedPdf(encryptedObjectStreamPdf(false, { hybrid: 'prev' }))).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 
   it.each([
@@ -759,5 +808,107 @@ describe('when pdf.js rebuilds its index, and files ordinary writers make', () =
     const bytes = new Uint8Array(Buffer.from(parts.join(''), 'latin1'));
     expect(await inks(bytes)).toEqual([0, 1]);
     expect(await inks(ok(await canonicalizeUploadedPdf(bytes)).bytes)).toEqual([0, 1]);
+  });
+});
+
+describe('cross-reference readings that follow pdf.js to the byte', () => {
+  type Row = number | 'f' | [stream: number, index: number];
+  /** `w`'s objects with an xref stream (object `num`, `dict` added) listing `entries` and itself, as the only section. */
+  function withXrefStream(w: Writer, entries: Map<number, Row>, num: number, dict = ''): Uint8Array {
+    const at = Buffer.from(w.bytes()).length;
+    const all = new Map(entries).set(num, at);
+    const size = Math.max(...all.keys()) + 1;
+    const rows: number[] = [];
+    for (let n = 0; n < size; n++) {
+      const e = all.get(n) ?? 'f';
+      const [type, field, gen] = e === 'f' ? [0, 0, n === 0 ? 255 : 0] : typeof e === 'number' ? [1, e, 0] : [2, e[0], e[1]];
+      rows.push(type, (field >>> 24) & 255, (field >>> 16) & 255, (field >>> 8) & 255, field & 255, gen);
+    }
+    const data = Buffer.from(rows).toString('latin1');
+    w.obj(num, `<< /Type /XRef /Size ${size} /W [1 4 1] /Root 1 0 R ${dict} /Length ${data.length} >>\nstream\n${data}\nendstream`);
+    return w.end(at);
+  }
+
+  /** The page, then an unreferenced stream whose data holds a later `hidden 0 obj` drawing the left square. */
+  function hiddenLater(hidden: number): { w: Writer; entries: Map<number, Row> } {
+    const w = new Writer();
+    const entries: Map<number, Row> = base(w);
+    entries.set(4, w.stream(4, RIGHT_SQUARE));
+    entries.set(9, w.stream(9, `${hidden} 0 obj\n<< /Length ${LEFT_SQUARE.length} >>\nstream\n${LEFT_SQUARE}\nendstream\nendobj\n`));
+    return { w, entries };
+  }
+
+  it('refuses an xref stream whose /Index is not an array (pdf.js reads no entries from it, and rebuilds)', async () => {
+    const control = hiddenLater(4);
+    const listed = withXrefStream(control.w, control.entries, 10, '/Index [0 11]');
+    expect(await inks(listed)).toEqual([0, 1]);
+    expect(await inks(ok(await canonicalizeUploadedPdf(listed)).bytes)).toEqual([0, 1]);
+    for (const index of ['/Index 5', '/Index null', '/Index << >>']) {
+      const { w, entries } = hiddenLater(4);
+      const bytes = withXrefStream(w, entries, 10, index);
+      if (index === '/Index 5') expect(await inks(bytes)).toEqual([1, 0]);
+      expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+    }
+  });
+
+  it('files a rebuilt definition under the number pdf.js truncates it to (4294967300 is 4)', async () => {
+    const { w, entries } = hiddenLater(2 ** 32 + 4);
+    const bytes = w.end(w.xref(entries as Map<number, number | 'f'>, '/Size 10 /Root 1 0 R') + 3);
+    // pdf.js's rebuilt entry for object 4 is the hidden header, which it
+    // then fails to fetch as object 4: the page loses the square pdf-lib draws.
+    await expect(inks(bytes)).rejects.toThrow(/Bad \(uncompressed\) XRef entry/);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('refuses an object numbered past 32 bits, which pdf.js cannot find where pdf-lib does', async () => {
+    const w = new Writer();
+    const huge = 2 ** 32 + 500;
+    const entries = base(w, `<< /XObject << /Fm1 ${huge} 0 R >> >>`);
+    entries.set(4, w.stream(4, '/Fm1 Do'));
+    w.stream(huge, LEFT_SQUARE, '/Type /XObject /Subtype /Form /BBox [0 0 612 792]');
+    const bytes = w.end(w.xref(entries, '/Size 5 /Root 1 0 R') + 3);
+    expect(await inks(bytes)).toEqual([0, 0]);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('follows a startxref before the header, as pdf.js\'s backwards scan does', async () => {
+    const w = new Writer('%PDF-1.7\nfoo\n');
+    const entries = base(w);
+    entries.set(4, w.stream(4, LEFT_SQUARE));
+    w.stream(4, RIGHT_SQUARE);
+    const table = w.xref(entries, '/Size 5 /Root 1 0 R');
+    const bytes = new Uint8Array(Buffer.concat([Buffer.from(`startxref\n${table}\n%%EOF\n`, 'latin1'), w.bytes()]));
+    expect(await inks(bytes)).toEqual([1, 0]);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  /** A page whose /Resources is object 6, the one member of object stream 5 (`dict` added). */
+  function objectStreamFile(dict: string, xrefDict = ''): Uint8Array {
+    const w = new Writer();
+    const entries: Map<number, Row> = new Map([[0, 'f']]);
+    entries.set(1, w.obj(1, '<< /Type /Catalog /Pages 2 0 R >>'));
+    entries.set(2, w.obj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>'));
+    entries.set(3, w.obj(3, '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources 6 0 R /Contents 4 0 R >>'));
+    entries.set(4, w.stream(4, '/X Do'));
+    const member = '<< /XObject << /X 7 0 R >> >>';
+    entries.set(5, w.stream(5, `6 0 ${member}`, `/Type /ObjStm /N 1 /First 4 ${dict}`));
+    entries.set(6, [5, 0]);
+    entries.set(7, w.stream(7, RIGHT_SQUARE, '/Type /XObject /Subtype /Form /BBox [0 0 612 792]'));
+    return withXrefStream(w, entries, 8, xrefDict);
+  }
+
+  it('reads a plain object stream, but refuses one pdf.js may decode otherwise than pdf-lib', async () => {
+    const plain = objectStreamFile('');
+    expect(await inks(plain)).toEqual([0, 1]);
+    expect(await inks(ok(await canonicalizeUploadedPdf(plain)).bytes)).toEqual([0, 1]);
+    for (const dict of ['/DP << /Predictor 12 /Columns 4 >>', '/F null', '/DecodeParms << /Predictor 1 >>', '/FFilter /FlateDecode', '/N 1 0 R']) {
+      expect(await canonicalizeUploadedPdf(objectStreamFile(dict))).toEqual({ ok: false, key: 'unreadable_pdf' });
+    }
+  });
+
+  it('refuses an xref stream carrying a key pdf.js decodes it by in place of /Filter or /DecodeParms', async () => {
+    for (const dict of ['/DP null', '/F /FlateDecode', '/FDecodeParms << >>']) {
+      expect(await canonicalizeUploadedPdf(objectStreamFile('', dict))).toEqual({ ok: false, key: 'unreadable_pdf' });
+    }
   });
 });

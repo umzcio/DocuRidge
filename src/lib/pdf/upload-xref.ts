@@ -298,10 +298,22 @@ function note(read: XrefRead, num: number, entry: Entry): void {
   list.push(entry);
 }
 
+/**
+ * Keys pdf.js reads in place of /Filter and /DecodeParms whenever they are
+ * present, whatever their value (`dict.get("F", "Filter")`), and their
+ * external-file kin: pdf-lib and qpdf read none of them.
+ */
+const ABBREVIATED_FILTER_KEYS = ['F', 'DP', 'FFilter', 'FDecodeParms'];
+
+const hasAbbreviatedFilterKey = (dict: PDFDict) =>
+  // `get(key, true)`: a key holding null counts (pdf-lib's `has` says no).
+  ABBREVIATED_FILTER_KEYS.some((key) => dict.get(PDFName.of(key), true) !== undefined);
+
 /** The decoded data of an xref stream as pdf.js decodes it, or undefined when that cannot be reproduced here. */
 function xrefStreamData(stream: PDFRawStream): Uint8Array | undefined {
   const dict = stream.dict;
   direct(dict, 'Length');
+  if (hasAbbreviatedFilterKey(dict)) return undefined;
   const filter = direct(dict, 'Filter');
   const filters = filter instanceof PDFArray ? filter.asArray() : filter === undefined ? [] : [filter];
   if (filters.length > 1 || (filters.length === 1 && filters[0] !== PDFName.of('FlateDecode'))) return undefined;
@@ -364,6 +376,8 @@ interface XrefRead {
   topDict?: PDFDict;
   /** Every trailer or xref-stream dictionary read, in order. */
   dicts: PDFDict[];
+  /** Whether a section reached through an /XRefStm has a /Prev (pdf.js follows it, qpdf does not). */
+  xrefStmPrev?: boolean;
 }
 
 /**
@@ -427,6 +441,9 @@ function readStream(stream: PDFRawStream, read: XrefRead): PDFDict {
   const dict = stream.dict;
   const [tw, ow, gw] = numbersOf(direct(dict, 'W'));
   const index = direct(dict, 'Index');
+  // pdf.js reads no entries from an /Index that is not an array (it has no
+  // `length`) and pdf-lib reads [0 Size]: refused, null included.
+  if (index !== undefined && !(index instanceof PDFArray)) throw new UploadXrefError('A cross-reference stream\'s /Index is not an array');
   const size = direct(dict, 'Size');
   const ranges = index instanceof PDFArray ? numbersOf(index) : [0, size instanceof PDFNumber ? size.asNumber() : NaN];
   const data = xrefStreamData(stream);
@@ -501,7 +518,10 @@ function readXref(
       read.dicts.push(dict);
       read.sections.push({ dict, highest: read.current });
       const prev = offsetKey(dict, 'Prev');
-      if (prev !== undefined) queue.push(prev);
+      if (prev !== undefined) {
+        if (xrefStms.has(pos)) read.xrefStmPrev = true;
+        queue.push(prev);
+      }
     } catch (err) {
       // pdf.js skips a section it cannot read, and carries a classic table's
       // half-read state into the next one (`tableState`): not followed here.
@@ -552,7 +572,8 @@ function indexObjects(bytes: Uint8Array, start: number, record: UploadParseRecor
       trailers.push(position);
       position += skipUntil(position, 'startxref');
     } else if ((m = objRe.exec(tok))) {
-      const [num, gen] = [Number(m[1]), Number(m[2])];
+      // pdf.js truncates both to 32 bits (`m[1] | 0`): 4294967796 files as 500.
+      const [num, gen] = [Number(m[1]) | 0, Number(m[2]) | 0];
       const existing = read.entries[num];
       // A later definition replaces an earlier one of the same generation
       // (pdf.js keeps the earlier only when the later cannot be parsed to
@@ -814,6 +835,22 @@ function scanFirstObject(bytes: Uint8Array, start: number): FirstObjectScan {
 }
 
 /**
+ * Where pdf.js's lexer starts reading the first object: `Linearization.create`
+ * lexes on from where `checkHeader` stopped, past `%PDF-`, at most 7
+ * version bytes above 0x20 and the byte that stopped them (on the header
+ * line, if more follows there); byte `start` when no header was found.
+ */
+function firstObjectAt(bytes: Uint8Array, start: number): number {
+  if (Buffer.from(bytes.subarray(start, start + 5)).toString('latin1') !== '%PDF-') return start;
+  let at = start + 5;
+  for (let taken = 0; at < bytes.length; taken++) {
+    const ch = bytes[at++]!;
+    if (ch <= 0x20 || taken >= 7) break;
+  }
+  return at;
+}
+
+/**
  * pdf.js's `Linearization.create` on the file's first object (parsed with
  * no table, so a reference is never a valid value): its parameters when it
  * accepts the dictionary, else undefined. pdf.js reads that object without
@@ -822,8 +859,9 @@ function scanFirstObject(bytes: Uint8Array, start: number): FirstObjectScan {
  * a plain dictionary (a stream, an invalid object) is refused.
  */
 function linearization(bytes: Uint8Array, start: number, record: UploadParseRecord): Linearization | undefined {
-  const first = record.tops.get(skipSpace(bytes, start))?.object;
-  const scan = scanFirstObject(bytes, start);
+  const lexAt = firstObjectAt(bytes, start);
+  const first = record.tops.get(skipSpace(bytes, lexAt))?.object;
+  const scan = scanFirstObject(bytes, lexAt);
   const named = scan.named;
   const plain = first instanceof PDFDict && !(first instanceof PDFStream);
   // A mention pdf-lib did not parse as a plain dictionary's own /Linearized
@@ -866,14 +904,40 @@ function startXref(bytes: Uint8Array, start: number, record: UploadParseRecord):
     while (bytes[pos] === 0x20 || bytes[pos] === 0x09 || bytes[pos] === 0x0d || bytes[pos] === 0x0a) pos++;
     return pos - start;
   }
+  // pdf.js's backwards scan runs to byte 0, before the header too; the
+  // value is still read from the header.
   const at = findLast(bytes, 'startxref');
-  if (at < start) return 0;
+  if (at < 0) return 0;
   let pos = at + 'startxref'.length;
   while (bytes[pos] === 0x20 || bytes[pos] === 0x09 || bytes[pos] === 0x0d || bytes[pos] === 0x0a) pos++;
   let digits = '';
   while (pos < bytes.length && bytes[pos]! >= 0x20 && bytes[pos]! <= 0x39) digits += String.fromCharCode(bytes[pos++]!);
   const value = Number.parseInt(digits, 10);
   return Number.isNaN(value) ? 0 : value;
+}
+
+/** Refuses an object pdf-lib kept whose number or generation pdf.js truncates to another (`| 0`, from 2^31 up). */
+function assertInt32Numbers(record: UploadParseRecord): void {
+  for (const tag of record.kept.keys()) {
+    const [num, gen] = tag.split(' ').map(Number) as [number, number];
+    if ((num | 0) !== num || (gen | 0) !== gen) throw new UploadXrefError(`Object ${tag} is numbered past the 32 bits pdf.js keeps`);
+  }
+}
+
+/**
+ * Refuses an object stream pdf.js may decode otherwise than pdf-lib and
+ * qpdf, which ignore a /Predictor (pdf-lib) and the abbreviated filter
+ * keys: only no filter, or a direct /FlateDecode with no /DecodeParms, is
+ * read alike. Its /N, /First, /Filter and /DecodeParms must be direct
+ * (pdf.js fetches a reference through the table).
+ */
+function assertPlainObjectStream(dict: PDFDict, label: string): void {
+  for (const key of ['N', 'First', 'Filter', 'DecodeParms']) direct(dict, key);
+  const filter = dict.get(PDFName.of('Filter'));
+  if ((filter !== undefined && filter !== PDFName.of('FlateDecode')) || dict.get(PDFName.of('DecodeParms'), true) !== undefined ||
+    hasAbbreviatedFilterKey(dict)) {
+    throw new UploadXrefError(`Object stream ${label} is encoded in a way that cannot be checked here`);
+  }
 }
 
 /**
@@ -890,6 +954,11 @@ export function assertXrefAgreement(bytes: Uint8Array, doc: PDFDocument, record:
   // originals are not checked here: their object streams are ciphertext.)
   for (const [offset, { object }] of record.tops) {
     if (object instanceof PDFInvalidObject) throw new UploadXrefError(`The PDF library cannot parse the object at offset ${offset}`);
+  }
+  assertInt32Numbers(record);
+  for (const at of record.objectStreams.keys()) {
+    const stream = record.tops.get(at)?.object;
+    if (stream instanceof PDFRawStream) assertPlainObjectStream(stream.dict, `at offset ${at}`);
   }
   const header = Buffer.from(bytes.subarray(0, 1024)).indexOf('%PDF-', 0, 'latin1');
   const start = header < 0 ? 0 : header;
@@ -1017,6 +1086,10 @@ export function assertEncryptedOriginalAgreement(bytes: Uint8Array, doc: PDFDocu
   const start = header < 0 ? 0 : header;
   const table = readXref(bytes, start, startXref(bytes, start, record), record);
   if (!table.topDict) throw new UploadXrefError('pdf.js would rebuild the cross-reference data of this encrypted file');
+  // qpdf reads an /XRefStm stream's entries but not its /Prev ("we'll use
+  // our trailer's /Prev"): what pdf.js finds past it, qpdf reads as null.
+  if (table.xrefStmPrev) throw new UploadXrefError('An encrypted file\'s /XRefStm stream has a /Prev, which qpdf does not follow');
+  assertInt32Numbers(record);
   // What qpdf treats as damage, and rebuilds from the raw bytes (keeping
   // the last definition of an object) where pdf.js trusts the table: an
   // object defined twice, a missing or unusable /Size, an entry past it.
@@ -1107,11 +1180,8 @@ export function assertEncryptedOriginalAgreement(bytes: Uint8Array, doc: PDFDocu
     const keyword = readToken(bytes, readToken(bytes, readToken(bytes, at).end).end);
     const raw = parseObjectAt(bytes, skipSpace(bytes, keyword.end));
     if (!(raw instanceof PDFRawStream)) throw new UploadXrefError(`Object ${streamNum} is not a stream`);
-    for (const key of ['N', 'First', 'Filter', 'DecodeParms', 'Length']) direct(raw.dict, key);
-    const filter = raw.dict.get(PDFName.of('Filter'));
-    if ((filter !== undefined && filter !== PDFName.of('FlateDecode')) || raw.dict.has(PDFName.of('DecodeParms'))) {
-      throw new UploadXrefError(`Object stream ${streamNum} is encoded in a way that cannot be checked here`);
-    }
+    direct(raw.dict, 'Length');
+    assertPlainObjectStream(raw.dict, String(streamNum));
     const decrypted = decrypt(streamNum, 0, raw.contents);
     if (!decrypted) throw new UploadXrefError(`Object stream ${streamNum} cannot be decrypted here`);
     let data: Uint8Array;
