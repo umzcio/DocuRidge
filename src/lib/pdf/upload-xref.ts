@@ -77,6 +77,12 @@ export interface UploadParseRecord {
   objectStreams: Map<number, ObjectStreamRecord>;
   /** References pdf-lib read more than one definition of (it kept the last). */
   redefined: Set<string>;
+  /**
+   * Every stream pdf-lib parsed: the top-level definition it was read in,
+   * where its dictionary ended, and whether it was read inside an object
+   * stream (whose offsets are not the file's).
+   */
+  frames: Map<PDFRawStream, { top: number; dictEnd: number; inObjectStream: boolean }>;
 }
 
 interface Recording {
@@ -103,10 +109,11 @@ function install(): void {
   const streamProto = PDFObjectStreamParser.prototype as unknown as Record<PropertyKey, unknown>;
   const streamClass = PDFObjectStreamParser as unknown as Record<PropertyKey, unknown>;
   const xrefClass = PDFXRefStreamParser as unknown as Record<PropertyKey, unknown>;
+  const objectParser = PDFObjectParser.prototype as unknown as Record<PropertyKey, unknown>;
   for (const [owner, name] of [
     [parser, 'parseDocument'], [parser, 'parseIndirectObject'], [parser, 'tryToParseInvalidIndirectObject'], [context, 'assign'],
     [streamProto, 'parseIntoContext'], [streamProto, 'parseOffsetsAndObjectNumbers'], [streamProto, 'parseObject'],
-    [streamClass, 'forStream'], [xrefClass, 'forStream'],
+    [streamClass, 'forStream'], [xrefClass, 'forStream'], [objectParser, 'parseDict'], [objectParser, 'parseDictOrStream'],
   ] as const) {
     if (typeof owner[name] !== 'function') throw new Error(`pdf-lib ${String(name)} not found; uploads cannot be checked`);
   }
@@ -186,6 +193,22 @@ function install(): void {
       rec.member = outer;
     }
   });
+  // Where each dictionary ended (the last parseDict to return, before a
+  // `stream` keyword, is the stream's own), and every stream parsed.
+  const dictEnds = new WeakMap<object, number>();
+  wrap(objectParser, 'parseDict', (original) => function (this: unknown, ...args: unknown[]) {
+    const dict = original.apply(this, args);
+    if (recordings.getStore()) dictEnds.set(this as object, (this as { bytes: ByteStreamLike }).bytes.offset());
+    return dict;
+  });
+  wrap(objectParser, 'parseDictOrStream', (original) => function (this: unknown, ...args: unknown[]) {
+    const object = original.apply(this, args);
+    const rec = recordings.getStore();
+    if (rec && rec.top !== undefined && object instanceof PDFRawStream) {
+      rec.record.frames.set(object, { top: rec.top, dictEnd: dictEnds.get(this as object)!, inObjectStream: streams.has(this as object) });
+    }
+    return object;
+  });
   wrap(streamProto, 'parseObject', (original) => function (this: unknown, ...args: unknown[]) {
     const m = recordings.getStore()?.member;
     if (!m || streams.get(this as object) !== m.stream) return original.apply(this, args);
@@ -206,7 +229,7 @@ install();
 
 /** Run `fn` (the upload's `PDFDocument.load`) recording where pdf-lib takes each object from. */
 export async function withUploadXrefRecord<T>(fn: () => Promise<T>): Promise<{ result: T; record: UploadParseRecord }> {
-  const record: UploadParseRecord = { kept: new Map(), tops: new Map(), objectStreams: new Map(), redefined: new Set() };
+  const record: UploadParseRecord = { kept: new Map(), tops: new Map(), objectStreams: new Map(), redefined: new Set(), frames: new Map() };
   const result = await recordings.run({ record }, fn);
   return { result, record };
 }
@@ -478,7 +501,7 @@ function readStream(stream: PDFRawStream, read: XrefRead): PDFDict {
 function readXref(
   bytes: Uint8Array, start: number, startxref: number, record: UploadParseRecord,
   read: XrefRead = { entries: [], all: new Map(), highest: -1, dicts: [], sections: [], current: -1 }, parsed = new Set<number>(),
-  options: { firstMayFail?: boolean } = {},
+  options: { firstMayFail?: boolean; ignoreXrefStmPrev?: boolean } = {},
 ): XrefRead {
   const queue = [startxref];
   let first = true;
@@ -520,7 +543,9 @@ function readXref(
       const prev = offsetKey(dict, 'Prev');
       if (prev !== undefined) {
         if (xrefStms.has(pos)) read.xrefStmPrev = true;
-        queue.push(prev);
+        // qpdf reads an /XRefStm stream's entries but not its /Prev ("we'll
+        // use our trailer's /Prev key instead of the xref stream's").
+        if (!(options.ignoreXrefStmPrev && xrefStms.has(pos))) queue.push(prev);
       }
     } catch (err) {
       // pdf.js skips a section it cannot read, and carries a classic table's
@@ -916,6 +941,55 @@ function startXref(bytes: Uint8Array, start: number, record: UploadParseRecord):
   return Number.isNaN(value) ? 0 : value;
 }
 
+const startsWith = (bytes: Uint8Array, at: number, text: string) =>
+  Buffer.from(bytes.subarray(at, at + text.length)).toString('latin1') === text;
+
+/**
+ * Refuses a stream whose data pdf.js takes from other bytes than pdf-lib
+ * (`entries`: the cross-reference data pdf.js uses). pdf.js
+ * (`Parser.makeStream`) starts the data after the end of the line the
+ * `stream` keyword is on, takes /Length bytes (a reference fetched through
+ * its table; anything but an integer is 0), and needs `endstream` right
+ * after them, else it scans for one (`#findStreamLength`: not followed
+ * here, so refused). pdf-lib starts right after `stream` and one of the
+ * four line ends it knows, and, unless /Length is a direct number landing
+ * on `endstream`, scans for one, counting each `stream` it passes as a
+ * nested stream (a `% endstream` comment ends its data early). Its data
+ * may stop short of pdf.js's by the line end before `endstream` only,
+ * which a /Length may count. A stream pdf-lib read other than as the body
+ * of a top-level object (inside an array or dictionary, or an object
+ * stream) is refused: only an indirect object may be one.
+ */
+function assertStreamFraming(bytes: Uint8Array, start: number, entries: Entry[], record: UploadParseRecord, doc: PDFDocument): void {
+  for (const [stream, frame] of record.frames) {
+    const where = `in the object at offset ${frame.top}`;
+    if (frame.inObjectStream || record.tops.get(frame.top)?.object !== stream) throw new UploadXrefError(`A stream is nested inside another object (${where})`);
+    const keyword = skipSpace(bytes, frame.dictEnd);
+    if (token(bytes, keyword).text !== 'stream') throw new UploadXrefError(`The stream ${where} does not open with the keyword pdf.js reads`);
+    let eol = keyword + 'stream'.length;
+    while (eol < bytes.length && bytes[eol] !== 0x0a && bytes[eol] !== 0x0d) eol++;
+    const data = bytes[eol] === 0x0d && bytes[eol + 1] === 0x0a ? eol + 2 : eol + 1;
+    const after = keyword + 'stream'.length;
+    const pdfLibData = after + (startsWith(bytes, after, ' \r\n') ? 3 : startsWith(bytes, after, '\r\n') ? 2 : bytes[after] === 0x0d || bytes[after] === 0x0a ? 1 : 0);
+    if (pdfLibData !== data || data > bytes.length) throw new UploadXrefError(`The data of the stream ${where} starts at another byte for pdf.js than for the PDF library`);
+    let length = stream.dict.get(PDFName.of('Length'));
+    if (length instanceof PDFRef) {
+      const why = disagreement(bytes, start, entries, record, doc, length);
+      if (why) throw new UploadXrefError(`The /Length of the stream ${where}: ${why}`);
+      length = doc.context.lookup(length);
+    }
+    const n = length instanceof PDFNumber && Number.isInteger(length.asNumber()) ? length.asNumber() : 0;
+    const end = data + n;
+    if (n < 0 || end > bytes.length || token(bytes, skipSpace(bytes, end)).text !== 'endstream') {
+      throw new UploadXrefError(`The /Length of the stream ${where} does not end its data at endstream; pdf.js would search for one`);
+    }
+    const short = Buffer.from(bytes.subarray(data + stream.contents.length, end)).toString('latin1');
+    if (stream.contents.length > n || !['', '\n', '\r', '\r\n'].includes(short)) {
+      throw new UploadXrefError(`The PDF library reads ${stream.contents.length} bytes of data for the stream ${where}, pdf.js ${n}`);
+    }
+  }
+}
+
 /** Refuses an object pdf-lib kept whose number or generation pdf.js truncates to another (`| 0`, from 2^31 up). */
 function assertInt32Numbers(record: UploadParseRecord): void {
   for (const tag of record.kept.keys()) {
@@ -999,6 +1073,7 @@ export function assertXrefAgreement(bytes: Uint8Array, doc: PDFDocument, record:
           const why = disagreement(bytes, start, table.entries, record, doc, ref);
           if (why) throw new UploadXrefError(why);
         }
+        assertStreamFraming(bytes, start, table.entries, record, doc);
         return 'table';
       }
     } else if (root !== undefined && !(root instanceof PDFRef)) {
@@ -1017,6 +1092,7 @@ export function assertXrefAgreement(bytes: Uint8Array, doc: PDFDocument, record:
     const why = disagreement(bytes, start, index.entries, record, doc, ref);
     if (why) throw new UploadXrefError(`${why} (rebuilt index)`);
   }
+  assertStreamFraming(bytes, start, index.entries, record, doc);
   return 'rebuilt';
 }
 
@@ -1086,9 +1162,19 @@ export function assertEncryptedOriginalAgreement(bytes: Uint8Array, doc: PDFDocu
   const start = header < 0 ? 0 : header;
   const table = readXref(bytes, start, startXref(bytes, start, record), record);
   if (!table.topDict) throw new UploadXrefError('pdf.js would rebuild the cross-reference data of this encrypted file');
-  // qpdf reads an /XRefStm stream's entries but not its /Prev ("we'll use
-  // our trailer's /Prev"): what pdf.js finds past it, qpdf reads as null.
-  if (table.xrefStmPrev) throw new UploadXrefError('An encrypted file\'s /XRefStm stream has a /Prev, which qpdf does not follow');
+  // qpdf does not follow an /XRefStm stream's /Prev, which pdf.js does:
+  // the entries each ends with must be the same (what pdf.js finds only
+  // past that /Prev, qpdf reads as null).
+  if (table.xrefStmPrev) {
+    const qpdf = readXref(bytes, start, startXref(bytes, start, record), record, undefined, undefined, { ignoreXrefStmPrev: true });
+    const live = (e: Entry | undefined) => (e && !e.free ? e : undefined);
+    for (let num = 0; num < Math.max(table.entries.length, qpdf.entries.length); num++) {
+      const [a, b] = [live(table.entries[num]), live(qpdf.entries[num])];
+      if ((a || b) && !(a && b && sameEntry(a, b))) {
+        throw new UploadXrefError(`pdf.js and qpdf read object ${num} of this encrypted file through different cross-reference sections`);
+      }
+    }
+  }
   assertInt32Numbers(record);
   // What qpdf treats as damage, and rebuilds from the raw bytes (keeping
   // the last definition of an object) where pdf.js trusts the table: an
