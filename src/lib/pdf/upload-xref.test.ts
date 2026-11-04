@@ -960,6 +960,21 @@ describe('stream data pdf.js takes from the same bytes as pdf-lib', () => {
     }
   });
 
+  it('refuses a filtered stream one EOL short for pdf-lib: that byte is decoder input (it completes an LZW code drawing the square)', async () => {
+    // LZW codes (9 bits, MSB first) spelling a comment and an unpainted
+    // path, one bit short of a byte: the LF pdf-lib drops before endstream
+    // completes code 266, "f\n" (made from the comment), which paints it.
+    let text = `%abcdefgf\n${RIGHT_SQUARE.replace(/ f$/, '')}\n`;
+    while (text.length % 8 !== 7) text += ' ';
+    const bits = [...text].flatMap((c) => Array.from({ length: 9 }, (_, i) => (c.charCodeAt(0) >> (8 - i)) & 1)).concat(1);
+    const lzw = Buffer.alloc(bits.length / 8);
+    bits.forEach((bit, i) => { lzw[i >> 3]! |= bit << (7 - (i & 7)); });
+    const data = lzw.toString('latin1');
+    const bytes = page(`<< /Filter /LZWDecode /Length 5 0 R >>\nstream\n${data}\nendstream`, withLength(data.length + 1));
+    expect(await inks(bytes)).toEqual([0, 1]);
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
   it('refuses an indirect /Length past a `% endstream` comment, where pdf-lib\'s scan stops (it drops the second square)', async () => {
     const data = `${LEFT_SQUARE}\n% endstream\n${RIGHT_SQUARE}`;
     const bytes = page(`<< /Length 5 0 R >>\nstream\n${data}\nendstream`, withLength(data.length));

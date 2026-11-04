@@ -954,9 +954,12 @@ const startsWith = (bytes: Uint8Array, at: number, text: string) =>
  * here, so refused). pdf-lib starts right after `stream` and one of the
  * four line ends it knows, and, unless /Length is a direct number landing
  * on `endstream`, scans for one, counting each `stream` it passes as a
- * nested stream (a `% endstream` comment ends its data early). Its data
- * may stop short of pdf.js's by the line end before `endstream` only,
- * which a /Length may count. A stream pdf-lib read other than as the body
+ * nested stream (a `% endstream` comment ends its data early). The data
+ * of an unfiltered stream may stop short of pdf.js's by the line end
+ * before `endstream` only, which a /Length may count; a filtered stream's
+ * (/Filter or /F, which pdf.js reads in its place) must be pdf.js's to
+ * the byte, since that byte is decoder input (it can complete an LZW
+ * code). A stream pdf-lib read other than as the body
  * of a top-level object (inside an array or dictionary, or an object
  * stream) is refused: only an indirect object may be one.
  */
@@ -984,7 +987,8 @@ function assertStreamFraming(bytes: Uint8Array, start: number, entries: Entry[],
       throw new UploadXrefError(`The /Length of the stream ${where} does not end its data at endstream; pdf.js would search for one`);
     }
     const short = Buffer.from(bytes.subarray(data + stream.contents.length, end)).toString('latin1');
-    if (stream.contents.length > n || !['', '\n', '\r', '\r\n'].includes(short)) {
+    const filtered = stream.dict.get(PDFName.of('Filter'), true) !== undefined || stream.dict.get(PDFName.of('F'), true) !== undefined;
+    if (stream.contents.length > n || !(short === '' || (!filtered && ['\n', '\r', '\r\n'].includes(short)))) {
       throw new UploadXrefError(`The PDF library reads ${stream.contents.length} bytes of data for the stream ${where}, pdf.js ${n}`);
     }
   }
