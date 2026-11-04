@@ -103,7 +103,9 @@
  *                         object at all to a viewer. Object headers, the
  *                         classic xref's subsection headers, object-stream
  *                         offset pairs and `startxref` must be plain digits
- *                         without leading zeros, as pdf-lib writes them
+ *                         without leading zeros, as pdf-lib writes them; and
+ *                         every number must end at whitespace or a delimiter
+ *                         (pdf.js reads `0.5-5000` as the one number 0.55)
  *   encrypted             an /Encrypt entry in a trailer or cross-reference
  *                         stream dictionary: viewers would decrypt streams and
  *                         strings the sealer wrote in plain, while pdf-lib
@@ -285,6 +287,13 @@ function fail(message: string, code: PdfStructureCode): never {
 
 function isPdfWhitespace(byte: number | undefined): boolean {
   return byte === 0x00 || byte === 0x09 || byte === 0x0a || byte === 0x0c || byte === 0x0d || byte === 0x20;
+}
+
+/** PDF whitespace or a delimiter: a byte that ends a number for pdf.js and pdf-lib alike. */
+function endsToken(byte: number | undefined): boolean {
+  return byte === undefined || isPdfWhitespace(byte) ||
+    byte === 0x28 || byte === 0x29 || byte === 0x3c || byte === 0x3e || byte === 0x5b || byte === 0x5d ||
+    byte === 0x7b || byte === 0x7d || byte === 0x2f || byte === 0x25;
 }
 
 function matchesAt(bytes: Uint8Array, at: number, keyword: string): boolean {
@@ -515,6 +524,15 @@ function watchObjectSyntax(parser: ObjectParserInternals, watch: SyntaxWatch): v
     if (!integerAt(parser.bytes.bytes, start, end)) {
       const wrong = numberProblem(latin1(parser.bytes.bytes, start, end), value);
       if (wrong) watch.problem('number_encoding', `${wrong}; pdf-lib and viewers can read different values, or different objects, from it.`);
+    }
+    // pdf.js reads a number on through a `-` or into an exponent where
+    // pdf-lib stops (`0.5-5000` is 0.55 to pdf.js): pdf-lib always ends a
+    // number with whitespace or a delimiter.
+    if (!endsToken(parser.bytes.bytes[end])) {
+      watch.problem(
+        'number_encoding',
+        `The number ${shownName(latin1(parser.bytes.bytes, start, end))} runs straight into the next byte; pdf.js can read the two as one number, pdf-lib as two.`,
+      );
     }
     return value;
   };

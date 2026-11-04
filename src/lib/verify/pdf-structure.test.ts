@@ -721,6 +721,25 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
       await expect(checkPdfStructure(bytes)).resolves.toBeUndefined();
     });
 
+    it('refuses a number run into a minus sign (pdf.js reads 0.5-5000 as 0.55), though the digest is unchanged', async () => {
+      const catalog = catalogNumOf(doc);
+      const matrix = writeClassic(withBody(catalog, (b) => appendToDict(b, '/X [1 0 0 1 0.5 -5000]')), trailer);
+      const merged = patch(matrix, '0.5 -5000]', '0.5-5000 ]');
+      expect(await sealedContentDigestFromBytes(merged)).toEqual(await sealedContentDigestFromBytes(matrix));
+      await expect(checkPdfStructure(matrix)).resolves.toBeUndefined();
+      const result = await verify(merged);
+      expect(result.code).toBe('number_encoding');
+      expect(result.checks).toEqual([]);
+      expect(result.reason).toMatch(/runs straight into/);
+    });
+
+    it('refuses a number run into an exponent marker (pdf.js reads 1.5e3 as 1500)', async () => {
+      const catalog = catalogNumOf(doc);
+      for (const spelled of ['1.5e3', '2E+1']) {
+        expect((await verify(writeClassic(withBody(catalog, (b) => appendToDict(b, `/X [${spelled}]`)), trailer))).ok).toBe(false);
+      }
+    });
+
     it('refuses a leading zero in an object header', async () => {
       const catalog = catalogNumOf(doc);
       const bytes = patch(writeClassic(objects, trailer), `\n${catalog} 0 obj\n`, `\n0${catalog} 0 obj`);
