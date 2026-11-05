@@ -77,7 +77,9 @@
  *                         and reads /F and /DP in place of /Filter and
  *                         /DecodeParms, so the two decode different entries
  *                         or objects (and pdf.js may reject and repair)
- *   object_framing        an object not closed by `endobj`, a comment inside
+ *   object_framing        an object not closed by `endobj`, an `obj` run into
+ *                         the object (pdf.js reads `obj0.95` as one word and
+ *                         the object as 0), a comment inside
  *                         an object or the trailer (pdf-lib skips it, a
  *                         raw-bytes repair indexes an `N G obj` in it), or any byte but
  *                         whitespace between objects, the cross-reference
@@ -724,6 +726,11 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
     const header = OBJECT_HEADER.exec(latin1(bytes, offset, Math.min(bytes.length, offset + 64)));
     if (header && !(isPlainInteger(header[1]!) && isPlainInteger(header[2]!))) {
       problem('number_encoding', `The object header ${shownName(header[0])} is not written as pdf-lib writes one (plain digits, no leading zeros).`);
+    }
+    // pdf-lib reads the body right after `obj`; pdf.js reads `obj0.95` as
+    // one word and takes parseInt of the rest (0) as the object's value.
+    if (header && !endsToken(bytes[offset + header[0].length])) {
+      problem('object_framing', `The object header ${shownName(latin1(bytes, offset, Math.min(bytes.length, offset + header[0].length + 8)))}... runs straight into the object; pdf.js reads another value for object ${ref.objectNumber} than pdf-lib.`);
     }
     // pdf-lib reads on when `endobj` is missing: it must follow the body
     // after nothing but whitespace, and end where pdf-lib stopped.

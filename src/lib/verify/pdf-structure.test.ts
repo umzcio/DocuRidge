@@ -766,13 +766,29 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
       expect(result.reason).toMatch(new RegExp(`keyword ${keyword} runs straight into`));
     });
 
-    it('refuses a run-in R inside an object stream and in the trailer', async () => {
+    it('refuses a run-in R inside an object stream', async () => {
       const catalog = catalogNumOf(doc);
       const font = bodyOf(fontRef(doc).objectNumber);
       const member = { num: font.num, body: appendToDict(font.body, `/X [${catalog} 0 R5]`) };
       const inStream = writeWithObjectStream(objects.filter((o) => o.num !== font.num), { num: nextNumber(), members: [member] }, trailer);
       expect((await verify(inStream)).code).toBe('number_encoding');
-      expect((await verify(writeClassic(objects, `${trailer} /X [${catalog} 0 R5]`))).code).toBe('number_encoding');
+    });
+
+    it('refuses a run-in R in the trailer', async () => {
+      expect((await verify(writeClassic(objects, `${trailer} /X [${catalogNumOf(doc)} 0 R5]`))).code).toBe('number_encoding');
+    });
+
+    it('refuses an object header run into its value (pdf.js reads obj0.95 as one word, and the object as 0)', async () => {
+      const num = nextNumber();
+      const catalog = catalogNumOf(doc);
+      const spaced = writeClassic([...withBody(catalog, (b) => appendToDict(b, `/X ${num} 0 R`)), { num, body: Buffer.from('0.95', 'latin1') }], trailer);
+      await expect(checkPdfStructure(spaced)).resolves.toBeUndefined();
+      const joined = patch(spaced, `\n${num} 0 obj\n0.95`, `\n${num} 0 obj0.95\n`);
+      expect(await sealedContentDigestFromBytes(joined)).toEqual(await sealedContentDigestFromBytes(spaced));
+      const result = await verify(joined);
+      expect(result.code).toBe('object_framing');
+      expect(result.checks).toEqual([]);
+      expect(result.reason).toMatch(/runs straight into the object/);
     });
 
     it('accepts keywords ended by a delimiter, which both readers split alike', async () => {

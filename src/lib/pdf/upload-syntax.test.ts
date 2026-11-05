@@ -125,6 +125,18 @@ describe('numbers pdf.js reads otherwise are refused', () => {
     expect(await canonicalizeUploadedPdf(new Uint8Array(Buffer.from(joined, 'latin1')))).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 
+  it('refuses an object header run into its value (pdf.js reads obj0.95 as one word, and the object as 0)', async () => {
+    const opacity = (obj: string) => {
+      const bytes = page('<< /ExtGState << /G 5 0 R >> >>', '/G gs 0 0 0 rg 100 100 200 200 re f', ['<< /ca 6 0 R >>', '0.95']);
+      const text = Buffer.from(bytes).toString('latin1');
+      return new Uint8Array(Buffer.from(text.replace('\n6 0 obj\n0.95', `\n6 0 ${obj}`), 'latin1'));
+    };
+    expect(await ink(opacity('obj\n0.95'))).toBeGreaterThan(0.9);
+    ok(await canonicalizeUploadedPdf(opacity('obj\n0.95')));
+    expect(await ink(opacity('obj0.95\n'))).toBe(0);
+    expect((await canonicalizeUploadedPdf(opacity('obj0.95\n'))).ok).toBe(false);
+  });
+
   it('accepts keywords ended by a delimiter, which both readers split alike', async () => {
     const original = page('<< /XObject << /X 5 0 R>> >>', '/X Do', [square], '/X [true/A false[null]5 0 R(s)]');
     const { bytes } = ok(await canonicalizeUploadedPdf(original));

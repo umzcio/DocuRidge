@@ -209,6 +209,9 @@ function install(): void {
     }
     return object;
   });
+  // `original` is PDFObjectParser's parseObject as it stands now, so
+  // upload-syntax.ts (imported above) must have hooked it already: its
+  // keyword check then runs for object-stream members too.
   wrap(streamProto, 'parseObject', (original) => function (this: unknown, ...args: unknown[]) {
     const m = recordings.getStore()?.member;
     if (!m || streams.get(this as object) !== m.stream) return original.apply(this, args);
