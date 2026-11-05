@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { PDFDocument, PDFName, PDFStreamWriter } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import { numberDivergence, pdfJsNameValue, pdfJsNumberValue, pdfLibNameValue } from './upload-syntax';
 import { rasterPage, inkFraction } from './__fixtures__/raster';
@@ -89,6 +90,45 @@ describe('numbers pdf.js reads otherwise are refused', () => {
     ]);
     expect(await ink(original)).toBe(0);
     expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('refuses a /Kids reference run into the next one, which pdf.js reads as one word (two pages to pdf-lib, none to pdf.js)', async () => {
+    const twoPages = (kids: string) => rawPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      `<< /Type /Pages /Kids [${kids}] /Count 2 >>`,
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R >>',
+      { dict: '', data: '0 0 0 rg 100 100 200 200 re f' },
+    ]);
+    ok(await canonicalizeUploadedPdf(twoPages('3 0 R 4 0 R')));
+    const joined = twoPages('3 0 R4 0 R');
+    expect(await ink(joined).catch(() => 0)).toBe(0);
+    expect(await canonicalizeUploadedPdf(joined)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it.each(['true', 'false', 'null'])('refuses %s run into a number', async (keyword) => {
+    const original = page('<< >>', '0 0 0 rg 100 100 200 200 re f', [], `/X [${keyword}5]`);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('refuses a run-in R in an object stream member', async () => {
+    // pdf-lib's own layout (an xref stream and an object stream, left
+    // unencoded so the member can be edited in place).
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    page.node.set(PDFName.of('X'), doc.context.obj([page.ref, page.ref]));
+    const text = Buffer.from(await PDFStreamWriter.forContext(doc.context, 50, false).serializeToBuffer()).toString('latin1');
+    const list = /\/X \[ \d+ 0 R \d+ 0 R \]/.exec(text)![0];
+    expect(text).toContain('/ObjStm');
+    ok(await canonicalizeUploadedPdf(new Uint8Array(Buffer.from(text, 'latin1'))));
+    const joined = text.replace(list, list.replace(/ 0 R (\d+) 0 R \]$/, ' 0 R$1 0 R  ]'));
+    expect(await canonicalizeUploadedPdf(new Uint8Array(Buffer.from(joined, 'latin1')))).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('accepts keywords ended by a delimiter, which both readers split alike', async () => {
+    const original = page('<< /XObject << /X 5 0 R>> >>', '/X Do', [square], '/X [true/A false[null]5 0 R(s)]');
+    const { bytes } = ok(await canonicalizeUploadedPdf(original));
+    expect(await ink(bytes)).toBe(1);
   });
 
   it('accepts a reference with leading zeros, which both read alike', async () => {

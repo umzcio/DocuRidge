@@ -6,6 +6,7 @@ import { checkPdfStructure } from './pdf-structure';
 import { sealedContentDigestFromBytes } from '../pdf/content-digest';
 import { buildSealedPdf, makeTestKey, type TestKey } from './__fixtures__/sealed-pdf';
 import { buildBombPdf, doubleFlate } from '../pdf/__fixtures__/bomb-pdf';
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import {
   appendIncrementalUpdate,
   forgedContentStream,
@@ -740,6 +741,46 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
       }
     });
 
+    it('refuses a /Kids reference run into the next one (pdf.js reads R12 as one word and loses the pages), though the digest is unchanged', async () => {
+      const parsed = await objectBodies(await buildSealedPdf({ key, auditPage: true }));
+      const genuine = writeClassic(parsed.objects, parsed.trailer);
+      const kids = /\/Kids \[ \d+ 0 R (\d+) 0 R \]/.exec(Buffer.from(genuine).toString('latin1'))!;
+      const joined = patch(genuine, kids[0], kids[0].replace(`R ${kids[1]} 0 R ]`, `R${kids[1]} 0 R  ]`));
+      expect(await sealedContentDigestFromBytes(joined)).toEqual(await sealedContentDigestFromBytes(genuine));
+      expect((await PDFDocument.load(joined)).getPageCount()).toBe(2);
+      expect(await pdfJsPagesShown(genuine)).toBe(2);
+      expect(await pdfJsPagesShown(joined)).toBeLessThan(2);
+      expect((await verify(genuine)).ok).toBe(true);
+      const result = await verify(joined);
+      expect(result.code).toBe('number_encoding');
+      expect(result.checks).toEqual([]);
+      expect(result.reason).toMatch(/keyword R runs straight into/);
+    });
+
+    it.each(['true', 'false', 'null'])('refuses %s run into a number, which pdf.js reads as one unknown word', async (keyword) => {
+      const spaced = writeClassic(withBody(catalogNumOf(doc), (b) => appendToDict(b, `/X [${keyword} 5]`)), trailer);
+      await expect(checkPdfStructure(spaced)).resolves.toBeUndefined();
+      const result = await verify(patch(spaced, `[${keyword} 5]`, `[${keyword}5 ]`));
+      expect(result.code).toBe('number_encoding');
+      expect(result.checks).toEqual([]);
+      expect(result.reason).toMatch(new RegExp(`keyword ${keyword} runs straight into`));
+    });
+
+    it('refuses a run-in R inside an object stream and in the trailer', async () => {
+      const catalog = catalogNumOf(doc);
+      const font = bodyOf(fontRef(doc).objectNumber);
+      const member = { num: font.num, body: appendToDict(font.body, `/X [${catalog} 0 R5]`) };
+      const inStream = writeWithObjectStream(objects.filter((o) => o.num !== font.num), { num: nextNumber(), members: [member] }, trailer);
+      expect((await verify(inStream)).code).toBe('number_encoding');
+      expect((await verify(writeClassic(objects, `${trailer} /X [${catalog} 0 R5]`))).code).toBe('number_encoding');
+    });
+
+    it('accepts keywords ended by a delimiter, which both readers split alike', async () => {
+      const catalog = catalogNumOf(doc);
+      const bytes = writeClassic(withBody(catalog, (b) => appendToDict(b, `/X [${catalog} 0 R/A true[false]null(s) ${catalog} 0 R<00>]`)), trailer);
+      await expect(checkPdfStructure(bytes)).resolves.toBeUndefined();
+    });
+
     it('refuses a leading zero in an object header', async () => {
       const catalog = catalogNumOf(doc);
       const bytes = patch(writeClassic(objects, trailer), `\n${catalog} 0 obj\n`, `\n0${catalog} 0 obj`);
@@ -806,6 +847,18 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
     });
   });
 });
+
+/** How many pages pdf.js opens: of the /Count it reports, those it can load. */
+async function pdfJsPagesShown(bytes: Uint8Array): Promise<number> {
+  const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise;
+  try {
+    let shown = 0;
+    for (let i = 1; i <= pdf.numPages; i++) shown += await pdf.getPage(i).then(() => 1, () => 0);
+    return shown;
+  } finally {
+    await pdf.destroy();
+  }
+}
 
 function catalogNumOf(doc: PDFDocument): number {
   return (doc.context.trailerInfo.Root as PDFRef).objectNumber;

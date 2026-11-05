@@ -105,7 +105,11 @@
  *                         offset pairs and `startxref` must be plain digits
  *                         without leading zeros, as pdf-lib writes them; and
  *                         every number must end at whitespace or a delimiter
- *                         (pdf.js reads `0.5-5000` as the one number 0.55)
+ *                         (pdf.js reads `0.5-5000` as the one number 0.55),
+ *                         as must the `R` of a reference and `true`, `false`
+ *                         and `null` (pdf.js reads `R9` as one unknown
+ *                         command, so `[ 4 0 R9 0 R ]` is two references to
+ *                         pdf-lib and the digest and none to a viewer)
  *   encrypted             an /Encrypt entry in a trailer or cross-reference
  *                         stream dictionary: viewers would decrypt streams and
  *                         strings the sealer wrote in plain, while pdf-lib
@@ -141,9 +145,11 @@
 
 import {
   PDFArray,
+  PDFBool,
   PDFContext,
   PDFDict,
   PDFName,
+  PDFNull,
   PDFNumber,
   PDFObject,
   PDFObjectStreamParser,
@@ -294,6 +300,21 @@ function endsToken(byte: number | undefined): boolean {
   return byte === undefined || isPdfWhitespace(byte) ||
     byte === 0x28 || byte === 0x29 || byte === 0x3c || byte === 0x3e || byte === 0x5b || byte === 0x5d ||
     byte === 0x7b || byte === 0x7d || byte === 0x2f || byte === 0x25;
+}
+
+/**
+ * Why pdf.js reads `object`, which pdf-lib parsed to `end`, otherwise:
+ * pdf-lib takes the `R` of a reference and `true`, `false` and `null` as
+ * soon as it matches them, while pdf.js reads a keyword up to whitespace or
+ * a delimiter, so `R9` or `true5` is one unknown command to it. In
+ * `[ 4 0 R9 0 R ]` pdf-lib reads two references; pdf.js reads none of them.
+ * Undefined when the keyword ends a token (or `object` is not one).
+ */
+export function runInKeyword(bytes: Uint8Array, end: number, object: PDFObject): string | undefined {
+  const keyword = object instanceof PDFRef ? 'R' : object instanceof PDFBool || object === PDFNull ? String(object) : undefined;
+  if (!keyword || endsToken(bytes[end])) return undefined;
+  const shown = shownName(latin1(bytes, end - keyword.length, Math.min(bytes.length, end + 8)));
+  return `The keyword ${keyword} runs straight into the next byte (${shown}...); pdf.js reads the two as one unknown word, so a viewer drops the ${keyword === 'R' ? 'reference' : 'value'} pdf-lib reads.`;
 }
 
 function matchesAt(bytes: Uint8Array, at: number, keyword: string): boolean {
@@ -453,7 +474,8 @@ interface SyntaxWatch {
  * that name (`asString()`: `#xx` with upper-case hex, only for characters
  * that need it), every dictionary must spell each key once, every number
  * must be spelled as pdf-lib writes it and read alike by pdf.js, every
- * reference must be two plain digit strings and to generation 0, no comment
+ * reference must be two plain digit strings and to generation 0, its `R`
+ * (and every `true`, `false` and `null`) must end a token, no comment
  * may sit inside an object, and each stream's data range is reported.
  *
  * pdf-lib skips a comment wherever it skips whitespace, so a comment inside a
@@ -473,6 +495,8 @@ function watchObjectSyntax(parser: ObjectParserInternals, watch: SyntaxWatch): v
       if (object instanceof PDFRef && object.generationNumber !== 0) {
         watch.problem('object_generation', `The reference ${String(object)} is to a generation other than 0; the sealer writes only generation 0.`);
       }
+      const keyword = runInKeyword(parser.bytes.bytes, parser.bytes.offset(), object);
+      if (keyword) watch.problem('number_encoding', keyword);
       if (depth === 1) watch.onTopObject?.(object, start, parser.bytes.offset());
       return object;
     } finally {

@@ -119,6 +119,20 @@ function signer(calls: SealedContentDigest[] = []) {
 
 const trust = () => ({ trust: { publicKeys: [], fingerprints: [key.fingerprint], source: 'test' } });
 
+/** What pdf.js shows: for each page of the /Count it reports, its operator count, or null if it cannot draw it. */
+async function pdfJsView(bytes: Uint8Array): Promise<(number | null)[]> {
+  const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise;
+  try {
+    const view: (number | null)[] = [];
+    for (let i = 1; i <= pdf.numPages; i++) {
+      view.push(await pdf.getPage(i).then((page) => page.getOperatorList()).then((ops) => ops.fnArray.length, () => null));
+    }
+    return view;
+  } finally {
+    await pdf.destroy();
+  }
+}
+
 describe('renderSealedEnvelope', () => {
   it('renders a two-document envelope that the verifier accepts with the fixture key', async () => {
     const calls: SealedContentDigest[] = [];
@@ -169,6 +183,26 @@ describe('renderSealedEnvelope', () => {
       expect(sign).not.toHaveBeenCalled();
     },
   );
+
+  it('is refused by the verifier when a /Contents or /Kids reference is run into the next one in place', async () => {
+    // One space moved: every offset stays put and pdf-lib (so the digest)
+    // reads the same references, while pdf.js reads `R14` as one unknown
+    // word and drops the joined references.
+    const bytes = await renderSealedEnvelope(input([{ bytes: await sourcePdf(1, 'only'), fields: [field('SIGNATURE', 1), field('TEXT', 1, 'Hello')] }]), signer());
+    expect((await verifySealedPdf(bytes, { ...trust(), strict: true })).ok).toBe(true);
+    const text = Buffer.from(bytes).toString('latin1');
+    for (const list of [/\/Contents \[ [^\]]* \]/.exec(text)![0], /\/Kids \[ [^\]]* \]/.exec(text)![0]]) {
+      const joined = list.replace(/ 0 R (\d+) 0 R \]$/, ' 0 R$1 0 R  ]');
+      expect(joined).not.toBe(list);
+      const forged = new Uint8Array(Buffer.from(text.replace(list, joined), 'latin1'));
+      expect(forged.length).toBe(bytes.length);
+      expect(await sealedContentDigestFromBytes(forged)).toEqual(await sealedContentDigestFromBytes(bytes));
+      expect(await pdfJsView(forged)).not.toEqual(await pdfJsView(bytes));
+      const result = await verifySealedPdf(forged, { ...trust(), strict: true });
+      expect(result.code).toBe('number_encoding');
+      expect(result.checks).toEqual([]);
+    }
+  });
 
   it('seals the canonical copy of a source whose pages inherit /MediaBox from the root', async () => {
     const bytes = await renderSealedEnvelope(

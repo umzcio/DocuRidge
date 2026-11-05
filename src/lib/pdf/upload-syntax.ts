@@ -20,6 +20,10 @@
  *     reads on through an exponent or a minus sign after the fraction, where
  *     pdf-lib stops. A reference is made by pdf-lib from any two numbers and
  *     an `R`, by pdf.js only from two integers.
+ *   - Keywords: pdf-lib takes the `R` of a reference and `true`, `false`
+ *     and `null` as soon as it matches them, pdf.js only up to whitespace
+ *     or a delimiter, so `[3 0 R5 0 R]` is two pages to pdf-lib and none to
+ *     pdf.js.
  *
  * `withUploadSyntaxWatch` watches one `PDFDocument.load` (and the object
  * streams it parses). A name is given pdf.js's reading: lower-case escapes
@@ -27,8 +31,9 @@
  * decoding is simple to apply exactly, so such files are not refused. The
  * load is rejected with UploadSyntaxError when it meets a number pdf.js
  * reads as another integer or as an integer where pdf-lib reads a fraction
- * (or the reverse), a number pdf.js reads further than pdf-lib, or a
- * reference whose numbers are not plain digits. Other spellings (a needless
+ * (or the reverse), a number pdf.js reads further than pdf-lib, a
+ * reference whose numbers are not plain digits, or a keyword run into the
+ * next byte. Other spellings (a needless
  * upper-case escape, a leading zero, a difference in the last place of a
  * fraction) are read alike and pass: unlike a sealed file
  * (verify/pdf-structure.ts), an upload need not be spelled as pdf-lib
@@ -42,6 +47,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { PDFName, PDFObjectParser, PDFRef, type PDFObject } from 'pdf-lib';
+import { runInKeyword } from '../verify/pdf-structure';
 
 /** The upload spells a name or number that pdf-lib and pdf.js read differently. */
 export class UploadSyntaxError extends Error {
@@ -162,6 +168,7 @@ export function numberDivergence(raw: string, value: number, next?: number, afte
 
 interface ParserInternals {
   bytes: { offset(): number; bytes: Uint8Array };
+  parseObject(): PDFObject;
   parseName(): PDFName;
   parseRawNumber(): number;
   parseNumberOrRef(): PDFObject;
@@ -189,13 +196,25 @@ function refuse(watch: Watch, message: string): never {
 
 function installUploadSyntaxWatch(): void {
   const proto = PDFObjectParser.prototype as unknown as Record<PropertyKey, unknown> & ParserInternals;
-  if (typeof proto.parseName !== 'function' || typeof proto.parseRawNumber !== 'function' || typeof proto.parseNumberOrRef !== 'function') {
-    throw new Error('pdf-lib PDFObjectParser.parseName, parseRawNumber or parseNumberOrRef not found; uploads cannot be checked');
+  if (typeof proto.parseObject !== 'function' || typeof proto.parseName !== 'function' ||
+    typeof proto.parseRawNumber !== 'function' || typeof proto.parseNumberOrRef !== 'function') {
+    throw new Error('pdf-lib PDFObjectParser.parseObject, parseName, parseRawNumber or parseNumberOrRef not found; uploads cannot be checked');
   }
   if (proto[INSTALLED]) return;
+  const parseObject = proto.parseObject;
   const parseName = proto.parseName;
   const parseRawNumber = proto.parseRawNumber;
   const parseNumberOrRef = proto.parseNumberOrRef;
+
+  proto.parseObject = function watchedParseObject(this: ParserInternals): PDFObject {
+    const watch = watches.getStore();
+    if (!watch) return parseObject.call(this);
+    if (watch.error) throw watch.error;
+    const object = parseObject.call(this);
+    const keyword = runInKeyword(this.bytes.bytes, this.bytes.offset(), object);
+    if (keyword) refuse(watch, keyword);
+    return object;
+  };
 
   proto.parseName = function watchedParseName(this: ParserInternals): PDFName {
     const watch = watches.getStore();
