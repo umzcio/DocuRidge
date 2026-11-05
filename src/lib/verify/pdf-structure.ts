@@ -455,8 +455,11 @@ function streamFramingProblem(bytes: Uint8Array, stream: PDFRawStream, start: nu
   if (bytes[at] === LF) at++;
   if (!matchesAt(bytes, at, 'endstream')) return 'its data is not followed by an EOL and endstream';
   at += 'endstream'.length;
+  // pdf.js reads `endstreamendobj` as one word, misses the end and scans the
+  // data for the first `endstream` it holds instead.
+  const keywordEnd = at;
   while (isPdfWhitespace(bytes[at])) at++;
-  if (!matchesAt(bytes, at, 'endobj')) return 'endstream is not followed by endobj';
+  if (at === keywordEnd || !matchesAt(bytes, at, 'endobj')) return 'endstream is not followed by whitespace and endobj';
   return undefined;
 }
 
@@ -724,7 +727,9 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
     define(ref.objectNumber, { kind: 'top', gen: ref.generationNumber, offset });
     // pdf-lib reads `N G obj` with parseRawInt (digits only); it writes no leading zeros.
     const header = OBJECT_HEADER.exec(latin1(bytes, offset, Math.min(bytes.length, offset + 64)));
-    if (header && !(isPlainInteger(header[1]!) && isPlainInteger(header[2]!))) {
+    if (!header) {
+      problem('object_framing', `The header of object ${ref.objectNumber} is not written as pdf-lib writes one (\`N G obj\` within its first 64 bytes).`);
+    } else if (!(isPlainInteger(header[1]!) && isPlainInteger(header[2]!))) {
       problem('number_encoding', `The object header ${shownName(header[0])} is not written as pdf-lib writes one (plain digits, no leading zeros).`);
     }
     // pdf-lib reads the body right after `obj`; pdf.js reads `obj0.95` as

@@ -196,6 +196,19 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
       });
     }
 
+    it('refuses endstream run into endobj (pdf.js reads one word and scans the data for endstream), though the digest is unchanged', async () => {
+      const content = pageContentRef(doc).objectNumber;
+      const genuine = writeClassic(objects, trailer);
+      const text = Buffer.from(genuine).toString('latin1');
+      const at = text.indexOf('endstream\nendobj\n', text.indexOf(`\n${content} 0 obj\n`));
+      const joined = Buffer.from(`${text.slice(0, at)}endstreamendobj\n\n${text.slice(at + 'endstream\nendobj\n'.length)}`, 'latin1');
+      expect(joined.length).toBe(genuine.length);
+      expect(await sealedContentDigestFromBytes(joined)).toEqual(await sealedContentDigestFromBytes(genuine));
+      const result = await verify(joined);
+      expect(result.code).toBe('stream_framing');
+      expect(result.checks).toEqual([]);
+    });
+
     it('refuses a bare stream keyword even though the digest is unchanged', async () => {
       // pdf-lib still starts the data right after `stream`; pdf.js skips to
       // the first EOL, so it decodes a different window (here: nothing).
@@ -789,6 +802,16 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
       expect(result.code).toBe('object_framing');
       expect(result.checks).toEqual([]);
       expect(result.reason).toMatch(/runs straight into the object/);
+    });
+
+    it('refuses an object header padded past where the header checks look', async () => {
+      const num = nextNumber();
+      const withX = withBody(catalogNumOf(doc), (b) => appendToDict(b, `/X ${num} 0 R`));
+      const padded = writeClassic([...withX, { num, header: `${num} 0${' '.repeat(70)}obj`, body: Buffer.from('0.95', 'latin1') }], trailer);
+      expect((await PDFDocument.load(padded)).context.lookup(PDFRef.of(num, 0))!.toString()).toBe('0.95');
+      const result = await verify(padded);
+      expect(result.code).toBe('object_framing');
+      expect(result.reason).toMatch(/header of object/);
     });
 
     it('accepts keywords ended by a delimiter, which both readers split alike', async () => {

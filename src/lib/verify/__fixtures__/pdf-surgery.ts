@@ -151,11 +151,14 @@ export function streamBody(dict: string, data: Buffer | string): Buffer {
 
 const HEADER = '%PDF-1.7\n%\xe2\xe3\xcf\xd3\n';
 
-/** An object to write: `gen` (default 0) is its generation, `after` goes right after its `endobj`. */
-export type WrittenObject = ObjectBody & { gen?: number; after?: string };
+/**
+ * An object to write: `gen` (default 0) is its generation, `after` goes
+ * right after its `endobj`, and `header` replaces its `N G obj\n`.
+ */
+export type WrittenObject = ObjectBody & { gen?: number; after?: string; header?: string };
 
 function indirect(o: WrittenObject): Buffer {
-  return Buffer.concat([Buffer.from(`${o.num} ${o.gen ?? 0} obj\n`, 'latin1'), o.body, Buffer.from(`\nendobj${o.after ?? ''}\n`, 'latin1')]);
+  return Buffer.concat([Buffer.from(o.header ?? `${o.num} ${o.gen ?? 0} obj\n`, 'latin1'), o.body, Buffer.from(`\nendobj${o.after ?? ''}\n`, 'latin1')]);
 }
 
 /**
