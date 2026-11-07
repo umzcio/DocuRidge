@@ -404,6 +404,26 @@ describe('assertImagesDecodeAlike', () => {
       await expect(assertImagesDecodeAlike(doc)).rejects.toBeInstanceOf(ResourceDrawError);
     }
   });
+
+  it('bounds the image bytes one document decodes in all to 2 GiB', async () => {
+    // 40 images of 61 MiB of zeros each: 2.4 GiB decoded from a few MiB.
+    const side = 8000;
+    const zeros = deflateSync(new Uint8Array(side * side), { level: 9 });
+    const doc = await withResources((d) => {
+      const xobjects: Record<string, PDFRef> = {};
+      const one = (i: number) => d.context.register(d.context.stream(zeros, {
+        Type: 'XObject', Subtype: 'Image', Width: side, Height: side, ColorSpace: 'DeviceGray', BitsPerComponent: 8, Filter: 'FlateDecode',
+        Name: `I${i}`,
+      } as never));
+      for (let i = 0; i < 40; i++) xobjects[`I${i}`] = one(i);
+      return { XObject: xobjects };
+    });
+    const started = performance.now();
+    const err = await assertImagesDecodeAlike(doc).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PdfDecodeLimitError);
+    expect((err as PdfDecodeLimitError).limit).toBe('total');
+    expect(performance.now() - started).toBeLessThan(15_000);
+  }, 60_000);
 });
 
 describe('stripXObjectOptionalContent', () => {
