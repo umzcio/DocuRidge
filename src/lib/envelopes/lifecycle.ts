@@ -977,6 +977,17 @@ export async function completeRecipientSigning(args: {
     }
     args.fieldValues[f.id] = locked;
   }
+  // A CHECKBOX is 'true' (checked) or empty or missing (unchecked): the only
+  // values the signing page posts and the seal draws. Any other string would
+  // pass the required check while the seal draws an empty box, and could meet
+  // a condition or routing rule the page never could.
+  for (const f of fields) {
+    if (f.type !== 'CHECKBOX') continue;
+    const v = args.fieldValues[f.id];
+    if (v !== undefined && v !== '' && v !== 'true') {
+      throw new Error(`Field "${f.type}" must be checked or left unchecked`);
+    }
+  }
 
   // Visibility is derived from the envelope's stored field values + the
   // submitted values (later recipients can have conditions referencing
@@ -1113,6 +1124,11 @@ export async function completeRecipientSigning(args: {
       if (!attachmentByFieldId.has(f.id)) {
         throw new Error('Required attachment not uploaded');
       }
+      continue;
+    }
+    if (f.type === 'CHECKBOX') {
+      // Checked is 'true' and nothing else (enforced above).
+      if (args.fieldValues[f.id] !== 'true') throw new Error('Required field CHECKBOX not checked');
       continue;
     }
     if (f.type === 'DATE') {

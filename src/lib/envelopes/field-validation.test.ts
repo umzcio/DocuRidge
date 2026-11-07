@@ -215,3 +215,50 @@ describe("completeRecipientSigning read-only fields keep the sender's text", () 
     expect(stored).toEqual({ gate: 'yes', dep: 'ok' });
   });
 });
+
+describe('completeRecipientSigning CHECKBOX values', () => {
+  const box = (o: Record<string, unknown> = {}) => field({ id: 'cb', type: 'CHECKBOX', ...o });
+
+  it.each(['false', 'x', 'TRUE', 'true ', 'no'])('refuses %j before anything is stored', async (v) => {
+    withFields([box()]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { cb: v } }))
+      .rejects.toThrow('Field "CHECKBOX" must be checked or left unchecked');
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it.each([['left out', {}], ['empty', { cb: '' }]])(
+    'refuses a required checkbox that is %s',
+    async (_case, fieldValues: Record<string, string>) => {
+      withFields([box({ required: true })]);
+      await expect(completeRecipientSigning({ ...base, fieldValues })).rejects.toThrow('Required field CHECKBOX not checked');
+      expect(mocks.transaction).not.toHaveBeenCalled();
+    },
+  );
+
+  it('stores "true" for a required checkbox', async () => {
+    withFields([box({ required: true })]);
+    const stored: Record<string, string> = {};
+    persistInto(stored);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { cb: 'true' } })).rejects.toThrow('reached persistence');
+    expect(stored).toEqual({ cb: 'true' });
+  });
+
+  it('stores nothing for an optional checkbox left unchecked', async () => {
+    withFields([box()]);
+    const stored: Record<string, string> = {};
+    persistInto(stored);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { cb: '' } })).rejects.toThrow('reached persistence');
+    expect(stored).toEqual({});
+  });
+
+  it('cannot hide a field shown by a checked box by posting another value', async () => {
+    withFields([
+      box({ required: true }),
+      field({ id: 'dep', type: 'TEXT', required: true, meta: { condition: { whenFieldId: 'cb', equals: 'true' } } }),
+    ]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { cb: 'yes' } }))
+      .rejects.toThrow('Field "CHECKBOX" must be checked or left unchecked');
+    await expect(completeRecipientSigning({ ...base, fieldValues: { cb: 'true' } }))
+      .rejects.toThrow('Required field TEXT not filled');
+  });
+});

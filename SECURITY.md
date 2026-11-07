@@ -270,7 +270,7 @@ These are real threats. v1 does not address them. Production deployment must add
 
 - **CSRF on Server Actions**: framework defense verified, not assumed.
 - **XSS via PDF text fields**: field values rendered as React text nodes only, never as `dangerouslySetInnerHTML`. PDF stamping uses pdf-lib's text APIs (no eval, no template injection).
-- **Forged field values**: `fieldValues` is whatever the signer posts, so `completeRecipientSigning` (`src/lib/envelopes/lifecycle.ts`) settles the values the signing page fixes before visibility, required checks or storage see them. A read-only field stores the sender's default whatever is posted (a different value is refused; one with no default takes none). APPROVE and FORMULA values are rewritten by the server. Tests: `src/lib/envelopes/field-validation.test.ts`.
+- **Forged field values**: `fieldValues` is whatever the signer posts, so `completeRecipientSigning` (`src/lib/envelopes/lifecycle.ts`) settles the values the signing page fixes before visibility, required checks or storage see them. A read-only field stores the sender's default whatever is posted (a different value is refused; one with no default takes none). A CHECKBOX is `'true'` or unchecked, anything else is refused, and a required one must be `'true'`. APPROVE and FORMULA values are rewritten by the server. Tests: `src/lib/envelopes/field-validation.test.ts`.
 - **IDOR on signing tokens**: token's `recipientId` MUST match the request's resource lookup. Tested.
 - **Session fixation**: session ID rotated on login.
 - **Open redirect**: redirect targets validated against an allowlist of internal paths; no user-supplied absolute URLs.
