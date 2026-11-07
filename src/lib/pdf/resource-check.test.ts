@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFStream, PDFString, type PDFRef } from 'pdf-lib';
+import { deflateSync, inflateSync } from 'node:zlib';
+import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNull, PDFNumber, PDFStream, PDFString, type PDFRef } from 'pdf-lib';
 import {
-  ResourceDrawError, assertOptionalContentAlike, assertResourcesDrawAlike, stripXObjectOptionalContent,
+  ResourceDrawError, assertImagesDecodeAlike, assertOptionalContentAlike, assertResourcesDrawAlike, stripXObjectOptionalContent,
 } from './resource-check';
+import { PdfDecodeLimitError } from './decode-limits';
 import { SourcePolicyError } from './source-policy';
 
 type Build = (doc: PDFDocument) => Record<string, unknown>;
@@ -233,6 +235,100 @@ describe('assertOptionalContentAlike: every group ON, as in a file without /OCPr
       return { Properties: { m: { Type: 'OCMD', VE: ve } } };
     });
     expect(result).toBe('hidden_layers');
+  });
+});
+
+describe('assertResourcesDrawAlike: image dictionaries', () => {
+  const gray = (extra: Record<string, unknown>) => (doc: PDFDocument) =>
+    stream(doc, { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8, ...extra }, '\x00');
+  it.each<[string, (doc: PDFDocument) => PDFRef, string]>([
+    ['an image mask', (doc) => image(doc), 'ok'],
+    ['an image mask with /Decode [1 0]', (doc) => image(doc, { Decode: [1, 0] }), 'ok'],
+    ['an image mask with /Decode [0 1]', (doc) => image(doc, { Decode: [0, 1] }), 'ok'],
+    ['an image mask with /Decode [0.5 0]', (doc) => image(doc, { Decode: [PDFNumber.of(0.5), 0] }), 'draw'],
+    ['an image mask with /Decode [1 1]', (doc) => image(doc, { Decode: [1, 1] }), 'draw'],
+    ['an image mask with /Decode [1]', (doc) => image(doc, { Decode: [1] }), 'draw'],
+    ['an image mask with /ImageMask 1', (doc) => image(doc, { ImageMask: 1 }), 'draw'],
+    ...['IM', 'D', 'W', 'H', 'BPC', 'CS', 'F', 'DP', 'I', 'L'].map((key): [string, (doc: PDFDocument) => PDFRef, string] =>
+      [`an image with the inline-image key /${key}`, (doc) => image(doc, { [key]: 1 }), 'draw']),
+    ['a gray image with /Decode [1 0]', gray({ Decode: [1, 0] }), 'ok'],
+    ['a gray image with /Decode [0.2 0.9]', gray({ Decode: [PDFNumber.of(0.2), PDFNumber.of(0.9)] }), 'ok'],
+    ['a gray image with /Decode [1 0 0]', gray({ Decode: [1, 0, 0] }), 'draw'],
+    ['a gray image with /Decode [1]', gray({ Decode: [1] }), 'draw'],
+    ['a gray image with /Decode [/One 0]', gray({ Decode: ['One', 0] }), 'draw'],
+    ['an RGB image with /Decode [1 0]', gray({ ColorSpace: 'DeviceRGB', Decode: [1, 0] }), 'draw'],
+    ['an RGB image with /Decode [1 0 1 0 1 0]', gray({ ColorSpace: 'DeviceRGB', Decode: [1, 0, 1, 0, 1, 0] }), 'ok'],
+    ['an ICC (N 4) image with eight /Decode values', (doc) => gray({ ColorSpace: ['ICCBased', stream(doc, { N: 4 })], Decode: [0, 1, 0, 1, 0, 1, 0, 1] })(doc), 'ok'],
+    ['a 1-bit gray image with /Decode [0.6 0]', gray({ BitsPerComponent: 1, Decode: [PDFNumber.of(0.6), 0] }), 'draw'],
+    ['a 1-bit gray image with /Decode [1 0]', gray({ BitsPerComponent: 1, Decode: [1, 0] }), 'ok'],
+    ['an Indexed image with its default /Decode', gray({ ColorSpace: ['Indexed', 'DeviceGray', 0, PDFString.of('x')], Decode: [0, 255] }), 'ok'],
+    ['an Indexed image with /Decode [255 0]', gray({ ColorSpace: ['Indexed', 'DeviceGray', 0, PDFString.of('x')], Decode: [255, 0] }), 'draw'],
+    ['an image in a named colour space with a /Decode', gray({ ColorSpace: 'CS0', Decode: [1, 0] }), 'draw'],
+  ])('%s', async (_name, xobject, expected) => {
+    expect(await refusal((doc) => ({ XObject: { X1: xobject(doc) } }))).toBe(expected);
+  });
+});
+
+describe('assertImagesDecodeAlike', () => {
+  const decodeRefusal = async (data: Uint8Array, dict: Record<string, unknown>) => {
+    const doc = await withResources((d) => ({
+      XObject: {
+        Im: d.context.register(d.context.stream(data, {
+          Type: 'XObject', Subtype: 'Image', Width: 20, Height: 20, ColorSpace: 'DeviceGray', BitsPerComponent: 8, ...dict,
+        } as never)),
+      },
+    }));
+    try {
+      await assertImagesDecodeAlike(doc);
+    } catch (err) {
+      if (err instanceof ResourceDrawError) return 'draw';
+      if (err instanceof PdfDecodeLimitError) return 'limit';
+      throw err;
+    }
+    return 'ok';
+  };
+  const pixels = new Uint8Array(400).map((_, i) => (i * 37) & 0xff);
+  const flate = deflateSync(pixels);
+  /** 20 rows of 20 pixels, each tagged `tag` for the PNG predictor. */
+  const png = (tag: number, rows = 20) => {
+    const tagged = new Uint8Array(rows * 21);
+    for (let y = 0; y < rows; y++) tagged.set([tag, ...pixels.subarray((y % 20) * 20, (y % 20) * 20 + 20)], y * 21);
+    return deflateSync(tagged);
+  };
+  const PNG = { Filter: 'FlateDecode', DecodeParms: { Predictor: 15, Columns: 20 } };
+
+  it.each<[string, Uint8Array, Record<string, unknown>, string]>([
+    ['unfiltered data', pixels, {}, 'ok'],
+    ['unfiltered data that ends early', pixels.subarray(0, 100), {}, 'ok'],
+    ['Flate data', flate, { Filter: 'FlateDecode' }, 'ok'],
+    ['Flate data in an array of filters', flate, { Filter: ['FlateDecode'] }, 'ok'],
+    ['Flate data that decodes short', deflateSync(pixels.subarray(0, 100)), { Filter: 'FlateDecode' }, 'ok'],
+    ['Flate data with junk after its end, which pdf.js never reads', Uint8Array.from([...flate, 0xff, 0xff, 0xff]), { Filter: 'FlateDecode' }, 'ok'],
+    ['Flate data cut off halfway', flate.subarray(0, flate.length >> 1), { Filter: 'FlateDecode' }, 'draw'],
+    ['Flate data with a bad header', Uint8Array.from([0x78, 0x00, ...flate.subarray(2)]), { Filter: 'FlateDecode' }, 'draw'],
+    ['ASCIIHex over Flate', new TextEncoder().encode(`${Buffer.from(flate).toString('hex')}>`), { Filter: ['ASCIIHexDecode', 'FlateDecode'] }, 'ok'],
+    ['an abbreviated filter name', flate, { Filter: 'Fl' }, 'draw'],
+    ['an unknown filter', flate, { Filter: 'NoSuchDecode' }, 'draw'],
+    ['a DCT image (left to the image decoders)', Uint8Array.of(1, 2, 3), { Filter: 'DCTDecode' }, 'ok'],
+    ['a PNG predictor', png(0), PNG, 'ok'],
+    ['a PNG predictor with a row tagged 4', png(4), PNG, 'ok'],
+    ['a PNG predictor with a row tagged 5', png(5), PNG, 'draw'],
+    ['a PNG predictor with a bad tag past the rows pdf.js reads', deflateSync(Uint8Array.from([...inflateSync(png(0)), 9, 1])), PNG, 'ok'],
+    ['a TIFF predictor', flate, { Filter: 'FlateDecode', DecodeParms: { Predictor: 2, Columns: 20 } }, 'ok'],
+    ['/Predictor 3', flate, { Filter: 'FlateDecode', DecodeParms: { Predictor: 3 } }, 'draw'],
+    ['/Predictor 16', flate, { Filter: 'FlateDecode', DecodeParms: { Predictor: 16 } }, 'draw'],
+    ['/Predictor 1', flate, { Filter: 'FlateDecode', DecodeParms: { Predictor: 1 } }, 'ok'],
+    ['a predictor with /BPC', png(0), { ...PNG, DecodeParms: { Predictor: 15, Columns: 20, BPC: 8 } }, 'draw'],
+    ['a predictor with /BitsPerComponent 3', png(0), { ...PNG, DecodeParms: { Predictor: 15, Columns: 20, BitsPerComponent: 3 } }, 'draw'],
+    ['a predictor on the first of two filters', flate, { Filter: ['FlateDecode', 'ASCIIHexDecode'], DecodeParms: [{ Predictor: 12 }, PDFNull] }, 'draw'],
+    ['/DecodeParms a dictionary for an array of filters', flate, { Filter: ['FlateDecode'], DecodeParms: { Predictor: 12 } }, 'draw'],
+  ])('%s', async (_name, data, dict, expected) => {
+    expect(await decodeRefusal(data, dict)).toBe(expected);
+  });
+
+  it('decodes each image under the per-stream cap', async () => {
+    const huge = deflateSync(new Uint8Array(65 * 1024 * 1024));
+    expect(await decodeRefusal(huge, { Filter: 'FlateDecode', Width: 65 * 1024, Height: 1024 })).toBe('limit');
   });
 });
 

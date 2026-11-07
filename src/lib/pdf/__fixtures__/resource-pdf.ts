@@ -5,6 +5,7 @@
  * /OCProperties. Each is one 600x800 page; where a fixture inks something,
  * it is the square `100 100 200 200 re` (SQUARE_REGION in page pixels).
  */
+import { deflateSync } from 'node:zlib';
 import { PDFDocument, PDFName, PDFString, type PDFRef } from 'pdf-lib';
 
 const save = (doc: PDFDocument) => doc.save({ useObjectStreams: false, updateFieldAppearances: false });
@@ -95,6 +96,43 @@ export async function squareImagePdf(extra: Record<string, unknown>): Promise<Ui
       } as never)),
     },
   }));
+}
+
+/** The side of the image fixtures, in samples. */
+const SIDE = 200;
+
+/**
+ * The square drawn as a 200x200 image whose data is `data` and whose
+ * dictionary has `extra`: by default an 8-bit /DeviceGray image of value
+ * 40 (dark), Flate-compressed, or, with `mask`, an image mask whose samples
+ * are all 0 (painted in black).
+ */
+export async function imageSquarePdf(options: {
+  mask?: boolean; extra?: Record<string, unknown>; data?: (raw: Uint8Array) => Uint8Array;
+} = {}): Promise<Uint8Array> {
+  const raw = options.mask ? new Uint8Array((SIDE / 8) * SIDE) : new Uint8Array(SIDE * SIDE).fill(40);
+  const data = options.data ? options.data(raw) : deflateSync(raw);
+  return onePage('0 g q 200 0 0 200 100 100 cm /Im1 Do Q', (doc) => ({
+    XObject: {
+      Im1: doc.context.register(doc.context.stream(data, {
+        Type: 'XObject', Subtype: 'Image', Width: SIDE, Height: SIDE,
+        ...(options.mask ? { ImageMask: true } : { ColorSpace: 'DeviceGray', BitsPerComponent: 8 }),
+        ...(options.data ? {} : { Filter: 'FlateDecode' }),
+        ...options.extra,
+      } as never)),
+    },
+  }));
+}
+
+/** `raw` as PNG predictor rows of `row` bytes, each tagged `tag`, then Flate-compressed. */
+export function pngRows(raw: Uint8Array, row: number, tag: number): Uint8Array {
+  const rows = raw.length / row;
+  const tagged = new Uint8Array(rows * (row + 1));
+  for (let y = 0; y < rows; y++) {
+    tagged[y * (row + 1)] = tag;
+    tagged.set(raw.subarray(y * row, (y + 1) * row), y * (row + 1) + 1);
+  }
+  return deflateSync(tagged);
 }
 
 /** An optional-content group, as an indirect object. */

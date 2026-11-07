@@ -5,7 +5,8 @@
  * pdf.js on a canvas, as the builder and the signing page do.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { PDFDict, PDFDocument, PDFName, PDFStream, PDFString } from 'pdf-lib';
+import { deflateSync } from 'node:zlib';
+import { PDFDict, PDFDocument, PDFName, PDFNumber, PDFStream, PDFString } from 'pdf-lib';
 import {
   CANONICAL_CONTENT_CAP, CANONICAL_GROWTH_FACTOR, CANONICAL_GROWTH_SLACK, CanonicalizeRefusal, assertCanonicalGrowth,
   canonicalizeUploadedPdf, type CanonicalizeResult,
@@ -30,7 +31,7 @@ import {
   type0Type3GlyphPdf, TYPE0_TYPE3_GLYPH, PAGE_LEVEL_D1, GLYPH_OUTSIDE_D1_BOX, CLIP_WITHOUT_PATH, RUN_IN_TEXT_OBJECT, type3GlyphFormPdf,
 } from './__fixtures__/divergence-pdf';
 import {
-  layeredFormsPdf, markedSquarePdf, ocg, softMaskedSquarePdf, squareFormPdf, squareImagePdf, tiledSquarePdf,
+  imageSquarePdf, layeredFormsPdf, markedSquarePdf, ocg, pngRows, softMaskedSquarePdf, squareFormPdf, squareImagePdf, tiledSquarePdf,
 } from './__fixtures__/resource-pdf';
 
 function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true }> {
@@ -583,6 +584,9 @@ function sealOne(bytes: Uint8Array, contentChecked?: boolean): Promise<Uint8Arra
   return renderSealedEnvelope(input, async () => new TextEncoder().encode('{}'));
 }
 
+/** `raw` with dark noise in place of its values, so that half its Flate data is half the image. */
+const noise = (raw: Uint8Array) => raw.map((_, i) => (i * 37) & 0x3f);
+
 /** An empty stream with `dict`, as an indirect object. */
 const emptyStream = (doc: PDFDocument, dict: Record<string, unknown>) => doc.context.register(doc.context.stream('', dict as never));
 
@@ -648,6 +652,40 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
     expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
   });
 
+  it.each<[string, Parameters<typeof imageSquarePdf>[0], number | undefined]>([
+    // pdf.js inverts a mask when /Decode's first value is above 0; PDFium
+    // takes its integer part and draws the square.
+    ['an image mask with /Decode [0.5 0]', { mask: true, extra: { Decode: [PDFNumber.of(0.5), 0] } }, 0],
+    // pdf.js reads the inline-image abbreviation on an XObject too.
+    ['an image mask with /D [1 0]', { mask: true, extra: { D: [1, 0] } }, 0],
+    // pdf.js ignores a decode map of the wrong length; PDFium inverts by it.
+    ['a gray image with /Decode [1 0 0]', { extra: { Decode: [1, 0, 0] } }, 1],
+    // pdf.js drops an image whose data fails to decode; PDFium draws what it decoded.
+    ['a Flate image cut off halfway', { data: (raw) => { const z = deflateSync(noise(raw)); return z.subarray(0, z.length >> 1); }, extra: { Filter: 'FlateDecode' } }, 0],
+    ['a Flate image mask cut off halfway', { mask: true, data: (raw) => { const z = deflateSync(noise(raw)); return z.subarray(0, z.length >> 1); }, extra: { Filter: 'FlateDecode' } }, 0],
+    ['a PNG-predicted image with a row tagged 7', {
+      data: (raw) => pngRows(raw, 200, 7), extra: { Filter: 'FlateDecode', DecodeParms: { Predictor: 15, Columns: 200 } },
+    }, 0],
+    // pdf.js refuses the predictor and draws the image black; PDFium draws its data.
+    ['an image with /Predictor 3', { extra: { DecodeParms: { Predictor: 3 } } }, undefined],
+  ])('refuses %s, which pdf.js draws otherwise than PDFium', async (_name, options, pdfjsInk) => {
+    const original = await imageSquarePdf(options);
+    if (pdfjsInk !== undefined) expect(await pageInk(original, SQUARE_REGION)).toBeCloseTo(pdfjsInk, 2);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it.each<[string, Parameters<typeof imageSquarePdf>[0]]>([
+    ['a Flate image', {}],
+    ['a Flate image mask', { mask: true }],
+    ['an image mask with /Decode [1 0], over samples of 1', { mask: true, extra: { Decode: [1, 0], Filter: 'FlateDecode' }, data: (raw) => deflateSync(raw.fill(0xff)) }],
+    ['a gray image with /Decode [0.2 0], which both viewers scale alike', { extra: { Decode: [PDFNumber.of(0.2), 0] } }],
+    ['a PNG-predicted image', { data: (raw) => pngRows(raw, 200, 0), extra: { Filter: 'FlateDecode', DecodeParms: { Predictor: 15, Columns: 200 } } }],
+    ['a Flate image whose data ends early but decodes (both pad it)', { data: (raw) => deflateSync(raw.subarray(0, raw.length / 2)), extra: { Filter: 'FlateDecode' } }],
+  ])('accepts %s and draws it', async (_name, options) => {
+    const { bytes } = ok(await canonicalizeUploadedPdf(await imageSquarePdf(options)));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.45);
+  });
+
   it('accepts a form with a transparency /Group and an /OC group, and draws it with no /OC', async () => {
     const original = await squareFormPdf((doc) => ({ Group: { S: 'Transparency' }, OC: ocg(doc) }));
     expect(await pageInk(original, SQUARE_REGION)).toBeGreaterThan(0.99);
@@ -704,6 +742,10 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
     ['a form with /OC 5', () => squareFormPdf(() => ({ OC: 5 }))],
     ['a form whose /OC group has /ViewState /OFF', () => squareFormPdf((doc) => ({ OC: ocg(doc, { Usage: { View: { ViewState: 'OFF' } } }) }))],
     ['marked content in an /AllOff OCMD', () => markedSquarePdf((doc) => ({ Type: 'OCMD', OCGs: [ocg(doc)], P: 'AllOff' }))],
+    ['an image mask with /Decode [0.5 0]', () => imageSquarePdf({ mask: true, extra: { Decode: [PDFNumber.of(0.5), 0] } })],
+    ['a Flate image cut off halfway', () => imageSquarePdf({
+      data: (raw) => { const z = deflateSync(noise(raw)); return z.subarray(0, z.length >> 1); }, extra: { Filter: 'FlateDecode' },
+    })],
   ])('refuses to seal a copy an earlier version stored with %s', async (_name, build) => {
     const err = await sealOne(await olderCopy(await build())).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(SealedContentStructureError);

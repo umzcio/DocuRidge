@@ -38,7 +38,7 @@ import {
 import { assertParseObjectCeiling, getParseObjectCeiling, withParseObjectCeiling } from './object-ceiling';
 import { CANONICAL_GROWTH_MESSAGE } from './canonical-result';
 import {
-  ResourceDrawError, assertOptionalContentAlike, assertResourcesDrawAlike, stripXObjectOptionalContent,
+  ResourceDrawError, assertImagesDecodeAlike, assertOptionalContentAlike, assertResourcesDrawAlike, stripXObjectOptionalContent,
 } from './resource-check';
 
 export type CanonicalRefusalKey =
@@ -373,6 +373,14 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
   // 10b. Nor may it hold a pattern, XObject, soft mask or optional content
   // that pdf.js draws otherwise than other viewers (resource-check.ts).
   drawnAlike(() => assertResourcesDrawAlike(canonical));
+  // 10c. Nor an image whose data pdf.js cannot decode, which it drops where
+  // other viewers draw what they decoded (resource-check.ts).
+  try {
+    await assertImagesDecodeAlike(canonical);
+  } catch (err) {
+    if (err instanceof ResourceDrawError) refuse('unreadable_pdf');
+    throw err;
+  }
   // 11. What sealing will copy out of the canonical file, which may not
   // outgrow the upload (see CANONICAL_GROWTH_FACTOR).
   const sealCost = assertSealCost(canonical);
