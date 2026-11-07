@@ -25,8 +25,9 @@ const image = (doc: PDFDocument, extra: Record<string, unknown> = {}) =>
   stream(doc, { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, ImageMask: true, ...extra }, '\x00');
 const group = (doc: PDFDocument, extra: Record<string, unknown> = {}) =>
   doc.context.register(doc.context.obj({ Type: 'OCG', Name: PDFString.of('Layer'), ...extra } as never));
-const tiling = (doc: PDFDocument, paintType: unknown) =>
-  stream(doc, { Type: 'Pattern', PatternType: 1, PaintType: paintType, TilingType: 1, BBox: [0, 0, 10, 10], XStep: 10, YStep: 10, Resources: {} });
+const tiling = (doc: PDFDocument, paintType: unknown, cell = '', extra: Record<string, unknown> = {}) => stream(doc, {
+  Type: 'Pattern', PatternType: 1, PaintType: paintType, TilingType: 1, BBox: [0, 0, 10, 10], XStep: 10, YStep: 10, Resources: {}, ...extra,
+}, cell);
 
 /** An ExtGState GS0 whose /SMask is `mask(doc)`, with /G a form with a transparency group unless `mask` says otherwise. */
 const softMask = (mask: (doc: PDFDocument) => unknown): Build => (doc) => ({ ExtGState: { GS0: { Type: 'ExtGState', SMask: mask(doc) } } });
@@ -47,7 +48,7 @@ const refusal = async (build: Build) => {
 describe('assertResourcesDrawAlike: tiling patterns', () => {
   it.each([
     ['/PaintType 1', 1, 'ok'],
-    ['/PaintType 2 (uncoloured)', 2, 'draw'],
+    ['/PaintType 2 (uncoloured)', 2, 'ok'],
     ['/PaintType 3', 3, 'draw'],
     ['no /PaintType', undefined, 'draw'],
     ['/PaintType as a name', PDFName.of('Coloured'), 'draw'],
@@ -56,7 +57,41 @@ describe('assertResourcesDrawAlike: tiling patterns', () => {
   });
 
   it('finds a pattern in a form\'s own resources', async () => {
-    expect(await refusal((doc) => ({ XObject: { F1: form(doc, { Resources: { Pattern: { P1: tiling(doc, 2) } } }) } }))).toBe('draw');
+    expect(await refusal((doc) => ({ XObject: { F1: form(doc, { Resources: { Pattern: { P1: tiling(doc, 2, '1 g') } } }) } }))).toBe('draw');
+  });
+
+  // An uncoloured cell is a stencil: PDFium paints it in the pattern's
+  // colour, pdf.js runs its colour operators. So it may run none.
+  it.each([
+    ['a TikZ-style hatching cell', '0.4 w 0 0 m 10 10 l S', 'ok'],
+    ['a cell that fills and clips', 'q 0 0 5 5 re W n 0 0 10 10 re f Q', 'ok'],
+    ['`g` in a comment, a string and a name', '% 1 g\n/g (1 g) pop 0 0 10 10 re f', 'ok'],
+    ['`1 g`', '1 g 0 0 10 10 re f', 'draw'],
+    ['`0g`, run into its operand', '0g 0 0 10 10 re f', 'draw'],
+    ['`1 0 0 rg`', '1 0 0 rg 0 0 10 10 re f', 'draw'],
+    ['`1 0 0 RG`', '1 0 0 RG 0 0 10 10 re S', 'draw'],
+    ['`0 0 0 1 k`', '0 0 0 1 k 0 0 10 10 re f', 'draw'],
+    ['`0 0 0 1 K`', '0 0 0 1 K', 'draw'],
+    ['`1 G`', '1 G', 'draw'],
+    ['`/DeviceGray cs 1 sc`', '/DeviceGray cs 1 sc', 'draw'],
+    ['`/DeviceGray CS 1 SC`', '/DeviceGray CS 1 SC', 'draw'],
+    ['`1 scn`', '1 scn', 'draw'],
+    ['`1 SCN`', '1 SCN', 'draw'],
+    ['`/X Do`', '/X Do', 'draw'],
+    ['`/Sh sh`', '/Sh sh', 'draw'],
+    ['`/GS0 gs`', '/GS0 gs', 'draw'],
+    ['an inline image', 'q BI /W 1 /H 1 /CS /G /BPC 8 ID \xff EI Q', 'draw'],
+    ['text shown with `Tj`', 'BT /F1 10 Tf (a) Tj ET', 'draw'],
+    ['text shown with `TJ`', 'BT /F1 10 Tf [(a)] TJ ET', 'draw'],
+    ['text shown with `\'`', "BT /F1 10 Tf (a) ' ET", 'draw'],
+    ['text shown with `"`', 'BT /F1 10 Tf 0 0 (a) " ET', 'draw'],
+  ])('a /PaintType 2 cell with %s', async (_name, cell, expected) => {
+    expect(await refusal((doc) => ({ Pattern: { P1: tiling(doc, 2, cell) } }))).toBe(expected);
+  });
+
+  it('refuses a /PaintType 2 cell it cannot decode as pdf.js does', async () => {
+    expect(await refusal((doc) => ({ Pattern: { P1: tiling(doc, 2, '0 0 10 10 re f', { Filter: 'NoSuchDecode' }) } }))).toBe('draw');
+    expect(await refusal((doc) => ({ Pattern: { P1: tiling(doc, 2, '0 0 10 10 re f', { DecodeParms: { Predictor: 12 }, Filter: 'FlateDecode' }) } }))).toBe('draw');
   });
 
   it('leaves a shading pattern alone', async () => {

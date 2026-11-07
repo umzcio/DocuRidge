@@ -610,8 +610,16 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
     expect(await pageInk(original, SQUARE_REGION)).toBe(0);
     expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
 
-    // An uncoloured pattern is refused even when its cell sets no colour.
-    expect(await canonicalizeUploadedPdf(await tiledSquarePdf('0 0 20 20 re f', true))).toEqual({ ok: false, key: 'unreadable_pdf' });
+    // An uncoloured cell that sets no colour (TikZ hatching) is a stencil to
+    // both viewers, painted in the pattern's black.
+    const stencil = ok(await canonicalizeUploadedPdf(await tiledSquarePdf('0 0 20 20 re f', true)));
+    expect(await pageInk(stencil.bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+    const hatched = ok(await canonicalizeUploadedPdf(await tiledSquarePdf('2 w 0 0 m 20 20 l S', true)));
+    expect(await pageInk(hatched.bytes, SQUARE_REGION)).toBeGreaterThan(0.05);
+    // The same cell with a colour of its own, in a form it runs or text it shows, is refused.
+    for (const cell of ['0 g 0 0 20 20 re f', '1 0 0 rg 0 0 20 20 re f', 'BT ET 0 0 20 20 re f /F1 Do']) {
+      expect(await canonicalizeUploadedPdf(await tiledSquarePdf(cell, true))).toEqual({ ok: false, key: 'unreadable_pdf' });
+    }
 
     const { bytes } = ok(await canonicalizeUploadedPdf(await tiledSquarePdf('0 g 0 0 20 20 re f', false)));
     expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);

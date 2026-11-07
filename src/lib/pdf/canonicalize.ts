@@ -372,7 +372,7 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
   }
   // 10b. Nor may it hold a pattern, XObject, soft mask or optional content
   // that pdf.js draws otherwise than other viewers (resource-check.ts).
-  drawnAlike(() => assertResourcesDrawAlike(canonical));
+  await withPdfDecodeBudget(async () => drawnAlike(() => assertResourcesDrawAlike(canonical)));
   // 10c. Nor an image whose data pdf.js cannot decode, which it drops where
   // other viewers draw what they decoded (resource-check.ts).
   try {

@@ -12,9 +12,11 @@
  * sign one page and relying parties read another. So a canonical copy may
  * hold these resources only in shapes both read alike:
  *
- *   - a tiling pattern (/PatternType 1) only with /PaintType 1 (coloured):
- *     pdf.js runs an uncoloured cell's own colour operators, PDFium paints
- *     the cell as a stencil in the pattern's colour;
+ *   - a tiling pattern (/PatternType 1) only with /PaintType 1 (coloured),
+ *     or /PaintType 2 (uncoloured) when its cell sets no colour and runs
+ *     nothing that could (`uncolouredCellSetsColour`): pdf.js runs an
+ *     uncoloured cell's own colour operators, PDFium paints the cell as a
+ *     stencil in the pattern's colour;
  *   - an XObject named in any /XObject dictionary only with /Subtype /Form
  *     or /Image, as a name (pdf.js drops any other; PDFium compares the
  *     bytes, so `(Form)` draws there);
@@ -50,7 +52,8 @@
  *
  * Every indirect object, and the dictionaries and arrays nested in it, is
  * visited, so resources of forms, patterns, Type3 fonts and soft masks are
- * checked as well as a page's. `assertResourcesDrawAlike` decodes no stream;
+ * checked as well as a page's. `assertResourcesDrawAlike` decodes only
+ * uncoloured pattern cells, which are small (run it under a decode budget);
  * `assertImagesDecodeAlike` decodes images, and runs where that is paid for.
  *
  * Worker-side: pdf-lib and decode-limits.ts only. No prisma, env, crypto, audit or logger
@@ -58,10 +61,10 @@
  */
 
 import {
-  PDFArray, PDFBool, PDFDict, PDFHexString, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString,
+  PDFArray, PDFBool, PDFContentStream, PDFDict, PDFHexString, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString,
   decodePDFRawStream, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
-import { PdfDecodeLimitError, withPdfDecodeBudget } from './decode-limits';
+import { PdfDecodeLimitError, usesPredictor, withPdfDecodeBudget } from './decode-limits';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { SourcePolicyError } from './source-policy';
 
@@ -249,6 +252,82 @@ export function assertOptionalContentAlike(doc: PDFDocument): void {
     const name = policy === undefined ? 'AnyOn' : textOf(resolve(policy));
     if (name !== 'AnyOn' && name !== 'AllOn') hide();
   }
+}
+
+/**
+ * Operators an uncoloured (/PaintType 2) cell may not run, as substrings of
+ * a run of regular characters: those that set a colour or colour space
+ * (`g G rg RG k K cs CS sc SC scn SCN`), that run something else
+ * (`Do`, `sh`, `gs`, an inline image's `BI`) or that show text (`Tj`, `TJ`,
+ * `'`, `"`: a Type3 glyph may set colours).
+ */
+const UNCOLOURED_CELL_FORBIDDEN = ['g', 'G', 'k', 'K', 'cs', 'CS', 'sc', 'SC', 'Do', 'sh', 'BI', 'Tj', 'TJ', "'", '"'];
+
+const isContentWhiteSpace = (c: number) => c === 0x00 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d || c === 0x20;
+/** ( ) < > [ ] { } / % */
+const isContentDelimiter = (c: number) =>
+  c === 0x28 || c === 0x29 || c === 0x3c || c === 0x3e || c === 0x5b || c === 0x5d || c === 0x7b || c === 0x7d || c === 0x2f || c === 0x25;
+
+/**
+ * Whether an uncoloured tiling pattern's cell could set a colour, or run
+ * anything that could. PDFium paints such a cell as a stencil in the
+ * pattern's colour and ignores its colour operators; pdf.js runs them. A
+ * cell that runs none (TikZ hatching: `0.4 w 0 0 m 10 10 l S`) is drawn
+ * alike. The check is a deliberately coarse reading of the cell's bytes:
+ * strings, hex strings, names and comments are skipped as pdf.js skips them,
+ * and any run of regular characters holding one of UNCOLOURED_CELL_FORBIDDEN
+ * anywhere counts (pdf.js splits `0g` into `0` and `g`), so it can only
+ * refuse more than pdf.js runs (a `g` inside a dictionary operand, say),
+ * never less. A cell pdf-lib cannot decode as pdf.js does counts as setting
+ * one. Decodes the cell: run it under a decode budget.
+ */
+function uncolouredCellSetsColour(doc: PDFDocument, cell: PDFStream): boolean {
+  let bytes: Uint8Array;
+  try {
+    if (cell instanceof PDFRawStream) {
+      if (usesPredictor(doc, cell)) return true;
+      bytes = decodePDFRawStream(cell).decode();
+    } else if (cell instanceof PDFContentStream) {
+      bytes = cell.getUnencodedContents();
+    } else {
+      return true;
+    }
+  } catch (err) {
+    if (err instanceof PdfDecodeLimitError) throw err;
+    return true;
+  }
+  const n = bytes.length;
+  let i = 0;
+  while (i < n) {
+    const c = bytes[i]!;
+    if (isContentWhiteSpace(c)) {
+      i++;
+    } else if (c === 0x25) { // % comment, to the end of the line
+      while (i < n && bytes[i] !== 0x0a && bytes[i] !== 0x0d) i++;
+    } else if (c === 0x28) { // ( literal string ), nested, with escapes
+      let depth = 0;
+      for (; i < n; i++) {
+        if (bytes[i] === 0x5c) i++;
+        else if (bytes[i] === 0x28) depth++;
+        else if (bytes[i] === 0x29 && --depth === 0) break;
+      }
+      i++;
+    } else if (c === 0x3c && bytes[i + 1] !== 0x3c) { // < hex string >
+      while (i < n && bytes[i] !== 0x3e) i++;
+      i++;
+    } else if (c === 0x2f) { // /name
+      i++;
+      while (i < n && !isContentWhiteSpace(bytes[i]!) && !isContentDelimiter(bytes[i]!)) i++;
+    } else if (isContentDelimiter(c)) {
+      i += c === 0x3c ? 2 : 1;
+    } else {
+      const start = i;
+      while (i < n && !isContentWhiteSpace(bytes[i]!) && !isContentDelimiter(bytes[i]!)) i++;
+      const run = Buffer.from(bytes.subarray(start, i)).toString('latin1');
+      if (UNCOLOURED_CELL_FORBIDDEN.some((op) => run.includes(op))) return true;
+    }
+  }
+  return false;
 }
 
 /** The inline-image abbreviations, which pdf.js also reads on an Image XObject (`dict.get("W", "Width")`) and PDFium does not. */
@@ -489,7 +568,8 @@ export async function assertImagesDecodeAlike(doc: PDFDocument): Promise<void> {
  * module comment), XObject /OC included, and `SourcePolicyError('hidden_layers')`
  * when optional content would hide something with every group on
  * (`assertOptionalContentAlike`). Run on every canonical copy, when it is
- * written and when it is sealed.
+ * written and when it is sealed, under a decode budget (it decodes
+ * uncoloured pattern cells).
  */
 export function assertResourcesDrawAlike(doc: PDFDocument): void {
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
@@ -543,8 +623,9 @@ export function assertResourcesDrawAlike(doc: PDFDocument): void {
       const patternType = resolve(dict.get(N('PatternType')));
       if (patternType instanceof PDFNumber && patternType.asNumber() === 1) {
         const paintType = resolve(dict.get(N('PaintType')));
-        if (!(paintType instanceof PDFNumber && paintType.asNumber() === 1)) {
-          throw new ResourceDrawError('A tiling pattern is not a coloured one (/PaintType 1)');
+        const paint = paintType instanceof PDFNumber ? paintType.asNumber() : undefined;
+        if (paint !== 1 && !(paint === 2 && !uncolouredCellSetsColour(doc, stream))) {
+          throw new ResourceDrawError('A tiling pattern is neither coloured (/PaintType 1) nor an uncoloured one whose cell sets no colour');
         }
       }
       const group = dict.get(N('Group'));
