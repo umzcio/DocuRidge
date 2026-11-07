@@ -139,6 +139,10 @@ const SubmitSchema = z.object({
     .optional(),
   typedInitials: z.string().max(20).refine(isSingleLineText, UNSUPPORTED_TEXT_MESSAGE).optional(),
   initialsFont: z.enum(['caveat', 'dancing', 'great-vibes', 'sacramento']).optional(),
+  // The browser's IANA zone (the longest is about 30 characters). It only
+  // picks the day DATE fields carry; completeRecipientSigning falls back to
+  // UTC for a name it does not know.
+  timeZone: z.string().max(64).optional(),
 });
 
 export async function submitSigningAction(
@@ -162,6 +166,7 @@ export async function submitSigningAction(
       initialsImagePngBase64: stripDataUrl(formData.get('initialsImagePngBase64')),
       typedInitials: formData.get('typedInitials') || undefined,
       initialsFont: formData.get('initialsFont') || undefined,
+      timeZone: formData.get('timeZone') || undefined,
     });
   } catch (err) {
     const issue = err instanceof z.ZodError ? err.errors[0]?.message : undefined;
@@ -227,6 +232,7 @@ export async function submitSigningAction(
       initialsImagePngBase64: parsed.initialsImagePngBase64,
       typedInitials: parsed.typedInitials,
       initialsFont: parsed.initialsFont,
+      timeZone: parsed.timeZone,
     });
     log.info(
       {

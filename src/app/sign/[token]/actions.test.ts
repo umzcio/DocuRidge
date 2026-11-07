@@ -148,6 +148,36 @@ describe('submitSigningAction when the final document cannot be sealed', () => {
   });
 });
 
+describe("submitSigningAction passes on the signer's time zone", () => {
+  const submit = (extra: Record<string, string>) =>
+    submitSigningAction({ ok: false }, form({ token: 't', fieldValues: '{}', typedSignature: 'Alice', ...extra }));
+
+  beforeEach(() => {
+    mocks.loadSigningSession.mockResolvedValue({
+      ok: true,
+      envelope: { id: 'env1', fields: [], items: [{ id: 'i1', documentFileId: 'df1' }] },
+      recipient: { id: 'r1', email: 'alice@example.com', name: 'Alice', consentGivenAt: new Date() },
+      jti: 'j1',
+    });
+    mocks.completeRecipientSigning.mockResolvedValue({ envelopeStatus: 'IN_PROGRESS' });
+  });
+
+  it('hands the posted zone to completeRecipientSigning', async () => {
+    expect(await submit({ timeZone: 'America/Denver' })).toMatchObject({ ok: true });
+    expect(mocks.completeRecipientSigning).toHaveBeenCalledWith(expect.objectContaining({ timeZone: 'America/Denver' }));
+  });
+
+  it('leaves the zone out when none is posted', async () => {
+    expect(await submit({})).toMatchObject({ ok: true });
+    expect(mocks.completeRecipientSigning.mock.calls[0]![0].timeZone).toBeUndefined();
+  });
+
+  it('refuses a zone longer than any real one', async () => {
+    expect(await submit({ timeZone: 'A'.repeat(65) })).toMatchObject({ ok: false });
+    expect(mocks.completeRecipientSigning).not.toHaveBeenCalled();
+  });
+});
+
 describe('uploadAttachmentAction records only for a link that is still current', () => {
   const staged = () => ({
     relativePath: 'org1/abc.pdf', sizeBytes: 3, sha256: 'ab', mimeType: 'application/pdf', filename: 'a.pdf',

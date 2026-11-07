@@ -384,13 +384,14 @@ function SignStage(props: {
         initialsPng?: string | null; typedInitials?: string;
       };
       if (draft.values && Object.keys(draft.values).length) {
-        // A read-only field keeps the sender's text, even over an older draft.
+        // A read-only field keeps the sender's text, even over an older draft,
+        // and a dated field shows today, the date the server will store.
         const byId = new Map(props.fields.map((f) => [f.id, f]));
         const restored: Record<string, string> = {};
         for (const [id, v] of Object.entries(draft.values)) {
           const f = byId.get(id);
           if (f?.readOnly) continue;
-          restored[id] = v;
+          restored[id] = f?.type === 'DATE' && v ? localDate(new Date()) : v;
         }
         setValues((cur) => ({ ...cur, ...restored }));
       }
@@ -501,7 +502,9 @@ function SignStage(props: {
     // Read-only fields are sender-locked; recipient can't change the value.
     if (f.readOnly) return;
     if (f.type === 'DATE') {
-      setValues((cur) => ({ ...cur, [fieldId]: new Date().toISOString().slice(0, 10) }));
+      // The signer's own calendar day: the server stores its date in the
+      // time zone this page submits, so the two agree.
+      setValues((cur) => ({ ...cur, [fieldId]: localDate(new Date()) }));
       return;
     }
     if (f.type === 'CHECKBOX') {
@@ -735,7 +738,14 @@ function SignStage(props: {
 
         {/* Right rail */}
         <aside className="bg-card border-l border-border flex flex-col min-h-0">
-          <form action={formAction} className="flex-1 flex flex-col min-h-0">
+          <form
+            action={(fd: FormData) => {
+              // Read at submit, not render, so server and client markup match.
+              fd.set('timeZone', browserTimeZone());
+              formAction(fd);
+            }}
+            className="flex-1 flex flex-col min-h-0"
+          >
             <input type="hidden" name="token" value={props.token} />
             <input
               type="hidden"
@@ -1011,9 +1021,26 @@ function renderCompletedPreview(
   if (f.type === 'DECLINE') return values[f.id] ?? '';
   if (f.type === 'DATE') {
     const v = values[f.id];
-    return v ? new Date(v).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' }) : 'Today';
+    // 'YYYY-MM-DD' parses as UTC midnight: format it in UTC, or signers west
+    // of UTC would see the day before the one stored.
+    return v ? new Date(v).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : 'Today';
   }
   return values[f.id] ?? '';
+}
+
+/** `d` as YYYY-MM-DD on this browser's calendar (DATE fields' stored form). */
+function localDate(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/** This browser's IANA time zone, or '' (the server then uses UTC). */
+function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone ?? '';
+  } catch {
+    return '';
+  }
 }
 
 /** Compact icon used in unfilled field overlays. Inline SVG, no emoji. */

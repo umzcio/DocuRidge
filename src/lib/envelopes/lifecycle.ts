@@ -869,6 +869,23 @@ function referencedFieldIds(fields: ReadonlyArray<{ meta: unknown }>): Set<strin
 }
 
 /**
+ * `at` as YYYY-MM-DD (the form DATE fields store and the seal prints) on the
+ * calendar of `timeZone`, or of UTC when that is missing or a name this
+ * runtime does not know: the zone comes from the signer's browser.
+ */
+function calendarDateIn(at: Date, timeZone: string | undefined): string {
+  const parts = { year: 'numeric', month: '2-digit', day: '2-digit' } as const;
+  let format: Intl.DateTimeFormat;
+  try {
+    format = new Intl.DateTimeFormat('en-US', { ...parts, timeZone: timeZone || 'UTC' });
+  } catch {
+    format = new Intl.DateTimeFormat('en-US', { ...parts, timeZone: 'UTC' });
+  }
+  const part = Object.fromEntries(format.formatToParts(at).map((p) => [p.type, p.value]));
+  return `${part.year}-${part.month}-${part.day}`;
+}
+
+/**
  * Submit field values + signature image. Atomically writes Field.value rows,
  * captures the Signature, marks the Recipient as SIGNED, and either
  * advances to the next recipient or completes (sealing) the envelope.
@@ -889,7 +906,14 @@ export async function completeRecipientSigning(args: {
   initialsFont?: string;
   /** Dashboard user signed in on this request, if any. */
   sessionUserId?: string | null;
+  /**
+   * The signer's IANA time zone, as their browser reports it. It only picks
+   * the calendar day DATE fields show; missing or unknown means UTC.
+   */
+  timeZone?: string;
 }): Promise<SigningResult> {
+  // The signing instant: the recipient's signedAt, and the day their DATE fields carry.
+  const now = new Date();
   // Only this recipient's own fields: other recipients' values (their
   // drawings among them) are read below just for the fields this
   // recipient's conditions and formulas name.
@@ -987,6 +1011,16 @@ export async function completeRecipientSigning(args: {
     if (v !== undefined && v !== '' && v !== 'true') {
       throw new Error(`Field "${f.type}" must be checked or left unchecked`);
     }
+  }
+  // A DATE field is the signing date: the server's day at `now`, on the
+  // signer's calendar, whatever was posted. As on the signing page, an
+  // optional DATE is dated only when the signer filled it in, and a required
+  // one always is. A sender's locked default stands.
+  const today = calendarDateIn(now, args.timeZone);
+  for (const f of fields) {
+    if (f.type !== 'DATE') continue;
+    if (getMeta(f).readOnly && f.defaultValue) continue;
+    if (f.required || args.fieldValues[f.id]) args.fieldValues[f.id] = today;
   }
 
   // Visibility is derived from the envelope's stored field values + the
@@ -1131,11 +1165,8 @@ export async function completeRecipientSigning(args: {
       if (args.fieldValues[f.id] !== 'true') throw new Error('Required field CHECKBOX not checked');
       continue;
     }
-    if (f.type === 'DATE') {
-      const v = args.fieldValues[f.id] ?? new Date().toISOString().slice(0, 10);
-      args.fieldValues[f.id] = v;
-      continue;
-    }
+    // A required DATE was dated above (or holds its locked default), so it
+    // passes the check below.
     const v = args.fieldValues[f.id];
     if (v === undefined || v === '') {
       throw new Error(`Required field ${f.type} not filled`);
@@ -1222,7 +1253,7 @@ export async function completeRecipientSigning(args: {
         signingStatus: 'NOT_SIGNED',
         tokenJti: args.jti,
       },
-      data: { signingStatus: 'SIGNED', signedAt: new Date() },
+      data: { signingStatus: 'SIGNED', signedAt: now },
     });
     if (claimed.count === 0) throw new RecipientChangedError(LINK_NO_LONGER_VALID_MESSAGE);
     // Then the envelope: a signature only commits while the envelope still

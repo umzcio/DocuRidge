@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   findRecipient: vi.fn(),
@@ -137,7 +137,7 @@ describe('completeRecipientSigning control characters (the seal cannot draw them
 
 // These run the persistence step against a stand-in transaction, so a test
 // can read what would be written to Field.value.
-function persistInto(stored: Record<string, string>) {
+function persistInto(stored: Record<string, string>, onSignedAt?: (at: Date) => void) {
   mocks.transaction.mockImplementation(async (fn: (tx: unknown, record: unknown) => unknown) => {
     const tx = {
       field: {
@@ -147,7 +147,12 @@ function persistInto(stored: Record<string, string>) {
         findMany: async () => [],
       },
       signature: { create: vi.fn(), findMany: async () => [] },
-      recipient: { updateMany: vi.fn(async () => ({ count: 1 })) },
+      recipient: {
+        updateMany: vi.fn(async ({ data }: { data: { signedAt: Date } }) => {
+          onSignedAt?.(data.signedAt);
+          return { count: 1 };
+        }),
+      },
       envelope: { updateMany: vi.fn(async () => ({ count: 1 })) },
       user: { findUnique: vi.fn(async () => null), update: vi.fn() },
     };
@@ -260,5 +265,83 @@ describe('completeRecipientSigning CHECKBOX values', () => {
       .rejects.toThrow('Field "CHECKBOX" must be checked or left unchecked');
     await expect(completeRecipientSigning({ ...base, fieldValues: { cb: 'true' } }))
       .rejects.toThrow('Required field TEXT not filled');
+  });
+});
+
+describe("completeRecipientSigning DATE fields carry the server's date", () => {
+  const date = (o: Record<string, unknown> = {}) => field({ id: 'd', type: 'DATE', ...o });
+  const run = async (fieldValues: Record<string, string>, timeZone?: string) => {
+    const stored: Record<string, string> = {};
+    persistInto(stored);
+    await expect(completeRecipientSigning({ ...base, fieldValues, timeZone })).rejects.toThrow('reached persistence');
+    return stored;
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    // 01:30 UTC on 7 November 2026: still the 6th in Denver, already the 7th in Tokyo.
+    vi.setSystemTime(new Date('2026-11-07T01:30:00Z'));
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it.each([true, false])('replaces a posted date with today (required=%s)', async (required) => {
+    withFields([date({ required })]);
+    expect(await run({ d: '2020-01-01' })).toEqual({ d: '2026-11-07' });
+  });
+
+  it('replaces free text posted for a date', async () => {
+    withFields([date({ required: true })]);
+    expect(await run({ d: 'Jan 1, 1999 (signed earlier)' })).toEqual({ d: '2026-11-07' });
+  });
+
+  it.each([
+    ['America/Denver', '2026-11-06'],
+    ['Asia/Tokyo', '2026-11-07'],
+    ['UTC', '2026-11-07'],
+    ['Not/AZone', '2026-11-07'],
+    ['', '2026-11-07'],
+    [undefined, '2026-11-07'],
+  ])("takes the calendar day in the signer's time zone %j", async (timeZone, expected) => {
+    withFields([date({ required: true })]);
+    expect(await run({ d: '2020-01-01' }, timeZone)).toEqual({ d: expected });
+  });
+
+  it.each([['empty', { d: '' }], ['left out', {}]])(
+    'dates a required DATE that was posted %s',
+    async (_case, fieldValues: Record<string, string>) => {
+      withFields([date({ required: true })]);
+      expect(await run(fieldValues, 'America/Denver')).toEqual({ d: '2026-11-06' });
+    },
+  );
+
+  it('leaves an optional DATE the signer did not fill empty, as the signing page does', async () => {
+    withFields([date()]);
+    expect(await run({ d: '' })).toEqual({});
+    expect(await run({})).toEqual({});
+  });
+
+  it('leaves a hidden DATE empty', async () => {
+    withFields([
+      field({ id: 'cb', type: 'CHECKBOX' }),
+      date({ required: true, meta: { condition: { whenFieldId: 'cb', equals: 'true' } } }),
+    ]);
+    expect(await run({ cb: '', d: '2026-11-07' })).toEqual({});
+  });
+
+  it('dates the field with the instant recorded as signedAt', async () => {
+    withFields([date({ required: true })]);
+    let signedAt: Date | undefined;
+    const stored: Record<string, string> = {};
+    persistInto(stored, (at) => { signedAt = at; });
+    // The clock moves on before the transaction runs; signedAt keeps the instant the date was taken at.
+    const persist = mocks.transaction.getMockImplementation()!;
+    mocks.transaction.mockImplementation(async (fn: unknown) => {
+      vi.setSystemTime(new Date('2026-11-07T09:00:00Z'));
+      return persist(fn);
+    });
+    const pending = completeRecipientSigning({ ...base, fieldValues: {}, timeZone: 'America/Denver' });
+    await expect(pending).rejects.toThrow('reached persistence');
+    expect(stored).toEqual({ d: '2026-11-06' });
+    expect(signedAt?.toISOString()).toBe('2026-11-07T01:30:00.000Z');
   });
 });
