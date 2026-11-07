@@ -980,16 +980,23 @@ function referencedFieldIds(fields: ReadonlyArray<{ meta: unknown }>): Set<strin
 
 /**
  * `at` as YYYY-MM-DD (the form DATE fields store and the seal prints) on the
- * calendar of `timeZone`, or of UTC when that is missing or a name this
- * runtime does not know: the zone comes from the signer's browser.
+ * calendar of `timeZone`, or of UTC when that is missing, a name this
+ * runtime does not know, or a UTC offset: the zone comes from the signer's
+ * browser. Intl accepts any offset up to ±23:59, which would let a signer
+ * date the field the day before, the day of or the day after at any
+ * instant; named zones run from UTC-12 to UTC+14, as real places do.
  */
 function calendarDateIn(at: Date, timeZone: string | undefined): string {
   const parts = { year: 'numeric', month: '2-digit', day: '2-digit' } as const;
+  const inZone = (zone: string) => new Intl.DateTimeFormat('en-US', { ...parts, timeZone: zone });
   let format: Intl.DateTimeFormat;
   try {
-    format = new Intl.DateTimeFormat('en-US', { ...parts, timeZone: timeZone || 'UTC' });
+    format = inZone(timeZone || 'UTC');
+    // Judged on the zone Intl resolved, not the text posted: Intl also reads
+    // an offset written with U+2212 MINUS SIGN, and reports it with '-'.
+    if (/^[+-]/.test(format.resolvedOptions().timeZone)) format = inZone('UTC');
   } catch {
-    format = new Intl.DateTimeFormat('en-US', { ...parts, timeZone: 'UTC' });
+    format = inZone('UTC');
   }
   const part = Object.fromEntries(format.formatToParts(at).map((p) => [p.type, p.value]));
   return `${part.year}-${part.month}-${part.day}`;

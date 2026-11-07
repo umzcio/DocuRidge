@@ -306,6 +306,16 @@ describe("completeRecipientSigning DATE fields carry the server's date", () => {
     expect(await run({ d: '2020-01-01' }, timeZone)).toEqual({ d: expected });
   });
 
+  it.each(['+23:59', '-23:59', '-02:00', '+05:30', ' +01:00', '\u2212' + '05:00'])(
+    'SECURITY: takes the UTC day for a UTC offset %j, which would let the signer pick the day',
+    async (timeZone) => {
+      // Node's Intl accepts any offset up to ±23:59, which at 01:30 UTC would
+      // date the field the 6th, 7th or 8th at the signer's choice.
+      withFields([date({ required: true })]);
+      expect(await run({ d: '2020-01-01' }, timeZone)).toEqual({ d: '2026-11-07' });
+    },
+  );
+
   it.each([['empty', { d: '' }], ['left out', {}]])(
     'dates a required DATE that was posted %s',
     async (_case, fieldValues: Record<string, string>) => {
