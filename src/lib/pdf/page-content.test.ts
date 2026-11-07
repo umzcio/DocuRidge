@@ -255,6 +255,38 @@ describe('assertGraphicsStateBalanced', () => {
     await expect(page('BT 7 Tr (.) Tj ET /Fx Do', 'q 0 0 1 1 re W n 0 g 0 0 1 1 re f Q').then(assertGraphicsStateBalanced)).resolves.toBeUndefined();
   });
 
+  describe('a form a Type3 glyph runs', () => {
+    // pdf.js runs it inside the caller's text object, where its `ET` would
+    // apply the clip held for the caller's text.
+    /** A page showing `a` from a Type3 font whose glyph is `glyph` and whose /Resources are `resources(doc)`. */
+    const fontWith = (glyph: string, resources?: (d: PDFDocument) => Record<string, unknown>) => doc((d) => {
+      const font = d.context.register(d.context.obj({
+        Type: 'Font', Subtype: 'Type3', FontBBox: [0, 0, 1000, 1000], FontMatrix: [0.001, 0, 0, 0.001, 0, 0],
+        CharProcs: { a: d.context.register(d.context.stream(glyph)) }, Encoding: { Type: 'Encoding', Differences: [97, 'a'] },
+        FirstChar: 97, LastChar: 97, Widths: [1000], ...(resources ? { Resources: resources(d) } : {}),
+      } as never));
+      const page = d.addPage([100, 100]);
+      page.node.set(PDFName.of('Resources'), d.context.obj({ Font: { T: font } }));
+      page.node.set(PDFName.of('Contents'), d.context.register(d.context.stream('BT /T 12 Tf (a) Tj ET')));
+    });
+    const form = (d: PDFDocument, content: string, resources: Record<string, unknown> = {}) =>
+      d.context.register(d.context.stream(content, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 1, 1], Resources: resources } as never));
+
+    it('refuses one that runs `BT` or `ET`, through the forms it runs in turn too', async () => {
+      await expect(fontWith('0 0 d0 /Fm Do', (d) => ({ XObject: { Fm: form(d, 'BT ET') } })).then(assertGraphicsStateBalanced))
+        .rejects.toThrow(/Form XObject a Type3 glyph can run runs BT or ET/);
+      await expect(fontWith('0 0 d0 /Fm Do', (d) => ({ XObject: { Fm: form(d, '/Fn Do', { XObject: { Fn: form(d, 'BT ET') } }) } }))
+        .then(assertGraphicsStateBalanced)).rejects.toThrow(/Form XObject a Type3 glyph can run runs BT or ET/);
+      await expect(fontWith('0 0 d0 /Fm Do', (d) => ({ XObject: { Fm: form(d, '0 g 0 0 1 1 re f') } })).then(assertGraphicsStateBalanced))
+        .resolves.toBeUndefined();
+    });
+
+    it('refuses a glyph that runs `Do` when its font has no /Resources, as pdf.js then runs the caller\'s', async () => {
+      await expect(fontWith('0 0 d0 /Fm Do').then(assertGraphicsStateBalanced)).rejects.toThrow(/Type3 glyph runs Do but its font has no \/Resources/);
+      await expect(fontWith('0 0 d0 0 0 1 1 re f').then(assertGraphicsStateBalanced)).resolves.toBeUndefined();
+    });
+  });
+
   describe('a glyph procedure under /CharProcs of a font that is not /Type3', () => {
     // pdf.js takes a Type0 font's type from its first descendant, but reads
     // /CharProcs and /Resources from the Type0 dictionary itself.

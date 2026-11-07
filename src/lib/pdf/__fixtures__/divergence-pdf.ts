@@ -597,6 +597,27 @@ export const RUN_IN_TEXT_OBJECT = {
 } as const;
 
 /**
+ * One page that shows a large `M` in clipping mode (`7 Tr`), then `a` from
+ * /T3, a Type3 font whose glyph runs /Fm from the font's own /Resources,
+ * and after the `ET` fills the square, which the `M` clips in every viewer.
+ * /Fm is drawn by `form`: with `BT ET` there, pdf.js applies the held clip
+ * at the form's `ET`, inside the glyph, so the page's `ET` clips nothing
+ * and pdf.js inks the whole square.
+ */
+export async function type3GlyphFormPdf(form: string): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const fm = stream(doc, form, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800] });
+  const font = doc.context.register(doc.context.obj({
+    Type: 'Font', Subtype: 'Type3', FontBBox: [0, 0, 1000, 1000], FontMatrix: [0.001, 0, 0, 0.001, 0, 0],
+    CharProcs: { a: stream(doc, '0 0 d0 /Fm Do') }, Encoding: { Type: 'Encoding', Differences: [97, 'a'] },
+    FirstChar: 97, LastChar: 97, Widths: [1000], Resources: { XObject: { Fm: fm } },
+  } as never));
+  const helvetica = doc.context.register(doc.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', Encoding: 'WinAnsiEncoding' } as never));
+  page(doc, stream(doc, 'BT /Helv 300 Tf 7 Tr 100 110 Td (M) Tj /T3 10 Tf (a) Tj ET 0 g 100 100 200 200 re f'), { Font: { T3: font, Helv: helvetica } });
+  return save(doc);
+}
+
+/**
  * The page inks the square, then builds it again and shows `a` before ending
  * it; the glyph paints an empty rectangle white, so in pdf.js its `f` fills
  * the page's open square white too. The control ends the square before the text.

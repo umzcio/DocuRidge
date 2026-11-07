@@ -940,6 +940,23 @@ class GlyphBounds {
 }
 
 /**
+ * Whether pdf.js runs a `Do` in the stream, before any point where it
+ * stops reading it (a stream it cannot read is refused on its own).
+ */
+export function runsXObject(bytes: Uint8Array): boolean {
+  try {
+    const preprocessor = new Preprocessor(bytes);
+    for (let operation = preprocessor.read(); operation !== undefined; operation = preprocessor.read()) {
+      if (operation.operator === 'Do') return true;
+    }
+  } catch (err) {
+    if (err instanceof Stop || err instanceof RangeError) return false;
+    throw err;
+  }
+  return false;
+}
+
+/**
  * How pdf.js runs one content stream (a page's `/Contents` joined as pdf.js
  * joins them, a Form XObject, a Type3 glyph with `glyph`, a soft mask's
  * /G, a tiling pattern's cell) in what it leaves to the content that runs
@@ -989,8 +1006,9 @@ class GlyphBounds {
  *   - `'text_end_without_begin'`: an `ET` comes with no `BT` of the same
  *     stream open. pdf.js applies the clip held for text at any `ET`, so
  *     the stream would end its caller's text object;
- *   - `'text_object_in_glyph'`: a Type3 glyph (`glyph`) runs `BT` or `ET`.
- *     pdf.js runs the glyph inside the caller's text object, so its `ET`
+ *   - `'text_object_in_glyph'`: a Type3 glyph (`glyph`), or a form a glyph
+ *     can run (`runByGlyph`), runs `BT` or `ET`. pdf.js runs the glyph, and
+ *     the forms it runs, inside the caller's text object, so their `ET`
  *     would apply the clip held for the caller's text;
  *   - `'glyph_metrics_misplaced'`: `d0` or `d1` comes anywhere but as the
  *     first operator of a Type3 glyph. pdf.js runs `d1` as a clip to the box
@@ -1011,8 +1029,12 @@ class GlyphBounds {
  * Text is judged only at the end of the stream, where a text object left
  * open would carry a held clip into the content that runs next.
  */
-export function graphicsStateBalance(bytes: Uint8Array, options: { glyph?: boolean } = {}): GraphicsStateBalance {
+export function graphicsStateBalance(
+  bytes: Uint8Array,
+  options: { glyph?: boolean; runByGlyph?: boolean } = {},
+): GraphicsStateBalance {
   const glyph = options.glyph === true;
+  const noTextObjects = glyph || options.runByGlyph === true;
   let depth = 0;
   let pathOpen = false;
   // pdf.js's `parsingText`: from `BT` to `ET` only, unlike `textOpen`.
@@ -1043,13 +1065,13 @@ export function graphicsStateBalance(bytes: Uint8Array, options: { glyph?: boole
         if (depth === 0) return 'restores_below_start';
         depth--;
       } else if (operator === 'BT') {
-        if (glyph) return 'text_object_in_glyph';
+        if (noTextObjects) return 'text_object_in_glyph';
         inTextObject = true;
         textOpen = true;
       } else if (TEXT_SHOW.has(operator)) {
         textOpen = true;
       } else if (operator === 'ET') {
-        if (glyph) return 'text_object_in_glyph';
+        if (noTextObjects) return 'text_object_in_glyph';
         if (!inTextObject) return 'text_end_without_begin';
         inTextObject = false;
         textOpen = false;

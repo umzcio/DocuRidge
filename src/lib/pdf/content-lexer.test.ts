@@ -261,6 +261,16 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('BT ET')).toBe('balanced');
   });
 
+  it('flags `BT` or `ET` in a form a Type3 glyph runs', () => {
+    // pdf.js runs the form inside the caller's text object too.
+    const runByGlyph = (content: string) => graphicsStateBalance(Buffer.from(content, 'latin1'), { runByGlyph: true });
+    expect(runByGlyph('BT ET')).toBe('text_object_in_glyph');
+    expect(runByGlyph('0 g 0 0 1 1 re f ET')).toBe('text_object_in_glyph');
+    expect(runByGlyph('0 g 0 0 1 1 re f /Fn Do')).toBe('balanced');
+    // It is no glyph: `d0` and `d1` are refused there as in any form.
+    expect(runByGlyph('1000 0 d0')).toBe('glyph_metrics_misplaced');
+  });
+
   describe('a glyph whose first operator is `d1` draws only inside the box it declares', () => {
     // pdf.js clips the glyph to that box; PDFium does not, and MuPDF only
     // to a /FontBBox that holds it.

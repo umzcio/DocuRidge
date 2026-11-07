@@ -27,7 +27,7 @@ import {
   widgetSurplusRestorePdf, formCallPdf, LEFTOVER_PATH_FORM, PATH_AT_DO, TEXT_CLIP_LEFT_OPEN, widgetAfterPageEndPdf,
   PATH_AT_TEXT_SHOW, type3GlyphPdf, OPERATOR_IN_OPEN_PATH, CLIP_IN_TEXT_OBJECT, ET_IN_PATTERN_CELL, tilingPatternPdf,
   EVALUATOR_STOP, evaluatorStopPdf,
-  type0Type3GlyphPdf, TYPE0_TYPE3_GLYPH, PAGE_LEVEL_D1, GLYPH_OUTSIDE_D1_BOX, CLIP_WITHOUT_PATH, RUN_IN_TEXT_OBJECT,
+  type0Type3GlyphPdf, TYPE0_TYPE3_GLYPH, PAGE_LEVEL_D1, GLYPH_OUTSIDE_D1_BOX, CLIP_WITHOUT_PATH, RUN_IN_TEXT_OBJECT, type3GlyphFormPdf,
 } from './__fixtures__/divergence-pdf';
 import {
   layeredFormsPdf, markedSquarePdf, ocg, softMaskedSquarePdf, squareFormPdf, squareImagePdf, tiledSquarePdf,
@@ -130,6 +130,8 @@ describe('content that restores a graphics state it did not save is refused', ()
       unbalancedCanonical(await formCallPdf(RUN_IN_TEXT_OBJECT.formWithTextObject.attack), true)],
     ['a Type3 glyph that runs `BT` and `ET` (version 4 copy)', async () =>
       unbalancedCanonical(await type3GlyphPdf(RUN_IN_TEXT_OBJECT.glyph.attack.page, RUN_IN_TEXT_OBJECT.glyph.attack.glyph), true)],
+    ['a form a Type3 glyph runs that holds `BT` and `ET` (version 4 copy)', async () =>
+      unbalancedCanonical(await type3GlyphFormPdf('BT ET'), true)],
   ])('refuses to seal a stored canonical copy with content the upload check refuses now: %s', async (_name, stored) => {
     const bytes = await stored();
     const input: SealRenderInput = {
@@ -323,6 +325,18 @@ describe('content pdf.js clips otherwise than other viewers is refused', () => {
 
     const { bytes } = ok(await canonicalizeUploadedPdf(await type3GlyphPdf(control.page, control.glyph)));
     expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it('refuses a form a Type3 glyph runs that holds `BT` and `ET`, which uses up the caller\'s text clip in pdf.js alone', async () => {
+    // Other viewers clip the square to the `M` (about a third of it inked).
+    const original = await type3GlyphFormPdf('BT ET');
+    expect(await pageInk(original, SQUARE_REGION)).toBeGreaterThan(0.99);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await type3GlyphFormPdf('')));
+    const ink = await pageInk(bytes, SQUARE_REGION);
+    expect(ink).toBeGreaterThan(0.1);
+    expect(ink).toBeLessThan(0.6);
   });
 });
 

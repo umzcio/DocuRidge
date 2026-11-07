@@ -40,7 +40,7 @@ import {
   PDFArray, PDFContentStream, PDFDict, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, decodePDFRawStream,
   drawObject, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
-import { graphicsStateBalance, type GraphicsStateBalance } from './content-lexer';
+import { graphicsStateBalance, runsXObject, type GraphicsStateBalance } from './content-lexer';
 import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { inheritedPageValues } from './source-policy';
@@ -299,14 +299,25 @@ export function isolatePageContents(doc: PDFDocument, leaves: readonly PDFDict[]
  * font's type from its first descendant but reads /CharProcs (and
  * /Resources) from the Type0 dictionary itself.
  *
+ * Also returns the /Resources of every font with /CharProcs, which pdf.js
+ * runs those glyphs against, and the glyphs of a font with none, which
+ * pdf.js runs against the resources of the content that shows them.
+ *
  * Throws `GraphicsStateError` for a Type0 font with a Type3 descendant,
  * which ISO 32000 does not allow: pdf.js runs glyph procedures for it that
  * other viewers do not.
  */
-function glyphAndSoftMaskStreams(doc: PDFDocument): { glyphs: PDFStream[]; softMasks: PDFStream[] } {
+function glyphAndSoftMaskStreams(doc: PDFDocument): {
+  glyphs: PDFStream[];
+  softMasks: PDFStream[];
+  glyphResources: PDFDict[];
+  glyphsWithoutResources: PDFStream[];
+} {
   const maxObjects = getPdfSealLimits().maxSealObjects;
   const glyphs: PDFStream[] = [];
   const softMasks: PDFStream[] = [];
+  const glyphResources: PDFDict[] = [];
+  const glyphsWithoutResources: PDFStream[] = [];
   const seen = new Set<PDFObject>();
   const pending: PDFObject[] = doc.context.enumerateIndirectObjects().map(([, object]) => object);
   let visits = 0;
@@ -320,9 +331,13 @@ function glyphAndSoftMaskStreams(doc: PDFDocument): { glyphs: PDFStream[]; softM
     const children = dict ? dict.values() : (object as PDFArray).asArray();
     const procs = dict?.lookup(PDFName.of('CharProcs'));
     if (isPlainDict(procs)) {
+      const resources = dict!.lookup(RESOURCES);
+      if (isPlainDict(resources)) glyphResources.push(resources);
       for (const value of procs.values()) {
         const glyph = doc.context.lookup(value);
-        if (glyph instanceof PDFStream) glyphs.push(glyph);
+        if (!(glyph instanceof PDFStream)) continue;
+        glyphs.push(glyph);
+        if (!isPlainDict(resources)) glyphsWithoutResources.push(glyph);
       }
     }
     if (dict && dict.lookup(SUBTYPE) === PDFName.of('Type0')) {
@@ -341,7 +356,7 @@ function glyphAndSoftMaskStreams(doc: PDFDocument): { glyphs: PDFStream[]; softM
     }
     for (const child of children) if (child instanceof PDFDict || child instanceof PDFArray) pending.push(child);
   }
-  return { glyphs, softMasks };
+  return { glyphs, softMasks, glyphResources, glyphsWithoutResources };
 }
 
 /** What `assertGraphicsStateBalanced` says a stream does, after "A <kind of stream>". */
@@ -358,6 +373,33 @@ const GRAPHICS_STATE_FAULTS: Record<Exclude<GraphicsStateBalance, 'balanced'>, s
   glyph_metrics_misplaced: 'runs d0 or d1 other than as a Type3 glyph\'s first operator',
   glyph_marks_outside_box: 'may mark outside the box its d1 declares',
 };
+
+/**
+ * Every Form XObject listed in `resources`' /XObject, and in turn in those
+ * forms' own /Resources: the forms a glyph run against `resources` can
+ * reach with `Do` (a form without /Resources runs against its caller's,
+ * which are already followed).
+ */
+function formsReachableFrom(doc: PDFDocument, resources: readonly PDFDict[]): Set<PDFStream> {
+  const forms = new Set<PDFStream>();
+  const seen = new Set<PDFDict>();
+  const pending = [...resources];
+  while (pending.length) {
+    const dict = pending.pop()!;
+    if (seen.has(dict)) continue;
+    seen.add(dict);
+    const xobjects = dict.lookup(PDFName.of('XObject'));
+    if (!isPlainDict(xobjects)) continue;
+    for (const value of xobjects.values()) {
+      const form = doc.context.lookup(value);
+      if (!(form instanceof PDFStream) || form.dict.lookup(SUBTYPE) !== PDFName.of('Form') || forms.has(form)) continue;
+      forms.add(form);
+      const own = form.dict.lookup(RESOURCES);
+      if (isPlainDict(own)) pending.push(own);
+    }
+  }
+  return forms;
+}
 
 /** A stream with /PatternType 1: a tiling pattern, whose content is its cell. */
 function isTilingPattern(stream: PDFStream): boolean {
@@ -395,16 +437,18 @@ function isTilingPattern(stream: PDFStream): boolean {
  * `withPdfDecodeBudget`.
  */
 export function assertGraphicsStateBalanced(doc: PDFDocument): void {
-  const check = (stream: PDFStream | PDFDict, what: string, glyph = false) => {
-    let bytes: Uint8Array | undefined;
+  const bytesOf = (stream: PDFStream | PDFDict, what: string) => {
     try {
-      bytes = stream instanceof PDFStream ? decodedBytes(doc, stream) : joinedPageContents(doc, stream);
+      return stream instanceof PDFStream ? decodedBytes(doc, stream) : joinedPageContents(doc, stream);
     } catch (err) {
       if (err instanceof PdfDecodeLimitError) throw err;
       throw new GraphicsStateError(`A ${what} cannot be decoded as pdf.js decodes it`);
     }
+  };
+  const check = (stream: PDFStream | PDFDict, what: string, options: { glyph?: boolean; runByGlyph?: boolean } = {}) => {
+    const bytes = bytesOf(stream, what);
     if (bytes === undefined) return;
-    const balance = graphicsStateBalance(bytes, { glyph });
+    const balance = graphicsStateBalance(bytes, options);
     if (balance !== 'balanced') throw new GraphicsStateError(`A ${what} ${GRAPHICS_STATE_FAULTS[balance]}`);
   };
   for (const page of doc.getPages()) check(page.node, 'page content stream');
@@ -419,7 +463,7 @@ export function assertGraphicsStateBalanced(doc: PDFDocument): void {
       check(object, 'tiling pattern');
     }
   }
-  const { glyphs, softMasks } = glyphAndSoftMaskStreams(doc);
+  const { glyphs, softMasks, glyphResources, glyphsWithoutResources } = glyphAndSoftMaskStreams(doc);
   for (const stream of softMasks) {
     if (scanned.has(stream)) continue;
     scanned.add(stream);
@@ -427,5 +471,15 @@ export function assertGraphicsStateBalanced(doc: PDFDocument): void {
   }
   // A glyph is checked as a glyph even when it is also checked as another
   // kind of stream: a glyph has rules of its own (`d1` first, no `BT`/`ET`).
-  for (const stream of new Set(glyphs)) check(stream, 'Type3 glyph', true);
+  for (const stream of new Set(glyphs)) check(stream, 'Type3 glyph', { glyph: true });
+  // pdf.js runs a glyph, and any form the glyph runs, inside the caller's
+  // text object: a `BT` or `ET` there would apply the clip held for the
+  // caller's text. The forms are checked for that on top of the check above.
+  for (const form of formsReachableFrom(doc, glyphResources)) check(form, 'Form XObject a Type3 glyph can run', { runByGlyph: true });
+  // A font without /Resources runs its glyphs against the resources of
+  // whatever content shows them, whose forms cannot all be followed here.
+  for (const glyph of new Set(glyphsWithoutResources)) {
+    const bytes = bytesOf(glyph, 'Type3 glyph');
+    if (bytes && runsXObject(bytes)) throw new GraphicsStateError('A Type3 glyph runs Do but its font has no /Resources of its own');
+  }
 }
