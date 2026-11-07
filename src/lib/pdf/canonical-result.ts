@@ -67,6 +67,12 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      malformed soft mask, an XObject /Subtype, /Group or /OC pdf.js
  *      rejects) are refused at upload and, for copies of any version, at
  *      seal time.
+ *      And pdf.js's evaluator is run over every page of a version 5 copy
+ *      (canonicalize.ts step 12, pdfjs-content-check.ts): a copy is refused
+ *      when pdf.js drops the rest of a content stream at an operator it
+ *      throws on, or draws a Type3 glyph empty, where other viewers draw
+ *      on. Copies of earlier versions were never run through it, so the
+ *      seal runs it on them and refuses one it stops drawing partway.
  */
 export const CURRENT_CANONICAL_VERSION = 5;
 

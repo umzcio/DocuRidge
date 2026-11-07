@@ -137,7 +137,13 @@ Flags:
   it is sealed, in the same way. Version 5 copies also drop /OC from every
   Form and Image XObject; an uncoloured tiling pattern, a malformed soft mask,
   or an XObject /Subtype, /Group or /OC pdf.js rejects is refused at upload,
-  and at seal time for a copy of any version.)
+  and at seal time for a copy of any version. Version 5 also runs pdf.js's
+  evaluator over every page of the copy and refuses one where pdf.js drops
+  the rest of a content stream at an operator it throws on (a pattern colour
+  naming no pattern, `TJ` with a number, `EI` without an inline image) or
+  draws a Type3 glyph empty, which other viewers draw; a version 1 to 4 copy
+  is run through the same check when it is sealed, and refused in the same
+  way.)
 - `--verify`: instead of canonicalizing, reads every stored canonical copy
   and checks it against the sha256 its row records. Rows without a copy are
   counted as `unsettled` and not listed. It never changes a row.
