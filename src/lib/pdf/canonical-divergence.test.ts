@@ -676,6 +676,13 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
     }, 0],
     // pdf.js refuses the predictor and draws the image black; PDFium draws its data.
     ['an image with /Predictor 3', { extra: { DecodeParms: { Predictor: 3 } } }, undefined],
+    // Colour-key masks: pdf.js masks everything for `[]` and nothing for a
+    // fraction or a short array, where PDFium does the opposite.
+    ['a gray image with /Mask []', { extra: { Mask: [] } }, 0],
+    ['a gray image of 0 with /Mask [0.5 255]', { data: (raw) => deflateSync(raw.fill(0)), extra: { Filter: 'FlateDecode', Mask: [PDFNumber.of(0.5), 255] } }, 1],
+    ['an RGB image of 0 with a /Mask of four values', {
+      data: () => deflateSync(new Uint8Array(200 * 200 * 3)), extra: { Filter: 'FlateDecode', ColorSpace: 'DeviceRGB', Mask: [10, 255, 10, 255] },
+    }, 1],
   ])('refuses %s, which pdf.js draws otherwise than PDFium', async (_name, options, pdfjsInk) => {
     const original = await imageSquarePdf(options);
     if (pdfjsInk !== undefined) expect(await pageInk(original, SQUARE_REGION)).toBeCloseTo(pdfjsInk, 2);
@@ -688,6 +695,7 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
     ['an image mask with /Decode [1 0], over samples of 1', { mask: true, extra: { Decode: [1, 0], Filter: 'FlateDecode' }, data: (raw) => deflateSync(raw.fill(0xff)) }],
     ['a gray image with /Decode [0.2 0], which both viewers scale alike', { extra: { Decode: [PDFNumber.of(0.2), 0] } }],
     ['a PNG-predicted image', { data: (raw) => pngRows(raw, 200, 0), extra: { Filter: 'FlateDecode', DecodeParms: { Predictor: 15, Columns: 200 } } }],
+    ['a gray image of 0 with /Mask [10 255], which masks none of it', { data: (raw) => deflateSync(raw.fill(0)), extra: { Filter: 'FlateDecode', Mask: [10, 255] } }],
     ['a Flate image whose data ends early but decodes (both pad it)', { data: (raw) => deflateSync(raw.subarray(0, raw.length / 2)), extra: { Filter: 'FlateDecode' } }],
   ])('accepts %s and draws it', async (_name, options) => {
     const { bytes } = ok(await canonicalizeUploadedPdf(await imageSquarePdf(options)));
@@ -751,6 +759,7 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
     ['a form whose /OC group has /ViewState /OFF', () => squareFormPdf((doc) => ({ OC: ocg(doc, { Usage: { View: { ViewState: 'OFF' } } }) }))],
     ['marked content in an /AllOff OCMD', () => markedSquarePdf((doc) => ({ Type: 'OCMD', OCGs: [ocg(doc)], P: 'AllOff' }))],
     ['an image mask with /Decode [0.5 0]', () => imageSquarePdf({ mask: true, extra: { Decode: [PDFNumber.of(0.5), 0] } })],
+    ['a gray image with /Mask []', () => imageSquarePdf({ extra: { Mask: [] } })],
     ['a Flate image cut off halfway', () => imageSquarePdf({
       data: (raw) => { const z = deflateSync(noise(raw)); return z.subarray(0, z.length >> 1); }, extra: { Filter: 'FlateDecode' },
     })],

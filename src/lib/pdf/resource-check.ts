@@ -380,6 +380,54 @@ function positiveInteger(doc: PDFDocument, dict: PDFDict, key: string): number |
 }
 
 /**
+ * Whether a colour-key mask (an image's /Mask array, or an inline image's)
+ * reads alike in pdf.js and PDFium: `entries` (as written, references
+ * unresolved) are exactly two per component of the image's colour space, each
+ * a direct integer, every range `min max` with 0 <= min <= max <= 2^bpc - 1.
+ * pdf.js reads `[]`, fractions, references and short arrays otherwise than
+ * PDFium does (it masks nothing where PDFium masks everything, or the other
+ * way round). `components` and `bits` are the image's; undefined when they
+ * cannot be told, which fails.
+ */
+export function colourKeyMaskReadsAlike(
+  entries: readonly (PDFObject | undefined)[], components: number | undefined, bits: number | undefined,
+): boolean {
+  if (components === undefined || bits === undefined || entries.length !== 2 * components) return false;
+  const max = 2 ** bits - 1;
+  const values = entries.map((entry) => (entry instanceof PDFNumber && Number.isInteger(entry.asNumber()) ? entry.asNumber() : NaN));
+  return values.every((value, i) => (i % 2 === 0 ? value >= 0 && value <= values[i + 1]! : value <= max));
+}
+
+/**
+ * An image's /Mask and /SMask, which pdf.js and PDFium read as images
+ * whatever their /Subtype: a /Mask is an image-mask stream (/ImageMask true)
+ * or a colour-key array (`colourKeyMaskReadsAlike`), and either stream's
+ * own dictionary is held to `checkImageDictionary` (its own /Mask and /SMask,
+ * which neither viewer reads there, are not followed).
+ */
+function checkImageMasks(doc: PDFDocument, dict: PDFDict): void {
+  const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
+  const raw = dict.get(N('Mask'));
+  if (raw !== undefined) {
+    const mask = resolve(raw);
+    if (mask instanceof PDFStream) {
+      if (resolve(mask.dict.get(N('ImageMask'))) !== PDFBool.True) {
+        throw new ResourceDrawError('An image\'s /Mask stream is not an image mask');
+      }
+      checkImageDictionary(doc, mask.dict, { nested: true });
+    } else {
+      const components = componentCount(doc, dict.get(N('ColorSpace')));
+      const bits = positiveInteger(doc, dict, 'BitsPerComponent');
+      if (!(mask instanceof PDFArray) || !colourKeyMaskReadsAlike(mask.asArray(), components, bits)) {
+        throw new ResourceDrawError('An image\'s /Mask is neither an image mask nor a colour-key range viewers read alike');
+      }
+    }
+  }
+  const softMask = resolve(dict.get(N('SMask')));
+  if (softMask instanceof PDFStream) checkImageDictionary(doc, softMask.dict, { nested: true });
+}
+
+/**
  * An Image XObject's dictionary must read alike in pdf.js and PDFium:
  *
  *   - no inline-image abbreviation as a key (/IM, /D, /W, /H, /BPC, /CS, /F,
@@ -393,9 +441,10 @@ function positiveInteger(doc: PDFDocument, dict: PDFDict, key: string): number |
  *     colour space (pdf.js ignores a map of any other length, PDFium reads
  *     what is there and zeros for the rest); exactly 0 and 1 in either order
  *     at one bit per component, where pdf.js only inverts; and for an
- *     /Indexed space only [0 2^bpc-1], the default.
+ *     /Indexed space only [0 2^bpc-1], the default;
+ *   - its /Mask and /SMask as `checkImageMasks` says.
  */
-function checkImageDictionary(doc: PDFDocument, dict: PDFDict): void {
+function checkImageDictionary(doc: PDFDocument, dict: PDFDict, options: { nested?: boolean } = {}): void {
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
   for (const key of INLINE_IMAGE_KEYS) {
     if (dict.get(N(key), true) !== undefined) {
@@ -406,6 +455,7 @@ function checkImageDictionary(doc: PDFDocument, dict: PDFDict): void {
   if (imageMask !== undefined && !(imageMask instanceof PDFBool)) {
     throw new ResourceDrawError('An Image XObject\'s /ImageMask is not a boolean');
   }
+  if (!options.nested) checkImageMasks(doc, dict);
   const raw = dict.get(N('Decode'));
   if (raw === undefined) return;
   const decode = resolve(raw);
@@ -439,6 +489,7 @@ const IMAGE_FILTERS = new Set(['DCTDecode', 'DCT', 'JPXDecode', 'JBIG2Decode', '
 /** Filters whose /DecodeParms may carry a /Predictor. */
 const PREDICTED_FILTERS = new Set(['FlateDecode', 'LZWDecode']);
 const PREDICTOR_BITS = new Set([1, 2, 4, 8, 16]);
+
 
 /** How an image's data is read: the bytes pdf.js asks for, and the PNG predictor rows over them. */
 interface ImageRead {
@@ -530,18 +581,29 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead | undefine
  * Each image decodes under a budget of its own (decode-limits.ts): the
  * per-stream cap bounds each, and the canonical copy's images together are
  * bounded by its seal cost, so a scan of many large pages is not refused
- * for its total. A stream past the cap is `PdfDecodeLimitError`. pdf-lib's
+ * for its total. A stream past the cap is `PdfDecodeLimitError`. A /Mask or
+ * /SMask stream is decoded as an image whatever its /Subtype. pdf-lib's
  * Flate decoder throws where pdf.js ends the stream quietly in one place (a
  * block header cut off at the end), which can only refuse more.
  */
 export async function assertImagesDecodeAlike(doc: PDFDocument): Promise<void> {
+  // Every Image XObject, and every /Mask or /SMask stream of one, which
+  // both viewers decode as an image whatever its /Subtype.
+  const images = new Set<PDFRawStream>();
   for (const [, object] of doc.context.enumerateIndirectObjects()) {
     if (!(object instanceof PDFRawStream) || object.dict.lookup(SUBTYPE) !== IMAGE) continue;
-    const read = imageRead(doc, object);
+    images.add(object);
+    for (const key of ['Mask', 'SMask']) {
+      const mask = object.dict.lookup(N(key));
+      if (mask instanceof PDFRawStream) images.add(mask);
+    }
+  }
+  for (const image of images) {
+    const read = imageRead(doc, image);
     if (!read) continue;
     await withPdfDecodeBudget(async () => {
       try {
-        const decoded = decodePDFRawStream(object);
+        const decoded = decodePDFRawStream(image);
         if (read.pngRow === undefined) {
           decoded.getBytes(read.length ?? 0); // 0: all of it
           return;

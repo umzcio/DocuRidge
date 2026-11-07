@@ -299,6 +299,27 @@ describe('assertResourcesDrawAlike: image dictionaries', () => {
     ['an Indexed image with its default /Decode', gray({ ColorSpace: ['Indexed', 'DeviceGray', 0, PDFString.of('x')], Decode: [0, 255] }), 'ok'],
     ['an Indexed image with /Decode [255 0]', gray({ ColorSpace: ['Indexed', 'DeviceGray', 0, PDFString.of('x')], Decode: [255, 0] }), 'draw'],
     ['an image in a named colour space with a /Decode', gray({ ColorSpace: 'CS0', Decode: [1, 0] }), 'draw'],
+    // Colour-key masking (/Mask an array): two direct integers per
+    // component, each range within 0 to 2^bpc - 1.
+    ['a gray colour-key /Mask [10 255]', gray({ Mask: [10, 255] }), 'ok'],
+    ['an RGB colour-key /Mask of six values', gray({ ColorSpace: 'DeviceRGB', Mask: [0, 10, 20, 30, 40, 50] }), 'ok'],
+    ['a 1-bit colour-key /Mask [1 1]', gray({ BitsPerComponent: 1, Mask: [1, 1] }), 'ok'],
+    ['/Mask []', gray({ Mask: [] }), 'draw'],
+    ['/Mask [0.5 255]', gray({ Mask: [PDFNumber.of(0.5), 255] }), 'draw'],
+    ['/Mask of four values on an RGB image', gray({ ColorSpace: 'DeviceRGB', Mask: [10, 255, 10, 255] }), 'draw'],
+    ['/Mask [ref 255]', (doc) => gray({ Mask: [doc.context.register(PDFNumber.of(10)), 255] })(doc), 'draw'],
+    ['/Mask [0 300] on an 8-bit image', gray({ Mask: [0, 300] }), 'draw'],
+    ['/Mask [10 0], min above max', gray({ Mask: [10, 0] }), 'draw'],
+    ['/Mask [-5 5]', gray({ Mask: [-5, 5] }), 'draw'],
+    ['/Mask in a named colour space', gray({ ColorSpace: 'CS0', Mask: [0, 1] }), 'draw'],
+    ['/Mask /None, a name', gray({ Mask: 'None' }), 'draw'],
+    ['/Mask an image-mask stream', (doc) => gray({ Mask: image(doc) })(doc), 'ok'],
+    ['/Mask a stream that is not an image mask', (doc) => gray({ Mask: image(doc, { ImageMask: false }) })(doc), 'draw'],
+    ['/Mask an image-mask stream with no /Subtype and /Decode [0.5 0]', (doc) =>
+      gray({ Mask: stream(doc, { Width: 1, Height: 1, ImageMask: true, Decode: [PDFNumber.of(0.5), 0] }, '\x00') })(doc), 'draw'],
+    ['/SMask a stream with no /Subtype and /Decode [1 0 0]', (doc) =>
+      gray({ SMask: stream(doc, { Width: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8, Decode: [1, 0, 0] }, '\x00') })(doc), 'draw'],
+    ['/SMask an image with /W', (doc) => gray({ SMask: stream(doc, { Subtype: 'Image', W: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8 }, '\x00') })(doc), 'draw'],
   ])('%s', async (_name, xobject, expected) => {
     expect(await refusal((doc) => ({ XObject: { X1: xobject(doc) } }))).toBe(expected);
   });
@@ -364,6 +385,24 @@ describe('assertImagesDecodeAlike', () => {
   it('decodes each image under the per-stream cap', async () => {
     const huge = deflateSync(new Uint8Array(65 * 1024 * 1024));
     expect(await decodeRefusal(huge, { Filter: 'FlateDecode', Width: 65 * 1024, Height: 1024 })).toBe('limit');
+  });
+
+  it('decodes a mask or soft-mask stream with no /Subtype as an image too', async () => {
+    const cut = flate.subarray(0, flate.length >> 1);
+    for (const key of ['Mask', 'SMask']) {
+      const doc = await withResources((d) => ({
+        XObject: {
+          Im: d.context.register(d.context.stream(pixels, {
+            Type: 'XObject', Subtype: 'Image', Width: 20, Height: 20, ColorSpace: 'DeviceGray', BitsPerComponent: 8,
+            [key]: d.context.register(d.context.stream(cut, {
+              Width: 20, Height: 20, Filter: 'FlateDecode',
+              ...(key === 'Mask' ? { ImageMask: true } : { ColorSpace: 'DeviceGray', BitsPerComponent: 8 }),
+            } as never)),
+          } as never)),
+        },
+      }));
+      await expect(assertImagesDecodeAlike(doc)).rejects.toBeInstanceOf(ResourceDrawError);
+    }
   });
 });
 
