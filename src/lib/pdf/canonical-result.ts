@@ -56,23 +56,44 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *   5. Content streams are also refused when pdf.js clips them otherwise
  *      than other viewers: `W`/`W*` with no path open, a `Do` inside a text
  *      object, an `ET` with no `BT`, `d0`/`d1` anywhere but as a Type3
- *      glyph's first operator, `BT`/`ET` in a glyph, and a glyph whose
- *      first operator is `d1` that may mark outside the box it declares.
- *      Glyphs are read from any font's /CharProcs, and a Type0 font with a
- *      Type3 descendant is refused. The seal's check runs on copies of
- *      earlier versions and refuses these too.
+ *      glyph's first operator, `BT`/`ET` in a glyph or in any Form XObject
+ *      its font's /Resources reach, a `Do` in a glyph whose font has no
+ *      /Resources of its own (pdf.js runs it against the caller's), and a
+ *      glyph whose first operator is `d1` that may mark outside the box it
+ *      declares. Glyphs are read from any font's /CharProcs, and a Type0
+ *      font with a Type3 descendant is refused. Content is also refused
+ *      where pdf.js reads a token leniently that PDFium, reading a run of
+ *      regular characters as one token, reads otherwise: a number with an
+ *      exponent (`2e2`), a sign after its first character or doubled, or a
+ *      second decimal point, and a token run into the next one. Inline-image
+ *      dictionaries are held to the rules for Image XObjects below. The
+ *      seal's check runs on copies of earlier versions and refuses all of
+ *      these too.
  *      Version 5 copies also carry no /OC on any Form or Image XObject
- *      (resource-check.ts), so every viewer draws them; resources pdf.js
- *      draws otherwise than PDFium (an uncoloured tiling pattern, a
- *      malformed soft mask, an XObject /Subtype, /Group or /OC pdf.js
- *      rejects) are refused at upload and, for copies of any version, at
- *      seal time.
+ *      (resource-check.ts), so every viewer draws them, and optional content
+ *      PDFium would hide with every group on (a /ViewState or /PrintState
+ *      /OFF, a membership dictionary hidden then) is refused as
+ *      `hidden_layers`. Resources pdf.js draws otherwise than PDFium are
+ *      refused at upload and, for copies of any version, at seal time: an
+ *      uncoloured tiling pattern whose cell sets a colour or colour space
+ *      or runs `Do`, `sh`, `gs`, an inline image or text (one that only
+ *      builds and paints paths is accepted), a malformed soft mask, an
+ *      XObject /Subtype, /Group or /OC pdf.js rejects, and an Image
+ *      XObject with an inline-image abbreviation as a key, an /ImageMask
+ *      that is not a boolean, a mask /Decode other than [0 1] or [1 0], a
+ *      /Decode that does not fit its colour space component by component,
+ *      or a colour-key /Mask array that does not. Images whose filters
+ *      pdf-lib decodes as pdf.js does (Flate, LZW, ASCIIHex, ASCII85,
+ *      RunLength) are decoded at upload and refused when pdf.js would drop
+ *      them; copies of earlier versions were never decoded so, and the seal
+ *      decodes theirs.
  *      And pdf.js's evaluator is run over every page of a version 5 copy
  *      (canonicalize.ts step 12, pdfjs-content-check.ts): a copy is refused
  *      when pdf.js drops the rest of a content stream at an operator it
- *      throws on, or draws a Type3 glyph empty, where other viewers draw
- *      on. Copies of earlier versions were never run through it, so the
- *      seal runs it on them and refuses one it stops drawing partway.
+ *      throws on, draws a Type3 glyph empty, or sets an uncoloured tiling
+ *      pattern with no colour (`/Pattern cs /P0 scn`, which its canvas
+ *      cannot paint). Copies of earlier versions were never run through
+ *      it, so the seal runs it on them and refuses one it stops drawing.
  */
 export const CURRENT_CANONICAL_VERSION = 5;
 

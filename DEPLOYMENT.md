@@ -132,18 +132,36 @@ Flags:
   to send for drafts. Version 5 also refuses content pdf.js clips otherwise
   than other viewers: a `W` with no path, a `Do` inside a text object, an
   `ET` with no `BT`, `d0`/`d1` outside a Type3 glyph's first operator, a
-  glyph that runs `BT`/`ET` or draws outside its `d1` box, and a Type0 font
-  with a Type3 descendant. A version 1 to 4 copy holding one is refused when
-  it is sealed, in the same way. Version 5 copies also drop /OC from every
-  Form and Image XObject; an uncoloured tiling pattern, a malformed soft mask,
-  or an XObject /Subtype, /Group or /OC pdf.js rejects is refused at upload,
-  and at seal time for a copy of any version. Version 5 also runs pdf.js's
+  glyph (or a Form XObject its font's `/Resources` reach) that runs
+  `BT`/`ET`, a glyph that runs `Do` when its font has no `/Resources` of its
+  own, a glyph that draws outside its `d1` box, and a Type0 font with a
+  Type3 descendant. It refuses content tokens pdf.js reads leniently and
+  PDFium otherwise: a number with an exponent (`2e2`), a sign after its first
+  character or doubled, or a second decimal point, and a token run into the
+  next one; inline-image dictionaries are held to the Image XObject rules
+  below. A version 1 to 4 copy holding any of these is refused when it is
+  sealed, in the same way. Version 5 copies also drop /OC from every Form and
+  Image XObject, and optional content PDFium would hide with every group on
+  is refused as `hidden_layers`. An uncoloured tiling pattern whose cell sets
+  a colour or colour space or runs `Do`, `sh`, `gs`, an inline image or text
+  (one that only builds and paints paths, such as TikZ hatching, is
+  accepted), a malformed soft mask, an XObject /Subtype, /Group or /OC
+  pdf.js rejects, and an Image XObject with an inline-image abbreviation as a
+  key, an `/ImageMask` that is not a boolean, a mask `/Decode` other than
+  `[0 1]` or `[1 0]`, a `/Decode` that does not fit its colour space component
+  by component, or a colour-key `/Mask` array that does not, is refused at
+  upload, and at seal time for a copy of any version. Version 5 also decodes
+  every Flate, LZW, ASCIIHex, ASCII85 or RunLength image at upload and refuses
+  one pdf.js would drop; a version 1 to 4 copy's images are decoded when it
+  is sealed, and refused in the same way. Version 5 also runs pdf.js's
   evaluator over every page of the copy and refuses one where pdf.js drops
   the rest of a content stream at an operator it throws on (a pattern colour
-  naming no pattern, `TJ` with a number, `EI` without an inline image) or
-  draws a Type3 glyph empty, which other viewers draw; a version 1 to 4 copy
-  is run through the same check when it is sealed, and refused in the same
-  way.)
+  naming no pattern, `TJ` with a number, `EI` without an inline image),
+  draws a Type3 glyph empty, which other viewers draw, or sets an uncoloured
+  tiling pattern with no colour (`/Pattern cs /P0 scn`), which its canvas
+  cannot paint; a version 1 to 4 copy is run through the same check when it
+  is sealed, and refused in the same way. These checks add time to a seal of
+  older copies; `--recanonicalize` moves their refusals to send for drafts.)
 - `--verify`: instead of canonicalizing, reads every stored canonical copy
   and checks it against the sha256 its row records. Rows without a copy are
   counted as `unsettled` and not listed. It never changes a row.
