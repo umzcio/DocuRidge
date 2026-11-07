@@ -126,6 +126,12 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('0 0 1 1 re 0 g f')).toBe('path_left_open');
     expect(balance('0 0 1 1 re 2 w S')).toBe('path_left_open');
     expect(balance('0 0 1 1 re /P BMC EMC f')).toBe('path_left_open');
+    // pdf.js's evaluator drops these four, but ISO 32000 allows none of
+    // them inside a path, so they are refused too.
+    expect(balance('0 0 1 1 re /P MP f')).toBe('path_left_open');
+    expect(balance('0 0 1 1 re /P <<>> DP f')).toBe('path_left_open');
+    expect(balance('0 0 1 1 re BX f EX')).toBe('path_left_open');
+    expect(balance('0 0 1 1 re EX f')).toBe('path_left_open');
     // The same operators before the path, or after it ends, are fine.
     expect(balance('0 0 1 1 re n BT (a) Tj ET')).toBe('balanced');
     expect(balance('0 0 1 1 re W n BT (a) Tj ET')).toBe('balanced');

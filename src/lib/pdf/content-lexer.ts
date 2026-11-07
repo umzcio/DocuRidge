@@ -795,9 +795,11 @@ const TEXT_SHOW = new Set(['Tj', 'TJ', "'", '"']);
  *     the end of a form, ending it only restores the state, so the path
  *     joins the caller's next clip; a clockwise rectangle there cancels the
  *     counter-clockwise one after it, and what is drawn under that clip
- *     disappears in pdf.js alone. So any operator pdf.js runs (one it does
- *     not know, or drops for want of operands, runs nothing) other than
- *     those is refused while a path is open;
+ *     disappears in pdf.js alone. So while a path is open, any other
+ *     operator in pdf.js's operator map is refused, `MP`, `DP`, `BX` and
+ *     `EX` included: pdf.js's evaluator then drops those four, but ISO
+ *     32000 allows none of them inside a path either. An operator outside
+ *     that map, or one pdf.js drops for want of operands, counts as nothing;
  *   - `'path_in_text_object'`: a path operator comes between `BT` and `ET`,
  *     which ISO 32000 does not allow. pdf.js (buildPath, while
  *     `parsingText`) runs each such operator between a save and a restore
