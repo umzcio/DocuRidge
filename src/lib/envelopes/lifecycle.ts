@@ -747,8 +747,9 @@ export interface StagedRecipientFile {
  * chain in the same transaction, so the sealed manifest records every file a
  * signer attached independently of the drawn audit page. Those events also
  * count the uploads: past `ATTACHMENT_MAX_UPLOADS_PER_FIELD` for this
- * recipient and field, this throws AttachmentValidationError
- * (`too_many_uploads`) having written nothing.
+ * recipient and field since the row last changed hands (`recipient.reassigned`,
+ * or an `envelope.corrected` that replaced the recipient), this throws
+ * AttachmentValidationError (`too_many_uploads`) having written nothing.
  *
  * A replacement leaves the earlier file unreferenced. Once the transaction
  * has committed, `releaseSupersededAttachment` deletes it unless another row
@@ -790,12 +791,31 @@ export async function attachRecipientFile(args: {
     // Under the recipient row lock, so concurrent uploads by this recipient
     // are counted one after another. The audit events already record every
     // accepted upload (and are never deleted), so no separate counter is kept.
+    // A reassignment or a sender's correction rewrites this row in place for
+    // another person, keeping its id, so only uploads since the latest one
+    // count. They are ordered by `seq`, which is handed out under the chain
+    // lock in chain order, not by `createdAt`: a wall-clock stamp taken
+    // outside that lock (a prepared event carries one set before its
+    // append), which two transactions can write out of order or equal.
+    const rebound = await tx.auditEvent.findFirst({
+      where: {
+        envelopeId: args.envelopeId,
+        actorRecipientId: args.recipientId,
+        OR: [
+          { type: 'recipient.reassigned' },
+          { type: 'envelope.corrected', data: { path: ['operation'], equals: 'replaceRecipient' } },
+        ],
+      },
+      orderBy: { seq: 'desc' },
+      select: { seq: true },
+    });
     const priorUploads = await tx.auditEvent.count({
       where: {
         envelopeId: args.envelopeId,
         type: 'recipient.attachment_uploaded',
         actorRecipientId: args.recipientId,
         data: { path: ['fieldId'], equals: args.fieldId },
+        ...(rebound ? { seq: { gt: rebound.seq } } : {}),
       },
     });
     if (priorUploads >= cap) return { recorded: false as const, overCap: true as const };

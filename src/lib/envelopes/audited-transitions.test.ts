@@ -65,15 +65,26 @@ vi.mock('../prisma', () => {
   // Equality plus the few Prisma filter operators lifecycle.ts uses.
   const matchesValue = (actual: unknown, cond: unknown): boolean => {
     if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
-      const op = cond as { in?: unknown[]; notIn?: unknown[]; lte?: Date };
+      const op = cond as { in?: unknown[]; notIn?: unknown[]; lte?: Date; gt?: number };
       if (op.in) return op.in.includes(actual);
       if (op.notIn) return !op.notIn.includes(actual);
       if (op.lte) return actual instanceof Date && actual.getTime() <= op.lte.getTime();
+      if (op.gt !== undefined) return typeof actual === 'number' && actual > op.gt;
     }
     return actual === cond;
   };
   const matches = (row: Record<string, unknown>, where: Record<string, unknown>) =>
     Object.entries(where).every(([k, v]) => matchesValue(row[k], v));
+  // An audit event filter: columns, `data: { path: [key], equals }` (a
+  // JSON-path filter on the event data) and `OR`.
+  const matchesEvent = (e: Record<string, unknown>, where: Record<string, unknown>): boolean => {
+    const { data: onData, OR: any, ...own } = where as {
+      data?: { path: string[]; equals: unknown }; OR?: Array<Record<string, unknown>>;
+    };
+    return matches(e, own)
+      && (!onData || (e.data as Record<string, unknown> | null)?.[onData.path[0]!] === onData.equals)
+      && (!any || any.some((w) => matchesEvent(e, w)));
+  };
   const copyRecipients = (holder: Holder) =>
     [...holder.recipients.values()].map((r) => ({ ...(r as object) }));
   function client(holder: Holder, tx?: object, envelopeBefore?: Record<string, unknown>): Record<string, unknown> {
@@ -184,13 +195,11 @@ vi.mock('../prisma', () => {
         }),
       },
       auditEvent: {
-        findFirst: async () => holder.audit.at(-1) ?? null,
-        // `data: { path: [key], equals }` is a JSON-path filter on the event data.
-        count: async ({ where }: { where: Record<string, unknown> }) => {
-          const { data: onData, ...own } = where as { data?: { path: string[]; equals: unknown } };
-          return holder.audit.filter((e) => matches(e, own)
-            && (!onData || (e.data as Record<string, unknown> | null)?.[onData.path[0]!] === onData.equals)).length;
-        },
+        // Every caller orders by `seq` descending; the chain is kept in `seq` order.
+        findFirst: async ({ where }: { where?: Record<string, unknown> } = {}) =>
+          holder.audit.filter((e) => !where || matchesEvent(e, where)).at(-1) ?? null,
+        count: async ({ where }: { where: Record<string, unknown> }) =>
+          holder.audit.filter((e) => matchesEvent(e, where)).length,
         create: async ({ data }: { data: Record<string, unknown> }) => {
           if (db.failAuditInsert) throw new Error('audit insert failed');
           if (JSON.stringify(data).includes('\\u0000')) {
@@ -1757,6 +1766,73 @@ describe('a recipient attachment is recorded only for the link that is still cur
         await expect(attachRecipientFile({
           envelopeId: 'env1', recipientId: 'r1', jti: originalJti, fieldId: 'fb', file: staged(),
         })).resolves.toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    const fillToCap = async () => {
+      await attach(staged());
+      await attach(staged());
+      await expect(attach(staged())).rejects.toThrow(/at most 2 uploads/);
+    };
+    // The jti pinned on r1 now, after a rebind minted a fresh link.
+    const currentJti = () => row().tokenJti!;
+
+    it('SECURITY: gives the person a recipient is reassigned to a count of their own', async () => {
+      vi.stubEnv('ATTACHMENT_MAX_UPLOADS_PER_FIELD', '2');
+      try {
+        await fillToCap();
+        await reassignRecipient(reassign);
+
+        await expect(attach(staged(), currentJti())).resolves.toBe(true);
+        await expect(attach(staged(), currentJti())).resolves.toBe(true);
+        await expect(attach(staged(), currentJti())).rejects.toThrow(/at most 2 uploads/);
+        expect(uploads()).toHaveLength(4);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('SECURITY: gives the person a sender\'s correction puts in place a count of their own', async () => {
+      vi.stubEnv('ATTACHMENT_MAX_UPLOADS_PER_FIELD', '2');
+      try {
+        await fillToCap();
+        // As correctEnvelopeAction's replaceRecipient records it.
+        const from = { name: 'Alice', email: 'alice@example.com' };
+        const to = { name: 'Bob', email: 'bob@example.com' };
+        await rebindRecipient({
+          recipientId: 'r1', from, to, data: { lastReminderSentAt: null },
+          event: {
+            envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', actorRecipientId: 'r1',
+            data: { operation: 'replaceRecipient', recipientId: 'r1', from, to },
+          },
+          invite: { envelopeId: 'env1', orgId: 'org1', senderName: 'Sender', documentTitle: 'Contract' },
+        });
+
+        await expect(attach(staged(), currentJti())).resolves.toBe(true);
+        await expect(attach(staged(), currentJti())).resolves.toBe(true);
+        await expect(attach(staged(), currentJti())).rejects.toThrow(/at most 2 uploads/);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps counting through other corrections and through another recipient\'s reassignment', async () => {
+      vi.stubEnv('ATTACHMENT_MAX_UPLOADS_PER_FIELD', '2');
+      try {
+        await attach(staged());
+        await attach(staged());
+        await recordEnvelopeEvent({
+          envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1',
+          data: { operation: 'updateMessage', before: null, after: 'Please sign' },
+        });
+        const carol = await mintFreshTokenForRecipient({ envelopeId: 'env1', recipientId: 'r2' });
+        const carolJti = (db.state.recipients.get('r2') as RecipientRow).tokenJti!;
+        expect(carol.token).toBeTruthy();
+        await reassignRecipient({ ...reassign, recipientId: 'r2', jti: carolJti, newEmail: 'dave@example.com', newName: 'Dave' });
+
+        await expect(attach(staged())).rejects.toThrow(/at most 2 uploads/);
       } finally {
         vi.unstubAllEnvs();
       }

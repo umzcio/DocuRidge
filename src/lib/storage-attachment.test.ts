@@ -38,6 +38,8 @@ vi.mock('./audit/envelope', async (importOriginal) => ({
     envelope: { updateMany: async () => ({ count: 1 }) },
     field: { findFirst: async ({ where }: { where: { id: string } }) => ({ id: where.id }) },
     auditEvent: {
+      // The recipient was never reassigned or replaced.
+      findFirst: async () => null,
       count: async ({ where }: { where: { data: { equals: string } } }) =>
         db.uploads.filter((e) => e.fieldId === where.data.equals).length,
     },
