@@ -55,6 +55,7 @@ import {
   type EmbeddedFiles,
 } from '../pdf/embedded-files';
 import { PdfStructureError, checkPdfStructure } from './pdf-structure';
+import { printable } from './printable';
 
 /** A genuine manifest is tens of KB; refuse to inflate an attachment past this. */
 const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
@@ -130,7 +131,13 @@ export interface VerifyResult {
   ok: boolean;
   /** Failure code (stable, documented in README/SECURITY.md). */
   code?: string;
+  /** Every value it quotes from the PDF is `printable`. */
   reason?: string;
+  /**
+   * The manifest as the PDF holds it, set before any check: unverified
+   * unless `ok`, and any field may be missing or of another type. Print its
+   * strings through `printable`.
+   */
   manifest?: Manifest;
   /** Progress lines for each check that passed, in order. */
   checks: string[];
@@ -238,7 +245,8 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
 
   let publicKey: Uint8Array;
   try {
-    publicKey = publicKeyFromPem(manifest.signedBy.publicKeyPem);
+    // `?.`: a manifest without signedBy is refused here, as any bad key is.
+    publicKey = publicKeyFromPem(manifest.signedBy?.publicKeyPem);
   } catch {
     fail('Manifest carries no valid Ed25519 public key.', 'bad_public_key');
   }
@@ -246,7 +254,7 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
   result.embeddedFingerprint = embeddedFingerprint;
   if (String(manifest.signedBy.fingerprint).toLowerCase() !== embeddedFingerprint) {
     fail(
-      `Manifest signedBy.fingerprint does not match its embedded public key.\n  declared ${manifest.signedBy.fingerprint}\n  computed ${embeddedFingerprint}`,
+      `Manifest signedBy.fingerprint does not match its embedded public key.\n  declared ${printable(manifest.signedBy.fingerprint)}\n  computed ${embeddedFingerprint}`,
       'fingerprint_mismatch',
     );
   }
@@ -271,7 +279,7 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
   const reportedSha = manifest.manifestSha256;
   const recomputedSha = await sha256Hex(canonicalJson({ ...manifest, manifestSha256: undefined, manifestSignature: undefined }));
   if (recomputedSha !== reportedSha) {
-    fail(`Manifest content hash mismatch.\n  reported: ${reportedSha}\n  recomputed: ${recomputedSha}`, 'manifest_hash');
+    fail(`Manifest content hash mismatch.\n  reported: ${printable(reportedSha)}\n  recomputed: ${recomputedSha}`, 'manifest_hash');
   }
   result.checks.push('manifest content hash matches');
 
@@ -283,7 +291,7 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
   let prev = GENESIS_PREV_HASH;
   for (const e of manifest.auditChain.events) {
     if (e.prevHash !== prev) {
-      fail(`Chain broken at seq ${e.seq}: prevHash mismatch.\n  expected ${prev}\n  got      ${e.prevHash}`, 'chain_prev_hash');
+      fail(`Chain broken at seq ${printable(e.seq)}: prevHash mismatch.\n  expected ${prev}\n  got      ${printable(e.prevHash)}`, 'chain_prev_hash');
     }
     const expectedHash = await hashAuditEventBody({
       envelopeId: manifest.envelope.id,
@@ -298,20 +306,21 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
       data: e.data ?? null,
       prevHash: e.prevHash,
     });
+    const event = `Event ${printable(e.seq)} (${printable(e.type)})`;
     if (expectedHash !== e.eventHash) {
-      fail(`Event ${e.seq} (${e.type}) eventHash mismatch.\n  expected ${expectedHash}\n  got      ${e.eventHash}`, 'event_hash');
+      fail(`${event} eventHash mismatch.\n  expected ${expectedHash}\n  got      ${printable(e.eventHash)}`, 'event_hash');
     }
-    if (!e.signature) fail(`Event ${e.seq} (${e.type}) is unsigned.`, 'event_unsigned');
+    if (!e.signature) fail(`${event} is unsigned.`, 'event_unsigned');
     const sigOk = await verifyHexSignature({ publicKey, hexHash: e.eventHash, hexSignature: e.signature });
-    if (!sigOk) fail(`Event ${e.seq} (${e.type}) signature is invalid.`, 'event_signature');
+    if (!sigOk) fail(`${event} signature is invalid.`, 'event_signature');
     prev = e.eventHash;
   }
-  result.checks.push(`${manifest.auditChain.length} audit event hash(es) verified`);
-  result.checks.push(`${manifest.auditChain.length} audit event signature(s) verified`);
+  result.checks.push(`${printable(manifest.auditChain.length)} audit event hash(es) verified`);
+  result.checks.push(`${printable(manifest.auditChain.length)} audit event signature(s) verified`);
 
   // 3. Chain head consistency.
   if (manifest.auditChain.head && manifest.auditChain.head !== prev) {
-    fail(`Chain head mismatch: declared ${manifest.auditChain.head}, computed ${prev}`, 'chain_head');
+    fail(`Chain head mismatch: declared ${printable(manifest.auditChain.head)}, computed ${prev}`, 'chain_head');
   }
   result.checks.push('chain head matches declared head');
 
@@ -331,7 +340,7 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
   }
   const version = sealedContentDigestVersion(declared);
   if (!SUPPORTED_SEALED_CONTENT_DIGEST_VERSIONS.includes(version)) {
-    fail(`Unsupported sealed-content digest version ${String(declared.digestVersion)}; upgrade the verifier.`, 'sealed_content_version');
+    fail(`Unsupported sealed-content digest version ${printable(declared.digestVersion)}; upgrade the verifier.`, 'sealed_content_version');
   }
   result.digestVersion = version;
   if (version < 3) {
@@ -352,16 +361,16 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
     throw err;
   }
   if (recomputed.pageCount !== declared.pageCount) {
-    fail(`Sealed content page count mismatch.\n  expected ${declared.pageCount}\n  got      ${recomputed.pageCount}`, 'sealed_content_pages');
+    fail(`Sealed content page count mismatch.\n  expected ${printable(declared.pageCount)}\n  got      ${recomputed.pageCount}`, 'sealed_content_pages');
   }
   for (let i = 0; i < declared.pageDigests.length; i++) {
     const expected = declared.pageDigests[i]!;
     const got = recomputed.pageDigests[i]!;
     if (expected !== got) {
-      fail(`Page ${i + 1} content digest mismatch.\n  expected ${expected}\n  got      ${got}`, 'sealed_content_digest');
+      fail(`Page ${i + 1} content digest mismatch.\n  expected ${printable(expected)}\n  got      ${got}`, 'sealed_content_digest');
     }
   }
-  result.checks.push(`${declared.pageDigests.length} page content digest(s) verified (digest version ${version})`);
+  result.checks.push(`${printable(declared.pageDigests.length)} page content digest(s) verified (digest version ${version})`);
   if (version < CURRENT_SEALED_CONTENT_DIGEST_VERSION) {
     if (options.strict) {
       fail(
@@ -415,7 +424,7 @@ function checkAttachments(doc: PDFDocument, files: EmbeddedFiles, manifestIndex:
     fail(`The PDF carries attachments the seal did not add: ${detail}.`, 'unexpected_attachment');
   if (files.malformed) unexpected('the /EmbeddedFiles name tree is malformed');
   const others = files.entries.filter((_, i) => i !== manifestIndex);
-  if (others.length > 0) unexpected(others.map((e) => JSON.stringify(e.name ?? '(unnamed)')).join(', '));
+  if (others.length > 0) unexpected(others.map((e) => printable(JSON.stringify(e.name ?? '(unnamed)'))).join(', '));
   const filespec = files.entries[manifestIndex]!.filespec!;
   const af = catalogAssociatedFiles(doc);
   if (af && (af.malformed || af.items.length > 1 || af.items.some((item) => !isSameObject(doc, item, filespec)))) {

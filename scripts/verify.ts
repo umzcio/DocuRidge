@@ -62,6 +62,22 @@ import {
   verifySealedPdf,
   type TrustAnchors,
 } from '../src/lib/verify/sealed-pdf';
+import { printable } from '../src/lib/verify/printable';
+
+/**
+ * The manifest as the PDF under test holds it. The report below is printed
+ * whether or not any check passed, so every field may be missing or of
+ * another type, and every value goes through `printable`: a forged manifest
+ * must not be able to drive the terminal (clear the screen, print a fake
+ * VERIFY OK, conceal the real verdict).
+ */
+interface ReportedManifest {
+  envelope?: { title?: unknown; id?: unknown } | null;
+  signedBy?: { fingerprint?: unknown; algorithm?: unknown } | null;
+  documents?: unknown;
+  recipients?: { length?: unknown } | null;
+  auditChain?: { length?: unknown } | null;
+}
 
 const USAGE =
   'Usage: verify [--strict] [--allow-legacy-manifest] (--fingerprint <sha256> | --key <org-public-key.pem>) <sealed.pdf>';
@@ -144,26 +160,28 @@ async function main(): Promise<void> {
   console.log(`  trusted key: ${args.trust ? args.trust.source : 'NONE SUPPLIED — signatures can only be checked against the key inside the document'}`);
 
   const result = await verifySealedPdf(bytes, { strict: args.strict, trust: args.trust });
-  const manifest = result.manifest;
+  const manifest: ReportedManifest | undefined = result.manifest;
   if (manifest) {
+    const documents: unknown[] = Array.isArray(manifest.documents) ? manifest.documents : [];
     console.log('');
-    console.log(`  envelope:    ${manifest.envelope.title} (${manifest.envelope.id})`);
-    console.log(`  signed by:   ${result.embeddedFingerprint ?? manifest.signedBy.fingerprint} (${manifest.signedBy.algorithm})`);
-    console.log(`  documents:   ${manifest.documents.length}`);
-    for (const doc of manifest.documents) {
-      if (doc.canonicalSha256) console.log(`    ${doc.title}: signed copy sha256 ${doc.canonicalSha256}`);
+    console.log(`  envelope:    ${printable(manifest.envelope?.title)} (${printable(manifest.envelope?.id)})`);
+    console.log(`  signed by:   ${printable(result.embeddedFingerprint ?? manifest.signedBy?.fingerprint)} (${printable(manifest.signedBy?.algorithm)})`);
+    console.log(`  documents:   ${Array.isArray(manifest.documents) ? documents.length : printable(manifest.documents)}`);
+    for (const doc of documents as ({ title?: unknown; canonicalSha256?: unknown } | null)[]) {
+      if (doc?.canonicalSha256) console.log(`    ${printable(doc.title)}: signed copy sha256 ${printable(doc.canonicalSha256)}`);
     }
-    console.log(`  recipients:  ${manifest.recipients.length}`);
-    console.log(`  events:      ${manifest.auditChain.length}`);
+    console.log(`  recipients:  ${printable(manifest.recipients?.length)}`);
+    console.log(`  events:      ${printable(manifest.auditChain?.length)}`);
     console.log('');
   }
-  for (const check of result.checks) console.log(`  ✓ ${check}`);
+  for (const check of result.checks) console.log(`  ✓ ${printable(check)}`);
 
   if (!result.ok) {
     console.error('');
     console.error('VERIFY FAILED');
-    console.error(`  reason: ${result.reason}`);
-    console.error(`  code:   ${result.code}`);
+    // A reason may run over several lines: its own line breaks are kept.
+    console.error(`  reason: ${String(result.reason).split('\n').map(printable).join('\n')}`);
+    console.error(`  code:   ${printable(result.code)}`);
     process.exit(1);
   }
 

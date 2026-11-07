@@ -6,6 +6,8 @@ import { join, resolve } from 'node:path';
 import { PDFDocument, rgb } from 'pdf-lib';
 import { normalizeFingerprint, parsePublicKeyFile, verifySealedPdf } from './sealed-pdf';
 import { buildSealedPdf, makeTestKey, type TestKey } from './__fixtures__/sealed-pdf';
+import { canonicalJson, hexToBytes, sha256Hex } from '../audit/canonical';
+import * as ed from '@noble/ed25519';
 import { appendIncrementalUpdate, forgedContentStream, pageContentRef, serialize } from './__fixtures__/pdf-surgery';
 import { publicKeyFromPem } from '../audit/canonical';
 
@@ -140,6 +142,39 @@ describe('npm run verify (CLI) exit codes', () => {
     const plain = await PDFDocument.create();
     plain.addPage();
     writeFileSync(join(dir, 'plain.pdf'), await plain.save());
+
+    // Forged manifests whose strings carry terminal controls: ESC sequences
+    // that clear the screen and conceal what follows, a C1 CSI, DEL and a
+    // bidi override. Neither passes a check, so each is printed beside a
+    // failure.
+    const signedBy = { keyId: 'k', fingerprint: orgKey.fingerprint, algorithm: `ed25519${CONTROLS}`, publicKeyPem: orgKey.publicKeyPem };
+    const forgedManifest = {
+      version: 3, generator: 'DocuRidge',
+      envelope: { id: `env${CONTROLS}`, orgId: 'org', title: FAKE_PASS, sentAt: null, completedAt: null },
+      documents: [{ itemOrder: 1, title: `doc${CONTROLS}`, sourceSha256: 'a'.repeat(64), canonicalSha256: `c${CONTROLS}`, pageCount: 1 }],
+      recipients: [], auditChain: { head: null, length: `0${CONTROLS}`, events: [] },
+    };
+    writeFileSync(join(dir, 'escapes-fingerprint.pdf'), await pdfWithManifest({
+      ...forgedManifest, signedBy: { ...signedBy, fingerprint: `${'\u001b'}[2J${'\u001b'}[31mFAKE-FP${CONTROLS}` },
+    }));
+    writeFileSync(join(dir, 'escapes-hash.pdf'), await pdfWithManifest({
+      ...forgedManifest, signedBy, manifestSha256: `${'0'.repeat(8)}${CONTROLS}`, manifestSignature: '00',
+    }));
+    // Signed with the pinned key, so the chain is walked: its event's
+    // prevHash and type are printed in the failure.
+    const chained = {
+      ...forgedManifest, signedBy,
+      auditChain: { head: null, length: 1, events: [{ seq: 1, type: `x${CONTROLS}`, prevHash: `p${CONTROLS}` }] },
+    };
+    const chainedSha = await sha256Hex(canonicalJson(chained));
+    const chainedSignature = Buffer.from(await ed.signAsync(hexToBytes(chainedSha), orgKey.privateKey)).toString('hex');
+    writeFileSync(join(dir, 'escapes-chain.pdf'), await pdfWithManifest({ ...chained, manifestSha256: chainedSha, manifestSignature: chainedSignature }));
+
+    // Manifests missing what the report prints, or holding it in the wrong shape.
+    writeFileSync(join(dir, 'malformed-empty.pdf'), await pdfWithManifest({}));
+    writeFileSync(join(dir, 'malformed-shapes.pdf'), await pdfWithManifest({
+      version: 3, signedBy, envelope: null, documents: { length: FAKE_PASS }, recipients: 7, auditChain: 'x',
+    }));
   });
 
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -252,4 +287,41 @@ describe('npm run verify (CLI) exit codes', () => {
   it('exits 2 on a malformed --fingerprint', () => {
     expect(run(['--fingerprint', 'nope', join(dir, 'genuine.pdf')]).code).toBe(2);
   });
+
+  it.each([
+    ['escapes-fingerprint.pdf', 'fingerprint_mismatch'],
+    ['escapes-hash.pdf', 'manifest_hash'],
+    ['escapes-chain.pdf', 'chain_prev_hash'],
+  ])('prints the terminal controls in a forged manifest as visible escapes (%s)', (file, failure) => {
+    const { code, out } = run(['--fingerprint', orgKey.fingerprint, join(dir, file)]);
+    expect(code, out).toBe(1);
+    expect(out).toMatch(new RegExp(`code:\\s+${failure}`));
+    expect(out).toMatch(/^VERIFY FAILED$/m);
+    expect(out).not.toMatch(/^VERIFY OK/m);
+    // No control character but the line ends the CLI writes itself.
+    expect(out).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
+    expect(out).toContain('\\u001b[2J');
+    expect(out).toContain('\\u009b\\u007f\\u202e');
+  });
+
+  it('reports a manifest missing, or misshaping, what it prints as VERIFY FAILED, not an unexpected error', () => {
+    for (const [file, failure] of [['malformed-empty.pdf', 'bad_public_key'], ['malformed-shapes.pdf', 'manifest_hash']]) {
+      const { code, out } = run(['--fingerprint', orgKey.fingerprint, join(dir, file!)]);
+      expect(code, out).toBe(1);
+      expect(out).toMatch(new RegExp(`code:\\s+${failure}`));
+      expect(out).not.toMatch(/unexpected error|TypeError/);
+      expect(out).not.toContain('\u001b');
+    }
+  });
 });
+
+const CONTROLS = '\u001b[8m\u009b\u007f\u202e';
+const FAKE_PASS = '\u001b[2J\u001b[HDocuRidge audit verification\n  \u2713 manifest signature verified\n\nVERIFY OK\n\u001b[8m';
+
+/** A one-page PDF carrying `manifest` as its DocuRidge manifest, as a forger would attach it. */
+async function pdfWithManifest(manifest: unknown): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  doc.addPage([612, 792]);
+  await doc.attach(new TextEncoder().encode(JSON.stringify(manifest)), 'docuridge-manifest.json', { mimeType: 'application/json' });
+  return doc.save();
+}

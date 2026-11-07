@@ -165,6 +165,7 @@ import { PdfDecodeLimitError, withPdfDecodeBudget } from '../pdf/decode-limits';
 import { assertParseObjectCeiling, withParseObjectCeiling } from '../pdf/object-ceiling';
 import { sealedMaxParseObjects } from '../pdf/page-tree';
 import { PdfComplexityError } from '../pdf/seal-limits';
+import { printable } from './printable';
 
 export type PdfStructureCode =
   | 'pdf_structure'
@@ -335,10 +336,10 @@ function latin1(bytes: Uint8Array, start: number, end: number): string {
   return Buffer.from(bytes.buffer, bytes.byteOffset + start, Math.max(0, end - start)).toString('latin1');
 }
 
-/** A name for a message: printable, and short. */
+/** A name for a message: printable (JSON's escapes, then `printable` for the C1 and bidi controls JSON keeps), and short. */
 function shownName(raw: string): string {
   const shown = JSON.stringify(raw.length > 64 ? `${raw.slice(0, 64)}...` : raw);
-  return shown.slice(1, -1);
+  return printable(shown.slice(1, -1));
 }
 
 /** A direct, non-negative integer. */
