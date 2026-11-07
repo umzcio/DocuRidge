@@ -774,8 +774,9 @@ const TEXT_SHOW = new Set(['Tj', 'TJ', "'", '"']);
 
 /**
  * How pdf.js runs one content stream (a page's `/Contents` joined as pdf.js
- * joins them, a Form XObject, a Type3 glyph, a soft mask's /G) in what it
- * leaves to the content that runs after it:
+ * joins them, a Form XObject, a Type3 glyph, a soft mask's /G, a tiling
+ * pattern's cell) in what it leaves to the content that runs after it, or
+ * where it parts ways with other viewers inside the stream:
  *
  *   - `'restores_below_start'`: some `Q` comes when every `q` of the stream
  *     is already closed, so pdf.js pops a state its caller saved;

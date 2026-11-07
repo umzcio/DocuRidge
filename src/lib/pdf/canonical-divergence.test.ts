@@ -25,7 +25,7 @@ import {
   resourcelessAppearancePdf, sharedAppearanceVariedRectsPdf, sharedClippingAppearancePdf, sharedContentPagesPdf, sharedMemberPagesPdf,
   sharedWidgetPdf, softMaskRestorePdf, splitInlineOptionalContentPdf, surplusRestorePdf, widgetAppearancePdf,
   widgetSurplusRestorePdf, formCallPdf, LEFTOVER_PATH_FORM, PATH_AT_DO, TEXT_CLIP_LEFT_OPEN, widgetAfterPageEndPdf,
-  PATH_AT_TEXT_SHOW, type3GlyphPdf, OPERATOR_IN_OPEN_PATH, CLIP_IN_TEXT_OBJECT,
+  PATH_AT_TEXT_SHOW, type3GlyphPdf, OPERATOR_IN_OPEN_PATH, CLIP_IN_TEXT_OBJECT, ET_IN_PATTERN_CELL, tilingPatternPdf,
 } from './__fixtures__/divergence-pdf';
 
 function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true }> {
@@ -106,7 +106,9 @@ describe('content that restores a graphics state it did not save is refused', ()
     ['a form that ends in an open path (version 3 copy)', async () => unbalancedCanonical(await formCallPdf(LEFTOVER_PATH_FORM.attack), true)],
     ['page content that ends in an open path (version 1 copy)', async () =>
       unbalancedCanonical(await contentArrayPdf(['0 g 100 100 200 200 re f 100 300 200 -200 re']))],
-  ])('refuses to seal a stored canonical copy whose content would clip away the stamps: %s', async (_name, stored) => {
+    ['a tiling pattern cell that runs `ET` with a path open (version 3 copy)', async () =>
+      unbalancedCanonical(await tilingPatternPdf(ET_IN_PATTERN_CELL.attack), true)],
+  ])('refuses to seal a stored canonical copy with content the upload check refuses now: %s', async (_name, stored) => {
     const bytes = await stored();
     const input: SealRenderInput = {
       fieldFont: 'sans',
@@ -189,6 +191,15 @@ describe('a path or text clip left open does not cross into other content', () =
 
     const { bytes } = ok(await canonicalizeUploadedPdf(await contentArrayPdf([CLIP_IN_TEXT_OBJECT.control])));
     expect(await pageInk(bytes, SQUARE_REGION)).toBe(0);
+  });
+
+  it('refuses a tiling pattern cell that runs `ET` between building a path and painting it', async () => {
+    const original = await tilingPatternPdf(ET_IN_PATTERN_CELL.attack);
+    expect(await pageInk(original, SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await tilingPatternPdf(ET_IN_PATTERN_CELL.control)));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
   });
 
   it('ends a path the page content leaves open, so a widget flattened after it still draws', async () => {

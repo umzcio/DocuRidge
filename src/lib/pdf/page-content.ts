@@ -330,22 +330,28 @@ function glyphAndSoftMaskStreams(doc: PDFDocument): { glyphs: PDFStream[]; softM
   return { glyphs, softMasks };
 }
 
+/** A stream with /PatternType 1: a tiling pattern, whose content is its cell. */
+function isTilingPattern(stream: PDFStream): boolean {
+  const type = stream.dict.lookup(PDFName.of('PatternType'));
+  return type instanceof PDFNumber && type.asNumber() === 1;
+}
+
 /**
  * Throws `GraphicsStateError` unless every content stream pdf.js could run
- * on a page's graphics-state stack for `doc`'s pages keeps its `Q`s to its
- * own `q`s, reads to its end, and ends with no path or text object open, nor
- * runs anything but path construction or `W`/`W*` with a path open, nor
- * builds a path inside a text object (content-lexer.ts): each page's
- * `/Contents` joined as pdf.js joins them, every stream whose /Subtype is
- * /Form (pdf.js runs no other XObject as content), every Type3 glyph
- * procedure, and every soft mask's /G, which pdf.js runs as a form
- * (`handleSMask`) whatever its /Subtype, in line with the content that set
- * the ExtGState. Left out, as nothing they run can pop the page's stack or
- * reach its canvas:
+ * for `doc`'s pages keeps its `Q`s to its own `q`s, reads to its end, and
+ * ends with no path or text object open, nor runs anything but path
+ * construction or `W`/`W*` with a path open, nor builds a path inside a
+ * text object (content-lexer.ts). Checked: each page's `/Contents` joined as
+ * pdf.js joins them, every stream whose /Subtype is /Form (pdf.js runs no
+ * other XObject as content), every Type3 glyph procedure, every soft mask's
+ * /G, which pdf.js runs as a form (`handleSMask`) whatever its /Subtype, in
+ * line with the content that set the ExtGState, and every tiling pattern's
+ * cell (/PatternType 1). pdf.js draws a cell with a CanvasGraphics of its
+ * own (`TilingPattern.createPatternCanvas`), so the cell cannot pop the
+ * page's stack or hand it a path, but it runs the cell's operators as it
+ * runs a page's, and drops or moves a path at `ET`, `cm` and the rest there
+ * as it does on a page. Left out, as nothing they run reaches a canvas:
  *
- *   - tiling patterns: pdf.js draws each cell with a CanvasGraphics of its
- *     own (`TilingPattern.createPatternCanvas`), whose state stack and
- *     canvas are its own;
  *   - annotation appearances: a canonical or sealed page has no
  *     annotations (canonicalization flattens or refuses them, and sealing
  *     refuses a page with any, seal-render.ts); a flattened appearance is a
@@ -375,9 +381,14 @@ export function assertGraphicsStateBalanced(doc: PDFDocument): void {
   for (const page of doc.getPages()) check(page.node, 'page content stream');
   const scanned = new Set<PDFStream>();
   for (const [, object] of doc.context.enumerateIndirectObjects()) {
-    if (!(object instanceof PDFStream) || object.dict.lookup(SUBTYPE) !== PDFName.of('Form')) continue;
-    scanned.add(object);
-    check(object, 'Form XObject');
+    if (!(object instanceof PDFStream)) continue;
+    if (object.dict.lookup(SUBTYPE) === PDFName.of('Form')) {
+      scanned.add(object);
+      check(object, 'Form XObject');
+    } else if (isTilingPattern(object)) {
+      scanned.add(object);
+      check(object, 'tiling pattern');
+    }
   }
   const { glyphs, softMasks } = glyphAndSoftMaskStreams(doc);
   for (const [streams, what] of [[glyphs, 'Type3 glyph'], [softMasks, 'soft mask']] as const) {

@@ -522,6 +522,30 @@ export const PATH_AT_TEXT_SHOW = {
 } as const;
 
 /**
+ * One page that fills SQUARE_REGION with /P1, a coloured tiling pattern
+ * whose one cell, drawn by `cell`, covers the square exactly.
+ */
+export async function tilingPatternPdf(cell: string): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const pattern = stream(doc, cell, {
+    Type: 'Pattern', PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 200, 200], XStep: 400, YStep: 400,
+    Matrix: [1, 0, 0, 1, 100, 100], Resources: {},
+  });
+  page(doc, stream(doc, '/Pattern cs /P1 scn 100 100 200 200 re f'), { Pattern: { P1: pattern } });
+  return save(doc);
+}
+
+/**
+ * A cell that builds its square, then runs `ET` before filling it: pdf.js
+ * drops the path at `ET`, other viewers fill the square. The control fills
+ * it first.
+ */
+export const ET_IN_PATTERN_CELL = {
+  attack: '0 g 0 0 200 200 re BT ET f',
+  control: '0 g 0 0 200 200 re f BT ET',
+} as const;
+
+/**
  * A clip built inside a text object: pdf.js runs each path operator there
  * between a save and a restore of its own, so it drops the clip to a small
  * square away from SQUARE_REGION and fills the whole page; other viewers

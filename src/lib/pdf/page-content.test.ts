@@ -110,6 +110,24 @@ describe('assertGraphicsStateBalanced', () => {
     expect(() => assertGraphicsStateBalanced(inForm)).toThrow(/Form XObject leaves a path/);
   });
 
+  it('checks a tiling pattern\'s cell as it checks any other content stream', async () => {
+    // pdf.js draws a cell on a canvas of its own, but runs the cell's
+    // operators there as on a page, ET, cm and the rest included.
+    const patterned = (cell: string) => doc((d) => {
+      const pattern = d.context.register(d.context.stream(cell, {
+        Type: 'Pattern', PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 10, 10], XStep: 20, YStep: 20,
+      } as never));
+      const p = d.addPage([100, 100]);
+      p.node.set(PDFName.of('Resources'), d.context.obj({ Pattern: { P1: pattern } }));
+      p.node.set(PDFName.of('Contents'), d.context.register(d.context.stream('/Pattern cs /P1 scn 0 0 100 100 re f')));
+    });
+    await expect(patterned('0 g 0 0 10 10 re BT ET f').then(assertGraphicsStateBalanced)).rejects.toThrow(/tiling pattern leaves a path/);
+    await expect(patterned('0 g 0 0 10 10 re 0.5 0 0 0.5 0 0 cm f').then(assertGraphicsStateBalanced)).rejects.toThrow(/tiling pattern leaves a path/);
+    await expect(patterned('BT 0 0 10 10 re W n ET').then(assertGraphicsStateBalanced)).rejects.toThrow(/tiling pattern builds a path inside a text object/);
+    await expect(patterned('Q').then(assertGraphicsStateBalanced)).rejects.toThrow(/tiling pattern restores/);
+    await expect(patterned('0 g 0 0 10 10 re f BT ET').then(assertGraphicsStateBalanced)).resolves.toBeUndefined();
+  });
+
   it('refuses a Type3 glyph that restores a state it did not save', async () => {
     const d = await doc((d) => {
       const glyph = d.context.register(d.context.stream('10 0 d0 Q 0 0 0 0 re W n'));
