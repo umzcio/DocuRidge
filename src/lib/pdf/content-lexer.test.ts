@@ -62,6 +62,32 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('q BI /W 1 /H 1 /CS /G /BPC 8 ID x EI 1 gq Q')).toBe('unreadable');
   });
 
+  it('refuses an inline image dictionary pdf.js and PDFium read differently', () => {
+    const image = (dict: string) => balance(`q BI ${dict} ID \x00 EI Q`);
+    for (const dict of [
+      // An image mask's /Decode other than [0 1] or [1 0], and a non-boolean /IM.
+      '/IM true /W 1 /H 1 /D [0.5 0]', '/IM true /W 1 /H 1 /Decode [1 0 1 0]', '/IM 1 /W 1 /H 1', '/ImageMask /true /W 1 /H 1',
+      // Another image's /Decode: two values per component, 0/1 at one bit, the default for /Indexed.
+      '/W 1 /H 1 /BPC 8 /CS /G /D [1 0 0]', '/W 1 /H 1 /BPC 8 /CS /RGB /D [1 0]', '/W 1 /H 1 /BPC 1 /CS /G /D [0.2 0.8]',
+      '/W 1 /H 1 /BPC 8 /CS [/I /RGB 1 <000000ffffff>] /D [0 1]', '/W 1 /H 1 /BPC 8 /CS /CS0 /D [1 0]', '/W 1 /H 1 /BPC 8 /CS /G /D [(a) 1]',
+      // /Mask: 2 x components integers within 0 .. 2^bpc - 1, min <= max, none on an image mask.
+      '/W 1 /H 1 /BPC 8 /CS /G /Mask []', '/W 1 /H 1 /BPC 8 /CS /G /Mask [0 256]', '/W 1 /H 1 /BPC 8 /CS /G /Mask [20 10]',
+      '/W 1 /H 1 /BPC 8 /CS /G /Mask [0.5 10]', '/W 1 /H 1 /BPC 8 /CS /RGB /Mask [0 10]', '/W 1 /H 1 /BPC 8 /CS /G /Mask /M0',
+      '/W 1 /H 1 /CS /G /Mask [0 1]', '/IM true /W 1 /H 1 /Mask [0 0]',
+      // A key abbreviated and in full, or twice.
+      '/IM true /W 1 /H 1 /D [1 0] /Decode [1 0]', '/W 1 /Width 1 /H 1 /BPC 8 /CS /G', '/W 1 /W 2 /H 1 /BPC 8 /CS /G',
+    ]) {
+      expect(image(dict)).toBe('unreadable');
+    }
+    for (const dict of [
+      '/IM true /W 1 /H 1', '/IM true /W 1 /H 1 /D [1 0]', '/ImageMask false /W 1 /H 1 /BPC 8 /CS /G', '/W 1 /H 1 /BPC 8 /CS /G /D [1 0]',
+      '/W 1 /H 1 /BPC 8 /CS /DeviceRGB /D [1 0 1 0 1 0]', '/W 1 /H 1 /BPC 8 /CS [/I /RGB 1 <000000ffffff>] /D [0 255]',
+      '/W 1 /H 1 /BPC 8 /CS /G /Mask [10 20]', '/W 1 /H 1 /BPC 8 /CS /RGB /Mask [0 0 10 10 255 255]', '/W 1 /H 1 /BPC 8 /CS /CS0',
+    ]) {
+      expect(image(dict)).toBe('balanced');
+    }
+  });
+
   it('reports a stream pdf.js stops reading', () => {
     expect(balance('q ) Q')).toBe('unreadable');
     expect(balance('[ 1 2')).toBe('unreadable');

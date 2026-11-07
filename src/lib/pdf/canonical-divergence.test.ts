@@ -137,6 +137,8 @@ describe('content that restores a graphics state it did not save is refused', ()
       unbalancedCanonical(await contentArrayPdf(['0 g 100 100 2e2 2e2 re f']), true)],
     ['tokens run together (version 4 copy)', async () =>
       unbalancedCanonical(await contentArrayPdf(['1 g 0g 100 100 200 200 re f']), true)],
+    ['an inline image mask with /D [0.5 0] (version 4 copy)', async () =>
+      unbalancedCanonical(await contentArrayPdf([`0 g q 200 0 0 200 100 100 cm BI /IM true /W 8 /H 8 /D [0.5 0] ID ${'\x00'.repeat(8)} EI Q`]), true)],
   ])('refuses to seal a stored canonical copy with content the upload check refuses now: %s', async (_name, stored) => {
     const bytes = await stored();
     const input: SealRenderInput = {
@@ -359,6 +361,21 @@ describe('content pdf.js clips otherwise than other viewers is refused', () => {
     expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
 
     const { bytes } = ok(await canonicalizeUploadedPdf(await contentArrayPdf(['1 g 0 g 100 100 200 200 re f'])));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  /** The square drawn by an 8 x 8 inline image whose dictionary is `dict` and whose data is `data`. */
+  const inlineImage = (dict: string, data: string) => contentArrayPdf([`0 g q 200 0 0 200 100 100 cm BI ${dict} ID ${data} EI Q`]);
+  it.each([
+    ['an image mask\'s /D [0.5 0], which pdf.js alone inverts', '/IM true /W 8 /H 8 /D [0.5 0]', '\x00'.repeat(8), 0],
+    ['a grey image\'s /D of three values, which pdf.js alone ignores', '/W 8 /H 8 /BPC 8 /CS /G /D [1 0 0]', '\x00'.repeat(64), 1],
+    ['an empty /Mask, which hides the image in pdf.js alone', '/W 8 /H 8 /BPC 8 /CS /G /Mask []', '\x32'.repeat(64), 0],
+  ])('refuses an inline image dictionary PDFium reads otherwise: %s', async (_name, dict, data, pdfJsInk) => {
+    const original = await inlineImage(dict, data);
+    expect(await pageInk(original, SQUARE_REGION)).toBeCloseTo(pdfJsInk, 2);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await inlineImage('/IM true /W 8 /H 8 /D [1 0]', '\xff'.repeat(8))));
     expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
   });
 

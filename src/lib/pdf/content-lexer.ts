@@ -459,6 +459,97 @@ class Lexer {
   }
 }
 
+/** An inline image's abbreviated keys and the full names pdf.js falls back to (`dict.get("IM", "ImageMask")`). */
+const INLINE_IMAGE_KEYS: ReadonlyArray<readonly [string, string]> = [
+  ['IM', 'ImageMask'], ['D', 'Decode'], ['CS', 'ColorSpace'], ['BPC', 'BitsPerComponent'], ['W', 'Width'], ['H', 'Height'],
+  ['F', 'Filter'], ['DP', 'DecodeParms'], ['I', 'Interpolate'],
+];
+const INLINE_DEVICE_COMPONENTS = new Map([['DeviceGray', 1], ['G', 1], ['DeviceRGB', 3], ['RGB', 3], ['DeviceCMYK', 4], ['CMYK', 4]]);
+const INLINE_ARRAY_COMPONENTS = new Map([['CalGray', 1], ['Indexed', 1], ['I', 1], ['Separation', 1], ['CalRGB', 3], ['Lab', 3]]);
+
+/**
+ * The number of components of an inline image's colour space, as pdf.js
+ * and PDFium both count them, or undefined (a named resource, which this
+ * check cannot read, /ICCBased, whose profile cannot be inline, anything
+ * malformed).
+ */
+function inlineComponentCount(space: Value | undefined): number | undefined {
+  const family = Array.isArray(space) ? space[0] : space;
+  if (!(family instanceof Name)) return undefined;
+  const device = INLINE_DEVICE_COMPONENTS.get(family.name);
+  if (device !== undefined) return Array.isArray(space) && space.length !== 1 ? undefined : device;
+  if (!Array.isArray(space)) return undefined;
+  const parameterised = INLINE_ARRAY_COMPONENTS.get(family.name);
+  if (parameterised !== undefined) return parameterised;
+  if (family.name === 'DeviceN') return Array.isArray(space[1]) && space[1].length > 0 ? space[1].length : undefined;
+  return undefined;
+}
+
+/**
+ * An inline image's dictionary must read alike in pdf.js and PDFium, by
+ * the rules resource-check.ts (`checkImageDictionary`) holds an Image
+ * XObject to, read through the inline abbreviations:
+ *
+ *   - no key given both abbreviated and in full, nor any key twice;
+ *   - /ImageMask, if present, a boolean (pdf.js takes any truthy value);
+ *   - an image mask's /Decode exactly [0 1] or [1 0] (pdf.js inverts when
+ *     the first value is above 0, PDFium when its integer part is not 0);
+ *   - another image's /Decode numbers, two per component of its colour
+ *     space (pdf.js ignores a map of any other length, PDFium reads what is
+ *     there), exactly 0 and 1 in either order at one bit per component, and
+ *     only [0 2^bpc-1] for an /Indexed space;
+ *   - /Mask, if present, an array of 2 x components integers, each pair
+ *     0 <= min <= max <= 2^bpc-1 (a stream cannot be inline), and none on
+ *     an image mask: pdf.js and PDFium handle any other colour-key mask
+ *     differently (`/Mask []` hides the image in pdf.js alone).
+ *
+ * Kept here rather than imported, as this module has no imports.
+ */
+function checkInlineImageDictionary(dict: Map<string, Value>): void {
+  function bad(what: string): never {
+    throw new Stop(`An inline image has ${what} viewers read differently`);
+  }
+  for (const [short, full] of INLINE_IMAGE_KEYS) if (dict.has(short) && dict.has(full)) bad(`/${short} and /${full}`);
+  const get = (short: string, full: string) => (dict.has(short) ? dict.get(short) : dict.get(full));
+  const imageMask = get('IM', 'ImageMask');
+  if (imageMask !== undefined && typeof imageMask !== 'boolean') bad('an /ImageMask');
+  const space = get('CS', 'ColorSpace');
+  const components = inlineComponentCount(space);
+  const bpc = get('BPC', 'BitsPerComponent');
+  const bits = typeof bpc === 'number' && Number.isInteger(bpc) && bpc > 0 ? bpc : undefined;
+  const numbers = (value: Value | undefined): number[] | undefined =>
+    Array.isArray(value) && value.every((v) => typeof v === 'number') ? (value as number[]) : undefined;
+
+  const decode = get('D', 'Decode');
+  if (decode !== undefined) {
+    const values = numbers(decode);
+    const invertsOrNot = (pairs: number[]) => pairs.length % 2 === 0 &&
+      pairs.every((value, i) => (i % 2 === 0 ? value === 0 || value === 1 : value === 1 - pairs[i - 1]!));
+    if (!values || values.length === 0) bad('a /Decode');
+    if (imageMask === true) {
+      if (values.length !== 2 || !invertsOrNot(values)) bad('a /Decode');
+    } else {
+      if (components === undefined || values.length !== 2 * components) bad('a /Decode');
+      const indexed = Array.isArray(space) && space[0] instanceof Name && (space[0].name === 'Indexed' || space[0].name === 'I');
+      if (indexed) {
+        if (bits === undefined || values[0] !== 0 || values[1] !== 2 ** bits - 1) bad('a /Decode');
+      } else if (bits === 1 && !invertsOrNot(values)) {
+        bad('a /Decode');
+      }
+    }
+  }
+
+  if (dict.has('Mask')) {
+    const values = numbers(dict.get('Mask'));
+    if (imageMask === true || !values || components === undefined || bits === undefined || values.length !== 2 * components) bad('a /Mask');
+    const max = 2 ** bits - 1;
+    for (let i = 0; i < values.length; i += 2) {
+      const [min, top] = [values[i]!, values[i + 1]!];
+      if (!Number.isInteger(min) || !Number.isInteger(top) || min < 0 || min > top || top > max) bad('a /Mask');
+    }
+  }
+}
+
 class Parser {
   buf1: Token = EOF;
   buf2: Token | null = EOF;
@@ -566,8 +657,11 @@ class Parser {
       const key = this.buf1.name;
       this.shift();
       if ((this.buf1 as Token) === EOF) break;
+      // Which of two values a viewer keeps is not known.
+      if (dict.has(key)) throw new Stop(`Inline image key /${key} given twice`);
       dict.set(key, this.getObj(depth + 1) as Value);
     }
+    checkInlineImageDictionary(dict);
     switch (Parser.inlineFilterName(dict)) {
       case 'DCT':
       case 'DCTDecode':
