@@ -64,7 +64,7 @@ import {
   PDFArray, PDFBool, PDFContentStream, PDFDict, PDFHexString, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString,
   decodePDFRawStream, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
-import { PdfDecodeLimitError, getPdfDecodeLimits, usesPredictor, withPdfDecodeBudget } from './decode-limits';
+import { PdfDecodeLimitError, usesPredictor, withPdfDecodeBudget } from './decode-limits';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { SourcePolicyError } from './source-policy';
 
@@ -490,6 +490,12 @@ const IMAGE_FILTERS = new Set(['DCTDecode', 'DCT', 'JPXDecode', 'JBIG2Decode', '
 const PREDICTED_FILTERS = new Set(['FlateDecode', 'LZWDecode']);
 const PREDICTOR_BITS = new Set([1, 2, 4, 8, 16]);
 
+/**
+ * The most one image's data may decode to in `assertImagesDecodeAlike`. One
+ * allocation outside the V8 heap, at most two jobs at once: well within the
+ * worker container's memory.
+ */
+export const IMAGE_DECODE_STREAM_BYTES = 256 * 1024 * 1024;
 /** The most the images of one document may decode to in all (a few seconds of decoding). */
 export const IMAGE_DECODE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
 
@@ -580,9 +586,11 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead | undefine
  * CCITT) are left alone. Data that ends early but decodes is padded alike
  * by both viewers and is accepted.
  *
- * Each image decodes under a budget of its own (decode-limits.ts): the
- * per-stream cap bounds each, and the images of one document may decode
- * IMAGE_DECODE_TOTAL_BYTES in all, so a scan of many large pages is
+ * Each image decodes under a budget of its own (decode-limits.ts) whose
+ * per-stream cap is IMAGE_DECODE_STREAM_BYTES, not the general one: pdf-lib
+ * reserves the whole of what pdf.js reads up front, and a 600 dpi RGB Letter
+ * scan is 101 MB, past the general 64 MiB. The images of one document may
+ * decode IMAGE_DECODE_TOTAL_BYTES in all, so a scan of many large pages is
  * accepted while a small file of many images that inflate without bound
  * is not. Past either bound is `PdfDecodeLimitError`. A /Mask or /SMask
  * stream is decoded as an image whatever its /Subtype. pdf-lib's
@@ -612,8 +620,7 @@ export async function assertImagesDecodeAlike(doc: PDFDocument): Promise<void> {
       ? read.length
       : Math.ceil(read.length / read.pngRow) * (read.pngRow + 1);
     if (reserved > remaining) throw new PdfDecodeLimitError('total', IMAGE_DECODE_TOTAL_BYTES);
-    const general = getPdfDecodeLimits();
-    const limits = { maxStreamBytes: general.maxStreamBytes, maxTotalBytes: Math.min(general.maxTotalBytes, remaining) };
+    const limits = { maxStreamBytes: IMAGE_DECODE_STREAM_BYTES, maxTotalBytes: Math.min(IMAGE_DECODE_STREAM_BYTES, remaining) };
     used += await withPdfDecodeBudget(async () => {
       try {
         const decoded = decodePDFRawStream(image);

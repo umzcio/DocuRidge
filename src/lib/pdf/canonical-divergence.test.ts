@@ -702,6 +702,17 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
     expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.45);
   });
 
+  it('accepts a 600 dpi RGB Letter page in Flate, 101 MB decoded, past the general per-stream cap', async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    const image = doc.context.register(doc.context.stream(deflateSync(new Uint8Array(5100 * 6600 * 3).fill(255)), {
+      Type: 'XObject', Subtype: 'Image', Width: 5100, Height: 6600, ColorSpace: 'DeviceRGB', BitsPerComponent: 8, Filter: 'FlateDecode',
+    } as never));
+    page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.stream('q 612 0 0 792 0 0 cm /Im0 Do Q')));
+    page.node.set(PDFName.of('Resources'), doc.context.obj({ XObject: { Im0: image } } as never));
+    ok(await canonicalizeUploadedPdf(await doc.save({ useObjectStreams: false })));
+  }, 60_000);
+
   it('accepts a form with a transparency /Group and an /OC group, and draws it with no /OC', async () => {
     const original = await squareFormPdf((doc) => ({ Group: { S: 'Transparency' }, OC: ocg(doc) }));
     expect(await pageInk(original, SQUARE_REGION)).toBeGreaterThan(0.99);

@@ -382,9 +382,11 @@ describe('assertImagesDecodeAlike', () => {
     expect(await decodeRefusal(data, dict)).toBe(expected);
   });
 
-  it('decodes each image under the per-stream cap', async () => {
-    const huge = deflateSync(new Uint8Array(65 * 1024 * 1024));
-    expect(await decodeRefusal(huge, { Filter: 'FlateDecode', Width: 65 * 1024, Height: 1024 })).toBe('limit');
+  it('decodes an image of up to 256 MiB, past the general per-stream cap (a 600 dpi RGB Letter scan is 101 MB)', async () => {
+    const big = deflateSync(new Uint8Array(101 * 1000 * 1000));
+    expect(await decodeRefusal(big, { Filter: 'FlateDecode', Width: 101 * 1000, Height: 1000 })).toBe('ok');
+    const huge = deflateSync(new Uint8Array(257 * 1024 * 1024));
+    expect(await decodeRefusal(huge, { Filter: 'FlateDecode', Width: 257 * 1024, Height: 1024 })).toBe('limit');
   });
 
   it('decodes a mask or soft-mask stream with no /Subtype as an image too', async () => {
