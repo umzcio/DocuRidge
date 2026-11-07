@@ -5,7 +5,7 @@
  * pdf.js on a canvas, as the builder and the signing page do.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { PDFDict, PDFDocument, PDFName, PDFStream } from 'pdf-lib';
+import { PDFDict, PDFDocument, PDFName, PDFStream, PDFString } from 'pdf-lib';
 import {
   CANONICAL_CONTENT_CAP, CANONICAL_GROWTH_FACTOR, CANONICAL_GROWTH_SLACK, CanonicalizeRefusal, assertCanonicalGrowth,
   canonicalizeUploadedPdf, type CanonicalizeResult,
@@ -27,6 +27,9 @@ import {
   widgetSurplusRestorePdf, formCallPdf, LEFTOVER_PATH_FORM, PATH_AT_DO, TEXT_CLIP_LEFT_OPEN, widgetAfterPageEndPdf,
   PATH_AT_TEXT_SHOW, type3GlyphPdf, OPERATOR_IN_OPEN_PATH, CLIP_IN_TEXT_OBJECT, ET_IN_PATTERN_CELL, tilingPatternPdf,
 } from './__fixtures__/divergence-pdf';
+import {
+  layeredFormsPdf, markedSquarePdf, ocg, softMaskedSquarePdf, squareFormPdf, squareImagePdf, tiledSquarePdf,
+} from './__fixtures__/resource-pdf';
 
 function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true }> {
   if (!result.ok) throw new Error(`expected a canonical file, got the refusal ${result.key}`);
@@ -424,5 +427,162 @@ describe('a canonical copy stays a small multiple of its upload', () => {
     expect((refused as CanonicalizeRefusal).result).toEqual({ ok: false, key: 'pdf_too_complex', message: CANONICAL_GROWTH_MESSAGE });
     expect(() => assertCanonicalGrowth(cost(bound + 10), 10, upload)).not.toThrow();
     expect(() => assertCanonicalGrowth(cost(bound + 11), 10, upload)).toThrow(PdfComplexityError);
+  });
+});
+
+/**
+ * A canonical copy as an earlier version wrote it, before the resource
+ * checks (resource-check.ts): each page's content form, drawn upright, with
+ * every dictionary as uploaded, XObject /OC included.
+ */
+async function olderCopy(original: Uint8Array): Promise<Uint8Array> {
+  const source = await PDFDocument.load(original);
+  isolatePageContents(source, pageTreeLeaves(source, { mode: 'source', maxPages: 10 }));
+  const drawn = await PDFDocument.create({ updateMetadata: false });
+  await appendUprightPages(drawn, source.getPages());
+  const out = await PDFDocument.create({ updateMetadata: false });
+  for (const page of await out.copyPages(drawn, drawn.getPageIndices())) out.addPage(page);
+  return out.save({ useObjectStreams: false });
+}
+
+/** Seal `bytes` as the one document of an envelope, with one signature on page 1. */
+function sealOne(bytes: Uint8Array, contentChecked?: boolean): Promise<Uint8Array> {
+  const input: SealRenderInput = {
+    fieldFont: 'sans',
+    items: [{
+      bytes, ...(contentChecked ? { contentChecked } : {}),
+      fields: [{ type: 'SIGNATURE', page: 1, x: 0.6, y: 0.1, w: 0.3, h: 0.1, value: null, recipientId: 'r1' }],
+    }],
+    recipients: [{
+      id: 'r1', name: 'Alice', email: 'alice@example.com',
+      signatures: [{ imagePngBase64: solidPng(0, 0, 0, 8).toString('base64'), typedSignature: null, fieldId: 'f1' }],
+    }],
+    fieldsById: { f1: { type: 'SIGNATURE' } },
+    auditPage: {
+      id: 'e1', title: 'T', createdBy: null, org: null,
+      items: [{ title: 'd.pdf', documentFile: { sha256: '0'.repeat(64) }, canonicalSha256: '1'.repeat(64) }],
+      recipients: [], fields: [], auditEvents: [],
+    },
+  };
+  return renderSealedEnvelope(input, async () => new TextEncoder().encode('{}'));
+}
+
+/** How many Form and Image XObjects of `bytes` still have an /OC. */
+async function xobjectsWithOc(bytes: Uint8Array): Promise<number> {
+  const doc = await PDFDocument.load(bytes, { updateMetadata: false });
+  const kinds = [PDFName.of('Form'), PDFName.of('Image')];
+  return doc.context.enumerateIndirectObjects().filter(([, object]) =>
+    object instanceof PDFStream && kinds.includes(object.dict.lookup(PDFName.of('Subtype')) as PDFName)
+    && object.dict.has(PDFName.of('OC'))).length;
+}
+
+describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refused (resource-check.ts)', () => {
+  // Each attack below was rendered with pdf.js, poppler, Ghostscript and
+  // PDFium (pypdfium2): pdf.js shows one page and PDFium another. Only the
+  // pdf.js side can be rendered here; the refusal is what is pinned.
+  it('refuses an uncoloured tiling pattern whose cell sets its own colour, which pdf.js alone obeys', async () => {
+    // Pattern colour black, cell `1 g`: pdf.js paints the square white,
+    // PDFium and Ghostscript black.
+    const original = await tiledSquarePdf('1 g 0 0 20 20 re f', true);
+    expect(await pageInk(original, SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    // An uncoloured pattern is refused even when its cell sets no colour.
+    expect(await canonicalizeUploadedPdf(await tiledSquarePdf('0 0 20 20 re f', true))).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await tiledSquarePdf('0 g 0 0 20 20 re f', false)));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it.each([
+    ['whose /G has no /Group, which pdf.js paints instead of masking with it', { group: false }],
+    ['with no /S, which makes pdf.js drop the whole `gs`', { group: true, subtype: null }],
+  ])('refuses a soft mask %s', async (_name, options) => {
+    // PDFium masks the square away; pdf.js draws it.
+    const original = await softMaskedSquarePdf(options);
+    expect(await pageInk(original, SQUARE_REGION)).toBeGreaterThan(0.99);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    // Control: with /S and a transparency group, pdf.js masks the square away too.
+    const { bytes } = ok(await canonicalizeUploadedPdf(await softMaskedSquarePdf({ group: true })));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBe(0);
+  });
+
+  it.each<[string, (doc: PDFDocument) => Record<string, unknown>, { nested?: boolean }?]>([
+    ['/Group 1', () => ({ Group: 1 })],
+    ['/Group /Transparency, a name', () => ({ Group: 'Transparency' })],
+    ['/Group 1, in a form inside a form', () => ({ Group: 1 }), { nested: true }],
+    ['/Subtype (Form), a string', () => ({ Subtype: PDFString.of('Form') })],
+    ['/OC 5', () => ({ OC: 5 })],
+    ['/OC /Missing', () => ({ OC: 'Missing' })],
+  ])('refuses a form with %s, which pdf.js alone drops', async (_name, extra, options) => {
+    const original = await squareFormPdf(extra, options);
+    expect(await pageInk(original, SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('refuses an image with /OC 5, which pdf.js alone drops', async () => {
+    const original = await squareImagePdf({ OC: 5 });
+    expect(await pageInk(original, SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+    const { bytes } = ok(await canonicalizeUploadedPdf(await squareImagePdf({})));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it('accepts a form with a transparency /Group and an /OC group, and draws it with no /OC', async () => {
+    const original = await squareFormPdf((doc) => ({ Group: { S: 'Transparency' }, OC: ocg(doc) }));
+    expect(await pageInk(original, SQUARE_REGION)).toBeGreaterThan(0.99);
+    const { bytes } = ok(await canonicalizeUploadedPdf(original));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+    expect(await xobjectsWithOc(bytes)).toBe(0);
+  });
+
+  it.each<[string, (doc: PDFDocument) => unknown]>([
+    ['a group whose /ViewState is /OFF', (doc) => ocg(doc, { Usage: { View: { ViewState: 'OFF' } } })],
+    ['a group whose /PrintState is /OFF', (doc) => ocg(doc, { Usage: { Print: { PrintState: 'OFF' } } })],
+    ['an /AllOff OCMD', (doc) => ({ Type: 'OCMD', OCGs: [ocg(doc)], P: 'AllOff' })],
+  ])('refuses optional content in a file without /OCProperties that PDFium hides with every group on: %s', async (_name, marker) => {
+    // pdf.js shows all optional content of a file without /OCProperties.
+    for (const original of [
+      await markedSquarePdf(marker),
+      await squareFormPdf((doc) => ({ OC: marker(doc) })),
+    ]) {
+      expect(await pageInk(original, SQUARE_REGION)).toBeGreaterThan(0.99);
+      expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'hidden_layers' });
+    }
+    const { bytes } = ok(await canonicalizeUploadedPdf(await markedSquarePdf((doc) => ocg(doc))));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it('accepts an all-ON layered file with /OC on its forms, copies it with no XObject /OC, and seals both copies', async () => {
+    const original = await layeredFormsPdf();
+    const { bytes } = ok(await canonicalizeUploadedPdf(original));
+    expect(await xobjectsWithOc(bytes)).toBe(0);
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+    await sealOne(bytes, true);
+    await sealOne(bytes);
+    // A copy an earlier version made keeps the forms' /OC (with no
+    // /OCProperties); every viewer still draws them, so it seals.
+    const older = await olderCopy(original);
+    expect(await xobjectsWithOc(older)).toBe(2);
+    const sealed = await sealOne(older);
+    expect(await pageInk(sealed, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it.each<[string, () => Promise<Uint8Array>]>([
+    ['an uncoloured pattern whose cell sets its colour', () => tiledSquarePdf('1 g 0 0 20 20 re f', true)],
+    ['a soft mask whose /G has no /Group', () => softMaskedSquarePdf({ group: false })],
+    ['a soft mask with no /S', () => softMaskedSquarePdf({ group: true, subtype: null })],
+    ['a form with /Group 1', () => squareFormPdf(() => ({ Group: 1 }))],
+    ['a form with /Subtype (Form)', () => squareFormPdf(() => ({ Subtype: PDFString.of('Form') }))],
+    ['a form with /OC 5', () => squareFormPdf(() => ({ OC: 5 }))],
+    ['a form whose /OC group has /ViewState /OFF', () => squareFormPdf((doc) => ({ OC: ocg(doc, { Usage: { View: { ViewState: 'OFF' } } }) }))],
+    ['marked content in an /AllOff OCMD', () => markedSquarePdf((doc) => ({ Type: 'OCMD', OCGs: [ocg(doc)], P: 'AllOff' }))],
+  ])('refuses to seal a copy an earlier version stored with %s', async (_name, build) => {
+    const err = await sealOne(await olderCopy(await build())).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SealedContentStructureError);
+    expect((err as Error).message).toBe(
+      "A document's canonical copy has content that viewers would draw differently, so it cannot be sealed.",
+    );
   });
 });

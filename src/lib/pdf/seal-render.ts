@@ -31,6 +31,7 @@ import {
 import { uiToPdf } from './coords';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
 import { assertGraphicsStateBalanced } from './page-content';
+import { assertResourcesDrawAlike } from './resource-check';
 import { SealedContentStructureError, sealedMaxParseObjects } from './page-tree';
 import {
   PdfComplexityError,
@@ -206,6 +207,11 @@ export async function renderSealedEnvelope(
         CANONICAL_GRAPHICS_STATE_MESSAGE,
       );
     }
+    // Patterns, XObjects, soft masks and optional content pdf.js draws
+    // otherwise than other viewers (resource-check.ts). Copies made before
+    // that check hold them as uploaded, XObject /OC included. It reads
+    // dictionaries only, decoding nothing, so it runs on every copy.
+    await sourceStep(async () => assertResourcesDrawAlike(source), CANONICAL_RESOURCES_MESSAGE);
     // Every field must land on a page of its document. Send checks this
     // against the canonical page count; a field that still misses (a row
     // changed since) fails the seal rather than vanishing from it.
@@ -304,6 +310,10 @@ const CANONICAL_STRUCTURE_MESSAGE = "A document's canonical copy is not the file
  */
 const CANONICAL_GRAPHICS_STATE_MESSAGE =
   "A document's canonical copy has content that would hide or move the signatures and field values drawn on it, so it cannot be sealed.";
+
+/** The fixed message for a canonical copy with a resource pdf.js draws otherwise than other viewers (resource-check.ts). */
+const CANONICAL_RESOURCES_MESSAGE =
+  "A document's canonical copy has content that viewers would draw differently, so it cannot be sealed.";
 
 /** The entries canonicalization writes on a page. `copyPages` would carry any other one into the seal. */
 const CANONICAL_PAGE_KEYS = new Set(['/Type', '/Parent', '/MediaBox', '/Resources', '/Contents', '/Annots']);

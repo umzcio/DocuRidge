@@ -11,6 +11,9 @@
  * input, same bytes. Each page's content is first given its own Form
  * XObject, read as pdf.js reads the original (page-content.ts), and no
  * content stream of the result may restore a graphics state it did not save.
+ * No XObject keeps an /OC, and no pattern, XObject, soft mask or optional
+ * content may be one pdf.js draws otherwise than other viewers
+ * (resource-check.ts).
  *
  * Runs in the PDF worker (and inline under unit tests), so it must not import
  * the database, the env loader, keys, the audit log or the logger, and must
@@ -33,6 +36,9 @@ import {
 } from './upload-xref';
 import { assertParseObjectCeiling, getParseObjectCeiling, withParseObjectCeiling } from './object-ceiling';
 import { CANONICAL_GROWTH_MESSAGE } from './canonical-result';
+import {
+  ResourceDrawError, assertOptionalContentAlike, assertResourcesDrawAlike, stripXObjectOptionalContent,
+} from './resource-check';
 
 export type CanonicalRefusalKey =
   | 'need_appearances'
@@ -74,6 +80,16 @@ const refuse = (key: CanonicalRefusalKey | 'encrypted', message?: string): never
 };
 
 const isLimitError = (err: unknown) => err instanceof PdfDecodeLimitError || err instanceof PdfComplexityError;
+
+/** Run a resource check (resource-check.ts): a resource pdf.js draws otherwise than other viewers is unreadable. */
+const drawnAlike = (check: () => void): void => {
+  try {
+    check();
+  } catch (err) {
+    if (err instanceof ResourceDrawError) refuse('unreadable_pdf');
+    throw err;
+  }
+};
 
 /**
  * The most stream data a canonical copy may hold per byte of its upload
@@ -272,6 +288,13 @@ async function writeCanonical(source: PDFDocument): Promise<Uint8Array> {
   // (setProducer would write UTF-16 hex).
   out.context.trailerInfo.Info = out.context.register(out.context.obj({ Producer: PDFString.of('DocuRidge') }));
   for (const page of await out.copyPages(drawn, drawn.getPageIndices())) out.addPage(page);
+  // No XObject's /OC may be one pdf.js cannot read, nor may optional content
+  // be hidden from a viewer that judges every group ON, as this copy, which
+  // has no /OCProperties, is judged (resource-check.ts). Checked on what the
+  // pages reach, as uploaded. What is left every viewer shows, so XObjects
+  // lose their /OC and are drawn by every viewer.
+  drawnAlike(() => assertOptionalContentAlike(out));
+  stripXObjectOptionalContent(out);
   return withPdfDecodeBudget(() => out.save({ useObjectStreams: false }));
 }
 
@@ -346,6 +369,9 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
     if (err instanceof GraphicsStateError) refuse('unreadable_pdf');
     throw err;
   }
+  // 10b. Nor may it hold a pattern, XObject, soft mask or optional content
+  // that pdf.js draws otherwise than other viewers (resource-check.ts).
+  drawnAlike(() => assertResourcesDrawAlike(canonical));
   // 11. What sealing will copy out of the canonical file, which may not
   // outgrow the upload (see CANONICAL_GROWTH_FACTOR).
   const sealCost = assertSealCost(canonical);
