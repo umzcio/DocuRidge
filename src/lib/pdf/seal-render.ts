@@ -484,8 +484,9 @@ async function stampField(args: {
       // An empty one is therefore optional and left blank, or hidden by its
       // condition, and gets no date. Rows signed before that could also hold
       // a required DATE posted empty, which the seal then dated with its own
-      // UTC day; a required DATE without a condition keeps that, so an
-      // envelope signed then and sealed now reads as it would have.
+      // UTC day. Only a required DATE without a condition keeps that
+      // fallback: one with a condition may have been hidden, so a legacy
+      // conditional required DATE posted empty now seals blank.
       const conditional = !!(field.meta as { condition?: unknown } | null | undefined)?.condition;
       if (field.required && !conditional) drawCenteredText(page, new Date().toISOString().slice(0, 10), box, font);
       return;
