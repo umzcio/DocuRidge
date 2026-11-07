@@ -112,7 +112,8 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('0 0 1 1 re ET f')).toBe('path_left_open');
     expect(balance('0 0 1 1 re W ET 0 0 9 9 re f')).toBe('path_left_open');
     expect(balance('0 0 1 1 re BT /F1 10 Tf 1 0 0 1 5 5 Tm ET f')).toBe('path_left_open');
-    // `cm`: the canvas transform moves under the points already added.
+    // `cm`: pdf.js paints the path where it was built; other viewers
+    // transform it by the new matrix.
     expect(balance('0 0 1 1 re 0.5 0 0 0.5 0 0 cm f')).toBe('path_left_open');
     expect(balance('0 0 1 1 re W 2 0 0 2 0 0 cm n')).toBe('path_left_open');
     // `gs` (a soft mask moves drawing to a scratch canvas), and a Type3

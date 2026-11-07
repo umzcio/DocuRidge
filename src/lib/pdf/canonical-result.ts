@@ -49,8 +49,8 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      leaves a path or a text object open, or runs anything but path
  *      construction or `W`/`W*` with a path open, or builds a path inside a
  *      text object, is refused: pdf.js carries either into the content that
- *      runs next, or drops or moves the path or its clip where other
- *      viewers do not.
+ *      runs next, or handles the path or its clip otherwise than other
+ *      viewers do.
  *      Copies of earlier versions were never checked for that, so the
  *      seal's own check keeps running on them and refuses one that does.
  */

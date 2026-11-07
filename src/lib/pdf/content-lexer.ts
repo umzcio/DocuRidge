@@ -786,10 +786,10 @@ const TEXT_SHOW = new Set(['Tj', 'TJ', "'", '"']);
  *     `W*` (which only mark the path as a clip) between building a path and
  *     painting it, and viewers part ways on anything else. pdf.js keeps the
  *     current path on its canvas, outside the graphics state, and 4.10
- *     consumes or moves it at operators other viewers leave it alone at:
- *     `ET` begins a new path; `cm` moves the canvas transform under the
- *     points already added; a `gs` with a soft mask draws on to a scratch
- *     canvas; a Type3 glyph's `d1` clips and ends it; a Type3 glyph shown
+ *     treats it otherwise than other viewers at many operators: `ET`
+ *     begins a new path; after `cm`, pdf.js paints the path where it was
+ *     built, where other viewers transform it by the new matrix; a `gs`
+ *     with a soft mask draws on to a scratch canvas; a Type3 glyph's `d1` clips and ends it; a Type3 glyph shown
  *     runs its procedure on the same canvas, so the glyph's own `f` paints
  *     it; a `Do` clips the form to its /BBox with the path added to it. At
  *     the end of a form, ending it only restores the state, so the path

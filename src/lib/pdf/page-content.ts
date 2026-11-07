@@ -349,8 +349,8 @@ function isTilingPattern(stream: PDFStream): boolean {
  * cell (/PatternType 1). pdf.js draws a cell with a CanvasGraphics of its
  * own (`TilingPattern.createPatternCanvas`), so the cell cannot pop the
  * page's stack or hand it a path, but it runs the cell's operators as it
- * runs a page's, and drops or moves a path at `ET`, `cm` and the rest there
- * as it does on a page. Left out, as nothing they run reaches a canvas:
+ * runs a page's, handling a path at `ET`, `cm` and the rest as it does on a
+ * page. Left out, as nothing they run reaches a canvas:
  *
  *   - annotation appearances: a canonical or sealed page has no
  *     annotations (canonicalization flattens or refuses them, and sealing
