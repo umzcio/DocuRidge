@@ -70,7 +70,7 @@ function envelope() {
       id: 'f1', type: 'SIGNATURE', recipientId: 'r1', envelopeItemId: 'item-0', page: 1,
       // Prisma Decimals: objects with a prototype, which the IPC clone would strip.
       x: { toString: () => '0.25' }, y: { toString: () => '0.5' }, w: { toString: () => '0.2' }, h: { toString: () => '0.1' },
-      value: null, meta: null, attachment: null, recipient: { name: 'Alice', email: 'alice@example.com' },
+      value: null, meta: null, required: true, attachment: null, recipient: { name: 'Alice', email: 'alice@example.com' },
     }],
     auditEvents: [],
   };
@@ -119,8 +119,9 @@ describe('buildSealedEnvelope as the parent of the seal job', () => {
     const input = mocks.run.mock.calls[0]![1] as SealRenderInput;
     expect(mocks.run.mock.calls[0]![0]).toBe('seal');
     expect(input.fieldFont).toBe('mono');
+    // `required` too: the render reads it to tell a legacy required DATE stored empty.
     expect(input.items[0]!.fields).toEqual([
-      { type: 'SIGNATURE', page: 1, x: 0.25, y: 0.5, w: 0.2, h: 0.1, value: null, recipientId: 'r1', meta: null },
+      { type: 'SIGNATURE', page: 1, x: 0.25, y: 0.5, w: 0.2, h: 0.1, value: null, recipientId: 'r1', meta: null, required: true },
     ]);
     expect(input.items[0]!.bytes).toBeInstanceOf(Uint8Array);
     expect(Buffer.from(input.items[0]!.bytes).toString()).toBe('%PDF-1.7 canonical');
