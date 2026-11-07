@@ -316,6 +316,8 @@ function SignStage(props: {
       if (f.defaultValue) init[f.id] = f.defaultValue;
       if (f.type === 'NAME') init[f.id] = props.recipient.name;
       if (f.type === 'EMAIL') init[f.id] = props.recipient.email;
+      // A read-only field keeps the sender's text; the server refuses any other.
+      if (f.readOnly) continue;
       if (f.type === 'JOB_TITLE' && props.recipient.jobTitle) init[f.id] = props.recipient.jobTitle;
       if (f.type === 'PHONE' && props.recipient.phone) init[f.id] = props.recipient.phone;
       if (f.type === 'ADDRESS' && props.recipient.address) init[f.id] = props.recipient.address;
@@ -382,7 +384,15 @@ function SignStage(props: {
         initialsPng?: string | null; typedInitials?: string;
       };
       if (draft.values && Object.keys(draft.values).length) {
-        setValues((cur) => ({ ...cur, ...draft.values }));
+        // A read-only field keeps the sender's text, even over an older draft.
+        const byId = new Map(props.fields.map((f) => [f.id, f]));
+        const restored: Record<string, string> = {};
+        for (const [id, v] of Object.entries(draft.values)) {
+          const f = byId.get(id);
+          if (f?.readOnly) continue;
+          restored[id] = v;
+        }
+        setValues((cur) => ({ ...cur, ...restored }));
       }
       if (draft.signaturePng) setSignaturePng(draft.signaturePng);
       if (draft.typedSignature) setTypedSignature(draft.typedSignature);

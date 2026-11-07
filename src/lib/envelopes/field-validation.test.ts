@@ -134,3 +134,84 @@ describe('completeRecipientSigning control characters (the seal cannot draw them
       .rejects.toThrow('reached persistence');
   });
 });
+
+// These run the persistence step against a stand-in transaction, so a test
+// can read what would be written to Field.value.
+function persistInto(stored: Record<string, string>) {
+  mocks.transaction.mockImplementation(async (fn: (tx: unknown, record: unknown) => unknown) => {
+    const tx = {
+      field: {
+        update: vi.fn(async ({ where, data }: { where: { id: string }; data: { value: string } }) => {
+          stored[where.id] = data.value;
+        }),
+        findMany: async () => [],
+      },
+      signature: { create: vi.fn(), findMany: async () => [] },
+      recipient: { updateMany: vi.fn(async () => ({ count: 1 })) },
+      envelope: { updateMany: vi.fn(async () => ({ count: 1 })) },
+      user: { findUnique: vi.fn(async () => null), update: vi.fn() },
+    };
+    await fn(tx, vi.fn());
+    throw new Error('reached persistence');
+  });
+}
+
+const field = (o: Record<string, unknown>) => ({
+  recipientId: 'r1', required: false, value: null, defaultValue: null, meta: null, ...o,
+});
+
+describe("completeRecipientSigning read-only fields keep the sender's text", () => {
+  const locked = (o: Record<string, unknown> = {}) =>
+    field({ id: 'ro', type: 'TEXT', defaultValue: 'Salary $90,000', meta: { readOnly: true }, ...o });
+
+  it.each([
+    ['the key is left out', {}],
+    ['the value is empty', { ro: '' }],
+    ['the default is posted', { ro: 'Salary $90,000' }],
+  ])('stores the default when %s', async (_case, fieldValues: Record<string, string>) => {
+    withFields([locked()]);
+    const stored: Record<string, string> = {};
+    persistInto(stored);
+    await expect(completeRecipientSigning({ ...base, fieldValues })).rejects.toThrow('reached persistence');
+    expect(stored).toEqual({ ro: 'Salary $90,000' });
+  });
+
+  it('refuses a changed value before anything is stored', async () => {
+    withFields([locked()]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { ro: 'Salary $1' } }))
+      .rejects.toThrow('Field "TEXT" is read-only and cannot be modified');
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it('stores the default normalised as a submitted value is (line breaks as LF, a tab as a space)', async () => {
+    withFields([locked({ type: 'ADDRESS', defaultValue: '1 Main St\r\nTown\tMT' })]);
+    const stored: Record<string, string> = {};
+    persistInto(stored);
+    await expect(completeRecipientSigning({ ...base, fieldValues: {} })).rejects.toThrow('reached persistence');
+    expect(stored).toEqual({ ro: '1 Main St\nTown MT' });
+  });
+
+  it('refuses any value for a read-only field with no default, and stores nothing for it', async () => {
+    withFields([locked({ defaultValue: null })]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { ro: 'anything' } }))
+      .rejects.toThrow('Field "TEXT" is read-only and cannot be modified');
+    const stored: Record<string, string> = {};
+    persistInto(stored);
+    await expect(completeRecipientSigning({ ...base, fieldValues: {} })).rejects.toThrow('reached persistence');
+    expect(stored).toEqual({});
+  });
+
+  it('lets the default decide a condition, and drops a hidden read-only field', async () => {
+    withFields([
+      locked({ id: 'gate', defaultValue: 'yes' }),
+      field({ id: 'dep', type: 'TEXT', required: true, meta: { condition: { whenFieldId: 'gate', equals: 'yes' } } }),
+      locked({ id: 'hidden', meta: { readOnly: true, condition: { whenFieldId: 'gate', equals: 'no' } } }),
+    ]);
+    // The default shows `dep`, so leaving `gate` out cannot hide it.
+    await expect(completeRecipientSigning({ ...base, fieldValues: {} })).rejects.toThrow('Required field TEXT not filled');
+    const stored: Record<string, string> = {};
+    persistInto(stored);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { dep: 'ok' } })).rejects.toThrow('reached persistence');
+    expect(stored).toEqual({ gate: 'yes', dep: 'ok' });
+  });
+});

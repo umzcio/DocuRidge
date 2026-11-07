@@ -956,6 +956,28 @@ export async function completeRecipientSigning(args: {
       condition?: { whenFieldId: string; equals: string };
     };
   }
+
+  // The values below are settled before visibility is worked out, since they
+  // can decide a condition.
+  //
+  // A read-only field carries the sender's text whatever is posted. The seal
+  // draws `value` only and the default lives apart from it, so a missing or
+  // empty submission would seal the field blank: the default takes its place.
+  for (const f of fields) {
+    if (!getMeta(f).readOnly) continue;
+    const posted = args.fieldValues[f.id];
+    if (!f.defaultValue) {
+      if (posted) throw new Error(`Field "${f.type}" is read-only and cannot be modified`);
+      continue;
+    }
+    const locked = toDrawableText(f.defaultValue, { multiline: f.type === 'ADDRESS' });
+    if (locked === null) throw new Error(UNSUPPORTED_TEXT_MESSAGE);
+    if (posted && posted !== locked) {
+      throw new Error(`Field "${f.type}" is read-only and cannot be modified`);
+    }
+    args.fieldValues[f.id] = locked;
+  }
+
   // Visibility is derived from the envelope's stored field values + the
   // submitted values (later recipients can have conditions referencing
   // earlier recipients' fields). The lookup is only ever read at the ids this
