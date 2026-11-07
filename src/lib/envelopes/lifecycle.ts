@@ -46,6 +46,7 @@ import { FieldCapError, assertFieldCaps } from './field-caps';
 import { MAX_FIELD_VALUE_LENGTH } from '../fields/pattern';
 import { testFieldPattern } from '../fields/pattern-server';
 import { UNSUPPORTED_TEXT_MESSAGE, isSingleLineText, toDrawableText } from '../storable-text';
+import { VOID_REASON_MAX, VOID_REASON_TOO_LONG_MESSAGE } from './void-reason';
 
 const log = childLogger({ module: 'envelope-lifecycle' });
 
@@ -2261,11 +2262,17 @@ export async function declineEnvelope(args: {
   });
 }
 
+/**
+ * Void an envelope that is not yet completed. Callers bound the reason
+ * themselves; it is checked here too, before anything is read or written,
+ * because it is kept for good in `voidReason` and in the audit chain.
+ */
 export async function voidEnvelope(args: {
   ctx: AuthnContext;
   envelopeId: string;
   reason: string;
 }): Promise<void> {
+  if (args.reason.length > VOID_REASON_MAX) throw new Error(VOID_REASON_TOO_LONG_MESSAGE);
   const env = await prisma.envelope.findFirst({
     where: { id: args.envelopeId, orgId: args.ctx.orgId, deletedAt: null },
   });

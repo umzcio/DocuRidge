@@ -3,6 +3,7 @@
 import { useActionState, useState } from 'react';
 import { useFormStatus } from 'react-dom';
 import { voidEnvelopeAction, type VoidActionState } from './actions';
+import { VOID_REASON_MAX } from '@/lib/envelopes/void-reason';
 import {
   Dialog,
   DialogContent,
@@ -39,7 +40,7 @@ export function VoidEnvelopeButton({ envelopeId }: { envelopeId: string }) {
             <input type="hidden" name="envelopeId" value={envelopeId} />
             <label className="block text-sm">
               <span className="block font-medium text-foreground">Reason</span>
-              <textarea name="reason" required rows={3} className="mt-1 block w-full rounded-md border border-input px-3 py-2 text-sm" />
+              <textarea name="reason" required maxLength={VOID_REASON_MAX} rows={3} className="mt-1 block w-full rounded-md border border-input px-3 py-2 text-sm" />
             </label>
             {state.error && (
               <div role="alert" className="rounded-md border border-destructive-border bg-destructive-bg p-3 text-sm text-destructive">

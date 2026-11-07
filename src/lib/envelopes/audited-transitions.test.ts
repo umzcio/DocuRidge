@@ -328,6 +328,7 @@ import { SealedContentStructureError } from '../pdf/page-tree';
 import { CanonicalSealSourceError } from '../pdf/seal-errors';
 import { PdfDecodeLimitError, getPdfDecodeLimits } from '../pdf/decode-limits';
 import { PdfWorkerError } from '../pdf-worker/errors';
+import { VOID_REASON_MAX } from './void-reason';
 import { dispatchWebhooks } from '../webhooks/dispatch';
 import { MAX_SEAL_FENCE_MS, SEAL_FENCE_WAIT_MS, prepareEnvelopeEvent, recordEnvelopeEvent } from '../audit/envelope';
 
@@ -887,6 +888,25 @@ describe('terminal transitions: exactly one of sign, decline, void, expiry, comp
 
     expect(db.state.envelope.status).toBe('COMPLETED');
     expect(types()).not.toContain('envelope.voided_by_sender');
+  });
+
+  it('SECURITY: refuses a void reason over VOID_REASON_MAX before writing anything', async () => {
+    // Defence in depth for any caller that skips its own bound: the reason is
+    // stored in voidReason and in the append-only audit chain.
+    await expect(voidEnvelope({ ctx: adminCtx, envelopeId: 'env1', reason: 'x'.repeat(VOID_REASON_MAX + 1) }))
+      .rejects.toThrow(/at most 1000 characters/);
+
+    expect(db.state.envelope.status).toBe('IN_PROGRESS');
+    expect(db.state.envelope.voidReason).toBeUndefined();
+    expect(types()).not.toContain('envelope.voided_by_sender');
+  });
+
+  it('voids with a reason of exactly VOID_REASON_MAX characters', async () => {
+    const reason = 'x'.repeat(VOID_REASON_MAX);
+    await voidEnvelope({ ctx: adminCtx, envelopeId: 'env1', reason });
+
+    expect(db.state.envelope).toMatchObject({ status: 'VOIDED', voidReason: reason });
+    expect(db.state.audit.find((e) => e.type === 'envelope.voided_by_sender')?.data).toEqual({ reason });
   });
 });
 

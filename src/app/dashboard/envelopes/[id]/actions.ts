@@ -15,6 +15,11 @@ import {
 } from '@/lib/envelopes/lifecycle';
 import { createDraft, addEnvelopeFile, addRecipient, addField } from '@/lib/envelopes/service';
 import { DOCUMENT_WORK_BUSY_MESSAGE, beginDocumentWork } from '@/lib/envelopes/document-work';
+import {
+  DEFAULT_BULK_VOID_REASON,
+  VOID_REASON_MAX,
+  VOID_REASON_TOO_LONG_MESSAGE,
+} from '@/lib/envelopes/void-reason';
 import { commitWithEnvelopeEvents, recordEnvelopeEvent } from '@/lib/audit/envelope';
 import {
   CorrectEnvelopeSchema,
@@ -46,7 +51,7 @@ export async function voidEnvelopeAction(
   const parsed = z
     .object({
       envelopeId: z.string().min(1),
-      reason: z.string().trim().min(1, 'Reason is required').max(1000),
+      reason: z.string().trim().min(1, 'Reason is required').max(VOID_REASON_MAX, VOID_REASON_TOO_LONG_MESSAGE),
     })
     .safeParse({
       envelopeId: formData.get('envelopeId'),
@@ -464,13 +469,24 @@ export async function forwardCompletedAction(
  * caller's org and be in SENT or IN_PROGRESS — anything else is silently
  * skipped (we don't error the whole batch on one mismatch). Reason is
  * shared across all voided envelopes; defaults to "Voided in bulk by sender".
+ * The UI sends no reason, but a crafted form can: it is held to the single
+ * void's VOID_REASON_MAX, and an oversized one refuses the whole batch
+ * before anything is read or written.
  */
 export async function bulkVoidAction(formData: FormData): Promise<void> {
   const session = await getSession();
   if (!session) throw new Error('Sign in required.');
   const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
   const ids = formData.getAll('ids').map(String).filter(Boolean);
-  const reason = String(formData.get('reason') ?? '').trim() || 'Voided in bulk by sender';
+  const parsedReason = z
+    .string()
+    .trim()
+    .max(VOID_REASON_MAX, VOID_REASON_TOO_LONG_MESSAGE)
+    .safeParse(String(formData.get('reason') ?? ''));
+  if (!parsedReason.success) {
+    throw new Error(parsedReason.error.errors[0]?.message ?? VOID_REASON_TOO_LONG_MESSAGE);
+  }
+  const reason = parsedReason.data || DEFAULT_BULK_VOID_REASON;
   if (ids.length === 0) return;
 
   // Authz + status filter via a single query.

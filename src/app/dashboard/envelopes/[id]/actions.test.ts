@@ -59,7 +59,14 @@ vi.mock('@/lib/prisma', () => ({
   },
 }));
 
-import { bulkDeleteDraftsAction, correctEnvelopeAction, forwardCompletedAction } from './actions';
+import {
+  bulkDeleteDraftsAction,
+  bulkVoidAction,
+  correctEnvelopeAction,
+  forwardCompletedAction,
+  voidEnvelopeAction,
+} from './actions';
+import { VOID_REASON_MAX } from '@/lib/envelopes/void-reason';
 
 type Role = 'ADMIN' | 'SENDER' | 'VIEWER';
 function actAs(userId: string, role: Role) {
@@ -279,5 +286,52 @@ describe('forwardCompletedAction — send permission', () => {
     const result = await forwardCompletedAction({ ok: false }, forwardForm());
     expect(result.error ?? '').not.toMatch(/permission to forward/);
     expect(mocks.envelopeFindFirst).toHaveBeenCalled();
+  });
+});
+
+describe('void reason — bounded on the single and the bulk path', () => {
+  function bulkForm(reason?: string): FormData {
+    const data = new FormData();
+    data.append('ids', 'env_1');
+    data.append('ids', 'env_2');
+    if (reason !== undefined) data.set('reason', reason);
+    return data;
+  }
+
+  beforeEach(() => {
+    mocks.envelopeFindMany.mockResolvedValue([{ id: 'env_1' }, { id: 'env_2' }]);
+  });
+
+  it('SECURITY: bulk void refuses a reason over VOID_REASON_MAX before loading or voiding anything', async () => {
+    // The voidReason column and the audit chain keep it for good, and the
+    // dashboard lists reload it on every render.
+    await expect(bulkVoidAction(bulkForm('x'.repeat(VOID_REASON_MAX + 1)))).rejects.toThrow(/at most 1000 characters/);
+    expect(mocks.envelopeFindMany).not.toHaveBeenCalled();
+    expect(mocks.voidEnvelope).not.toHaveBeenCalled();
+  });
+
+  it('bulk void passes a reason of exactly VOID_REASON_MAX characters, trimmed', async () => {
+    const reason = 'y'.repeat(VOID_REASON_MAX);
+    await bulkVoidAction(bulkForm(`  ${reason}  `));
+    expect(mocks.voidEnvelope).toHaveBeenCalledTimes(2);
+    for (const call of mocks.voidEnvelope.mock.calls) expect((call[0] as { reason: string }).reason).toBe(reason);
+  });
+
+  it('bulk void with no reason, or only spaces, uses the default reason', async () => {
+    await bulkVoidAction(bulkForm());
+    await bulkVoidAction(bulkForm('   '));
+    expect(mocks.voidEnvelope).toHaveBeenCalledTimes(4);
+    for (const call of mocks.voidEnvelope.mock.calls) {
+      expect((call[0] as { reason: string }).reason).toBe('Voided in bulk by sender');
+    }
+  });
+
+  it('single void refuses a reason over VOID_REASON_MAX', async () => {
+    const data = new FormData();
+    data.set('envelopeId', 'env_1');
+    data.set('reason', 'x'.repeat(VOID_REASON_MAX + 1));
+    const result = await voidEnvelopeAction({ ok: false }, data);
+    expect(result.ok).toBe(false);
+    expect(mocks.voidEnvelope).not.toHaveBeenCalled();
   });
 });
