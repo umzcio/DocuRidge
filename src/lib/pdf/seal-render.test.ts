@@ -24,6 +24,7 @@ import { verifySealedPdf } from '../verify/sealed-pdf';
 import { makeTestKey, solidPng, type TestKey } from '../verify/__fixtures__/sealed-pdf';
 import { UNEMBEDDABLE_VARIANTS, pageTreeVariantPdf } from './__fixtures__/page-tree-variants-pdf';
 import { canonicalizeUploadedPdf } from './canonicalize';
+import { rasterPage } from './__fixtures__/raster';
 
 const MiB = 1024 * 1024;
 let key: TestKey;
@@ -367,6 +368,49 @@ describe('renderSealedEnvelope', () => {
       { kind: 'drawing_image_embed_failed', recipientId: 'r1', fieldType: 'DRAWING' },
       { kind: 'stamp_image_embed_failed', recipientId: 'r1', fieldType: 'STAMP' },
     ]);
+  });
+
+  it('draws a field value only inside its box, however long or padded', async () => {
+    // One blank 612x792 page; each field is a row of its own, 0.2 of the
+    // page wide, so any glyph outside its box is ink outside every box.
+    const blank = await PDFDocument.create();
+    blank.addPage([612, 792]);
+    const at = (row: number, type: string, value: string | null, extra: Record<string, unknown> = {}) => ({
+      type, page: 1, x: 0.1, y: 0.1 * row, w: 0.2, h: type === 'ADDRESS' || type === 'NOTE' ? 0.06 : 0.03,
+      value, recipientId: 'r1', meta: null, ...extra,
+    });
+    const fields = [
+      at(1, 'TEXT', `X${' '.repeat(400)}AND ALL RIGHTS`),
+      at(2, 'TEXT', `X${'\u00a0'.repeat(400)}AND ALL RIGHTS`),
+      at(3, 'TEXT', 'W'.repeat(120)),
+      at(4, 'COMPANY', `${'A'.repeat(5000)} ${'i'.repeat(5000)}`),
+      at(5, 'ADDRESS', `1 Main St\n${'Suite 100 '.repeat(60)}`),
+      at(6, 'NOTE', null, { meta: { noteText: `${'see clause '.repeat(80)}\nok` } }),
+      at(7, 'TEXT', 'Jane Doe'),
+      at(8, 'ADDRESS', '1 Main St\nSpringfield'),
+    ];
+    const bytes = await renderSealedEnvelope(input([{ bytes: await canonical(await blank.save()), fields }]), signer());
+
+    const raster = await rasterPage(bytes, 1);
+    const boxes = fields.map((f) => ({ x: f.x * 612, y: f.y * 792, width: f.w * 612, height: f.h * 792 }));
+    const inBox = (x: number, y: number) =>
+      boxes.some((b) => x >= b.x - 1 && x <= b.x + b.width + 1 && y >= b.y - 1 && y <= b.y + b.height + 1);
+    const outside: [number, number][] = [];
+    for (let y = 0; y < raster.height; y++) {
+      for (let x = 0; x < raster.width; x++) if (raster.dark[y * raster.width + x] && !inBox(x, y)) outside.push([x, y]);
+    }
+    expect(outside.slice(0, 5)).toEqual([]);
+
+    // What is drawn: whitespace runs collapsed (as the signing page shows a
+    // value), a value too wide for its box cut with "...", and a value that
+    // fits drawn whole.
+    const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise;
+    const drawn = await pdf.getPage(1).then((page) => page.getTextContent())
+      .then((content) => content.items.map((item) => ('str' in item ? item.str : '')).filter(Boolean));
+    await pdf.destroy();
+    expect(drawn.slice(0, 4)).toEqual(['X AND ALL RIGHTS', 'X AND ALL RIGHTS', expect.stringMatching(/^W+\.\.\.$/), expect.stringMatching(/^A+\.\.\.$/)]);
+    expect(drawn).toEqual(expect.arrayContaining(['Jane Doe', '1 Main St', 'Springfield', 'ok']));
+    expect(drawn.filter((text) => text.endsWith('...'))).toHaveLength(4);
   });
 });
 

@@ -80,7 +80,9 @@ export function drawnWidth(text: string, font: PDFFont, size: number): number {
  * is 191/1000 em, so no more than about 370 characters ever fit: cutting a
  * longer (WinAnsi-safe, so one unit per character) text here first gives the
  * same result. Stored names and filenames from before their caps can be
- * arbitrarily long.
+ * arbitrarily long. A sealed field value (seal-render.ts) can be drawn
+ * smaller in a wider box, where more would fit: the cut then shortens what
+ * is shown, and what is shown still fits.
  */
 const FIT_TEXT_MAX_CHARS = 512;
 

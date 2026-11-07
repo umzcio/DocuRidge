@@ -608,6 +608,16 @@ async function stampField(args: {
   }
 }
 
+/**
+ * A one-line value centred in its box. A value too wide for the box at the
+ * smallest size the shrinking reaches is cut with "..." (`fitText`) rather
+ * than drawn past the box's edges, where it could land beside the page's
+ * own text or over another field: the sealed file never holds the part the
+ * signing page could not show either. Runs of spaces (whitespace, after
+ * `winAnsiSafe`) are collapsed and the ends trimmed, as the signing page
+ * shows the value, so padding cannot move a short value off its place.
+ * Widths are measured as `drawText` draws them (`drawnWidth`).
+ */
 function drawCenteredText(
   page: PDFPage,
   text: string,
@@ -615,15 +625,17 @@ function drawCenteredText(
   font: PDFFont,
 ) {
   if (!text) return;
-  const safe = winAnsiSafe(text, font);
+  const safe = winAnsiSafe(text, font).replace(/ {2,}/g, ' ').trim();
+  const room = box.width * 0.95;
   let size = Math.min(box.height * 0.7, 14);
   for (let i = 0; i < 6; i++) {
-    const w = font.widthOfTextAtSize(safe, size);
-    if (w <= box.width * 0.95) break;
+    if (drawnWidth(safe, font, size) <= room) break;
     size *= 0.85;
   }
-  const w = font.widthOfTextAtSize(safe, size);
-  page.drawText(safe, {
+  const shown = fitText(safe, room, font, size);
+  if (!shown) return;
+  const w = drawnWidth(shown, font, size);
+  page.drawText(shown, {
     x: box.x + (box.width - w) / 2,
     y: box.y + (box.height - size) / 2,
     size,
@@ -635,7 +647,9 @@ function drawCenteredText(
 /**
  * Render multi-line text top-down inside the box. Used by ADDRESS fields and
  * any future free-form multi-line value. Splits on user-provided newlines and
- * shrinks size until each line fits the width.
+ * shrinks size until each line fits the width; a line still too wide after
+ * that is cut with "..." (`fitText`) at the box's inner edge, as
+ * `drawCenteredText` cuts a one-line value.
  */
 function drawWrappedLines(
   page: PDFPage,
@@ -649,7 +663,7 @@ function drawWrappedLines(
   const lineHeightFactor = 1.25;
   let size = Math.min(box.height / (rawLines.length * lineHeightFactor), 12);
   for (let i = 0; i < 6; i++) {
-    const widest = Math.max(...rawLines.map((l) => font.widthOfTextAtSize(l, size)));
+    const widest = Math.max(...rawLines.map((l) => drawnWidth(l, font, size)));
     if (widest <= box.width * 0.95) break;
     size *= 0.85;
   }
@@ -657,7 +671,10 @@ function drawWrappedLines(
   const totalH = rawLines.length * lineH;
   const startY = box.y + (box.height + totalH) / 2 - size;
   for (let i = 0; i < rawLines.length; i++) {
-    page.drawText(rawLines[i]!, {
+    // Drawn from 4pt inside the left edge, so it must end 4pt inside the right.
+    const line = fitText(rawLines[i]!, box.width - 8, font, size);
+    if (!line) continue;
+    page.drawText(line, {
       x: box.x + 4,
       y: startY - i * lineH,
       size,
