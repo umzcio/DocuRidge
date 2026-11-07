@@ -57,7 +57,7 @@ export type CanonicalRefusalKey =
  * (canonical-result.ts), which the parent stamps on rows and checks each
  * reported version against: bump both together.
  */
-export const CANONICALIZER_VERSION = 4;
+export const CANONICALIZER_VERSION = 5;
 
 export type CanonicalizeResult =
   | { ok: true; bytes: Uint8Array; pageCount: number; sealCost: PdfSealCost }

@@ -53,8 +53,16 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      viewers do.
  *      Copies of earlier versions were never checked for that, so the
  *      seal's own check keeps running on them and refuses one that does.
+ *   5. Content streams are also refused when pdf.js clips them otherwise
+ *      than other viewers: `W`/`W*` with no path open, a `Do` inside a text
+ *      object, an `ET` with no `BT`, `d0`/`d1` anywhere but as a Type3
+ *      glyph's first operator, `BT`/`ET` in a glyph, and a glyph whose
+ *      first operator is `d1` that may mark outside the box it declares.
+ *      Glyphs are read from any font's /CharProcs, and a Type0 font with a
+ *      Type3 descendant is refused. The seal's check runs on copies of
+ *      earlier versions and refuses these too.
  */
-export const CURRENT_CANONICAL_VERSION = 4;
+export const CURRENT_CANONICAL_VERSION = 5;
 
 /** Shown to the sender for each refusal; the child's own text never is (but see parseCanonicalizeResult). */
 export const CANONICAL_REFUSAL_MESSAGES: Record<CanonicalRefusalKey, string> = {

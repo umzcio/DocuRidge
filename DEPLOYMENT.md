@@ -129,7 +129,12 @@ Flags:
   open, or runs a `Do` with a path open, which pdf.js carries into the
   content after it. A version 1 to 3 copy holding such a stream is refused
   when it is sealed, by the same check; `--recanonicalize` moves that refusal
-  to send for drafts.)
+  to send for drafts. Version 5 also refuses content pdf.js clips otherwise
+  than other viewers: a `W` with no path, a `Do` inside a text object, an
+  `ET` with no `BT`, `d0`/`d1` outside a Type3 glyph's first operator, a
+  glyph that runs `BT`/`ET` or draws outside its `d1` box, and a Type0 font
+  with a Type3 descendant. A version 1 to 4 copy holding one is refused when
+  it is sealed, in the same way.)
 - `--verify`: instead of canonicalizing, reads every stored canonical copy
   and checks it against the sha256 its row records. Rows without a copy are
   counted as `unsettled` and not listed. It never changes a row.
