@@ -54,6 +54,8 @@ export interface SealRenderField {
   recipientId: string;
   /** JSON meta — used by NOTE (text), STAMP (image), and others. */
   meta?: unknown;
+  /** The field's `required`; read only for an empty DATE (`stampField`). */
+  required?: boolean;
 }
 
 export interface SealRenderRecipient {
@@ -473,7 +475,19 @@ async function stampField(args: {
       return;
     }
     case 'DATE': {
-      drawCenteredText(page, field.value || new Date().toISOString().slice(0, 10), box, font);
+      if (field.value) {
+        drawCenteredText(page, field.value, box, font);
+        return;
+      }
+      // The signing commit stores the date in every DATE it dates: a
+      // required one that is shown, and an optional one the signer filled.
+      // An empty one is therefore optional and left blank, or hidden by its
+      // condition, and gets no date. Rows signed before that could also hold
+      // a required DATE posted empty, which the seal then dated with its own
+      // UTC day; a required DATE without a condition keeps that, so an
+      // envelope signed then and sealed now reads as it would have.
+      const conditional = !!(field.meta as { condition?: unknown } | null | undefined)?.condition;
+      if (field.required && !conditional) drawCenteredText(page, new Date().toISOString().slice(0, 10), box, font);
       return;
     }
     case 'CHECKBOX': {

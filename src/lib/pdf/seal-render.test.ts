@@ -412,6 +412,36 @@ describe('renderSealedEnvelope', () => {
     expect(drawn).toEqual(expect.arrayContaining(['Jane Doe', '1 Main St', 'Springfield', 'ok']));
     expect(drawn.filter((text) => text.endsWith('...'))).toHaveLength(4);
   });
+
+  it('draws no date for an empty DATE unless it is required and shown whatever the other values', async () => {
+    const blank = await PDFDocument.create();
+    blank.addPage([612, 792]);
+    const at = (row: number, value: string | null, extra: Record<string, unknown> = {}) => ({
+      type: 'DATE', page: 1, x: 0.1, y: 0.1 * row, w: 0.3, h: 0.03, value, recipientId: 'r1', meta: null, ...extra,
+    });
+    const hiddenUnless = { condition: { whenFieldId: 'cb', equals: 'true' } };
+    const fields = [
+      // An optional DATE the signer left blank: the signing commit stores nothing.
+      at(1, null),
+      at(2, ''),
+      at(3, null, { required: false }),
+      // A DATE its condition hid: the signing commit strips its value.
+      at(4, null, { required: true, meta: hiddenUnless }),
+      at(5, '2026-10-24'),
+      at(6, '2026-10-25', { required: true, meta: hiddenUnless }),
+      // A required DATE stored empty before the commit dated every one: as
+      // that envelope would have been sealed then, with the seal's date.
+      at(7, '', { required: true }),
+    ];
+    const today = new Date().toISOString().slice(0, 10);
+    const bytes = await renderSealedEnvelope(input([{ bytes: await canonical(await blank.save()), fields }]), signer());
+
+    const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise;
+    const drawn = await pdf.getPage(1).then((page) => page.getTextContent())
+      .then((content) => content.items.map((item) => ('str' in item ? item.str : '')).filter(Boolean));
+    await pdf.destroy();
+    expect(drawn).toEqual(['2026-10-24', '2026-10-25', today]);
+  });
 });
 
 /** Each text line drawn on `page`: its font size, position and text. */
