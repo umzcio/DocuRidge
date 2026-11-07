@@ -522,6 +522,18 @@ export const PATH_AT_TEXT_SHOW = {
 } as const;
 
 /**
+ * A clip built inside a text object: pdf.js runs each path operator there
+ * between a save and a restore of its own, so it drops the clip to a small
+ * square away from SQUARE_REGION and fills the whole page; other viewers
+ * clip to that square and leave SQUARE_REGION blank. The control builds the
+ * same clip outside the text object.
+ */
+export const CLIP_IN_TEXT_OBJECT = {
+  attack: '0 g BT 400 400 50 50 re W 400 400 10 10 re n ET 0 0 600 800 re f',
+  control: '0 g BT ET 400 400 50 50 re W 400 400 10 10 re n 0 0 600 800 re f',
+} as const;
+
+/**
  * One page that runs `pageContent` with /GS1 an ExtGState whose luminosity
  * soft mask is all white, so it masks nothing: pdf.js draws what follows
  * `/GS1 gs` on a scratch canvas, without the path built before it.

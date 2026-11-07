@@ -47,9 +47,10 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *   4. Each page's content form ends with an `n`, so a path the page leaves
  *      open is ended before the flattened widgets, and a content stream that
  *      leaves a path or a text object open, or runs anything but path
- *      construction or `W`/`W*` with a path open, is refused: pdf.js
- *      carries either into the content that runs next, or drops or moves
- *      the path where other viewers do not.
+ *      construction or `W`/`W*` with a path open, or builds a path inside a
+ *      text object, is refused: pdf.js carries either into the content that
+ *      runs next, or drops or moves the path or its clip where other
+ *      viewers do not.
  *      Copies of earlier versions were never checked for that, so the
  *      seal's own check keeps running on them and refuses one that does.
  */

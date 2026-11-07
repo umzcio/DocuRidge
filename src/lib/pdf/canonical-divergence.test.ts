@@ -25,7 +25,7 @@ import {
   resourcelessAppearancePdf, sharedAppearanceVariedRectsPdf, sharedClippingAppearancePdf, sharedContentPagesPdf, sharedMemberPagesPdf,
   sharedWidgetPdf, softMaskRestorePdf, splitInlineOptionalContentPdf, surplusRestorePdf, widgetAppearancePdf,
   widgetSurplusRestorePdf, formCallPdf, LEFTOVER_PATH_FORM, PATH_AT_DO, TEXT_CLIP_LEFT_OPEN, widgetAfterPageEndPdf,
-  PATH_AT_TEXT_SHOW, type3GlyphPdf, OPERATOR_IN_OPEN_PATH,
+  PATH_AT_TEXT_SHOW, type3GlyphPdf, OPERATOR_IN_OPEN_PATH, CLIP_IN_TEXT_OBJECT,
 } from './__fixtures__/divergence-pdf';
 
 function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true }> {
@@ -181,6 +181,15 @@ describe('a path or text clip left open does not cross into other content', () =
       expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
     },
   );
+
+  it('refuses a clip built inside a text object, which pdf.js alone drops', async () => {
+    const original = await contentArrayPdf([CLIP_IN_TEXT_OBJECT.attack]);
+    expect(await pageInk(original, SQUARE_REGION)).toBeGreaterThan(0.99);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await contentArrayPdf([CLIP_IN_TEXT_OBJECT.control])));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBe(0);
+  });
 
   it('ends a path the page content leaves open, so a widget flattened after it still draws', async () => {
     const original = await widgetAfterPageEndPdf('100 300 200 -200 re');

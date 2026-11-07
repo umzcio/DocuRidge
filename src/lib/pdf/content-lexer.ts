@@ -759,6 +759,7 @@ export type GraphicsStateBalance =
   | 'balanced'
   | 'restores_below_start'
   | 'path_left_open'
+  | 'path_in_text_object'
   | 'text_left_open'
   | 'unreadable';
 
@@ -796,6 +797,12 @@ const TEXT_SHOW = new Set(['Tj', 'TJ', "'", '"']);
  *     disappears in pdf.js alone. So any operator pdf.js runs (one it does
  *     not know, or drops for want of operands, runs nothing) other than
  *     those is refused while a path is open;
+ *   - `'path_in_text_object'`: a path operator comes between `BT` and `ET`,
+ *     which ISO 32000 does not allow. pdf.js (buildPath, while
+ *     `parsingText`) runs each such operator between a save and a restore
+ *     of its own, so a clip marked on that path is dropped and the current
+ *     point is reset, where other viewers keep both. Only `BT` starts a text
+ *     object here, as in pdf.js: text shown outside one does not;
  *   - `'text_left_open'`: the stream ends inside a text object (after `BT`,
  *     or after text shown outside one, which pdf.js runs too) with no `ET`.
  *     Text shown in a clipping mode (`Tr` 4 to 7) is held for a clip that
@@ -813,6 +820,8 @@ const TEXT_SHOW = new Set(['Tj', 'TJ', "'", '"']);
 export function graphicsStateBalance(bytes: Uint8Array): GraphicsStateBalance {
   let depth = 0;
   let pathOpen = false;
+  // pdf.js's `parsingText`: from `BT` to `ET` only, unlike `textOpen`.
+  let inTextObject = false;
   let textOpen = false;
   try {
     const preprocessor = new Preprocessor(bytes);
@@ -821,15 +830,20 @@ export function graphicsStateBalance(bytes: Uint8Array): GraphicsStateBalance {
         if (PATH_END.has(operator)) pathOpen = false;
         else if (!PATH_CONSTRUCTION.has(operator) && !PATH_CLIP.has(operator)) return 'path_left_open';
       } else if (PATH_CONSTRUCTION.has(operator)) {
+        if (inTextObject) return 'path_in_text_object';
         pathOpen = true;
       } else if (operator === 'q') {
         depth++;
       } else if (operator === 'Q') {
         if (depth === 0) return 'restores_below_start';
         depth--;
-      } else if (operator === 'BT' || TEXT_SHOW.has(operator)) {
+      } else if (operator === 'BT') {
+        inTextObject = true;
+        textOpen = true;
+      } else if (TEXT_SHOW.has(operator)) {
         textOpen = true;
       } else if (operator === 'ET') {
+        inTextObject = false;
         textOpen = false;
       }
     }

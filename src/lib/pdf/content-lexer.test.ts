@@ -135,6 +135,26 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('0 0 1 1 re 0.5 cm f')).toBe('balanced');
   });
 
+  it('flags path construction inside a text object', () => {
+    // ISO 32000 allows no path inside BT ... ET. pdf.js 4.10 runs each such
+    // path operator between a save and a restore of its own (buildPath with
+    // parsingText), which drops a clip marked on it and its current point.
+    expect(balance('BT 400 400 50 50 re W 400 400 10 10 re n ET')).toBe('path_in_text_object');
+    expect(balance('BT 400 400 m W 450 400 l 450 450 l h n ET')).toBe('path_in_text_object');
+    expect(balance('BT 100 100 m 300 100 l 300 300 100 300 v h f ET')).toBe('path_in_text_object');
+    for (const build of ['0 0 m', '1 1 l', '1 2 3 4 5 6 c', '1 2 3 4 v', '1 2 3 4 y', 'h', '0 0 1 1 re']) {
+      expect(balance(`BT ${build} n ET`)).toBe('path_in_text_object');
+    }
+    // A path built before `BT` or after `ET` is outside the text object.
+    expect(balance('0 0 1 1 re f BT ET 0 0 1 1 re f')).toBe('balanced');
+    // pdf.js tracks only `BT` ... `ET`: text shown outside a text object
+    // does not start one, and an `ET` ends it.
+    expect(balance('(a) Tj ET 0 0 1 1 re f')).toBe('balanced');
+    expect(balance('BT ET ET 0 0 1 1 re f')).toBe('balanced');
+    // Painting operators with no path build nothing.
+    expect(balance('BT n f ET')).toBe('balanced');
+  });
+
   it('flags text left open at the end of the stream', () => {
     // pdf.js adds text shown in a clipping mode to a clip it applies at the
     // next `ET` it runs, which may be the caller's.
