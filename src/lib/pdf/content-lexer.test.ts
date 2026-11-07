@@ -19,16 +19,21 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('1 0 0 1 0 0 cm Q')).toBe('restores_below_start');
   });
 
-  it('splits run-together operators as pdf.js does', () => {
-    // `QQQ` is three restores to pdf.js; `qQ` a save and a restore.
-    expect(balance('q QQ')).toBe('restores_below_start');
-    expect(balance('qQ')).toBe('balanced');
-    expect(balance('BT ET BTQ')).toBe('restores_below_start');
-    expect(balance('q 0 0 m 10 10 lSQ')).toBe('balanced');
-    // A word that starts with an operator is split after it (`Q` then `uux`);
-    // one that does not stays one unknown word.
-    expect(balance('Quux')).toBe('restores_below_start');
+  it('refuses tokens run together, which pdf.js splits and PDFium reads as one keyword', () => {
+    // `QQQ` is three restores to pdf.js, `gq` a colour and a save, `0g` a
+    // number and a colour; PDFium reads each as one unknown keyword and
+    // drops the operands before it.
+    for (const run of ['q QQ', 'qQ', 'BT ET BTQ', 'q 0 0 m 10 10 lSQ', 'Quux', '1 gq Q', '0g', '1 g 0g 0 0 1 1 re f',
+      '0 g 100 100 200 200re f', '0 g 100 100 200 200 ref', '0 0 1 1 ren', 'q1 0 0 1 0 0 cm Q', 'BT/F1 1 Tf(a)Tj ETq Q',
+      '0 g 0x1 0 1 1 re f', '\x80q']) {
+      expect(balance(run)).toBe('unreadable');
+    }
+    // A word that starts with no operator is one unknown word to both.
     expect(balance('xQ')).toBe('balanced');
+    // Tokens end at whitespace or a delimiter.
+    expect(balance('q[1 2]0 d/GS1 gs/P<<>>BDC%c\nEMC Q')).toBe('balanced');
+    expect(balance('BT/F1 1 Tf(a)Tj[(b)1]TJ ET')).toBe('balanced');
+    expect(balance('0 g\t0\r0\n1\f1\x00re f')).toBe('balanced');
   });
 
   it('runs nothing inside strings, names, comments, arrays or dictionaries', () => {
@@ -50,6 +55,11 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('q BI /W 1 /H 1 /F /AHx ID 51>EI Q')).toBe('balanced');
     // But a restore after the image is still read.
     expect(balance('BI /W 1 /H 1 ID x EI Q')).toBe('restores_below_start');
+    // The end search reads what follows an `EI` as pdf.js does, leniently
+    // (`1-1` is a number to it, `xy` no operator), so this `EI` is data...
+    expect(balance('q BI /W 4 /H 1 /CS /G /BPC 8 ID ab EI 1-1xy EI Q')).toBe('balanced');
+    // ...while what follows the `EI` that ends the image is read strictly.
+    expect(balance('q BI /W 1 /H 1 /CS /G /BPC 8 ID x EI 1 gq Q')).toBe('unreadable');
   });
 
   it('reports a stream pdf.js stops reading', () => {
@@ -77,8 +87,8 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     for (const number of ['200', '-200', '+200', '200.', '.5', '-.5', '+.5', '0.000001', '007']) {
       expect(balance(`0 g 100 100 200 ${number} re f`)).toBe('balanced');
     }
-    // A number ends at a delimiter or an operator, as before.
-    expect(balance('0 g 0 0 1 1re f BT [1(a)2] TJ ET')).toBe('balanced');
+    // A number ends at a delimiter, as before.
+    expect(balance('0 g 0 0 1 1 re f BT [1(a)2] TJ ET')).toBe('balanced');
   });
 
   it('stops where pdf.js stops: a restore after the error does not run', () => {
@@ -94,8 +104,6 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
       expect(balance(`0 0 1 1 re ${paint}`)).toBe('balanced');
     }
     expect(balance('0 0 1 1 re n /F1 Do')).toBe('balanced');
-    // `re` then `n`, split as pdf.js splits them.
-    expect(balance('0 0 1 1 ren')).toBe('balanced');
     // A path operator pdf.js drops for want of operands builds nothing.
     expect(balance('0 0 1 re')).toBe('balanced');
   });
@@ -159,7 +167,7 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('BT (a) Tj ET 0 0 1 1 re f')).toBe('balanced');
     expect(balance('0.5 0 0 0.5 0 0 cm /GS1 gs q 0 g 2 w 0 0 1 1 re W n /F1 Do Q')).toBe('balanced');
     // Operators pdf.js does not know, or drops for want of operands, run nothing.
-    expect(balance('0 0 1 1 re foo f')).toBe('balanced');
+    expect(balance('0 0 1 1 re xyz f')).toBe('balanced');
     expect(balance('0 0 1 1 re 0.5 cm f')).toBe('balanced');
   });
 

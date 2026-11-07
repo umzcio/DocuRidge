@@ -160,10 +160,21 @@ class ByteStream {
 /** Nesting of arrays and dictionaries past which this port gives up (pdf.js would recurse on). */
 const MAX_NESTING = 256;
 
+/**
+ * pdf.js's Lexer. A `strict` one (every one but the inline-image end
+ * search's) stops (`Stop`) where pdf.js reads a token otherwise than
+ * PDFium, which takes a whole run of regular characters (neither
+ * whitespace nor a delimiter) as one token: a number or a known operator
+ * that runs straight into more regular characters (`0g`, `200re`, `gq`,
+ * `ref`: pdf.js splits them, PDFium reads one unknown keyword and drops
+ * the operands), and the number spellings getNumber lists. The end search
+ * reads as pdf.js does, so that it ends an inline image where pdf.js does;
+ * what follows that end is then read strictly.
+ */
 class Lexer {
   currentChar = -1;
   beginInlineImagePos = -1;
-  constructor(readonly stream: ByteStream) {
+  constructor(readonly stream: ByteStream, readonly strict = true) {
     this.nextChar();
   }
 
@@ -176,29 +187,39 @@ class Lexer {
   }
 
   /**
-   * pdf.js reads some spellings leniently that PDFium, which reads a run of
-   * regular characters as one token, reads otherwise: an exponent (`2e2`
-   * is 200 to pdf.js), a minus sign in the middle (`2-00` is 200), a
-   * doubled sign (`--200` is -200), a sign followed by a newline (`-` then
-   * `200` on the next line is -200), and a second point or a `+`, where
-   * pdf.js ends the number and starts another (`1.2.3` is 1.2 and 0.3).
-   * Each stops the read here (`Stop`), so the stream is refused as one
+   * pdf.js reads some spellings leniently that PDFium reads otherwise: an
+   * exponent (`2e2` is 200 to pdf.js), a minus sign in the middle (`2-00`
+   * is 200), a doubled sign (`--200` is -200), a sign followed by a
+   * newline (`-` then `200` on the next line is -200), and a second point,
+   * a `+` or any other regular character, where pdf.js ends the number and
+   * reads on with a new token (`1.2.3` is 1.2 and 0.3, `0g` is 0 and `g`).
+   * A strict lexer stops at each (`Stop`), so the stream is refused as one
    * pdf.js cannot be shown to read as other viewers do. Like
    * upload-syntax.ts for an upload's objects, but stricter: there pdf-lib's
    * own reading is the other side, here every viewer's.
    */
   getNumber(): number {
+    const strict = this.strict;
     let ch = this.currentChar;
+    let eNotation = false;
     let divideBy = 0;
     let sign = 1;
     if (ch === 0x2d) {
       sign = -1;
       ch = this.nextChar();
-      if (ch === 0x2d) throw new Stop('Doubled sign in a number');
+      if (ch === 0x2d) {
+        if (strict) throw new Stop('Doubled sign in a number');
+        ch = this.nextChar();
+      }
     } else if (ch === 0x2b) {
       ch = this.nextChar();
     }
-    if (ch === 0x0a || ch === 0x0d) throw new Stop('Newline after the sign of a number');
+    if (ch === 0x0a || ch === 0x0d) {
+      if (strict) throw new Stop('Newline after the sign of a number');
+      do {
+        ch = this.nextChar();
+      } while (ch === 0x0a || ch === 0x0d);
+    }
     if (ch === 0x2e) {
       divideBy = 10;
       ch = this.nextChar();
@@ -208,25 +229,41 @@ class Lexer {
       throw new Stop('Invalid number');
     }
     let baseValue = ch - 0x30;
+    let powerValue = 0;
+    let powerValueSign = 1;
     while ((ch = this.nextChar()) >= 0) {
       if (ch >= 0x30 && ch <= 0x39) {
-        if (divideBy !== 0) divideBy *= 10;
-        baseValue = baseValue * 10 + (ch - 0x30);
+        const digit = ch - 0x30;
+        if (eNotation) {
+          powerValue = powerValue * 10 + digit;
+        } else {
+          if (divideBy !== 0) divideBy *= 10;
+          baseValue = baseValue * 10 + digit;
+        }
       } else if (ch === 0x2e) {
-        // pdf.js ends the number at a second point.
-        if (divideBy !== 0) throw new Stop('Second point in a number');
-        divideBy = 1;
-      } else if (ch === 0x2d || ch === 0x2b) {
-        // pdf.js reads on through a minus sign, and ends the number at a plus.
-        throw new Stop('Sign inside a number');
+        if (divideBy === 0) divideBy = 1;
+        else break;
+      } else if (ch === 0x2d) {
+        // pdf.js warns and reads on.
+        if (strict) throw new Stop('Sign inside a number');
       } else if (ch === 0x45 || ch === 0x65) {
-        // pdf.js reads on into an exponent when a digit or sign follows.
-        throw new Stop('Exponent in a number');
+        if (strict) throw new Stop('Exponent in a number');
+        ch = this.peekChar();
+        if (ch === 0x2b || ch === 0x2d) {
+          powerValueSign = ch === 0x2d ? -1 : 1;
+          this.nextChar();
+        } else if (ch < 0x30 || ch > 0x39) {
+          break;
+        }
+        eNotation = true;
       } else {
         break;
       }
     }
+    // A second point, a `+` or any other regular character: pdf.js starts a new token.
+    if (strict && ch >= 0 && !special(ch)) throw new Stop('A number runs into the next token');
     if (divideBy !== 0) baseValue /= divideBy;
+    if (eNotation) baseValue *= 10 ** (powerValueSign * powerValue);
     return sign * baseValue;
   }
 
@@ -397,6 +434,8 @@ class Lexer {
     if (ch < 0x20 || ch > 0x7f) {
       const nextCh = this.peekChar();
       if (nextCh >= 0x20 && nextCh <= 0x7f) {
+        // pdf.js ends this one-byte token there; PDFium reads on.
+        if (this.strict && !special(nextCh)) throw new Stop('A control or non-ASCII byte runs into the next token');
         this.nextChar();
         return Cmd.get(str);
       }
@@ -409,6 +448,9 @@ class Lexer {
       str = possibleCommand;
       knownCommandFound = OP_MAP[str] !== undefined;
     }
+    // pdf.js splits a known operator from the regular characters after it
+    // (`gq` is `g` then `q`); PDFium reads the run as one unknown keyword.
+    if (this.strict && ch >= 0 && !special(ch)) throw new Stop('An operator runs into the next token');
     if (str === 'true') return true;
     if (str === 'false') return false;
     if (str === 'null') return null;
@@ -576,7 +618,7 @@ class Parser {
           if (state !== 2) continue;
           // pdf.js lexes what follows with a fresh lexer; a throw there
           // ends the content stream, as here.
-          const tmpLexer = new Lexer(new ByteStream(followingBytes.slice()));
+          const tmpLexer = new Lexer(new ByteStream(followingBytes.slice()), false);
           let numArgs = 0;
           for (;;) {
             const nextObj = tmpLexer.getObj();

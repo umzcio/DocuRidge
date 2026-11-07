@@ -252,6 +252,9 @@ describe('assertGraphicsStateBalanced', () => {
     await expect(withForm('0 g 10 10 2e1 20 re f', '').then(assertGraphicsStateBalanced)).rejects.toThrow(/page content stream cannot be read to its end/);
     await expect(withForm('/Fx Do', '0 g 10 10 --20 20 re f').then(assertGraphicsStateBalanced)).rejects.toThrow(/Form XObject cannot be read to its end/);
     await expect(withForm('/Fx Do', '0 g 10 10 -20 20.5 re f').then(assertGraphicsStateBalanced)).resolves.toBeUndefined();
+    // Tokens run together likewise.
+    await expect(withForm('/Fx Do', '1 g 0g 10 10 20 20 re f').then(assertGraphicsStateBalanced)).rejects.toThrow(/Form XObject cannot be read to its end/);
+    await expect(withForm('/Fx Dog', '').then(assertGraphicsStateBalanced)).rejects.toThrow(/page content stream cannot be read to its end/);
   });
 
   it('refuses a clip with no path, a `Do` inside a text object and an `ET` with no `BT`', async () => {

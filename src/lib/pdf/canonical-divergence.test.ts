@@ -135,6 +135,8 @@ describe('content that restores a graphics state it did not save is refused', ()
       unbalancedCanonical(await type3GlyphFormPdf('BT ET'), true)],
     ['a number with an exponent (version 4 copy)', async () =>
       unbalancedCanonical(await contentArrayPdf(['0 g 100 100 2e2 2e2 re f']), true)],
+    ['tokens run together (version 4 copy)', async () =>
+      unbalancedCanonical(await contentArrayPdf(['1 g 0g 100 100 200 200 re f']), true)],
   ])('refuses to seal a stored canonical copy with content the upload check refuses now: %s', async (_name, stored) => {
     const bytes = await stored();
     const input: SealRenderInput = {
@@ -342,6 +344,21 @@ describe('content pdf.js clips otherwise than other viewers is refused', () => {
     expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
 
     const { bytes } = ok(await canonicalizeUploadedPdf(await contentArrayPdf(['q 1 0 0 1 0 0 cm 0 g 100 100 200 200 re f Q'])));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it.each([
+    ['a number run into `g`, which pdf.js reads as black', '1 g 0g 100 100 200 200 re f', 1],
+    ['a number run into `g`, which pdf.js reads as white', '0 g 1g 100 100 200 200 re f', 0],
+    ['a number run into `re`', '0 g 100 100 200 200re f', 1],
+    ['an operator run into the next', '0 g 100 100 200 200 re f 1 gq 0 0 600 800 re f Q', 0],
+  ])('refuses tokens run together, which PDFium reads as one unknown keyword: %s', async (_name, attack, pdfJsInk) => {
+    // PDFium drops the keyword and its operands, so it inks otherwise.
+    const original = await contentArrayPdf([attack]);
+    expect(await pageInk(original, SQUARE_REGION)).toBeCloseTo(pdfJsInk, 2);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await contentArrayPdf(['1 g 0 g 100 100 200 200 re f'])));
     expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
   });
 

@@ -289,7 +289,7 @@ describe('optional content is evaluated as pdf.js does (E)', () => {
       const g = doc.context.register(doc.context.obj({ Type: 'OCG', Name: 'Layer' }));
       doc.catalog.set(PDFName.of('OCProperties'), doc.context.obj({ D: { ON: [g] }, OCGs: [g] } as never));
       // A form XObject whose filter pdf-lib does not support.
-      const form = doc.context.register(doc.context.stream('garbage', {
+      const form = doc.context.register(doc.context.stream('xyzzy', {
         Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 10, 10], ...(undecodable ? { Filter: 'NoSuchDecode' } : {}),
       }));
       return {
@@ -357,7 +357,7 @@ describe('inline /OC shapes the upload scan does not catch: signers see the cano
   }
 
   it.each<[string, (inline: string) => string[]]>([
-    ['an unknown command between /OC and the dictionary', (inline) => [`/OC foo ${inline} BDC ${SPAN}`]],
+    ['an unknown command between /OC and the dictionary', (inline) => [`/OC xyzzy ${inline} BDC ${SPAN}`]],
     ['a carried-over operand (/OC 0 g << ... >> BDC)', (inline) => [`/OC 0 g ${inline} BDC ${SPAN}`]],
     ['/OC ending one /Contents part, the dictionary starting the next', (inline) => ['q Q /OC', `${inline} BDC ${SPAN}`]],
     ['the /OC name split across two /Contents parts', (inline) => ['q Q /O', `C ${inline} BDC ${SPAN}`]],
