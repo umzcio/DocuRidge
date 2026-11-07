@@ -764,6 +764,8 @@ export type GraphicsStateBalance =
 
 /** Operators that start or extend the current path. */
 const PATH_CONSTRUCTION = new Set(['m', 'l', 'c', 'v', 'y', 'h', 're']);
+/** Operators that mark the current path as a clip, applied when it is painted or ended. */
+const PATH_CLIP = new Set(['W', 'W*']);
 /** Operators that paint or end the current path, so pdf.js begins a new one (`consumePath`). */
 const PATH_END = new Set(['S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*', 'n']);
 /** Operators that show text. pdf.js runs them outside a text object too. */
@@ -776,18 +778,24 @@ const TEXT_SHOW = new Set(['Tj', 'TJ', "'", '"']);
  *
  *   - `'restores_below_start'`: some `Q` comes when every `q` of the stream
  *     is already closed, so pdf.js pops a state its caller saved;
- *   - `'path_left_open'`: the stream ends, runs a `Do`, or shows text
- *     (`Tj`, `TJ`, `'`, `"`) while a path it built is neither painted nor
- *     ended with `n` (`W` and `W*` only mark it as a clip). pdf.js keeps the
- *     current path on its canvas, outside the graphics state: ending a form
- *     only restores the state, so the path joins the caller's next clip, and
- *     starting one clips the form to its /BBox with the path added to it. A
- *     clockwise rectangle there cancels the counter-clockwise one after it,
- *     and what is drawn under that clip disappears in pdf.js alone, where
- *     other viewers drop the path at the end of the form. A Type3 glyph's
- *     procedure runs on the same canvas without starting a new path, so the
- *     glyph's own `f` paints the open path too; text-show operators count
- *     for every font, not only Type3 ones, which keeps the rule simple;
+ *   - `'path_left_open'`: a path the stream built is neither painted nor
+ *     ended with `n` before some other operator runs, or before the stream
+ *     ends. ISO 32000 (8.5.1) allows only more path construction and `W` or
+ *     `W*` (which only mark the path as a clip) between building a path and
+ *     painting it, and viewers part ways on anything else. pdf.js keeps the
+ *     current path on its canvas, outside the graphics state, and 4.10
+ *     consumes or moves it at operators other viewers leave it alone at:
+ *     `ET` begins a new path; `cm` moves the canvas transform under the
+ *     points already added; a `gs` with a soft mask draws on to a scratch
+ *     canvas; a Type3 glyph's `d1` clips and ends it; a Type3 glyph shown
+ *     runs its procedure on the same canvas, so the glyph's own `f` paints
+ *     it; a `Do` clips the form to its /BBox with the path added to it. At
+ *     the end of a form, ending it only restores the state, so the path
+ *     joins the caller's next clip; a clockwise rectangle there cancels the
+ *     counter-clockwise one after it, and what is drawn under that clip
+ *     disappears in pdf.js alone. So any operator pdf.js runs (one it does
+ *     not know, or drops for want of operands, runs nothing) other than
+ *     those is refused while a path is open;
  *   - `'text_left_open'`: the stream ends inside a text object (after `BT`,
  *     or after text shown outside one, which pdf.js runs too) with no `ET`.
  *     Text shown in a clipping mode (`Tr` 4 to 7) is held for a clip that
@@ -799,9 +807,8 @@ const TEXT_SHOW = new Set(['Tj', 'TJ', "'", '"']);
  *   - `'balanced'` otherwise. Unclosed `q`s are fine: pdf.js closes them at
  *     the end of the stream.
  *
- * Paths are judged only at the end of the stream, at `Do` and at text-show
- * operators, and text only at the end of the stream, where they cross into
- * other content: inside the stream, pdf.js runs what other viewers run.
+ * Text is judged only at the end of the stream, where a text object left
+ * open would carry a held clip into the content that runs next.
  */
 export function graphicsStateBalance(bytes: Uint8Array): GraphicsStateBalance {
   let depth = 0;
@@ -810,21 +817,17 @@ export function graphicsStateBalance(bytes: Uint8Array): GraphicsStateBalance {
   try {
     const preprocessor = new Preprocessor(bytes);
     for (let operator = preprocessor.read(); operator !== undefined; operator = preprocessor.read()) {
-      if (operator === 'q') {
+      if (pathOpen) {
+        if (PATH_END.has(operator)) pathOpen = false;
+        else if (!PATH_CONSTRUCTION.has(operator) && !PATH_CLIP.has(operator)) return 'path_left_open';
+      } else if (PATH_CONSTRUCTION.has(operator)) {
+        pathOpen = true;
+      } else if (operator === 'q') {
         depth++;
       } else if (operator === 'Q') {
         if (depth === 0) return 'restores_below_start';
         depth--;
-      } else if (PATH_CONSTRUCTION.has(operator)) {
-        pathOpen = true;
-      } else if (PATH_END.has(operator)) {
-        pathOpen = false;
-      } else if (operator === 'Do') {
-        if (pathOpen) return 'path_left_open';
-      } else if (TEXT_SHOW.has(operator)) {
-        if (pathOpen) return 'path_left_open';
-        textOpen = true;
-      } else if (operator === 'BT') {
+      } else if (operator === 'BT' || TEXT_SHOW.has(operator)) {
         textOpen = true;
       } else if (operator === 'ET') {
         textOpen = false;

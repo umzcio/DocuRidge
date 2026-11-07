@@ -522,6 +522,44 @@ export const PATH_AT_TEXT_SHOW = {
 } as const;
 
 /**
+ * One page that runs `pageContent` with /GS1 an ExtGState whose luminosity
+ * soft mask is all white, so it masks nothing: pdf.js draws what follows
+ * `/GS1 gs` on a scratch canvas, without the path built before it.
+ */
+export async function softMaskStatePdf(pageContent: string): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const g = stream(doc, '1 g 0 0 600 800 re f', {
+    Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Group: { S: 'Transparency', CS: 'DeviceGray' },
+  });
+  page(doc, stream(doc, pageContent), { ExtGState: { GS1: { Type: 'ExtGState', SMask: { S: 'Luminosity', G: g } } } });
+  return save(doc);
+}
+
+/**
+ * Operators pdf.js 4.10 runs between building the square and filling it,
+ * where it drops or sets aside the path and other viewers fill the square;
+ * each control fills it first. Built with `build(content)`.
+ */
+export const OPERATOR_IN_OPEN_PATH = {
+  'an `ET`': {
+    build: (content: string) => contentArrayPdf([content]),
+    attack: '0 g 100 100 200 200 re BT ET f',
+    control: '0 g 100 100 200 200 re f BT ET',
+  },
+  'a `gs` with a soft mask': {
+    build: softMaskStatePdf,
+    attack: '0 g 100 100 200 200 re /GS1 gs f',
+    control: '/GS1 gs 0 g 100 100 200 200 re f',
+  },
+  // The glyph is shown 200 units square at the square's corner.
+  'a Type3 glyph\'s `d1`': {
+    build: (glyph: string) => type3GlyphPdf('0 g BT /T3 200 Tf 100 100 Td (a) Tj ET', glyph),
+    attack: '0 0 1000 1000 re 1000 0 0 0 1000 1000 d1 f',
+    control: '1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f',
+  },
+} as const;
+
+/**
  * One page whose content ends with `pageEnd`, and a text field whose
  * appearance inks its whole /Rect, the square [100 100 300 300]. Flattening
  * draws the widget after the page's content under `<Rect> re W n`: an
