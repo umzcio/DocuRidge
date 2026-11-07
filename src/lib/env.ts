@@ -184,6 +184,12 @@ const Schema = z.object({
   /** Per-attachment cap for recipient-uploaded files (default 10 MB). */
   MAX_ATTACHMENT_BYTES: z.coerce.number().int().positive().default(10485760),
   /**
+   * Uploads one recipient may make to one ATTACHMENT field, the first and
+   * every replacement together (default 10). Read directly by
+   * `getAttachmentUploadCap` in `src/lib/storage.ts`.
+   */
+  ATTACHMENT_MAX_UPLOADS_PER_FIELD: z.coerce.number().int().positive().default(10),
+  /**
    * Per-signature cap on the decoded PNG a recipient may adopt (default 2 MB).
    * The value is persisted as base64 text and re-embedded on every seal, so an
    * uncapped image inflates both the row and the sealed PDF.

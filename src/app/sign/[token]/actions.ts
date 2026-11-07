@@ -341,7 +341,9 @@ export interface AttachmentActionState {
  * Upload a single recipient attachment file for one ATTACHMENT-typed field.
  * Auth: the signing token alone is enough — the recipient is acting as
  * themselves on a token they have. Rate-limited per-IP under the same
- * bucket as signing-token operations.
+ * bucket as signing-token operations, and capped per field
+ * (`ATTACHMENT_MAX_UPLOADS_PER_FIELD`), since a rate limit alone bounds
+ * neither the audit events nor the disk churn a link holder can cause.
  */
 export async function uploadAttachmentAction(
   _prev: AttachmentActionState,
@@ -413,6 +415,10 @@ export async function uploadAttachmentAction(
       ipAddress,
       userAgent,
     });
+  } catch (err) {
+    // The field has had every upload it accepts (ATTACHMENT_MAX_UPLOADS_PER_FIELD).
+    if (err instanceof AttachmentValidationError) return { ok: false, error: err.message };
+    throw err;
   } finally {
     await stored.discard();
   }

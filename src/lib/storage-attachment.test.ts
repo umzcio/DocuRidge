@@ -9,14 +9,68 @@ vi.mock('./env', () => ({
   getEnv: () => ({ ATTACHMENTS_DIR: attachmentsDir, MAX_ATTACHMENT_BYTES: 1024 }),
 }));
 
-const { MAX_ATTACHMENT_FILENAME_LENGTH, attachmentFilename, stageRecipientAttachment } = await import('./storage');
+// The database behind attachRecipientFile, for the files-on-disk tests below:
+// one FieldAttachment row per field, and the upload events. Locks are no-ops
+// here (audited-transitions.test.ts covers their ordering).
+const db = vi.hoisted(() => ({
+  rows: new Map<string, Record<string, unknown>>(),
+  uploads: [] as Array<{ fieldId: string }>,
+}));
+vi.mock('./prisma', () => ({
+  prisma: {
+    $transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({
+      $executeRaw: async () => 0,
+      fieldAttachment: {
+        count: async ({ where }: { where: { storagePath: string } }) =>
+          [...db.rows.values()].filter((r) => r.storagePath === where.storagePath).length,
+      },
+    }),
+  },
+}));
+vi.mock('./audit/envelope', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./audit/envelope')>()),
+  commitWithEnvelopeEvents: async (
+    _envelopeId: string,
+    fn: (tx: unknown, record: (e: { data: { fieldId: string } }) => Promise<void>) => Promise<unknown>,
+  ) => fn({
+    $executeRaw: async () => 0,
+    recipient: { updateMany: async () => ({ count: 1 }) },
+    envelope: { updateMany: async () => ({ count: 1 }) },
+    field: { findFirst: async ({ where }: { where: { id: string } }) => ({ id: where.id }) },
+    auditEvent: {
+      count: async ({ where }: { where: { data: { equals: string } } }) =>
+        db.uploads.filter((e) => e.fieldId === where.data.equals).length,
+    },
+    fieldAttachment: {
+      findUnique: async ({ where }: { where: { fieldId: string } }) => db.rows.get(where.fieldId) ?? null,
+      upsert: async ({ where, update, create }: {
+        where: { fieldId: string }; update: Record<string, unknown>; create: Record<string, unknown>;
+      }) => {
+        const prev = db.rows.get(where.fieldId);
+        db.rows.set(where.fieldId, prev ? { ...prev, ...update } : create);
+      },
+    },
+  }, async (e) => { db.uploads.push(e.data); }),
+}));
+
+const {
+  MAX_ATTACHMENT_FILENAME_LENGTH,
+  attachmentFilename,
+  removeAttachmentFile,
+  stageRecipientAttachment,
+} = await import('./storage');
+const { attachRecipientFile } = await import('./envelopes/lifecycle');
 
 const orgDir = join(attachmentsDir, 'org1');
 const stage = (content: string) => stageRecipientAttachment({
   orgId: 'org1', buffer: Buffer.from(content), filename: 'proof.pdf', declaredMime: 'application/pdf',
 });
 
-beforeEach(() => rmSync(orgDir, { recursive: true, force: true }));
+beforeEach(() => {
+  rmSync(orgDir, { recursive: true, force: true });
+  db.rows.clear();
+  db.uploads.length = 0;
+});
 afterAll(() => rmSync(attachmentsDir, { recursive: true, force: true }));
 
 describe('stageRecipientAttachment', () => {
@@ -82,5 +136,83 @@ describe('stageRecipientAttachment', () => {
 
     expect(existsSync(join(attachmentsDir, first.relativePath))).toBe(true);
     expect(readdirSync(orgDir)).toHaveLength(1);
+  });
+});
+
+describe('removeAttachmentFile', () => {
+  it('deletes a committed attachment, and ignores one already gone', async () => {
+    const staged = await stage('%PDF-gone');
+    await staged.commit();
+
+    await removeAttachmentFile(staged.relativePath);
+    await removeAttachmentFile(staged.relativePath);
+
+    expect(readdirSync(orgDir)).toEqual([]);
+  });
+
+  it('refuses a path outside the attachments directory', async () => {
+    await expect(removeAttachmentFile('../outside.pdf')).rejects.toThrow(/invalid attachment path/i);
+  });
+
+  it('lets an upload of the same bytes staged before the delete put the file back on commit', async () => {
+    // The order the path lock allows: the cleanup deleted the file before
+    // the upload, holding the lock, looked for it.
+    const first = await stage('%PDF-again');
+    await first.commit();
+    const second = await stage('%PDF-again');
+
+    await removeAttachmentFile(first.relativePath);
+    await second.commit();
+
+    expect(readFileSync(join(attachmentsDir, second.relativePath)).toString()).toBe('%PDF-again');
+  });
+});
+
+describe('replacing a recipient attachment leaves no unreferenced file on disk', () => {
+  async function upload(fieldId: string, content: string) {
+    const file = await stage(content);
+    try {
+      return await attachRecipientFile({ envelopeId: 'env1', recipientId: 'r1', jti: 'j', fieldId, file });
+    } finally {
+      await file.discard();
+    }
+  }
+  const pathOf = (fieldId: string) => String(db.rows.get(fieldId)!.storagePath).split('/')[1]!;
+
+  it('keeps only the file the field references after many replacements', async () => {
+    for (let i = 0; i < 5; i++) await expect(upload('fa', `%PDF-upload-${i}`)).resolves.toBe(true);
+
+    expect(db.uploads).toHaveLength(5);
+    expect(readdirSync(orgDir)).toEqual([pathOf('fa')]);
+  });
+
+  it('keeps a replaced file another field still references', async () => {
+    await upload('fb', '%PDF-shared');
+    await upload('fa', '%PDF-shared');
+
+    await upload('fa', '%PDF-new');
+
+    expect(readdirSync(orgDir).sort()).toEqual([pathOf('fa'), pathOf('fb')].sort());
+  });
+
+  it('keeps the file when the same bytes are uploaded again', async () => {
+    await upload('fa', '%PDF-same');
+    await upload('fa', '%PDF-same');
+
+    expect(readdirSync(orgDir)).toEqual([pathOf('fa')]);
+  });
+
+  it('stops growing at the per-field cap', async () => {
+    vi.stubEnv('ATTACHMENT_MAX_UPLOADS_PER_FIELD', '3');
+    try {
+      for (let i = 0; i < 3; i++) await upload('fa', `%PDF-capped-${i}`);
+      await expect(upload('fa', '%PDF-capped-3')).rejects.toThrow(/at most 3 uploads/);
+
+      expect(db.uploads).toHaveLength(3);
+      expect(readdirSync(orgDir)).toEqual([pathOf('fa')]);
+      expect(readFileSync(join(orgDir, pathOf('fa'))).toString()).toBe('%PDF-capped-2');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

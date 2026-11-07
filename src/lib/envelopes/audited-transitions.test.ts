@@ -51,6 +51,13 @@ const db = vi.hoisted(() => ({
   failFenceLower: false,
   // Transactions open right now, and builds that ran while one was.
   openTransactions: 0,
+  // Attachment storage-path locks (two-key advisory locks on hashtext(path)):
+  // held by one transaction until it ends, keyed by path. `pathLockLog` lists
+  // each path in the order its lock was granted.
+  pathLocks: new Map<string, { owner: object | null; waiters: Array<() => void> }>(),
+  pathLockLog: [] as string[],
+  // Stands in for deleting an attachment file from storage.
+  removeAttachmentFile: vi.fn(async (_relativePath: string) => undefined),
 }));
 
 vi.mock('../prisma', () => {
@@ -137,6 +144,9 @@ vi.mock('../prisma', () => {
       },
       fieldAttachment: {
         findMany: async () => [],
+        findUnique: async ({ where }: { where: { fieldId: string } }) => holder.attachments?.get(where.fieldId) ?? null,
+        count: async ({ where }: { where: Record<string, unknown> }) =>
+          [...(holder.attachments?.values() ?? [])].filter((a) => matches(a, where)).length,
         upsert: async ({ where, create, update }: {
           where: { fieldId: string }; create: Record<string, unknown>; update: Record<string, unknown>;
         }) => {
@@ -175,6 +185,12 @@ vi.mock('../prisma', () => {
       },
       auditEvent: {
         findFirst: async () => holder.audit.at(-1) ?? null,
+        // `data: { path: [key], equals }` is a JSON-path filter on the event data.
+        count: async ({ where }: { where: Record<string, unknown> }) => {
+          const { data: onData, ...own } = where as { data?: { path: string[]; equals: unknown } };
+          return holder.audit.filter((e) => matches(e, own)
+            && (!onData || (e.data as Record<string, unknown> | null)?.[onData.path[0]!] === onData.equals)).length;
+        },
         create: async ({ data }: { data: Record<string, unknown> }) => {
           if (db.failAuditInsert) throw new Error('audit insert failed');
           if (JSON.stringify(data).includes('\\u0000')) {
@@ -228,6 +244,17 @@ vi.mock('../prisma', () => {
           envelope.sealFenceToken = null;
           return 1;
         }
+        if (sql.join('').includes('hashtext(')) {
+          if (!tx) throw new Error('an attachment path lock outside a transaction is released at once');
+          const path = values.at(-1) as string;
+          let lock = db.pathLocks.get(path);
+          if (!lock) db.pathLocks.set(path, (lock = { owner: null, waiters: [] }));
+          if (lock.owner === tx) return 0;
+          while (lock.owner) await new Promise<void>((resolve) => lock!.waiters.push(resolve));
+          lock.owner = tx;
+          db.pathLockLog.push(path);
+          return 0;
+        }
         if (!tx || !sql.join('').includes('pg_advisory_xact_lock')) return 0;
         const lock = db.chainLock;
         if (lock.owner === tx) return 0;
@@ -264,6 +291,11 @@ vi.mock('../prisma', () => {
             lock.owner = null;
             lock.waiters.splice(0).forEach((wake) => wake());
           }
+          for (const pathLock of db.pathLocks.values()) {
+            if (pathLock.owner !== txId) continue;
+            pathLock.owner = null;
+            pathLock.waiters.splice(0).forEach((wake) => wake());
+          }
         }
         // Write back only the envelope columns this transaction changed, so one
         // that merely read the row cannot undo another's committed update.
@@ -298,6 +330,10 @@ vi.mock('../env', () => ({
   }),
 }));
 vi.mock('../pdf/seal', () => ({ buildSealedEnvelope: vi.fn(), persistSealedEnvelope: vi.fn() }));
+vi.mock('../storage', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../storage')>()),
+  removeAttachmentFile: db.removeAttachmentFile,
+}));
 // Seal failures are logged at error level by design; keep the test output clean.
 vi.mock('../logger', () => {
   const quiet = (): Record<string, unknown> => ({ info() {}, warn() {}, error() {}, debug() {}, child: quiet });
@@ -329,6 +365,7 @@ import { CanonicalSealSourceError } from '../pdf/seal-errors';
 import { PdfDecodeLimitError, getPdfDecodeLimits } from '../pdf/decode-limits';
 import { PdfWorkerError } from '../pdf-worker/errors';
 import { VOID_REASON_MAX } from './void-reason';
+import { AttachmentValidationError } from '../storage';
 import { dispatchWebhooks } from '../webhooks/dispatch';
 import { MAX_SEAL_FENCE_MS, SEAL_FENCE_WAIT_MS, prepareEnvelopeEvent, recordEnvelopeEvent } from '../audit/envelope';
 
@@ -402,6 +439,9 @@ beforeEach(async () => {
     consentGivenAt: new Date(), sendStatus: 'SENT',
   };
   db.chainLock = { owner: null, waiters: [] };
+  db.pathLocks = new Map();
+  db.pathLockLog = [];
+  db.removeAttachmentFile.mockReset().mockResolvedValue(undefined);
   db.openTransactions = 0;
   db.fenceLeases = [];
   db.failFenceLower = false;
@@ -1587,6 +1627,140 @@ describe('a recipient attachment is recorded only for the link that is still cur
   it('records no event for a refused upload', async () => {
     await expect(attach(staged(), 'older-jti')).resolves.toBe(false);
     expect(uploads()).toHaveLength(0);
+  });
+
+  describe('a superseded file is deleted once no attachment row references it', () => {
+    const file = (name: string) => ({ ...staged(), relativePath: `org1/${name}.pdf`, sha256: name.repeat(32) });
+    const attachTo = (fieldId: string, f: ReturnType<typeof staged>) => attachRecipientFile({
+      envelopeId: 'env1', recipientId: 'r1', jti: originalJti, fieldId, file: f,
+    });
+
+    beforeEach(() => {
+      db.state.fields.push({
+        id: 'fb', envelopeId: 'env1', recipientId: 'r1', type: 'ATTACHMENT', required: false,
+        value: null, defaultValue: null, meta: null,
+      });
+    });
+
+    it('deletes the replaced file after the replacement commits, under its path lock', async () => {
+      await attach(file('ab'));
+      let rowAtRemoval: unknown;
+      db.removeAttachmentFile.mockImplementation(async () => {
+        rowAtRemoval = attachments().get('fa')?.storagePath;
+      });
+
+      await expect(attach(file('cd'))).resolves.toBe(true);
+
+      expect(db.removeAttachmentFile.mock.calls).toEqual([['org1/ab.pdf']]);
+      // Only once the row pointing at the new file was committed.
+      expect(rowAtRemoval).toBe('org1/cd.pdf');
+      // Each upload locked its own path before moving the file in; the
+      // cleanup locked the old path before counting its references.
+      expect(db.pathLockLog).toEqual(['org1/ab.pdf', 'org1/cd.pdf', 'org1/ab.pdf']);
+    });
+
+    it('keeps a replaced file that another field\'s attachment still references (content-addressed)', async () => {
+      await attachTo('fb', file('ab'));
+      await attach(file('ab'));
+
+      await attach(file('cd'));
+
+      expect(db.removeAttachmentFile).not.toHaveBeenCalled();
+      expect(attachments().get('fb')).toMatchObject({ storagePath: 'org1/ab.pdf' });
+    });
+
+    it('deletes nothing when the replacement has the same path (same bytes)', async () => {
+      await attach(file('ab'));
+      await expect(attach(file('ab'))).resolves.toBe(true);
+
+      expect(db.removeAttachmentFile).not.toHaveBeenCalled();
+      expect(uploads()).toHaveLength(2);
+    });
+
+    it('keeps the file when an upload of the same bytes commits before the cleanup runs', async () => {
+      await attach(file('ab'));
+      // Lands between the replacement's commit and its cleanup.
+      db.onNextCommit = () => attachTo('fb', file('ab'));
+
+      await attach(file('cd'));
+
+      expect(db.removeAttachmentFile).not.toHaveBeenCalled();
+      expect(attachments().get('fb')).toMatchObject({ storagePath: 'org1/ab.pdf' });
+    });
+
+    it('makes an upload of the same bytes wait for a cleanup holding the path, then move its file in', async () => {
+      await attach(file('ab'));
+      const sameBytes = file('ab');
+      let concurrent: Promise<boolean> | undefined;
+      let movedDuringRemoval = -1;
+      db.removeAttachmentFile.mockImplementation(async () => {
+        concurrent = attachTo('fb', sameBytes);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        movedDuringRemoval = sameBytes.commit.mock.calls.length;
+      });
+
+      await attach(file('cd'));
+      await expect(concurrent).resolves.toBe(true);
+
+      // The file was gone before the concurrent upload looked for it, so its
+      // own commit (which re-creates it) ran only after the delete.
+      expect(movedDuringRemoval).toBe(0);
+      expect(sameBytes.commit).toHaveBeenCalledTimes(1);
+      expect(attachments().get('fb')).toMatchObject({ storagePath: 'org1/ab.pdf' });
+    });
+
+    it('still reports the upload as recorded when deleting the old file fails', async () => {
+      await attach(file('ab'));
+      db.removeAttachmentFile.mockRejectedValue(new Error('EACCES'));
+
+      await expect(attach(file('cd'))).resolves.toBe(true);
+
+      expect(attachments().get('fa')).toMatchObject({ storagePath: 'org1/cd.pdf' });
+    });
+
+    it('deletes nothing for a refused upload', async () => {
+      await attach(file('ab'));
+      await expect(attach(file('cd'), 'older-jti')).resolves.toBe(false);
+      expect(db.removeAttachmentFile).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('uploads per field are capped (ATTACHMENT_MAX_UPLOADS_PER_FIELD)', () => {
+    beforeEach(() => {
+      db.state.fields.push({
+        id: 'fb', envelopeId: 'env1', recipientId: 'r1', type: 'ATTACHMENT', required: false,
+        value: null, defaultValue: null, meta: null,
+      });
+    });
+
+    it('SECURITY: refuses the upload after the tenth for one field by default, writing nothing', async () => {
+      for (let i = 0; i < 10; i++) await expect(attach(staged())).resolves.toBe(true);
+      const refused = staged();
+
+      const err = await attach(refused).catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(AttachmentValidationError);
+      expect(err).toMatchObject({ code: 'too_many_uploads', message: expect.stringMatching(/at most 10 uploads/) });
+      expect(uploads()).toHaveLength(10);
+      expect(refused.commit).not.toHaveBeenCalled();
+    });
+
+    it('honours ATTACHMENT_MAX_UPLOADS_PER_FIELD, per field, and keeps the last accepted file', async () => {
+      vi.stubEnv('ATTACHMENT_MAX_UPLOADS_PER_FIELD', '2');
+      try {
+        await attach(staged());
+        await attach({ ...staged(), relativePath: 'org1/second.pdf' });
+        await expect(attach({ ...staged(), relativePath: 'org1/third.pdf' })).rejects.toThrow(/at most 2 uploads/);
+
+        expect(attachments().get('fa')).toMatchObject({ storagePath: 'org1/second.pdf' });
+        // Another field of the same recipient has its own count.
+        await expect(attachRecipientFile({
+          envelopeId: 'env1', recipientId: 'r1', jti: originalJti, fieldId: 'fb', file: staged(),
+        })).resolves.toBe(true);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
   });
 });
 

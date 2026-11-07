@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   ensureCanonicalDocument: vi.fn(),
   CanonicalRefusedError: class CanonicalRefusedError extends Error {},
   CanonicalUnavailableError: class CanonicalUnavailableError extends Error {},
+  AttachmentValidationError: class AttachmentValidationError extends Error {},
 }));
 
 vi.mock('next/headers', () => ({
@@ -36,7 +37,7 @@ vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: async () => ({ allowed: true
 vi.mock('@/lib/prisma', () => ({ prisma: {} }));
 vi.mock('@/lib/storage', () => ({
   stageRecipientAttachment: mocks.stageRecipientAttachment,
-  AttachmentValidationError: class extends Error {},
+  AttachmentValidationError: mocks.AttachmentValidationError,
   CanonicalUnavailableError: mocks.CanonicalUnavailableError,
   CanonicalIntegrityError: class extends mocks.CanonicalUnavailableError {},
   readCanonicalPdf: vi.fn(),
@@ -219,6 +220,22 @@ describe('uploadAttachmentAction records only for a link that is still current',
     const res = await upload();
 
     expect(res).toMatchObject({ ok: true, fieldId: 'fa', attachment: { filename: 'a.pdf', sha256: 'ab' } });
+  });
+
+  it('answers with the limit when the field has had all the uploads it accepts', async () => {
+    const file = staged();
+    mocks.stageRecipientAttachment.mockResolvedValue(file);
+    mocks.attachRecipientFile.mockRejectedValue(new mocks.AttachmentValidationError(
+      'This field accepts at most 10 uploads, and that limit has been reached. The file you uploaded last is kept.',
+    ));
+
+    const res = await upload();
+
+    expect(res).toEqual({
+      ok: false,
+      error: 'This field accepts at most 10 uploads, and that limit has been reached. The file you uploaded last is kept.',
+    });
+    expect(file.discard).toHaveBeenCalled();
   });
 });
 

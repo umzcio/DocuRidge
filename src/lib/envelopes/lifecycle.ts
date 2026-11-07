@@ -47,6 +47,7 @@ import { MAX_FIELD_VALUE_LENGTH } from '../fields/pattern';
 import { testFieldPattern } from '../fields/pattern-server';
 import { UNSUPPORTED_TEXT_MESSAGE, isSingleLineText, toDrawableText } from '../storable-text';
 import { VOID_REASON_MAX, VOID_REASON_TOO_LONG_MESSAGE } from './void-reason';
+import { AttachmentValidationError, getAttachmentUploadCap, removeAttachmentFile } from '../storage';
 
 const log = childLogger({ module: 'envelope-lifecycle' });
 
@@ -744,7 +745,15 @@ export interface StagedRecipientFile {
  * Each upload, a replacement included, appends `recipient.attachment_uploaded`
  * (field, recipient, stored filename, sha256, size, MIME type) to the audit
  * chain in the same transaction, so the sealed manifest records every file a
- * signer attached independently of the drawn audit page.
+ * signer attached independently of the drawn audit page. Those events also
+ * count the uploads: past `ATTACHMENT_MAX_UPLOADS_PER_FIELD` for this
+ * recipient and field, this throws AttachmentValidationError
+ * (`too_many_uploads`) having written nothing.
+ *
+ * A replacement leaves the earlier file unreferenced. Once the transaction
+ * has committed, `releaseSupersededAttachment` deletes it unless another row
+ * still uses it (files are content-addressed per org). The audit chain keeps
+ * the replaced file's name, hash and size; its bytes are gone.
  */
 export async function attachRecipientFile(args: {
   envelopeId: string;
@@ -756,7 +765,8 @@ export async function attachRecipientFile(args: {
   userAgent?: string | null;
 }): Promise<boolean> {
   const { file } = args;
-  return commitWithEnvelopeEvents(args.envelopeId, async (tx, record) => {
+  const cap = getAttachmentUploadCap();
+  const outcome = await commitWithEnvelopeEvents(args.envelopeId, async (tx, record) => {
     // A no-op write: it takes the recipient row lock with the CAS condition,
     // so a concurrent sign, decline, reassignment or re-pin is serialised
     // with this, and the envelope write below takes the envelope row lock in
@@ -765,17 +775,34 @@ export async function attachRecipientFile(args: {
       where: heldBy(args),
       data: { signingStatus: 'NOT_SIGNED' },
     });
-    if (held.count === 0) return false;
+    if (held.count === 0) return { recorded: false as const };
     const open = await tx.envelope.updateMany({
       where: { id: args.envelopeId, status: { in: AWAITING_SIGNATURE } },
       data: { updatedAt: new Date() },
     });
-    if (open.count === 0) return false;
+    if (open.count === 0) return { recorded: false as const };
     const field = await tx.field.findFirst({
       where: { id: args.fieldId, envelopeId: args.envelopeId, recipientId: args.recipientId, type: 'ATTACHMENT' },
       select: { id: true },
     });
-    if (!field) return false;
+    if (!field) return { recorded: false as const };
+
+    // Under the recipient row lock, so concurrent uploads by this recipient
+    // are counted one after another. The audit events already record every
+    // accepted upload (and are never deleted), so no separate counter is kept.
+    const priorUploads = await tx.auditEvent.count({
+      where: {
+        envelopeId: args.envelopeId,
+        type: 'recipient.attachment_uploaded',
+        actorRecipientId: args.recipientId,
+        data: { path: ['fieldId'], equals: args.fieldId },
+      },
+    });
+    if (priorUploads >= cap) return { recorded: false as const, overCap: true as const };
+    const previous = await tx.fieldAttachment.findUnique({
+      where: { fieldId: args.fieldId },
+      select: { storagePath: true },
+    });
 
     // Locks the chain after the recipient and envelope rows, as the signing
     // commit does; before the file moves, so a seal fence refusing the
@@ -795,6 +822,10 @@ export async function attachRecipientFile(args: {
         mimeType: file.mimeType,
       },
     });
+    // Taken before the file is looked for and moved into place, and held
+    // until the row naming it commits: a cleanup of the same path waits, or
+    // has already deleted the file, which `commit` then puts back.
+    await lockAttachmentPath(tx, file.relativePath);
     await file.commit();
     const row = {
       recipientId: args.recipientId,
@@ -810,8 +841,64 @@ export async function attachRecipientFile(args: {
       update: { ...row, uploadedAt: new Date() },
       create: { fieldId: args.fieldId, ...row },
     });
-    return true;
+    const superseded = previous && previous.storagePath !== file.relativePath ? previous.storagePath : null;
+    return { recorded: true as const, superseded };
   });
+  if ('overCap' in outcome) {
+    throw new AttachmentValidationError(
+      'too_many_uploads',
+      `This field accepts at most ${cap} uploads, and that limit has been reached. The file you uploaded last is kept.`,
+    );
+  }
+  if (!outcome.recorded) return false;
+  // Only now that the replacement is committed: the transaction above could
+  // still have been retried or rolled back.
+  if (outcome.superseded) await releaseSupersededAttachment(outcome.superseded);
+  return true;
+}
+
+/**
+ * Advisory-lock class of attachment storage paths (the two-key form, whose
+ * key space is separate from the single-key audit-chain locks).
+ */
+const ATTACHMENT_PATH_LOCK_CLASS = 0x41_54_43_48; // "ATCH"
+
+/** Longest a cleanup waits for an upload holding the same path (within the 5 s transaction default). */
+const ATTACHMENT_CLEANUP_LOCK_TIMEOUT_MS = 2_000;
+
+/**
+ * Hold the lock on an attachment storage path until `tx` ends. An upload
+ * takes it before moving its file into place and keeps it until the row
+ * naming the path commits; the cleanup of a superseded file takes it before
+ * counting the rows that name the path. A content-addressed file is
+ * therefore never deleted between another upload finding it present (and
+ * discarding its own copy) and that upload's row committing.
+ */
+async function lockAttachmentPath(tx: Prisma.TransactionClient, relativePath: string): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ATTACHMENT_PATH_LOCK_CLASS}::int4, hashtext(${relativePath}))`;
+}
+
+/**
+ * Delete the file a replacement upload superseded, if no FieldAttachment
+ * row references it any more (another field or envelope in the org may hold
+ * the same bytes). Runs after the upload's transaction committed, in its own
+ * short transaction under the path's lock. Best effort: a failure is logged
+ * and leaves the file in place, and never fails the upload.
+ */
+async function releaseSupersededAttachment(relativePath: string): Promise<void> {
+  try {
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT set_config('lock_timeout', ${`${ATTACHMENT_CLEANUP_LOCK_TIMEOUT_MS}ms`}, true)`;
+      await lockAttachmentPath(tx, relativePath);
+      const references = await tx.fieldAttachment.count({ where: { storagePath: relativePath } });
+      if (references === 0) await removeAttachmentFile(relativePath);
+    });
+  } catch (err) {
+    log.warn(
+      { err: err instanceof Error ? err.message : String(err), storagePath: relativePath },
+      'could not delete superseded attachment file',
+    );
+  }
 }
 
 /**

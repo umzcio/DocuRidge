@@ -461,9 +461,28 @@ export const DEFAULT_ATTACHMENT_MIMES = [
   'text/plain',
 ] as const;
 
+/** Default number of uploads one recipient may make to one ATTACHMENT field. */
+export const DEFAULT_ATTACHMENT_MAX_UPLOADS_PER_FIELD = 10;
+
+/**
+ * How many uploads (the first and every replacement) one recipient may make
+ * to one ATTACHMENT field: `ATTACHMENT_MAX_UPLOADS_PER_FIELD`, read on every
+ * upload. Each upload appends an audit event for good and, before the
+ * superseded file is deleted, briefly holds a second file, so a signing link
+ * must not be able to repeat it without end.
+ */
+export function getAttachmentUploadCap(): number {
+  const raw = process.env.ATTACHMENT_MAX_UPLOADS_PER_FIELD;
+  if (!raw) return DEFAULT_ATTACHMENT_MAX_UPLOADS_PER_FIELD;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_ATTACHMENT_MAX_UPLOADS_PER_FIELD;
+}
+
+export type AttachmentValidationCode = 'mime_not_allowed' | 'too_large' | 'empty' | 'too_many_uploads';
+
 export class AttachmentValidationError extends Error {
-  readonly code: 'mime_not_allowed' | 'too_large' | 'empty';
-  constructor(code: 'mime_not_allowed' | 'too_large' | 'empty', message: string) {
+  readonly code: AttachmentValidationCode;
+  constructor(code: AttachmentValidationCode, message: string) {
     super(message);
     this.name = 'AttachmentValidationError';
     this.code = code;
@@ -574,13 +593,27 @@ export function attachmentFilename(name: string): string {
 }
 
 export async function readAttachment(relativePath: string): Promise<Buffer> {
-  const env = getEnv();
-  const root = resolve(env.ATTACHMENTS_DIR);
+  return readFile(attachmentFullPath(relativePath));
+}
+
+/**
+ * Delete a committed attachment file (`<orgId>/<sha256>.<ext>`). Files are
+ * content-addressed and shared by every row with the same bytes in the org,
+ * so the caller must hold the path's lock and have found no FieldAttachment
+ * row referencing it (see `releaseSupersededAttachment` in lifecycle.ts).
+ * A file already gone is not an error.
+ */
+export async function removeAttachmentFile(relativePath: string): Promise<void> {
+  await rm(attachmentFullPath(relativePath), { force: true });
+}
+
+function attachmentFullPath(relativePath: string): string {
+  const root = resolve(getEnv().ATTACHMENTS_DIR);
   const full = resolve(root, relativePath);
   if (!full.startsWith(root + '/')) {
     throw new Error('Invalid attachment path');
   }
-  return readFile(full);
+  return full;
 }
 
 function orgUploadDir(uploadsDir: string, orgId: string): string {
