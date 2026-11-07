@@ -62,6 +62,25 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('q (abc')).toBe('balanced');
   });
 
+  it('refuses numbers pdf.js reads leniently, where PDFium reads them otherwise', () => {
+    // pdf.js reads on through an exponent, a minus sign in the middle, a
+    // doubled sign or a newline after the sign, and stops a number at a
+    // second point or a `+`, starting another; other viewers read the run
+    // of characters as one number, or none.
+    for (const number of ['2e2', '2E2', '1e0', '1e', '1e+2', '2-00', '1.5-', '--200', '-\n200', '+\r\n2', '2+00', '1.2.3']) {
+      expect(balance(`0 g 100 100 200 ${number} re f`)).toBe('unreadable');
+    }
+    expect(balance('q 1e0 0 0 1e0 0 0 cm Q')).toBe('unreadable');
+    // A number run into an operator that starts with `E` reads on into it.
+    expect(balance('BT (a) Tj 0ET')).toBe('unreadable');
+    // Plain spellings read as before.
+    for (const number of ['200', '-200', '+200', '200.', '.5', '-.5', '+.5', '0.000001', '007']) {
+      expect(balance(`0 g 100 100 200 ${number} re f`)).toBe('balanced');
+    }
+    // A number ends at a delimiter or an operator, as before.
+    expect(balance('0 g 0 0 1 1re f BT [1(a)2] TJ ET')).toBe('balanced');
+  });
+
   it('stops where pdf.js stops: a restore after the error does not run', () => {
     expect(balance('0 g ) Q')).toBe('unreadable');
   });
@@ -345,7 +364,7 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     it('flags operands that are not finite numbers', () => {
       expect(glyph('1000 0 0 0 /a 1000 d1')).toBe('glyph_marks_outside_box');
       expect(glyph('1000 0 0 0 1000 1000 d1 /a 0 m 1 1 l f')).toBe('glyph_marks_outside_box');
-      expect(glyph('1000 0 0 0 1000 1000 d1 1e999 0 0 1 0 0 cm')).toBe('glyph_marks_outside_box');
+      expect(glyph(`1000 0 0 0 1000 1000 d1 1${'0'.repeat(400)} 0 0 1 0 0 cm`)).toBe('glyph_marks_outside_box');
       expect(glyph('1000 0 0 0 1000 1000 d1 (a) w')).toBe('glyph_marks_outside_box');
     });
 

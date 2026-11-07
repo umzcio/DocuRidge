@@ -132,6 +132,8 @@ describe('content that restores a graphics state it did not save is refused', ()
       unbalancedCanonical(await type3GlyphPdf(RUN_IN_TEXT_OBJECT.glyph.attack.page, RUN_IN_TEXT_OBJECT.glyph.attack.glyph), true)],
     ['a form a Type3 glyph runs that holds `BT` and `ET` (version 4 copy)', async () =>
       unbalancedCanonical(await type3GlyphFormPdf('BT ET'), true)],
+    ['a number with an exponent (version 4 copy)', async () =>
+      unbalancedCanonical(await contentArrayPdf(['0 g 100 100 2e2 2e2 re f']), true)],
   ])('refuses to seal a stored canonical copy with content the upload check refuses now: %s', async (_name, stored) => {
     const bytes = await stored();
     const input: SealRenderInput = {
@@ -324,6 +326,21 @@ describe('content pdf.js clips otherwise than other viewers is refused', () => {
     expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
 
     const { bytes } = ok(await canonicalizeUploadedPdf(await type3GlyphPdf(control.page, control.glyph)));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it.each([
+    ['an exponent', '0 g 100 100 2e2 2E2 re f'],
+    ['an exponent in a matrix', 'q 1e0 0 0 1e0 0 0 cm 0 g 100 100 200 200 re f Q'],
+    ['a minus sign in the middle', '0 g 100 100 200 2-00 re f'],
+    ['a doubled sign', '0 g 300 300 --200 --200 re f'],
+  ])('refuses a number pdf.js reads leniently and PDFium otherwise: %s', async (_name, attack) => {
+    // pdf.js inks the square from these spellings; PDFium reads other numbers.
+    const original = await contentArrayPdf([attack]);
+    expect(await pageInk(original, SQUARE_REGION)).toBeGreaterThan(0.99);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await contentArrayPdf(['q 1 0 0 1 0 0 cm 0 g 100 100 200 200 re f Q'])));
     expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
   });
 

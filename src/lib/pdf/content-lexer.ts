@@ -175,23 +175,30 @@ class Lexer {
     return this.stream.peekByte();
   }
 
+  /**
+   * pdf.js reads some spellings leniently that PDFium, which reads a run of
+   * regular characters as one token, reads otherwise: an exponent (`2e2`
+   * is 200 to pdf.js), a minus sign in the middle (`2-00` is 200), a
+   * doubled sign (`--200` is -200), a sign followed by a newline (`-` then
+   * `200` on the next line is -200), and a second point or a `+`, where
+   * pdf.js ends the number and starts another (`1.2.3` is 1.2 and 0.3).
+   * Each stops the read here (`Stop`), so the stream is refused as one
+   * pdf.js cannot be shown to read as other viewers do. Like
+   * upload-syntax.ts for an upload's objects, but stricter: there pdf-lib's
+   * own reading is the other side, here every viewer's.
+   */
   getNumber(): number {
     let ch = this.currentChar;
-    let eNotation = false;
     let divideBy = 0;
     let sign = 1;
     if (ch === 0x2d) {
       sign = -1;
       ch = this.nextChar();
-      if (ch === 0x2d) ch = this.nextChar();
+      if (ch === 0x2d) throw new Stop('Doubled sign in a number');
     } else if (ch === 0x2b) {
       ch = this.nextChar();
     }
-    if (ch === 0x0a || ch === 0x0d) {
-      do {
-        ch = this.nextChar();
-      } while (ch === 0x0a || ch === 0x0d);
-    }
+    if (ch === 0x0a || ch === 0x0d) throw new Stop('Newline after the sign of a number');
     if (ch === 0x2e) {
       divideBy = 10;
       ch = this.nextChar();
@@ -201,37 +208,25 @@ class Lexer {
       throw new Stop('Invalid number');
     }
     let baseValue = ch - 0x30;
-    let powerValue = 0;
-    let powerValueSign = 1;
     while ((ch = this.nextChar()) >= 0) {
       if (ch >= 0x30 && ch <= 0x39) {
-        const digit = ch - 0x30;
-        if (eNotation) {
-          powerValue = powerValue * 10 + digit;
-        } else {
-          if (divideBy !== 0) divideBy *= 10;
-          baseValue = baseValue * 10 + digit;
-        }
+        if (divideBy !== 0) divideBy *= 10;
+        baseValue = baseValue * 10 + (ch - 0x30);
       } else if (ch === 0x2e) {
-        if (divideBy === 0) divideBy = 1;
-        else break;
-      } else if (ch === 0x2d) {
-        // pdf.js warns and reads on.
+        // pdf.js ends the number at a second point.
+        if (divideBy !== 0) throw new Stop('Second point in a number');
+        divideBy = 1;
+      } else if (ch === 0x2d || ch === 0x2b) {
+        // pdf.js reads on through a minus sign, and ends the number at a plus.
+        throw new Stop('Sign inside a number');
       } else if (ch === 0x45 || ch === 0x65) {
-        ch = this.peekChar();
-        if (ch === 0x2b || ch === 0x2d) {
-          powerValueSign = ch === 0x2d ? -1 : 1;
-          this.nextChar();
-        } else if (ch < 0x30 || ch > 0x39) {
-          break;
-        }
-        eNotation = true;
+        // pdf.js reads on into an exponent when a digit or sign follows.
+        throw new Stop('Exponent in a number');
       } else {
         break;
       }
     }
     if (divideBy !== 0) baseValue /= divideBy;
-    if (eNotation) baseValue *= 10 ** (powerValueSign * powerValue);
     return sign * baseValue;
   }
 

@@ -242,6 +242,18 @@ describe('assertGraphicsStateBalanced', () => {
     await expect(page('0 0 d0').then(assertGraphicsStateBalanced)).rejects.toThrow(/page content stream runs d0 or d1/);
   });
 
+  it('refuses a number pdf.js reads leniently, in any content stream', async () => {
+    const withForm = (content: string, form: string) => doc((d) => {
+      const p = d.addPage([100, 100]);
+      const fx = d.context.register(d.context.stream(form, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 100, 100] }));
+      p.node.set(PDFName.of('Resources'), d.context.obj({ XObject: { Fx: fx } }));
+      p.node.set(PDFName.of('Contents'), d.context.register(d.context.stream(content)));
+    });
+    await expect(withForm('0 g 10 10 2e1 20 re f', '').then(assertGraphicsStateBalanced)).rejects.toThrow(/page content stream cannot be read to its end/);
+    await expect(withForm('/Fx Do', '0 g 10 10 --20 20 re f').then(assertGraphicsStateBalanced)).rejects.toThrow(/Form XObject cannot be read to its end/);
+    await expect(withForm('/Fx Do', '0 g 10 10 -20 20.5 re f').then(assertGraphicsStateBalanced)).resolves.toBeUndefined();
+  });
+
   it('refuses a clip with no path, a `Do` inside a text object and an `ET` with no `BT`', async () => {
     const page = (content: string, form = '0 g 0 0 1 1 re f') => doc((d) => {
       const p = d.addPage([100, 100]);
