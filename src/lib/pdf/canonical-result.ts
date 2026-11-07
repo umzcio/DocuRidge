@@ -61,6 +61,12 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      Glyphs are read from any font's /CharProcs, and a Type0 font with a
  *      Type3 descendant is refused. The seal's check runs on copies of
  *      earlier versions and refuses these too.
+ *      Version 5 copies also carry no /OC on any Form or Image XObject
+ *      (resource-check.ts), so every viewer draws them; resources pdf.js
+ *      draws otherwise than PDFium (an uncoloured tiling pattern, a
+ *      malformed soft mask, an XObject /Subtype, /Group or /OC pdf.js
+ *      rejects) are refused at upload and, for copies of any version, at
+ *      seal time.
  */
 export const CURRENT_CANONICAL_VERSION = 5;
 

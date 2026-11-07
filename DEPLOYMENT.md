@@ -134,7 +134,10 @@ Flags:
   `ET` with no `BT`, `d0`/`d1` outside a Type3 glyph's first operator, a
   glyph that runs `BT`/`ET` or draws outside its `d1` box, and a Type0 font
   with a Type3 descendant. A version 1 to 4 copy holding one is refused when
-  it is sealed, in the same way.)
+  it is sealed, in the same way. Version 5 copies also drop /OC from every
+  Form and Image XObject; an uncoloured tiling pattern, a malformed soft mask,
+  or an XObject /Subtype, /Group or /OC pdf.js rejects is refused at upload,
+  and at seal time for a copy of any version.)
 - `--verify`: instead of canonicalizing, reads every stored canonical copy
   and checks it against the sha256 its row records. Rows without a copy are
   counted as `unsettled` and not listed. It never changes a row.
