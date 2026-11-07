@@ -583,6 +583,9 @@ function sealOne(bytes: Uint8Array, contentChecked?: boolean): Promise<Uint8Arra
   return renderSealedEnvelope(input, async () => new TextEncoder().encode('{}'));
 }
 
+/** An empty stream with `dict`, as an indirect object. */
+const emptyStream = (doc: PDFDocument, dict: Record<string, unknown>) => doc.context.register(doc.context.stream('', dict as never));
+
 /** How many Form and Image XObjects of `bytes` still have an /OC. */
 async function xobjectsWithOc(bytes: Uint8Array): Promise<number> {
   const doc = await PDFDocument.load(bytes, { updateMetadata: false });
@@ -657,6 +660,13 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
     ['a group whose /ViewState is /OFF', (doc) => ocg(doc, { Usage: { View: { ViewState: 'OFF' } } })],
     ['a group whose /PrintState is /OFF', (doc) => ocg(doc, { Usage: { Print: { PrintState: 'OFF' } } })],
     ['an /AllOff OCMD', (doc) => ({ Type: 'OCMD', OCGs: [ocg(doc)], P: 'AllOff' })],
+    // PDFium reads a string as the name it spells and a stream's dictionary
+    // as a dictionary; a stream in a /VE is no group to it.
+    ['a group whose /ViewState is (OFF), a string', (doc) => ocg(doc, { Usage: { View: { ViewState: PDFString.of('OFF') } } })],
+    ['a group whose /Usage is a stream', (doc) => ocg(doc, { Usage: emptyStream(doc, { View: { ViewState: 'OFF' } }) })],
+    ['a group whose /View is a stream', (doc) => ocg(doc, { Usage: { View: emptyStream(doc, { ViewState: 'OFF' }) } })],
+    ['an OCMD /VE [/And <stream>]', (doc) => ({ Type: 'OCMD', VE: [PDFName.of('And'), emptyStream(doc, { Type: 'OCG' })] })],
+    ['an OCMD with /P (AllOff), a string', (doc) => ({ Type: 'OCMD', OCGs: [ocg(doc)], P: PDFString.of('AllOff') })],
   ])('refuses optional content in a file without /OCProperties that PDFium hides with every group on: %s', async (_name, marker) => {
     // pdf.js shows all optional content of a file without /OCProperties.
     for (const original of [

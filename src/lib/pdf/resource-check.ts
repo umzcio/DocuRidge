@@ -51,7 +51,9 @@
  * imports, and no file reads.
  */
 
-import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRef, PDFStream, type PDFDocument, type PDFObject } from 'pdf-lib';
+import {
+  PDFArray, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRef, PDFStream, PDFString, type PDFDocument, type PDFObject,
+} from 'pdf-lib';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { SourcePolicyError } from './source-policy';
 
@@ -77,6 +79,24 @@ const MAX_EXPRESSION_NESTING = 10;
 const MAX_DIRECT_DEPTH = 256;
 
 const isPlainDict = (value: unknown): value is PDFDict => value instanceof PDFDict && !(value instanceof PDFStream);
+
+/**
+ * A dictionary as PDFium reads one where it expects a dictionary
+ * (`GetDictFor`): a dictionary, or a stream's own.
+ */
+const dictionaryOf = (value: unknown): PDFDict | undefined =>
+  value instanceof PDFStream ? value.dict : isPlainDict(value) ? value : undefined;
+
+/**
+ * A name or string as PDFium reads it where it expects one
+ * (`GetByteStringFor`): a name's text or a string's bytes. PDFium compares
+ * /ViewState, /P and /Type by these bytes, so `(OFF)` is /OFF to it.
+ */
+function textOf(value: unknown): string | undefined {
+  if (value instanceof PDFName) return value.decodeText();
+  if (value instanceof PDFString || value instanceof PDFHexString) return Buffer.from(value.asBytes()).toString('latin1');
+  return undefined;
+}
 
 /**
  * Remove /OC from every Form and Image XObject of `doc`, so every viewer
@@ -136,10 +156,15 @@ function* everyDictionary(doc: PDFDocument): Generator<{ dict: PDFDict; stream?:
  *     /Type, and an untyped one is a group to it);
  *   - an OCMD (a /Type /OCMD, or any dictionary with /VE, or with /OCGs and
  *     /P) that is hidden with every group on: a /VE that is not a
- *     well-formed /And, /Or or /Not expression over groups, or that
- *     evaluates false, or, without /VE, a /P other than /AnyOn or /AllOn
- *     over at least one group (/AnyOff and /AllOff are then false; PDFium
- *     reads an unknown policy as false too).
+ *     well-formed /And, /Or or /Not expression over groups (dictionaries:
+ *     PDFium reads a stream there as no group, so /And over one is false),
+ *     or that evaluates false, or, without /VE, a /P other than /AnyOn or
+ *     /AllOn over at least one group (/AnyOff and /AllOff are then false;
+ *     PDFium reads an unknown policy as false too).
+ *
+ * Read as PDFium reads them: where a dictionary is expected (/Usage, /View,
+ * /Print) a stream's dictionary counts, and a name and a string with the
+ * same bytes (/OFF, `(OFF)`) are the same value.
  *
  * `source-policy.ts` judges the same objects as pdf.js does under the file's
  * own /OCProperties; this judges them as the canonical copy, which has none,
@@ -165,8 +190,7 @@ export function assertOptionalContentAlike(doc: PDFDocument): void {
     if (!(expression instanceof PDFArray) || expression.size() < 2) return hide();
     const known = evaluated.get(expression)?.get(depth);
     if (known !== undefined) return known;
-    const operator = resolve(expression.get(0));
-    const name = operator instanceof PDFName ? operator.decodeText() : undefined;
+    const name = textOf(resolve(expression.get(0)));
     if (name !== 'And' && name !== 'Or' && name !== 'Not') return hide();
     if (name === 'Not' && expression.size() !== 2) return hide();
     const states: boolean[] = [];
@@ -176,17 +200,17 @@ export function assertOptionalContentAlike(doc: PDFDocument): void {
       }
       const operand = resolve(expression.get(i));
       if (operand instanceof PDFArray) states.push(evaluate(operand, depth + 1));
-      else if (operand instanceof PDFDict || operand instanceof PDFStream) states.push(true); // a group, ON
-      else return hide();
+      else if (isPlainDict(operand)) states.push(true); // a group, ON
+      else return hide(); // a stream is no group to PDFium: /And over it is false
     }
     const result = name === 'Not' ? !states[0] : name === 'And' ? states.every(Boolean) : states.some(Boolean);
     if (!evaluated.has(expression)) evaluated.set(expression, new Map());
     evaluated.get(expression)!.set(depth, result);
     return result;
   };
-  const stateOff = (usage: PDFObject | undefined, category: string, key: string): boolean => {
-    const entry = isPlainDict(usage) ? resolve(usage.get(N(category))) : undefined;
-    return isPlainDict(entry) && resolve(entry.get(N(key))) === N('OFF');
+  const stateOff = (usage: PDFDict | undefined, category: string, key: string): boolean => {
+    const entry = dictionaryOf(resolve(usage?.get(N(category))));
+    return textOf(resolve(entry?.get(N(key)))) === 'OFF';
   };
 
   for (const { dict, stream } of everyDictionary(doc)) {
@@ -196,9 +220,9 @@ export function assertOptionalContentAlike(doc: PDFDocument): void {
         throw new ResourceDrawError('An XObject\'s /OC is not a dictionary');
       }
     }
-    const usage = resolve(dict.get(N('Usage')));
+    const usage = dictionaryOf(resolve(dict.get(N('Usage'))));
     if (stateOff(usage, 'View', 'ViewState') || stateOff(usage, 'Print', 'PrintState')) hide();
-    const ocmd = resolve(dict.get(N('Type'))) === N('OCMD')
+    const ocmd = textOf(resolve(dict.get(N('Type')))) === 'OCMD'
       || dict.has(N('VE')) || (dict.has(N('OCGs')) && dict.has(N('P')));
     if (!ocmd) continue;
     if (dict.get(N('VE')) !== undefined) {
@@ -213,8 +237,9 @@ export function assertOptionalContentAlike(doc: PDFDocument): void {
       return group instanceof PDFDict || group instanceof PDFStream;
     });
     if (!anyGroup) continue;
-    const policy = resolve(dict.get(N('P')));
-    if (policy !== undefined && policy !== N('AnyOn') && policy !== N('AllOn')) hide();
+    const policy = dict.get(N('P'));
+    const name = policy === undefined ? 'AnyOn' : textOf(resolve(policy));
+    if (name !== 'AnyOn' && name !== 'AllOn') hide();
   }
 }
 

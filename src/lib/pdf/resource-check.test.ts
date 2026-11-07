@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PDFBool, PDFDict, PDFDocument, PDFName, PDFStream, PDFString, type PDFRef } from 'pdf-lib';
+import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFStream, PDFString, type PDFRef } from 'pdf-lib';
 import {
   ResourceDrawError, assertOptionalContentAlike, assertResourcesDrawAlike, stripXObjectOptionalContent,
 } from './resource-check';
@@ -189,6 +189,25 @@ describe('assertOptionalContentAlike: every group ON, as in a file without /OCPr
     ['/VE [/Xor g]', marked((_doc, g) => ({ Type: 'OCMD', VE: [PDFName.of('Xor'), g] })), 'hidden_layers'],
     ['/VE [/And 5]', marked(() => ({ Type: 'OCMD', VE: [PDFName.of('And'), 5] })), 'hidden_layers'],
     ['/VE that is not an array', marked((_doc, g) => ({ Type: 'OCMD', OCGs: [g], VE: 5 })), 'hidden_layers'],
+    // PDFium reads a string where it expects a name, and a stream's
+    // dictionary where it expects a dictionary.
+    ['a /ViewState (OFF), a string', marked((_doc, g) => g, { Usage: { View: { ViewState: PDFString.of('OFF') } } }), 'hidden_layers'],
+    ['a /PrintState <4F4646>, a hex string', marked((_doc, g) => g, { Usage: { Print: { PrintState: PDFHexString.of('4F4646') } } }), 'hidden_layers'],
+    ['a /ViewState (ON), a string', marked((_doc, g) => g, { Usage: { View: { ViewState: PDFString.of('ON') } } }), 'ok'],
+    ['a /Usage that is a stream', (doc) => ({ Properties: { m: group(doc, { Usage: stream(doc, { View: { ViewState: 'OFF' } }) }) } }), 'hidden_layers'],
+    ['a /View that is a stream', (doc) => ({ Properties: { m: group(doc, { Usage: { View: stream(doc, { ViewState: 'OFF' }) } }) } }), 'hidden_layers'],
+    ['a /Usage stream whose /ViewState is /ON', (doc) => ({ Properties: { m: group(doc, { Usage: stream(doc, { View: { ViewState: 'ON' } }) }) } }), 'ok'],
+    ['/VE [/And <stream>], which PDFium reads as false', (doc) => ({
+      Properties: { m: { Type: 'OCMD', VE: [PDFName.of('And'), stream(doc, { Type: 'OCG' })] } },
+    }), 'hidden_layers'],
+    ['/VE [(And) g], a string operator', marked((_doc, g) => ({ Type: 'OCMD', VE: [PDFString.of('And'), g] })), 'ok'],
+    ['/VE [(Not) g], a string operator', marked((_doc, g) => ({ Type: 'OCMD', VE: [PDFString.of('Not'), g] })), 'hidden_layers'],
+    ['/P (AllOff), a string', marked((_doc, g) => ({ Type: 'OCMD', OCGs: [g], P: PDFString.of('AllOff') })), 'hidden_layers'],
+    ['/P (AllOn), a string', marked((_doc, g) => ({ Type: 'OCMD', OCGs: [g], P: PDFString.of('AllOn') })), 'ok'],
+    ['/P 5', marked((_doc, g) => ({ Type: 'OCMD', OCGs: [g], P: 5 })), 'hidden_layers'],
+    ['/Type (OCMD), a string, with /OCGs over a stream group and /P /AllOff', (doc) => ({
+      Properties: { m: { Type: PDFString.of('OCMD'), OCGs: [stream(doc, { Type: 'OCG' })], P: 'AllOff' } },
+    }), 'hidden_layers'],
     ['an XObject /OC group whose /ViewState is /OFF', (doc) => ({
       XObject: { F1: form(doc, { OC: group(doc, { Usage: { View: { ViewState: 'OFF' } } }) }) },
     }), 'hidden_layers'],
