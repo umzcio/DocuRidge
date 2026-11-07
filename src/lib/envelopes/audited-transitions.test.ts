@@ -1745,6 +1745,8 @@ describe('a recipient attachment is recorded only for the link that is still cur
     it('SECURITY: refuses the upload after the tenth for one field by default, writing nothing', async () => {
       for (let i = 0; i < 10; i++) await expect(attach(staged())).resolves.toBe(true);
       const refused = staged();
+      db.state.envelope.updatedAt = new Date(0);
+      const before = structuredClone({ envelope: db.state.envelope, recipient: row() });
 
       const err = await attach(refused).catch((e: unknown) => e);
 
@@ -1752,6 +1754,8 @@ describe('a recipient attachment is recorded only for the link that is still cur
       expect(err).toMatchObject({ code: 'too_many_uploads', message: expect.stringMatching(/at most 10 uploads/) });
       expect(uploads()).toHaveLength(10);
       expect(refused.commit).not.toHaveBeenCalled();
+      // Not even the envelope's updatedAt, which an accepted upload bumps.
+      expect({ envelope: db.state.envelope, recipient: row() }).toEqual(before);
     });
 
     it('honours ATTACHMENT_MAX_UPLOADS_PER_FIELD, per field, and keeps the last accepted file', async () => {

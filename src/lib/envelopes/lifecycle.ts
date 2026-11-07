@@ -818,7 +818,15 @@ export async function attachRecipientFile(args: {
         ...(rebound ? { seq: { gt: rebound.seq } } : {}),
       },
     });
-    if (priorUploads >= cap) return { recorded: false as const, overCap: true as const };
+    // Thrown, not returned, so the transaction rolls back: the recipient
+    // no-op that took the lock and the envelope's updatedAt bump are undone
+    // with it, and a refused upload writes nothing.
+    if (priorUploads >= cap) {
+      throw new AttachmentValidationError(
+        'too_many_uploads',
+        `This field accepts at most ${cap} uploads, and that limit has been reached. The file you uploaded last is kept.`,
+      );
+    }
     const previous = await tx.fieldAttachment.findUnique({
       where: { fieldId: args.fieldId },
       select: { storagePath: true },
@@ -864,12 +872,6 @@ export async function attachRecipientFile(args: {
     const superseded = previous && previous.storagePath !== file.relativePath ? previous.storagePath : null;
     return { recorded: true as const, superseded };
   });
-  if ('overCap' in outcome) {
-    throw new AttachmentValidationError(
-      'too_many_uploads',
-      `This field accepts at most ${cap} uploads, and that limit has been reached. The file you uploaded last is kept.`,
-    );
-  }
   if (!outcome.recorded) return false;
   // Only now that the replacement is committed: the transaction above could
   // still have been retried or rolled back.
