@@ -25,6 +25,7 @@ import {
   resourcelessAppearancePdf, sharedAppearanceVariedRectsPdf, sharedClippingAppearancePdf, sharedContentPagesPdf, sharedMemberPagesPdf,
   sharedWidgetPdf, softMaskRestorePdf, splitInlineOptionalContentPdf, surplusRestorePdf, widgetAppearancePdf,
   widgetSurplusRestorePdf, formCallPdf, LEFTOVER_PATH_FORM, PATH_AT_DO, TEXT_CLIP_LEFT_OPEN, widgetAfterPageEndPdf,
+  PATH_AT_TEXT_SHOW, type3GlyphPdf,
 } from './__fixtures__/divergence-pdf';
 
 function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true }> {
@@ -151,6 +152,19 @@ describe('a path or text clip left open does not cross into other content', () =
     expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
 
     const control = await formCallPdf(shapes.control);
+    const { bytes } = ok(await canonicalizeUploadedPdf(control));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it('refuses a path still open at a text-show operator, which a Type3 glyph would fill in pdf.js alone', async () => {
+    // pdf.js runs the glyph's procedure without starting a new path, so the
+    // glyph's white `f` fills the page's square; other viewers keep it black.
+    const original = await type3GlyphPdf(PATH_AT_TEXT_SHOW.attack, PATH_AT_TEXT_SHOW.glyph);
+    expect(await pageInk(original, SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const control = await type3GlyphPdf(PATH_AT_TEXT_SHOW.control, PATH_AT_TEXT_SHOW.glyph);
+    expect(await pageInk(control, SQUARE_REGION)).toBeGreaterThan(0.99);
     const { bytes } = ok(await canonicalizeUploadedPdf(control));
     expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
   });

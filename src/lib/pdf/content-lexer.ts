@@ -776,15 +776,18 @@ const TEXT_SHOW = new Set(['Tj', 'TJ', "'", '"']);
  *
  *   - `'restores_below_start'`: some `Q` comes when every `q` of the stream
  *     is already closed, so pdf.js pops a state its caller saved;
- *   - `'path_left_open'`: the stream ends, or runs a `Do`, while a path it
- *     built is neither painted nor ended with `n` (`W` and `W*` only mark
- *     it as a clip). pdf.js keeps the current path on its canvas, outside
- *     the graphics state: ending a form only restores the state, so the
- *     path joins the caller's next clip, and starting one clips the form to
- *     its /BBox with the path added to it. A clockwise rectangle there
- *     cancels the counter-clockwise one after it, and what is drawn under
- *     that clip disappears in pdf.js alone, where other viewers drop the
- *     path at the end of the form;
+ *   - `'path_left_open'`: the stream ends, runs a `Do`, or shows text
+ *     (`Tj`, `TJ`, `'`, `"`) while a path it built is neither painted nor
+ *     ended with `n` (`W` and `W*` only mark it as a clip). pdf.js keeps the
+ *     current path on its canvas, outside the graphics state: ending a form
+ *     only restores the state, so the path joins the caller's next clip, and
+ *     starting one clips the form to its /BBox with the path added to it. A
+ *     clockwise rectangle there cancels the counter-clockwise one after it,
+ *     and what is drawn under that clip disappears in pdf.js alone, where
+ *     other viewers drop the path at the end of the form. A Type3 glyph's
+ *     procedure runs on the same canvas without starting a new path, so the
+ *     glyph's own `f` paints the open path too; text-show operators count
+ *     for every font, not only Type3 ones, which keeps the rule simple;
  *   - `'text_left_open'`: the stream ends inside a text object (after `BT`,
  *     or after text shown outside one, which pdf.js runs too) with no `ET`.
  *     Text shown in a clipping mode (`Tr` 4 to 7) is held for a clip that
@@ -796,9 +799,9 @@ const TEXT_SHOW = new Set(['Tj', 'TJ', "'", '"']);
  *   - `'balanced'` otherwise. Unclosed `q`s are fine: pdf.js closes them at
  *     the end of the stream.
  *
- * Paths and text are judged only at the end of the stream and at `Do`,
- * where they cross into other content: inside the stream, pdf.js runs what
- * other viewers run.
+ * Paths are judged only at the end of the stream, at `Do` and at text-show
+ * operators, and text only at the end of the stream, where they cross into
+ * other content: inside the stream, pdf.js runs what other viewers run.
  */
 export function graphicsStateBalance(bytes: Uint8Array): GraphicsStateBalance {
   let depth = 0;
@@ -818,7 +821,10 @@ export function graphicsStateBalance(bytes: Uint8Array): GraphicsStateBalance {
         pathOpen = false;
       } else if (operator === 'Do') {
         if (pathOpen) return 'path_left_open';
-      } else if (operator === 'BT' || TEXT_SHOW.has(operator)) {
+      } else if (TEXT_SHOW.has(operator)) {
+        if (pathOpen) return 'path_left_open';
+        textOpen = true;
+      } else if (operator === 'BT') {
         textOpen = true;
       } else if (operator === 'ET') {
         textOpen = false;

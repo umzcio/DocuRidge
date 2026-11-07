@@ -334,12 +334,13 @@ function glyphAndSoftMaskStreams(doc: PDFDocument): { glyphs: PDFStream[]; softM
  * Throws `GraphicsStateError` unless every content stream pdf.js could run
  * on a page's graphics-state stack for `doc`'s pages keeps its `Q`s to its
  * own `q`s, reads to its end, and ends with no path or text object open, nor
- * runs a `Do` with a path open (content-lexer.ts): each page's `/Contents`
- * joined as pdf.js joins them, every stream whose /Subtype is /Form (pdf.js
- * runs no other XObject as content), every Type3 glyph procedure, and every
- * soft mask's /G, which pdf.js runs as a form (`handleSMask`) whatever its
- * /Subtype, in line with the content that set the ExtGState. Left out, as
- * nothing they run can pop the page's stack or reach its canvas:
+ * runs a `Do` or shows text with a path open (content-lexer.ts): each
+ * page's `/Contents` joined as pdf.js joins them, every stream whose
+ * /Subtype is /Form (pdf.js runs no other XObject as content), every Type3
+ * glyph procedure, and every soft mask's /G, which pdf.js runs as a form
+ * (`handleSMask`) whatever its /Subtype, in line with the content that set
+ * the ExtGState. Left out, as nothing they run can pop the page's stack or
+ * reach its canvas:
  *
  *   - tiling patterns: pdf.js draws each cell with a CanvasGraphics of its
  *     own (`TilingPattern.createPatternCanvas`), whose state stack and

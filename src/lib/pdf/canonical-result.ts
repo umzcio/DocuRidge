@@ -46,8 +46,9 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      state.
  *   4. Each page's content form ends with an `n`, so a path the page leaves
  *      open is ended before the flattened widgets, and a content stream that
- *      leaves a path or a text object open, or runs a `Do` with a path open,
- *      is refused: pdf.js carries either into the content that runs next.
+ *      leaves a path or a text object open, or runs a `Do` or shows text
+ *      with a path open, is refused: pdf.js carries either into the content
+ *      that runs next (a Type3 glyph's procedure, for text).
  *      Copies of earlier versions were never checked for that, so the
  *      seal's own check keeps running on them and refuses one that does.
  */

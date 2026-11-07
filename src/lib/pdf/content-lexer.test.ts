@@ -98,6 +98,26 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('0 0 1 1 re /F1 Do 0 0 1 1 re f')).toBe('path_left_open');
   });
 
+  it('flags a path still open at a text-show operator', () => {
+    // pdf.js runs a Type3 glyph's procedure without starting a new path, so
+    // the glyph's own painting operator paints the open path; the rule
+    // holds for every font, which keeps it simple.
+    expect(balance('0 0 1 1 re BT /T3 1 Tf (a) Tj ET n')).toBe('path_left_open');
+    expect(balance('0 0 1 1 re BT [(a)] TJ ET n')).toBe('path_left_open');
+    expect(balance("0 0 1 1 re BT (a) ' ET n")).toBe('path_left_open');
+    expect(balance('0 0 1 1 re BT 1 2 (a) " ET n')).toBe('path_left_open');
+    // Outside a text object too, as pdf.js shows text there.
+    expect(balance('0 0 m 1 1 l (a) Tj n')).toBe('path_left_open');
+    // A clip marked but not yet applied is still an open path.
+    expect(balance('0 0 1 1 re W BT (a) Tj ET n')).toBe('path_left_open');
+    // A path ended before the text, or built after it, crosses nothing.
+    expect(balance('0 0 1 1 re n BT (a) Tj ET')).toBe('balanced');
+    expect(balance('0 0 1 1 re W n BT (a) Tj ET')).toBe('balanced');
+    expect(balance('BT (a) Tj ET 0 0 1 1 re f')).toBe('balanced');
+    // `BT`, `ET` and text-state operators show nothing.
+    expect(balance('0 0 1 1 re BT /F1 10 Tf 1 0 0 1 5 5 Tm ET f')).toBe('balanced');
+  });
+
   it('flags text left open at the end of the stream', () => {
     // pdf.js adds text shown in a clipping mode to a clip it applies at the
     // next `ET` it runs, which may be the caller's.

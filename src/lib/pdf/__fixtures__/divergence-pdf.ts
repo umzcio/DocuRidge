@@ -494,6 +494,34 @@ export const TEXT_CLIP_LEFT_OPEN = {
 } as const;
 
 /**
+ * One page that runs `pageContent` with /T3 a Type3 font whose one glyph,
+ * `a`, is drawn by `glyph`. pdf.js runs a glyph's procedure on the page's
+ * canvas without starting a new path, so a path the page leaves open at a
+ * text-show operator is the one the glyph's own `f` fills.
+ */
+export async function type3GlyphPdf(pageContent: string, glyph: string): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const font = doc.context.register(doc.context.obj({
+    Type: 'Font', Subtype: 'Type3', FontBBox: [0, 0, 1000, 1000], FontMatrix: [0.001, 0, 0, 0.001, 0, 0],
+    CharProcs: { a: stream(doc, glyph) }, Encoding: { Type: 'Encoding', Differences: [97, 'a'] },
+    FirstChar: 97, LastChar: 97, Widths: [1000], Resources: {},
+  } as never));
+  page(doc, stream(doc, pageContent), { Font: { T3: font } });
+  return save(doc);
+}
+
+/**
+ * The page inks the square, then builds it again and shows `a` before ending
+ * it; the glyph paints an empty rectangle white, so in pdf.js its `f` fills
+ * the page's open square white too. The control ends the square before the text.
+ */
+export const PATH_AT_TEXT_SHOW = {
+  glyph: '1000 0 d0 1 g 0 0 0 0 re f',
+  attack: '0 g 100 100 200 200 re f 100 100 200 200 re BT /T3 1 Tf 0 0 Td (a) Tj ET n',
+  control: '0 g 100 100 200 200 re f 100 100 200 200 re n BT /T3 1 Tf 0 0 Td (a) Tj ET',
+} as const;
+
+/**
  * One page whose content ends with `pageEnd`, and a text field whose
  * appearance inks its whole /Rect, the square [100 100 300 300]. Flattening
  * draws the widget after the page's content under `<Rect> re W n`: an
