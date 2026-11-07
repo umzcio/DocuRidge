@@ -142,6 +142,20 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('0 0 1 1 re 0.5 cm f')).toBe('balanced');
   });
 
+  it('reads an open path past operands and comments, but not past an inline image', () => {
+    // An inline image is an operator like any other inside a path.
+    expect(balance('0 0 1 1 re BI /W 1 /H 1 /CS /G /BPC 8 ID x EI f')).toBe('path_left_open');
+    expect(balance('0 0 1 1 re n BI /W 1 /H 1 /CS /G /BPC 8 ID x EI')).toBe('balanced');
+    // Operator names inside a string, an array, a dictionary or a comment
+    // are no operators: they neither end the path nor trip the check.
+    for (const operand of ['(f)', '(BT)', '(Q)', '[(f) (ET)]', '[/n]', '<< /a (cm) /b [(Do)] >>', '% f ET Q\n']) {
+      expect(balance(`0 0 1 1 re ${operand} n`)).toBe('balanced');
+      expect(balance(`0 0 1 1 re ${operand}`)).toBe('path_left_open');
+    }
+    // An escaped `)` keeps the string open past the `f` after it.
+    expect(balance('0 0 1 1 re (\\) f) n')).toBe('balanced');
+  });
+
   it('flags path construction inside a text object', () => {
     // ISO 32000 allows no path inside BT ... ET. pdf.js 4.10 runs each such
     // path operator between a save and a restore of its own (buildPath with
