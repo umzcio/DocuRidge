@@ -458,3 +458,57 @@ export async function sharedContentPagesPdf(pages: number, contentBytes: number,
   for (let i = 0; i < pages; i++) page(doc, shared, distinct ? { ProcSet: ['PDF', `P${i}`] } : {});
   return save(doc);
 }
+
+/**
+ * One page that runs `pageContent` against a Form XObject /F1 holding
+ * `formContent` (/BBox the whole page, Helvetica as /Helv for both). Built
+ * for content that leaves a path or a text clip open where pdf.js carries it
+ * into what runs next:
+ *
+ *   - LEFTOVER_PATH_FORM: /F1 ends in an unpainted clockwise square; the page
+ *     then clips to the same square (counter-clockwise) and fills it, which
+ *     pdf.js alone clips away, as the two windings cancel;
+ *   - PATH_AT_DO: the page calls /F1, which fills the square, with that
+ *     clockwise square still open, so pdf.js clips the form to nothing;
+ *   - TEXT_CLIP_LEFT_OPEN: /F1 shows a character in clipping mode (`7 Tr`)
+ *     with no `ET`; the page's own next `ET` then clips the square to it in
+ *     pdf.js.
+ *
+ * Each has a control, `[page, form]` with the path ended or the text closed,
+ * that inks the square everywhere.
+ */
+export async function formCallPdf([pageContent, formContent]: readonly [string, string]): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const font = doc.context.register(doc.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', Encoding: 'WinAnsiEncoding' } as never));
+  const form = stream(doc, formContent, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Resources: { Font: { Helv: font } } });
+  page(doc, stream(doc, pageContent), { XObject: { F1: form }, Font: { Helv: font } });
+  return save(doc);
+}
+
+const CLIP_AND_FILL_SQUARE = '100 100 200 200 re W n 0 g 100 100 200 200 re f';
+export const LEFTOVER_PATH_FORM = { attack: [`/F1 Do ${CLIP_AND_FILL_SQUARE}`, '100 300 200 -200 re'], control: [`/F1 Do ${CLIP_AND_FILL_SQUARE}`, '100 300 200 -200 re n'] } as const;
+export const PATH_AT_DO = { attack: ['100 300 200 -200 re /F1 Do', '0 g 100 100 200 200 re f'], control: ['100 300 200 -200 re n /F1 Do', '0 g 100 100 200 200 re f'] } as const;
+export const TEXT_CLIP_LEFT_OPEN = {
+  attack: ['/F1 Do BT ET 0 g 100 100 200 200 re f', 'BT /Helv 10 Tf 7 Tr 500 750 Td (x) Tj'],
+  control: ['/F1 Do BT ET 0 g 100 100 200 200 re f', 'BT /Helv 10 Tf 7 Tr 500 750 Td (x) Tj ET'],
+} as const;
+
+/**
+ * One page whose content ends with `pageEnd`, and a text field whose
+ * appearance inks its whole /Rect, the square [100 100 300 300]. Flattening
+ * draws the widget after the page's content under `<Rect> re W n`: an
+ * unpainted clockwise square left at the end of the page's content would
+ * cancel that clip in pdf.js.
+ */
+export async function widgetAfterPageEndPdf(pageEnd: string): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const p = page(doc, stream(doc, pageEnd));
+  const appearance = stream(doc, '0 g 0 0 200 200 re f', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 200, 200] });
+  const widget = doc.context.register(doc.context.obj({
+    Type: 'Annot', Subtype: 'Widget', FT: 'Tx', T: PDFString.of('name'), V: PDFString.of('x'),
+    Rect: [100, 100, 300, 300], F: 4, P: p.ref, AP: { N: appearance },
+  } as never));
+  p.node.set(PDFName.of('Annots'), doc.context.obj([widget]));
+  doc.catalog.set(PDFName.of('AcroForm'), doc.context.obj({ Fields: [widget] } as never));
+  return save(doc);
+}

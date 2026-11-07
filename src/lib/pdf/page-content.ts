@@ -26,8 +26,11 @@
  * pdf.js keeps one graphics-state stack for the whole page, Form XObjects
  * included, so a `Q` without its own `q` pops whatever its caller saved:
  * the copy's wrappers and, in a sealed file, the isolation around the
- * stamps. `assertGraphicsStateBalanced` refuses any content stream that
- * does so (content-lexer.ts).
+ * stamps. It keeps the current path, and text held for a text clip, on the
+ * canvas, so they too cross into what runs after a stream that leaves them
+ * open. `assertGraphicsStateBalanced` refuses any content stream that does
+ * either (content-lexer.ts); a page's own content is ended with an `n`
+ * instead (END_PATH).
  *
  * Worker-side: pdf-lib and decode-limits.ts only. No prisma, env, crypto,
  * audit or logger imports, and no file reads.
@@ -46,7 +49,10 @@ const CONTENTS = PDFName.of('Contents');
 const RESOURCES = PDFName.of('Resources');
 const SUBTYPE = PDFName.of('Subtype');
 
-/** A content stream pdf.js would run so that it pops a graphics state saved before it. */
+/**
+ * A content stream pdf.js would run so that it pops a graphics state saved
+ * before it, or hands an open path or text clip to what runs after it.
+ */
 export class GraphicsStateError extends Error {
   readonly code = 'pdf_graphics_state';
   constructor(message: string) {
@@ -187,12 +193,24 @@ function mediaBox(doc: PDFDocument, leaf: PDFDict): number[] {
 }
 
 /**
+ * Ends the path a page's content leaves open, written after that content in
+ * its form (`isolatePageContents`). pdf.js keeps the current path on its
+ * canvas across the end of a form, so an unpainted clockwise rectangle at
+ * the end of a page would join the `<Rect> re W n` that a widget flattened
+ * after it is clipped with, and cancel it in pdf.js alone. Content that
+ * ends inside a string or an inline image reads the `n` as part of it; a
+ * path it left open is then still refused by `assertGraphicsStateBalanced`.
+ */
+const END_PATH = new TextEncoder().encode('\nn');
+
+/**
  * Give every page that has content one Form XObject holding that content as
  * pdf.js runs it (see the module comment), and make the page draw just that
  * form: its /Resources become `<< /XObject << /C form >> >>` and its
  * /Contents `/C Do`. The form's /BBox is the page's /MediaBox (`embedPages`
  * clips the page to its visible box anyway) and its /Matrix the identity,
- * so it draws exactly what the page drew. Resources several pages run
+ * so it draws exactly what the page drew, followed by an `n` (END_PATH) so
+ * no path it leaves open reaches what follows. Resources several pages run
  * against are written once, by reference, as `embedPages` shared them, and
  * so is the form of pages that run the same streams against the same
  * resources in the same box: a /Contents many pages share is decoded and
@@ -254,7 +272,7 @@ export function isolatePageContents(doc: PDFDocument, leaves: readonly PDFDict[]
         if (!ref) shared.set(resources.key, (ref = doc.context.register(resources.dict)));
         value = ref;
       }
-      const stream = doc.context.flateStream(joinedPageContents(doc, leaf)!, {
+      const stream = doc.context.flateStream(concat([joinedPageContents(doc, leaf)!, END_PATH]), {
         Subtype: 'Form',
         BBox: box,
         Resources: value,
@@ -315,16 +333,17 @@ function glyphAndSoftMaskStreams(doc: PDFDocument): { glyphs: PDFStream[]; softM
 /**
  * Throws `GraphicsStateError` unless every content stream pdf.js could run
  * on a page's graphics-state stack for `doc`'s pages keeps its `Q`s to its
- * own `q`s and reads to its end (content-lexer.ts): each page's `/Contents`
+ * own `q`s, reads to its end, and ends with no path or text object open, nor
+ * runs a `Do` with a path open (content-lexer.ts): each page's `/Contents`
  * joined as pdf.js joins them, every stream whose /Subtype is /Form (pdf.js
  * runs no other XObject as content), every Type3 glyph procedure, and every
  * soft mask's /G, which pdf.js runs as a form (`handleSMask`) whatever its
  * /Subtype, in line with the content that set the ExtGState. Left out, as
- * nothing they run can pop the page's stack:
+ * nothing they run can pop the page's stack or reach its canvas:
  *
  *   - tiling patterns: pdf.js draws each cell with a CanvasGraphics of its
- *     own (`TilingPattern.createPatternCanvas`), whose state stack is its
- *     own;
+ *     own (`TilingPattern.createPatternCanvas`), whose state stack and
+ *     canvas are its own;
  *   - annotation appearances: a canonical or sealed page has no
  *     annotations (canonicalization flattens or refuses them, and sealing
  *     refuses a page with any, seal-render.ts); a flattened appearance is a
@@ -347,6 +366,8 @@ export function assertGraphicsStateBalanced(doc: PDFDocument): void {
     const balance = graphicsStateBalance(bytes);
     if (balance === 'restores_below_start') throw new GraphicsStateError(`A ${what} restores a graphics state it did not save`);
     if (balance === 'unreadable') throw new GraphicsStateError(`A ${what} cannot be read to its end`);
+    if (balance === 'path_left_open') throw new GraphicsStateError(`A ${what} leaves a path neither painted nor ended`);
+    if (balance === 'text_left_open') throw new GraphicsStateError(`A ${what} ends inside a text object`);
   };
   for (const page of doc.getPages()) check(page.node, 'page content stream');
   const scanned = new Set<PDFStream>();

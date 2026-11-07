@@ -51,7 +51,7 @@ export type CanonicalRefusalKey =
  * (canonical-result.ts), which the parent stamps on rows and checks each
  * reported version against: bump both together.
  */
-export const CANONICALIZER_VERSION = 3;
+export const CANONICALIZER_VERSION = 4;
 
 export type CanonicalizeResult =
   | { ok: true; bytes: Uint8Array; pageCount: number; sealCost: PdfSealCost }
@@ -336,7 +336,9 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
   const canonical = await selfCheck(written, pageCount);
   // 10. No content stream may restore a graphics state it did not save:
   // pdf.js would pop the copy's own wrappers, and later the stamps' (see
-  // page-content.ts). Checked on what was written, which holds every stream
+  // page-content.ts). Nor may one leave a path or a text object open, which
+  // pdf.js carries into the content after it, where it can clip away what
+  // other viewers draw. Checked on what was written, which holds every stream
   // the pages can run.
   try {
     await withPdfDecodeBudget(async () => assertGraphicsStateBalanced(canonical));

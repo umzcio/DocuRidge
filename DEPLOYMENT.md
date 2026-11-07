@@ -124,7 +124,12 @@ Flags:
   each page's form repeats, up to 16 MiB). A version 1 or 2 copy holding a soft mask that would hide the
   stamps is refused when it is sealed, by the seal's own check;
   `--recanonicalize` redoes a draft's copy, so that the refusal comes at send
-  instead, before anyone signs.)
+  instead, before anyone signs. Version 4 ends each page's content form with
+  an `n` and refuses a content stream that leaves a path or a text object
+  open, or runs a `Do` with a path open, which pdf.js carries into the
+  content after it. A version 1 to 3 copy holding such a stream is refused
+  when it is sealed, by the same check; `--recanonicalize` moves that refusal
+  to send for drafts.)
 - `--verify`: instead of canonicalizing, reads every stored canonical copy
   and checks it against the sha256 its row records. Rows without a copy are
   counted as `unsettled` and not listed. It never changes a row.

@@ -46,7 +46,8 @@ describe('isolatePageContents', () => {
       return form;
     });
     for (const form of forms) {
-      expect(text(decodePDFRawStream(form).decode())).toBe('/Fx Do');
+      // The page's content, then an `n` that ends any path it leaves open.
+      expect(text(decodePDFRawStream(form).decode())).toBe('/Fx Do\nn');
       expect(form.dict.get(PDFName.of('BBox'))?.toString()).toBe('[ 0 0 100 100 ]');
     }
     // Both pages run against one merged dictionary, written once.
@@ -56,6 +57,15 @@ describe('isolatePageContents', () => {
     const merged = d.context.lookup(resources[0], PDFDict);
     expect(merged.has(PDFName.of('ProcSet'))).toBe(true);
     expect(merged.lookup(PDFName.of('XObject'), PDFDict).has(PDFName.of('Fx'))).toBe(true);
+  });
+
+  it('ends a path the page content leaves open, which the check would refuse', async () => {
+    const d = await doc((d) => {
+      d.addPage([100, 100]).node.set(PDFName.of('Contents'), d.context.register(d.context.stream('0 g 1 1 5 5 re f 10 30 20 -20 re')));
+    });
+    expect(() => assertGraphicsStateBalanced(d)).toThrow(/page content stream leaves a path neither painted nor ended/);
+    isolatePageContents(d, pageTreeLeaves(d, { mode: 'source' }));
+    expect(() => assertGraphicsStateBalanced(d)).not.toThrow();
   });
 
   it('refuses resources whose /Font is not a dictionary, as page normalization did', async () => {
@@ -74,6 +84,30 @@ describe('assertGraphicsStateBalanced', () => {
       d.addPage([100, 100]).node.set(PDFName.of('Contents'), d.context.register(d.context.stream('q 0 g Q q')));
     });
     expect(() => assertGraphicsStateBalanced(d)).not.toThrow();
+  });
+
+  // The seal runs this check on stored copies that canonicalization made
+  // before it refused these (seal-render.ts), so it must find them in any
+  // stream a canonical page can run.
+  it('refuses a stream that leaves a path or a text object open where pdf.js carries it on', async () => {
+    const page = (content: string, resources: Record<string, unknown> = {}) => doc((d) => {
+      const p = d.addPage([100, 100]);
+      const form = d.context.register(d.context.stream('0 g 0 0 1 1 re f', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 1, 1] }));
+      p.node.set(PDFName.of('Resources'), d.context.obj({ XObject: { Fx: form }, ...resources } as never));
+      p.node.set(PDFName.of('Contents'), d.context.register(d.context.stream(content)));
+    });
+    await expect(page('10 30 20 -20 re').then(assertGraphicsStateBalanced)).rejects.toThrow(/page content stream leaves a path/);
+    await expect(page('10 30 20 -20 re /Fx Do').then(assertGraphicsStateBalanced)).rejects.toThrow(/page content stream leaves a path/);
+    await expect(page('BT 7 Tr (x) Tj').then(assertGraphicsStateBalanced)).rejects.toThrow(/page content stream ends inside a text object/);
+    await expect(page('10 30 20 -20 re n /Fx Do BT 7 Tr (x) Tj ET').then(assertGraphicsStateBalanced)).resolves.toBeUndefined();
+
+    const inForm = await doc((d) => {
+      const form = d.context.register(d.context.stream('10 30 20 -20 re', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 1, 1] }));
+      const p = d.addPage([100, 100]);
+      p.node.set(PDFName.of('Resources'), d.context.obj({ XObject: { Fx: form } }));
+      p.node.set(PDFName.of('Contents'), d.context.register(d.context.stream('/Fx Do 10 10 20 20 re W n')));
+    });
+    expect(() => assertGraphicsStateBalanced(inForm)).toThrow(/Form XObject leaves a path/);
   });
 
   it('refuses a Type3 glyph that restores a state it did not save', async () => {
@@ -122,6 +156,30 @@ describe('assertGraphicsStateBalanced', () => {
       expect(() => assertGraphicsStateBalanced(d)).toThrow(/soft mask restores/);
     },
   );
+
+  it.each(['page', 'form', 'glyph'] as const)(
+    'refuses a soft mask /G that leaves a path or a text object open (ExtGState of a %s)',
+    async (path) => {
+      await expect(softMask('0 0 1 1 re', path).then(assertGraphicsStateBalanced)).rejects.toThrow(/soft mask leaves a path/);
+      await expect(softMask('BT', path).then(assertGraphicsStateBalanced)).rejects.toThrow(/soft mask ends inside a text object/);
+    },
+  );
+
+  it('refuses a Type3 glyph that leaves a path or a text object open', async () => {
+    for (const [proc, message] of [['10 0 d0 0 0 5 5 re', /Type3 glyph leaves a path/], ['10 0 d0 BT', /Type3 glyph ends inside a text object/]] as const) {
+      const d = await doc((d) => {
+        const glyph = d.context.register(d.context.stream(proc));
+        const font = d.context.register(d.context.obj({
+          Type: 'Font', Subtype: 'Type3', FontBBox: [0, 0, 10, 10], FontMatrix: [0.1, 0, 0, 0.1, 0, 0],
+          CharProcs: { a: glyph }, Encoding: { Type: 'Encoding', Differences: [97, 'a'] }, FirstChar: 97, LastChar: 97, Widths: [10],
+        } as never));
+        const page = d.addPage([100, 100]);
+        page.node.set(PDFName.of('Resources'), d.context.obj({ Font: { T3: font } }));
+        page.node.set(PDFName.of('Contents'), d.context.register(d.context.stream('BT /T3 12 Tf (a) Tj ET')));
+      });
+      expect(() => assertGraphicsStateBalanced(d)).toThrow(message);
+    }
+  });
 
   it('accepts a balanced soft mask /G', async () => {
     const d = await softMask('q 0 g 0 0 1 1 re f Q', 'page');

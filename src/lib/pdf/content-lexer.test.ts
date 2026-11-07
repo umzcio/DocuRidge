@@ -22,7 +22,7 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('q QQ')).toBe('restores_below_start');
     expect(balance('qQ')).toBe('balanced');
     expect(balance('BT ET BTQ')).toBe('restores_below_start');
-    expect(balance('q 0 0 m 10 10 lQ')).toBe('balanced');
+    expect(balance('q 0 0 m 10 10 lSQ')).toBe('balanced');
     // A word that starts with an operator is split after it (`Q` then `uux`);
     // one that does not stays one unknown word.
     expect(balance('Quux')).toBe('restores_below_start');
@@ -33,7 +33,7 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('BT (Q\\) Q \\(Q) Tj <51> Tj ET')).toBe('balanced');
     expect(balance('/Q Do')).toBe('balanced');
     expect(balance('% Q Q\n0 g')).toBe('balanced');
-    expect(balance('[ Q (x) Q ] TJ')).toBe('balanced');
+    expect(balance('BT [ Q (x) Q ] TJ ET')).toBe('balanced');
     expect(balance('/P << /Q Q /R [Q] >> BDC EMC')).toBe('balanced');
     // Only the comment's own line is skipped.
     expect(balance('% note\rQ')).toBe('restores_below_start');
@@ -62,5 +62,56 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
 
   it('stops where pdf.js stops: a restore after the error does not run', () => {
     expect(balance('0 g ) Q')).toBe('unreadable');
+  });
+
+  it('accepts every path painted or ended before the end of the stream', () => {
+    expect(balance('100 100 200 200 re n')).toBe('balanced');
+    expect(balance('0 g 100 100 200 200 re f')).toBe('balanced');
+    expect(balance('100 100 200 200 re W n 0 g 0 0 1 1 re f')).toBe('balanced');
+    expect(balance('0 0 m 1 1 l 2 2 3 3 4 4 c 5 5 6 6 v 7 7 8 8 y h S')).toBe('balanced');
+    for (const paint of ['s', 'F', 'f*', 'B', 'B*', 'b', 'b*', 'W* n']) {
+      expect(balance(`0 0 1 1 re ${paint}`)).toBe('balanced');
+    }
+    expect(balance('0 0 1 1 re n /F1 Do')).toBe('balanced');
+    // `re` then `n`, split as pdf.js splits them.
+    expect(balance('0 0 1 1 ren')).toBe('balanced');
+    // A path operator pdf.js drops for want of operands builds nothing.
+    expect(balance('0 0 1 re')).toBe('balanced');
+  });
+
+  it('flags a path still open at the end of the stream', () => {
+    // pdf.js clears the path only in a painting operator or `n`, so it
+    // carries into the caller and joins the caller's next clip.
+    expect(balance('100 300 200 -200 re')).toBe('path_left_open');
+    expect(balance('0 0 m 10 10 l')).toBe('path_left_open');
+    // A clip is applied only by the painting operator or `n` after it.
+    expect(balance('0 0 1 1 re W')).toBe('path_left_open');
+    expect(balance('0 0 1 1 re W*')).toBe('path_left_open');
+    // Restoring a state does not end the path.
+    expect(balance('q 0 0 1 1 re Q')).toBe('path_left_open');
+    expect(balance('0 0 1 1 re f 0 0 1 1 re')).toBe('path_left_open');
+  });
+
+  it('flags a path still open at a `Do`', () => {
+    // pdf.js clips a form to its /BBox with the open path added to it.
+    expect(balance('100 300 200 -200 re /F1 Do')).toBe('path_left_open');
+    expect(balance('0 0 1 1 re /F1 Do 0 0 1 1 re f')).toBe('path_left_open');
+  });
+
+  it('flags text left open at the end of the stream', () => {
+    // pdf.js adds text shown in a clipping mode to a clip it applies at the
+    // next `ET` it runs, which may be the caller's.
+    expect(balance('BT')).toBe('text_left_open');
+    expect(balance('BT /F1 10 Tf 7 Tr 500 750 Td (x) Tj')).toBe('text_left_open');
+    // pdf.js shows text outside a text object too.
+    expect(balance('/F1 10 Tf 7 Tr (x) Tj')).toBe('text_left_open');
+    expect(balance('BT ET [(x)] TJ')).toBe('text_left_open');
+    expect(balance("BT ET (x) '")).toBe('text_left_open');
+    expect(balance('BT ET 1 2 (x) "')).toBe('text_left_open');
+    expect(balance('BT /F1 10 Tf 7 Tr (x) Tj ET')).toBe('balanced');
+    expect(balance('BT ET BT ET')).toBe('balanced');
+    expect(balance('(x) Tj ET')).toBe('balanced');
+    // An `ET` in a string ends nothing.
+    expect(balance('BT (ET) Tj')).toBe('text_left_open');
   });
 });

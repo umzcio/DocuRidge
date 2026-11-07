@@ -17,7 +17,9 @@
  * which the parent logs.
  */
 
-import { PDFArray, PDFDict, PDFDocument, PDFName, PDFStream, StandardFonts, rgb, type PDFFont, type PDFPage } from 'pdf-lib';
+import {
+  PDFArray, PDFDict, PDFDocument, PDFName, PDFStream, StandardFonts, endPath, rgb, type PDFFont, type PDFPage,
+} from 'pdf-lib';
 import type { PdfJobContext } from '../pdf-worker/protocol';
 import { assertSealImagePixels, embedCachedImage, sealImageSet, type ImageEmbedCache } from '../signing/signature-image';
 import { checkPdfStructure } from '../verify/pdf-structure';
@@ -171,7 +173,8 @@ export async function renderSealedEnvelope(
   // only while no stream the page runs restores a state it did not save:
   // pdf.js keeps one state stack across Form XObjects, so a surplus `Q` in
   // the copied content would pop those brackets and leave its clip or
-  // transform over the stamps. Each copy is checked for that before it is
+  // transform over the stamps; nor leaves a path or text clip open, which
+  // pdf.js carries across a form's end. Each copy is checked for that before it is
   // copied (assertGraphicsStateBalanced), including copies made before
   // canonicalization refused such content. A copy the current canonicalizer
   // made (`contentChecked`) passed that same check when it was written; it
@@ -228,8 +231,12 @@ export async function renderSealedEnvelope(
     );
     for (const [i, page] of pages.entries()) {
       const pageNumber = i + 1; // 1-indexed within the source item
-      for (const field of item.fields) {
-        if (field.page !== pageNumber) continue;
+      const fields = item.fields.filter((field) => field.page === pageNumber);
+      // pdf.js keeps the current path across the end of a form, and a stamp
+      // drawn with `S` would stroke one left open in the copied page too.
+      // The content check refuses such a page; this `n` ends one anyway.
+      if (fields.length > 0) page.pushOperators(endPath());
+      for (const field of fields) {
         await stampField({
           doc: out,
           page,
@@ -289,7 +296,10 @@ const SOURCE_STRUCTURE_MESSAGE = 'Malformed page tree: a page of a source docume
 /** The fixed message for a canonical copy that is not the file canonicalization writes (structure or page layout). */
 const CANONICAL_STRUCTURE_MESSAGE = "A document's canonical copy is not the file DocuRidge wrote, so it cannot be sealed.";
 
-/** The fixed message for a canonical copy with a content stream that restores a graphics state it did not save. */
+/**
+ * The fixed message for a canonical copy with a content stream that restores
+ * a graphics state it did not save, or leaves a path or a text clip open.
+ */
 const CANONICAL_GRAPHICS_STATE_MESSAGE =
   "A document's canonical copy has content that would hide or move the signatures and field values drawn on it, so it cannot be sealed.";
 

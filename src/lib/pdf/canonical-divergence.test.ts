@@ -24,7 +24,7 @@ import {
   inheritedWidgetAndSquarePdf, nullAnnotsPdf, nullFieldTypeButtonPdf, nullPageBoxPdf, nullResourcesPdf,
   resourcelessAppearancePdf, sharedAppearanceVariedRectsPdf, sharedClippingAppearancePdf, sharedContentPagesPdf, sharedMemberPagesPdf,
   sharedWidgetPdf, softMaskRestorePdf, splitInlineOptionalContentPdf, surplusRestorePdf, widgetAppearancePdf,
-  widgetSurplusRestorePdf,
+  widgetSurplusRestorePdf, formCallPdf, LEFTOVER_PATH_FORM, PATH_AT_DO, TEXT_CLIP_LEFT_OPEN, widgetAfterPageEndPdf,
 } from './__fixtures__/divergence-pdf';
 
 function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true }> {
@@ -102,6 +102,9 @@ describe('content that restores a graphics state it did not save is refused', ()
     ['page content (version 1 copy)', () => unbalancedCanonical()],
     ['a soft mask /G with no /Subtype (version 2 copy)', async () => unbalancedCanonical(await softMaskRestorePdf(), true)],
     ['a soft mask in a soft mask\'s resources (version 2 copy)', async () => unbalancedCanonical(await softMaskRestorePdf({ nested: true }), true)],
+    ['a form that ends in an open path (version 3 copy)', async () => unbalancedCanonical(await formCallPdf(LEFTOVER_PATH_FORM.attack), true)],
+    ['page content that ends in an open path (version 1 copy)', async () =>
+      unbalancedCanonical(await contentArrayPdf(['0 g 100 100 200 200 re f 100 300 200 -200 re']))],
   ])('refuses to seal a stored canonical copy whose content would clip away the stamps: %s', async (_name, stored) => {
     const bytes = await stored();
     const input: SealRenderInput = {
@@ -122,6 +125,69 @@ describe('content that restores a graphics state it did not save is refused', ()
     const err = await renderSealedEnvelope(input, sign).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(SealedContentStructureError);
     expect(sign).not.toHaveBeenCalled();
+  });
+});
+
+/** A version 1 canonical copy of `original`: its pages embedded as they are, with no content form of their own. */
+async function uprightCopy(original: Uint8Array): Promise<Uint8Array> {
+  const source = await PDFDocument.load(original);
+  const drawn = await PDFDocument.create({ updateMetadata: false });
+  await appendUprightPages(drawn, source.getPages());
+  const out = await PDFDocument.create({ updateMetadata: false });
+  for (const page of await out.copyPages(drawn, drawn.getPageIndices())) out.addPage(page);
+  return out.save({ useObjectStreams: false });
+}
+
+describe('a path or text clip left open does not cross into other content', () => {
+  // pdf.js keeps the current path and text held for a clip on its canvas,
+  // so they cross a form's end or start; other viewers drop them there.
+  it.each([
+    ['a form that ends in an unpainted clockwise square, before the page clips to it', LEFTOVER_PATH_FORM],
+    ['a path still open at `Do`', PATH_AT_DO],
+    ['a form that ends after text shown in clipping mode, with no `ET`', TEXT_CLIP_LEFT_OPEN],
+  ])('refuses %s, which pdf.js alone hides', async (_name, shapes) => {
+    const original = await formCallPdf(shapes.attack);
+    expect(await pageInk(original, SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const control = await formCallPdf(shapes.control);
+    const { bytes } = ok(await canonicalizeUploadedPdf(control));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it('ends a path the page content leaves open, so a widget flattened after it still draws', async () => {
+    const original = await widgetAfterPageEndPdf('100 300 200 -200 re');
+    const { bytes } = ok(await canonicalizeUploadedPdf(original));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it.each([
+    ['canonicalized now', false],
+    // As a copy that bypassed the check would be: the page embedded as it is.
+    ['stored unchecked', true],
+  ])('leaves no open path for a stamp to stroke in the seal (%s)', async (_name, unchecked) => {
+    // A CHECKBOX stamp is drawn with `S`, which in pdf.js would also stroke
+    // a subpath left over from the page.
+    const lineRegion = { x: 380, y: 120, width: 200, height: 300 };
+    const original = await contentArrayPdf(['0 g 400 400 m 550 700 l']);
+    const bytes = unchecked ? await uprightCopy(original) : ok(await canonicalizeUploadedPdf(original)).bytes;
+    const input: SealRenderInput = {
+      fieldFont: 'sans',
+      items: [{
+        bytes, contentChecked: unchecked,
+        fields: [{ type: 'CHECKBOX', page: 1, x: 0.05, y: 0.85, w: 0.05, h: 0.04, value: 'true', recipientId: 'r1' }],
+      }],
+      recipients: [{ id: 'r1', name: 'Alice', email: 'alice@example.com', signatures: [] }],
+      fieldsById: {},
+      auditPage: {
+        id: 'e1', title: 'T', createdBy: null, org: null,
+        items: [{ title: 'd.pdf', documentFile: { sha256: '0'.repeat(64) }, canonicalSha256: '1'.repeat(64) }],
+        recipients: [], fields: [], auditEvents: [],
+      },
+    };
+    const sealed = await renderSealedEnvelope(input, async () => new TextEncoder().encode('{}'));
+    expect(await pageInk(sealed, { x: 30, y: 680, width: 30, height: 32 })).toBeGreaterThan(0);
+    expect(await pageInk(sealed, lineRegion)).toBe(0);
   });
 });
 

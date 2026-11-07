@@ -1,5 +1,5 @@
 /**
- * Which `q` and `Q` operators pdf.js 4.10 runs in a content stream: a port
+ * Which operators pdf.js 4.10 runs in a content stream: a port
  * of the parts of its Lexer, Parser and EvaluatorPreprocessor
  * (pdfjs-dist/build/pdf.worker.mjs) that decide which bytes are operators.
  *
@@ -7,7 +7,9 @@
  * a save on that stack, not a fence, so a `Q` with no `q` of its own in the
  * same stream pops whatever its caller saved (the form's own matrix and
  * clip, the canonical copy's wrappers, and in a sealed file the isolation of
- * the stamps). Where a byte-level guess differs from pdf.js (`QQQ` is three
+ * the stamps). The current path, and text held for a text clip, live
+ * outside that stack, on the canvas, so a stream that leaves either open
+ * hands it to whatever runs next. Where a byte-level guess differs from pdf.js (`QQQ` is three
  * operators to pdf.js, a `Q` inside an inline image or a string is none), it
  * either refuses a good file or misses a bad one, so the lexing here follows
  * pdf.js step for step, including its quirks: the greedy split of known
@@ -753,23 +755,55 @@ class Preprocessor {
   }
 }
 
-export type GraphicsStateBalance = 'balanced' | 'restores_below_start' | 'unreadable';
+export type GraphicsStateBalance =
+  | 'balanced'
+  | 'restores_below_start'
+  | 'path_left_open'
+  | 'text_left_open'
+  | 'unreadable';
+
+/** Operators that start or extend the current path. */
+const PATH_CONSTRUCTION = new Set(['m', 'l', 'c', 'v', 'y', 'h', 're']);
+/** Operators that paint or end the current path, so pdf.js begins a new one (`consumePath`). */
+const PATH_END = new Set(['S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*', 'n']);
+/** Operators that show text. pdf.js runs them outside a text object too. */
+const TEXT_SHOW = new Set(['Tj', 'TJ', "'", '"']);
 
 /**
- * How pdf.js runs the `q`/`Q` operators of one content stream (a page's
- * `/Contents` joined as pdf.js joins them, a Form XObject, a Type3 glyph):
+ * How pdf.js runs one content stream (a page's `/Contents` joined as pdf.js
+ * joins them, a Form XObject, a Type3 glyph, a soft mask's /G) in what it
+ * leaves to the content that runs after it:
  *
  *   - `'restores_below_start'`: some `Q` comes when every `q` of the stream
  *     is already closed, so pdf.js pops a state its caller saved;
+ *   - `'path_left_open'`: the stream ends, or runs a `Do`, while a path it
+ *     built is neither painted nor ended with `n` (`W` and `W*` only mark
+ *     it as a clip). pdf.js keeps the current path on its canvas, outside
+ *     the graphics state: ending a form only restores the state, so the
+ *     path joins the caller's next clip, and starting one clips the form to
+ *     its /BBox with the path added to it. A clockwise rectangle there
+ *     cancels the counter-clockwise one after it, and what is drawn under
+ *     that clip disappears in pdf.js alone, where other viewers drop the
+ *     path at the end of the form;
+ *   - `'text_left_open'`: the stream ends inside a text object (after `BT`,
+ *     or after text shown outside one, which pdf.js runs too) with no `ET`.
+ *     Text shown in a clipping mode (`Tr` 4 to 7) is held for a clip that
+ *     pdf.js applies at the next `ET` it runs, even one of the caller's;
  *   - `'unreadable'`: pdf.js stops reading the stream before its end (it
  *     cannot tokenize something), or this port does (nesting deeper than it
  *     follows, an inline image whose filter is an indirect reference). What
  *     pdf.js runs up to that point had no such `Q`;
  *   - `'balanced'` otherwise. Unclosed `q`s are fine: pdf.js closes them at
  *     the end of the stream.
+ *
+ * Paths and text are judged only at the end of the stream and at `Do`,
+ * where they cross into other content: inside the stream, pdf.js runs what
+ * other viewers run.
  */
 export function graphicsStateBalance(bytes: Uint8Array): GraphicsStateBalance {
   let depth = 0;
+  let pathOpen = false;
+  let textOpen = false;
   try {
     const preprocessor = new Preprocessor(bytes);
     for (let operator = preprocessor.read(); operator !== undefined; operator = preprocessor.read()) {
@@ -778,11 +812,23 @@ export function graphicsStateBalance(bytes: Uint8Array): GraphicsStateBalance {
       } else if (operator === 'Q') {
         if (depth === 0) return 'restores_below_start';
         depth--;
+      } else if (PATH_CONSTRUCTION.has(operator)) {
+        pathOpen = true;
+      } else if (PATH_END.has(operator)) {
+        pathOpen = false;
+      } else if (operator === 'Do') {
+        if (pathOpen) return 'path_left_open';
+      } else if (operator === 'BT' || TEXT_SHOW.has(operator)) {
+        textOpen = true;
+      } else if (operator === 'ET') {
+        textOpen = false;
       }
     }
   } catch (err) {
     if (err instanceof Stop || err instanceof RangeError) return 'unreadable';
     throw err;
   }
+  if (pathOpen) return 'path_left_open';
+  if (textOpen) return 'text_left_open';
   return 'balanced';
 }

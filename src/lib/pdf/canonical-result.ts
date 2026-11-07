@@ -44,8 +44,14 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      seal's own graphics-state check (seal-render.ts) must keep running
  *      on them, and refuses one whose soft mask would pop the stamps'
  *      state.
+ *   4. Each page's content form ends with an `n`, so a path the page leaves
+ *      open is ended before the flattened widgets, and a content stream that
+ *      leaves a path or a text object open, or runs a `Do` with a path open,
+ *      is refused: pdf.js carries either into the content that runs next.
+ *      Copies of earlier versions were never checked for that, so the
+ *      seal's own check keeps running on them and refuses one that does.
  */
-export const CURRENT_CANONICAL_VERSION = 3;
+export const CURRENT_CANONICAL_VERSION = 4;
 
 /** Shown to the sender for each refusal; the child's own text never is (but see parseCanonicalizeResult). */
 export const CANONICAL_REFUSAL_MESSAGES: Record<CanonicalRefusalKey, string> = {
