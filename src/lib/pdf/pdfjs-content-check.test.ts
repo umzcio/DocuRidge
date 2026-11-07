@@ -5,7 +5,7 @@
  * sees.
  */
 import { deflateSync } from 'node:zlib';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PDFDocument, PDFName, type PDFRef } from 'pdf-lib';
 import { getDocument, OPS } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { PdfDecodeLimitError } from './decode-limits';
@@ -13,6 +13,11 @@ import {
   PDFJS_STREAM_CUT_SHORT, PDFJS_TYPE3_GLYPH_DROPPED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings,
   stubbedForPdfjs,
 } from './pdfjs-content-check';
+
+// What reaches the console past the check's warning filter, which wraps
+// whatever `console.log` is when this file's first check loads pdf.js.
+// eslint-disable-next-line no-console
+const logged = vi.spyOn(console, 'log');
 
 type Resources = (doc: PDFDocument) => Record<string, unknown>;
 
@@ -227,6 +232,35 @@ describe('images are not decoded, yet read alike', () => {
 });
 
 describe('the check is bounded and attributed', () => {
+  it('keeps a stub\'s late decode warning in its own check, off the console and out of the next check', async () => {
+    // The stub's truncated Flate data fails to decode after the operator
+    // list is built; pdf.js warns from that decode once it is done.
+    const scanned = await onePage('q 300 0 0 200 0 0 cm /Im1 Do Q', (d) => ({ XObject: { Im1: stream(d, deflateSync(Buffer.alloc(300 * 200, 0x80)), {
+      Type: 'XObject', Subtype: 'Image', Width: 300, Height: 200, ColorSpace: 'DeviceGray', BitsPerComponent: 8, Filter: 'FlateDecode',
+    }) } }));
+    const control = await onePage(`${SHOWN}${HIDDEN}`);
+    logged.mockClear();
+
+    const first = await pdfjsEvaluatorWarnings(scanned.bytes, scanned.doc);
+    const second = await pdfjsEvaluatorWarnings(control.bytes, control.doc);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(first).toEqual(['Unable to decode image "img_p0_1": "FormatError: Bad encoding in flate stream".']);
+    expect(second).toEqual([]);
+    expect(logged.mock.calls.filter((args) => String(args[0]).startsWith('Warning: '))).toEqual([]);
+  });
+
+  it('drops pdf.js\'s warnings between checks and passes other output through', async () => {
+    const { bytes, doc } = await onePage(SHOWN);
+    await pdfjsEvaluatorWarnings(bytes, doc); // pdf.js and its filter are loaded
+    logged.mockClear();
+    // eslint-disable-next-line no-console
+    console.log('Warning: a late pdf.js warning');
+    // eslint-disable-next-line no-console
+    console.log('ordinary output', 1);
+    expect(logged.mock.calls).toEqual([['ordinary output', 1]]);
+  });
+
   it('decodes what pdf.js would inflate under the decode budget first', async () => {
     // A font program of nested Flate that inflates past the per-stream limit.
     const bomb = deflateSync(deflateSync(Buffer.alloc(80 * 1024 * 1024)));

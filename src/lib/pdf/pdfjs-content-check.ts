@@ -24,9 +24,11 @@
  * other hook for them (`onUnsupportedFeature` is gone since 3.x): its
  * `warn()` is `console.log("Warning: " + msg)` when the verbosity is at least
  * WARNINGS, in both the API and the worker module. So the warnings are taken
- * from `console.log` while one check runs, with the verbosity set to
- * WARNINGS on the document (which sets it in the worker module too), and the
- * checks in one process run one at a time. The tests pin both messages on
+ * from `console.log` (installWarningFilter) while one check runs, with the
+ * verbosity set to WARNINGS on the document (which sets it in the worker
+ * module too); the checks in one process run one at a time, each waits for
+ * pdf.js's asynchronous work on its pages, and pdf.js's warnings outside a
+ * check are dropped. The tests pin both messages on
  * the cases that produce them: a pdf.js that rewords them fails CI rather
  * than passing everything.
  *
@@ -131,7 +133,7 @@ export async function pdfjsEvaluatorWarnings(bytes: Uint8Array, doc: PDFDocument
       const pdf = await task.promise;
       for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
         const page = await pdf.getPage(pageNumber);
-        await page.getOperatorList();
+        await settleDependencies(page, await page.getOperatorList(), pdfjs.OPS.dependency);
         page.cleanup();
       }
     } finally {
@@ -155,7 +157,9 @@ function loadPdfjs(): Promise<Pdfjs> {
   pdfjsModule ??= (async () => {
     const worker = await import(/* webpackIgnore: true */ 'pdfjs-dist/legacy/build/pdf.worker.mjs');
     (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker ??= worker;
-    return import(/* webpackIgnore: true */ 'pdfjs-dist/legacy/build/pdf.mjs');
+    const pdfjs = await import(/* webpackIgnore: true */ 'pdfjs-dist/legacy/build/pdf.mjs');
+    installWarningFilter();
+    return pdfjs;
   })();
   return pdfjsModule;
 }
@@ -171,29 +175,67 @@ function oneAtATime<T>(fn: () => Promise<T>): Promise<T> {
 
 const WARNING_PREFIX = 'Warning: ';
 
+/** Where pdf.js's warnings go while a check runs; none between checks. */
+let collector: string[] | undefined;
+
 /**
- * Run `fn` with pdf.js's warnings taken from `console.log` and returned;
- * anything else logged goes through. (`console.log` is replaced, not
- * called: pdf.js writes its warnings there and nowhere else.)
+ * Route pdf.js's warnings (one string, "Warning: ...", the shape of its
+ * `warn()`) to the running check's collector, and drop them when no check
+ * runs; anything else logged goes through untouched. Installed once, with
+ * pdf.js, and never removed: the verbosity a check sets stays process-wide,
+ * and pdf.js's own asynchronous work (an image's decode, which runs apart
+ * from the operator list) can warn after a check has returned, so a filter
+ * restored at the end of each check would let those lines reach stdout,
+ * where in the worker child they are noise on every upload with images.
+ * (`console.log` is replaced, not called: pdf.js writes its warnings there
+ * and nowhere else.)
  */
-async function capturingWarnings(fn: () => Promise<void>): Promise<string[]> {
-  const warnings: string[] = [];
+function installWarningFilter(): void {
   /* eslint-disable no-console */
   const log = console.log;
   console.log = (...args: unknown[]) => {
     if (args.length === 1 && typeof args[0] === 'string' && args[0].startsWith(WARNING_PREFIX)) {
-      warnings.push(args[0].slice(WARNING_PREFIX.length));
+      collector?.push(args[0].slice(WARNING_PREFIX.length));
       return;
     }
     log.apply(console, args);
   };
+  /* eslint-enable no-console */
+}
+
+/** Run `fn` with the warnings pdf.js gives meanwhile collected and returned. */
+async function capturingWarnings(fn: () => Promise<void>): Promise<string[]> {
+  const warnings: string[] = [];
+  collector = warnings;
   try {
     await fn();
   } finally {
-    console.log = log;
+    collector = undefined;
   }
-  /* eslint-enable no-console */
   return warnings;
+}
+
+/**
+ * Wait until every object the page's operator list depends on (its fonts
+ * and images) has reached the API, as the viewer waits before drawing past
+ * each one (canvas.js, `OPS.dependency`). An image XObject's decode runs
+ * apart from the operator list and sends its image, or null when it fails,
+ * only once it is done, so its warnings land in this check, not the next.
+ */
+async function settleDependencies(
+  page: Awaited<ReturnType<Awaited<ReturnType<Pdfjs['getDocument']>['promise']>['getPage']>>,
+  list: { fnArray: number[]; argsArray: unknown[][] },
+  dependency: number,
+): Promise<void> {
+  const pending: Promise<unknown>[] = [];
+  list.fnArray.forEach((fn, i) => {
+    if (fn !== dependency) return;
+    for (const id of list.argsArray[i] as string[]) {
+      const pool = id.startsWith('g_') ? page.commonObjs : page.objs;
+      if (!pool.has(id)) pending.push(new Promise((resolve) => pool.get(id, resolve)));
+    }
+  });
+  await Promise.all(pending);
 }
 
 /** `bytes` as the check gives them to pdf.js: with its image XObjects stubbed (exported for tests). */
