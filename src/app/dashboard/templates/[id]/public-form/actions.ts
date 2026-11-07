@@ -6,6 +6,7 @@ import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { childLogger } from '@/lib/logger';
 import { can } from '@/lib/authz/can';
+import { commitWithEnvelopeEvents } from '@/lib/audit/envelope';
 
 export interface PublicFormActionState {
   ok: boolean;
@@ -17,6 +18,12 @@ export interface PublicFormActionState {
  * Toggle the public-form (PowerForms) state for a template.
  * Generates a fresh token on enable; clears it on disable so the prior
  * URL becomes immediately invalid.
+ *
+ * The form's envelopes are created and sent as the template's author, so
+ * only the author or an org admin may publish, rotate or withdraw it
+ * (`template:publish_public_form` is owner-scoped for SENDER), and each
+ * change is recorded as `template.public_form_changed` with the acting user
+ * in the same transaction as the update.
  */
 export async function togglePublicFormAction(
   _prev: PublicFormActionState,
@@ -32,17 +39,21 @@ export async function togglePublicFormAction(
 
   const tpl = await prisma.envelope.findFirst({
     where: { id: templateId, orgId: session.orgId, deletedAt: null, type: 'TEMPLATE' },
-    select: { id: true, recipients: { select: { recipientRole: true } } },
+    select: {
+      id: true,
+      orgId: true,
+      createdById: true,
+      publicFormEnabled: true,
+      recipients: { select: { recipientRole: true } },
+    },
   });
   if (!tpl) return { ok: false, error: 'Template not found.' };
 
-  if (
-    !can(
-      { userId: session.user.id, orgId: session.orgId, role: session.role },
-      'template:publish_public_form',
-      { orgId: session.orgId },
-    )
-  ) {
+  const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
+  if (!can(ctx, 'template:publish_public_form', { orgId: tpl.orgId, createdById: tpl.createdById })) {
+    if (session.role === 'SENDER') {
+      return { ok: false, error: "Only the template's creator or an org admin can change its public form." };
+    }
     return { ok: false, error: 'You do not have permission to publish a public form.' };
   }
 
@@ -56,11 +67,26 @@ export async function togglePublicFormAction(
   }
 
   const token = enable ? randomBytes(32).toString('base64url') : null;
-  await prisma.envelope.update({
-    where: { id: templateId },
-    data: { publicFormEnabled: enable, publicFormToken: token },
+  // Enabling a form that is already live replaces its token, which silently
+  // breaks every copy of the old URL: recorded as a rotation.
+  const rotated = enable && tpl.publicFormEnabled;
+  const updated = await commitWithEnvelopeEvents(templateId, async (tx, record) => {
+    // Re-check org, type and deletion inside the write, as bulk delete does.
+    const res = await tx.envelope.updateMany({
+      where: { id: templateId, orgId: session.orgId, deletedAt: null, type: 'TEMPLATE' },
+      data: { publicFormEnabled: enable, publicFormToken: token },
+    });
+    if (res.count === 0) return false;
+    await record({
+      envelopeId: templateId,
+      type: 'template.public_form_changed',
+      actorUserId: session.user.id,
+      data: { templateId, enabled: enable, rotated },
+    });
+    return true;
   });
-  log.info({ templateId, enabled: enable }, 'public form toggled');
+  if (!updated) return { ok: false, error: 'Template not found.' };
+  log.info({ templateId, userId: session.user.id, enabled: enable, rotated }, 'public form toggled');
   revalidatePath(`/dashboard/templates/${templateId}`);
   revalidatePath('/dashboard/templates');
   return { ok: true, token };

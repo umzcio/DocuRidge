@@ -67,7 +67,12 @@ export type EnvelopeEventType =
   | 'envelope.sealed'
   | 'envelope.seal_failed'
   | 'envelope.downloaded'
-  | 'envelope.verified';
+  | 'envelope.verified'
+  /**
+   * A template's public form was published, rotated (re-published with a new
+   * token) or withdrawn; recorded on the template row with the acting user.
+   */
+  | 'template.public_form_changed';
 
 export interface RecordEnvelopeEventArgs {
   envelopeId: string;

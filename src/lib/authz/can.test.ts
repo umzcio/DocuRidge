@@ -219,9 +219,16 @@ describe('can() — template:publish_public_form (escalation guard)', () => {
     expect(can(viewerCtx, 'template:publish_public_form')).toBe(false);
   });
 
-  it('admin and sender are allowed to publish a public form', () => {
-    expect(can(adminCtx, 'template:publish_public_form')).toBe(true);
-    expect(can(senderCtx, 'template:publish_public_form')).toBe(true);
+  it('admin can publish any template\'s public form in the org; sender only their own', () => {
+    expect(can(adminCtx, 'template:publish_public_form', otherEnv)).toBe(true);
+    expect(can(senderCtx, 'template:publish_public_form', ownEnv)).toBe(true);
+  });
+
+  it('SECURITY: sender cannot publish a colleague\'s template — the form sends as its author (ownership rule)', () => {
+    expect(can(senderCtx, 'template:publish_public_form', otherEnv)).toBe(false);
+    // Fails closed without the template's creator.
+    expect(can(senderCtx, 'template:publish_public_form')).toBe(false);
+    expect(can(senderCtx, 'template:publish_public_form', { orgId: 'org_1' })).toBe(false);
   });
 });
 

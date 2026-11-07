@@ -120,7 +120,9 @@ export const PERMISSIONS: Record<Action, OrgRole[]> = {
   'webhook:manage': ['ADMIN'],
 
   // Publishing a public form exposes an anonymous envelope-creating URL, so it
-  // is a send-grade capability, not a template edit.
+  // is a send-grade capability, not a template edit. Owner-scoped for SENDER
+  // (below): the form's envelopes are created and sent as the template's
+  // author.
   'template:publish_public_form': ['ADMIN', 'SENDER'],
 };
 
@@ -129,12 +131,15 @@ export const PERMISSIONS: Record<Action, OrgRole[]> = {
  * perform them on any resource in the org. These change the fate of an
  * envelope someone else is responsible for, unlike read/audit/download
  * (role-gated only) or draft editing (org-shared, `envelope:update`).
+ * Publishing a template's public form is one: every envelope the form
+ * creates is sent, logged and sealed in the author's name.
  */
 export const OWNER_SCOPED_FOR_SENDER: ReadonlySet<Action> = new Set<Action>([
   'envelope:void',
   'envelope:correct',
   'envelope:delete',
   'template:delete',
+  'template:publish_public_form',
 ]);
 
 export function can(ctx: AuthnContext, action: Action, resource?: Resource): boolean {
