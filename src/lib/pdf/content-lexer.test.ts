@@ -3,6 +3,8 @@ import { graphicsStateBalance } from './content-lexer';
 
 const balance = (content: string | Uint8Array) =>
   graphicsStateBalance(typeof content === 'string' ? Buffer.from(content, 'latin1') : content);
+/** The same check for a Type3 glyph procedure. */
+const glyph = (content: string) => graphicsStateBalance(Buffer.from(content, 'latin1'), { glyph: true });
 
 describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
   it('accepts nested and unclosed saves', () => {
@@ -136,7 +138,7 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('0 0 1 1 re n BT (a) Tj ET')).toBe('balanced');
     expect(balance('0 0 1 1 re W n BT (a) Tj ET')).toBe('balanced');
     expect(balance('BT (a) Tj ET 0 0 1 1 re f')).toBe('balanced');
-    expect(balance('1 0 0 0 1 1 d1 0.5 0 0 0.5 0 0 cm /GS1 gs q 0 g 2 w 0 0 1 1 re W n /F1 Do Q')).toBe('balanced');
+    expect(balance('0.5 0 0 0.5 0 0 cm /GS1 gs q 0 g 2 w 0 0 1 1 re W n /F1 Do Q')).toBe('balanced');
     // Operators pdf.js does not know, or drops for want of operands, run nothing.
     expect(balance('0 0 1 1 re foo f')).toBe('balanced');
     expect(balance('0 0 1 1 re 0.5 cm f')).toBe('balanced');
@@ -169,9 +171,8 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     // A path built before `BT` or after `ET` is outside the text object.
     expect(balance('0 0 1 1 re f BT ET 0 0 1 1 re f')).toBe('balanced');
     // pdf.js tracks only `BT` ... `ET`: text shown outside a text object
-    // does not start one, and an `ET` ends it.
-    expect(balance('(a) Tj ET 0 0 1 1 re f')).toBe('balanced');
-    expect(balance('BT ET ET 0 0 1 1 re f')).toBe('balanced');
+    // does not start one.
+    expect(balance('(a) Tj BT ET 0 0 1 1 re f')).toBe('balanced');
     // Painting operators with no path build nothing.
     expect(balance('BT n f ET')).toBe('balanced');
   });
@@ -188,8 +189,171 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('BT ET 1 2 (x) "')).toBe('text_left_open');
     expect(balance('BT /F1 10 Tf 7 Tr (x) Tj ET')).toBe('balanced');
     expect(balance('BT ET BT ET')).toBe('balanced');
-    expect(balance('(x) Tj ET')).toBe('balanced');
+    expect(balance('(x) Tj BT ET')).toBe('balanced');
     // An `ET` in a string ends nothing.
     expect(balance('BT (ET) Tj')).toBe('text_left_open');
+  });
+
+  it('flags a clip marked with no path open', () => {
+    // pdf.js drops such a pending clip at the next `Q`, `Do`, `sh`, inline
+    // image or Type3 glyph, PDFium keeps it for the next painted path; and
+    // `W n` alone clips pdf.js to its empty canvas path.
+    for (const after of ['n', 'q Q 0 0 1 1 re f', '/F1 Do', '/Sh sh', 'BI /W 1 /H 1 /CS /G /BPC 8 ID x EI', 'BT /T3 1 Tf (a) Tj ET']) {
+      expect(balance(`0 g 100 500 200 200 re f W ${after}`)).toBe('clip_without_path');
+      expect(balance(`W* ${after}`)).toBe('clip_without_path');
+    }
+    expect(balance('q W n Q')).toBe('clip_without_path');
+    // A path painted or ended is no longer open.
+    expect(balance('0 0 1 1 re f W n')).toBe('clip_without_path');
+    expect(balance('0 0 1 1 re W n')).toBe('balanced');
+    expect(balance('0 0 1 1 re W* f')).toBe('balanced');
+    expect(balance('BT (W) Tj ET /W Do')).toBe('balanced');
+  });
+
+  it('flags a form run inside a text object', () => {
+    // ISO 32000 allows no `Do` there. pdf.js keeps text shown in a clipping
+    // mode for the next `ET` it runs, which may be the form's.
+    expect(balance('BT /F 1 Tf 7 Tr 0 0 Td (.) Tj /F1 Do ET')).toBe('xobject_in_text_object');
+    expect(balance('BT /F1 Do ET')).toBe('xobject_in_text_object');
+    // Text shown outside a text object is held for a clip as well.
+    expect(balance('7 Tr (.) Tj /F1 Do BT ET')).toBe('xobject_in_text_object');
+    expect(balance('BT 7 Tr (.) Tj ET /F1 Do')).toBe('balanced');
+    expect(balance('BT (/F1 Do) Tj ET')).toBe('balanced');
+  });
+
+  it('flags an `ET` with no `BT` before it', () => {
+    // pdf.js applies the clip held for text at any `ET`, so a stream that
+    // ends a text object it never began ends its caller's.
+    expect(balance('ET')).toBe('text_end_without_begin');
+    expect(balance('ET 0 g 100 100 200 200 re f')).toBe('text_end_without_begin');
+    expect(balance('BT ET ET')).toBe('text_end_without_begin');
+    expect(balance('(a) Tj ET')).toBe('text_end_without_begin');
+    expect(balance('BT ET BT ET')).toBe('balanced');
+  });
+
+  it('flags `d0` and `d1` anywhere but as the first operator of a Type3 glyph', () => {
+    // pdf.js runs `d1` as a clip to the box it declares in any content
+    // stream, where other viewers read it as glyph metrics only.
+    for (const metrics of ['0 0 0 0 0 0 d1', '1000 0 0 0 1 1 d1', '0 0 d0']) {
+      expect(balance(metrics)).toBe('glyph_metrics_misplaced');
+      expect(balance(`q ${metrics} 0 g 100 100 200 200 re f Q`)).toBe('glyph_metrics_misplaced');
+      expect(balance(`0 g 100 500 200 200 re f ${metrics}`)).toBe('glyph_metrics_misplaced');
+    }
+    expect(glyph('1000 0 d0 0 0 1000 1000 re f')).toBe('balanced');
+    expect(glyph('1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f')).toBe('balanced');
+    // pdf.js strips colour operators from a glyph only when `d1` is its first operator.
+    expect(glyph('q 1000 0 0 0 1000 1000 d1 1 g 0 0 1000 1000 re f Q')).toBe('glyph_metrics_misplaced');
+    expect(glyph('0 g 1000 0 d0')).toBe('glyph_metrics_misplaced');
+    expect(glyph('1000 0 d0 0 0 1 1 0 0 d1 0 0 1000 1000 re f')).toBe('glyph_metrics_misplaced');
+    expect(glyph('1000 0 0 0 1000 1000 d1 1000 0 0 0 1 1 d1')).toBe('glyph_metrics_misplaced');
+    // An operator pdf.js drops for want of operands runs nothing, so is not first.
+    expect(glyph('0 cm 1000 0 d0')).toBe('balanced');
+    // Inside a path, `d1` is refused as any other operator is.
+    expect(balance('0 0 1 1 re 1 0 0 0 1 1 d1 f')).toBe('path_left_open');
+  });
+
+  it('flags `BT` or `ET` in a Type3 glyph', () => {
+    // pdf.js runs a glyph inside the caller's text object: its `ET` would
+    // apply the clip held for the caller's text.
+    expect(glyph('1000 0 d0 BT ET 0 g 100 100 200 200 re f')).toBe('text_object_in_glyph');
+    expect(glyph('1000 0 d0 ET')).toBe('text_object_in_glyph');
+    expect(glyph('1000 0 d0 BT')).toBe('text_object_in_glyph');
+    expect(balance('BT ET')).toBe('balanced');
+  });
+
+  describe('a glyph whose first operator is `d1` draws only inside the box it declares', () => {
+    // pdf.js clips the glyph to that box; PDFium does not, and MuPDF only
+    // to a /FontBBox that holds it.
+    it('accepts marks inside the box, after the glyph\'s own `cm`', () => {
+      expect(glyph('100 0 0 0 100 100 d1 0 0 100 100 re f')).toBe('balanced');
+      expect(glyph('100 0 -10 -10 90 90 d1 0 0 m 50 80 l 80 0 l h f* 0 0 1 1 re n')).toBe('balanced');
+      expect(glyph('100 0 0 0 100 100 d1 0.1 0 0 0.1 0 0 cm 0 0 1000 1000 re f')).toBe('balanced');
+      // The box's corners in either order, and a quarter turn about (50 50).
+      expect(glyph('100 0 100 100 0 0 d1 0 1 -1 0 100 0 cm 0 0 100 100 re f')).toBe('balanced');
+      // Colour operators pdf.js strips here, and a clip, mark nothing.
+      expect(glyph('100 0 0 0 100 100 d1 1 g 0 0 1 rg 50 50 10 10 re W n')).toBe('balanced');
+      // A glyph that marks nothing.
+      expect(glyph('100 0 0 0 0 0 d1')).toBe('balanced');
+    });
+
+    it('flags a path that reaches outside the box', () => {
+      expect(glyph('1000 0 0 0 1 1 d1 0 0 1000 1000 re f')).toBe('glyph_marks_outside_box');
+      expect(glyph('100 0 0 0 100 100 d1 0 0 m 101 50 l 0 100 l f')).toBe('glyph_marks_outside_box');
+      expect(glyph('100 0 0 0 100 100 d1 0 1 -1 0 150 0 cm 0 0 100 100 re f')).toBe('glyph_marks_outside_box');
+      // A `cm` inside a save no longer applies after its restore.
+      expect(glyph('100 0 0 0 100 100 d1 q 0.1 0 0 0.1 0 0 cm Q 0 0 1000 1000 re f')).toBe('glyph_marks_outside_box');
+      // A curve is bounded by its control points, which may lie past the curve itself.
+      expect(glyph('100 0 0 0 100 100 d1 0 0 m 0 120 100 120 100 0 c f')).toBe('glyph_marks_outside_box');
+      expect(glyph('100 0 0 0 100 100 d1 0 0 m 0 90 100 90 100 0 c f')).toBe('balanced');
+    });
+
+    it('pads a stroke by half its width times the miter limit, and needs both set by the glyph', () => {
+      // The caller's line width and miter limit carry into the glyph.
+      expect(glyph('100 0 0 0 100 100 d1 10 10 80 80 re S')).toBe('glyph_marks_outside_box');
+      expect(glyph('100 0 0 0 100 100 d1 2 w 10 10 80 80 re S')).toBe('glyph_marks_outside_box');
+      expect(glyph('100 0 0 0 100 100 d1 2 w 2 M 10 10 80 80 re S')).toBe('balanced');
+      expect(glyph('100 0 0 0 100 100 d1 2 w 2 M 10 10 80 80 re b')).toBe('balanced');
+      expect(glyph('100 0 0 0 100 100 d1 4 w 10 M 10 10 80 80 re s')).toBe('glyph_marks_outside_box');
+      expect(glyph('100 0 0 0 100 100 d1 30 w 1 M 10 10 80 80 re B')).toBe('glyph_marks_outside_box');
+      // Square caps reach half the width times the square root of two.
+      expect(glyph('100 0 0 0 100 100 d1 15 w 1 M 10 10 80 80 re S')).toBe('glyph_marks_outside_box');
+      expect(glyph('100 0 0 0 100 100 d1 15 w 1 M 11 11 78 78 re S')).toBe('balanced');
+      // The pad scales with the matrix, and a restore brings back the width saved.
+      expect(glyph('100 0 0 0 100 100 d1 2 w 2 M 0.5 0 0 0.5 0 0 cm 10 10 80 80 re S')).toBe('balanced');
+      expect(glyph('100 0 0 0 100 100 d1 q 2 w 2 M Q 10 10 80 80 re S')).toBe('glyph_marks_outside_box');
+      expect(glyph('100 0 0 0 100 100 d1 2 w 2 M q 40 w Q 10 10 80 80 re S')).toBe('balanced');
+      // A canvas ignores these and keeps the caller's.
+      expect(glyph('100 0 0 0 100 100 d1 -2 w 2 M 10 10 80 80 re S')).toBe('glyph_marks_outside_box');
+      expect(glyph('100 0 0 0 100 100 d1 2 w 0.5 M 10 10 80 80 re S')).toBe('glyph_marks_outside_box');
+      // A zero width is the thinnest line a device draws.
+      expect(glyph('100 0 0 0 100 100 d1 0 w 1 M 0 0 100 100 re S')).toBe('balanced');
+    });
+
+    it('bounds an inline image by its unit square', () => {
+      const image = 'BI /IM true /W 1 /H 1 /BPC 1 ID \x00 EI';
+      expect(glyph(`800 0 0 0 800 800 d1 q 800 0 0 800 0 0 cm ${image} Q`)).toBe('balanced');
+      expect(glyph(`800 0 0 0 800 800 d1 q 800 0 0 -800 0 800 cm ${image} Q`)).toBe('balanced');
+      expect(glyph(`800 0 0 0 800 800 d1 q 900 0 0 900 0 0 cm ${image} Q`)).toBe('glyph_marks_outside_box');
+      expect(glyph(`800 0 0 0 800 800 d1 ${image}`)).toBe('balanced');
+      expect(glyph(`800 0 0 0 800 800 d1 q 1 0 0 1 -1 0 cm ${image} Q`)).toBe('glyph_marks_outside_box');
+    });
+
+    it('flags marks it cannot bound: text, forms, images, shadings and an ExtGState', () => {
+      for (const mark of ['/Im Do', '/Sh sh', '/GS1 gs', '(a) Tj', '[(a)] TJ', "(a) '", '1 2 (a) "']) {
+        expect(glyph(`1000 0 0 0 1000 1000 d1 ${mark}`)).toBe('glyph_marks_outside_box');
+      }
+      // pdf.js does not clip a `d0` glyph, so it is not bounded.
+      expect(glyph('1000 0 d0 /Im Do 0 0 5000 5000 re f')).toBe('balanced');
+    });
+
+    it('flags any mark in a box of no area, which pdf.js does not clip to', () => {
+      expect(glyph('1000 0 0 0 0 0 d1 0 0 1000 1000 re f')).toBe('glyph_marks_outside_box');
+      expect(glyph('1000 0 0 0 1000 0 d1 0 0 1000 0 re f')).toBe('glyph_marks_outside_box');
+      expect(glyph('1000 0 0 0 0 0 d1 0 0 1000 1000 re n')).toBe('balanced');
+    });
+
+    it('flags operands that are not finite numbers', () => {
+      expect(glyph('1000 0 0 0 /a 1000 d1')).toBe('glyph_marks_outside_box');
+      expect(glyph('1000 0 0 0 1000 1000 d1 /a 0 m 1 1 l f')).toBe('glyph_marks_outside_box');
+      expect(glyph('1000 0 0 0 1000 1000 d1 1e999 0 0 1 0 0 cm')).toBe('glyph_marks_outside_box');
+      expect(glyph('1000 0 0 0 1000 1000 d1 (a) w')).toBe('glyph_marks_outside_box');
+    });
+
+    it('accepts glyphs as matplotlib and Ghostscript write them', () => {
+      // matplotlib's DejaVu Sans `x` and `d`, and a Ghostscript bitmap glyph.
+      expect(glyph(
+        '592 0 -25 0 600 547 d1\n600 547 m\n349 279 l\n503 0 l\n400 0 l\n284 217 l\n83 0 l\n-25 0 l\n243 288 l\n'
+        + '100 547 l\n203 547 l\n308 349 l\n491 547 l\n600 547 l\nh\nf',
+      )).toBe('balanced');
+      expect(glyph(
+        '635 0 55 -13 544 760 d1\n454 464 m\n454 760 l\n544 760 l\n544 0 l\n454 0 l\n454 82 l\n'
+        + '435 49 411 25 382 10 c\n353 -5 319 -13 279 -13 c\n213 -13 159 13 117 65 c\n75 117 55 187 55 273 c\n'
+        + '55 359 75 428 117 481 c\n159 533 213 560 279 560 c\n319 560 353 552 382 536 c\n411 520 435 496 454 464 c\nh\nf',
+      )).toBe('balanced');
+      expect(glyph(
+        '1000 0 0 0 800 800 d1\n0.01 0 0 0.01 0 0 cm\nq 80000 0 0 -80000 0 80000 cm\n'
+        + 'BI\n/IM true\n/W 8\n/H 8\n/BPC 1\n/D[1\n0]\nID B$\x18\x18$B\nEI Q\n',
+      )).toBe('balanced');
+    });
   });
 });

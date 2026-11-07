@@ -40,7 +40,7 @@ import {
   PDFArray, PDFContentStream, PDFDict, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, decodePDFRawStream,
   drawObject, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
-import { graphicsStateBalance } from './content-lexer';
+import { graphicsStateBalance, type GraphicsStateBalance } from './content-lexer';
 import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { inheritedPageValues } from './source-policy';
@@ -294,7 +294,14 @@ export function isolatePageContents(doc: PDFDocument, leaves: readonly PDFDict[]
  * one in a page's. A /G is taken from any dictionary whose /SMask is a
  * dictionary (pdf.js reads an ExtGState's that way, `setGState`, and an
  * image's /SMask is a stream), whatever the dictionary's /Type: checking a
- * stream pdf.js never runs can only refuse more.
+ * stream pdf.js never runs can only refuse more. Glyphs likewise come from
+ * any dictionary's /CharProcs, whatever its /Subtype: pdf.js takes a Type0
+ * font's type from its first descendant but reads /CharProcs (and
+ * /Resources) from the Type0 dictionary itself.
+ *
+ * Throws `GraphicsStateError` for a Type0 font with a Type3 descendant,
+ * which ISO 32000 does not allow: pdf.js runs glyph procedures for it that
+ * other viewers do not.
  */
 function glyphAndSoftMaskStreams(doc: PDFDocument): { glyphs: PDFStream[]; softMasks: PDFStream[] } {
   const maxObjects = getPdfSealLimits().maxSealObjects;
@@ -311,12 +318,19 @@ function glyphAndSoftMaskStreams(doc: PDFDocument): { glyphs: PDFStream[]; softM
     seen.add(object);
     if (++visits > maxObjects) throw new PdfComplexityError('seal_objects', `PDF pages reach more than ${maxObjects} objects`);
     const children = dict ? dict.values() : (object as PDFArray).asArray();
-    if (dict && dict.lookup(SUBTYPE) === PDFName.of('Type3')) {
-      const procs = dict.lookup(PDFName.of('CharProcs'));
-      if (isPlainDict(procs)) {
-        for (const value of procs.values()) {
-          const glyph = doc.context.lookup(value);
-          if (glyph instanceof PDFStream) glyphs.push(glyph);
+    const procs = dict?.lookup(PDFName.of('CharProcs'));
+    if (isPlainDict(procs)) {
+      for (const value of procs.values()) {
+        const glyph = doc.context.lookup(value);
+        if (glyph instanceof PDFStream) glyphs.push(glyph);
+      }
+    }
+    if (dict && dict.lookup(SUBTYPE) === PDFName.of('Type0')) {
+      const descendants = dict.lookup(PDFName.of('DescendantFonts'));
+      const fonts = descendants instanceof PDFArray ? descendants.asArray().map((ref) => doc.context.lookup(ref)) : [descendants];
+      for (const font of fonts) {
+        if (font instanceof PDFDict && font.lookup(SUBTYPE) === PDFName.of('Type3')) {
+          throw new GraphicsStateError('A Type0 font has a Type3 descendant');
         }
       }
     }
@@ -330,6 +344,21 @@ function glyphAndSoftMaskStreams(doc: PDFDocument): { glyphs: PDFStream[]; softM
   return { glyphs, softMasks };
 }
 
+/** What `assertGraphicsStateBalanced` says a stream does, after "A <kind of stream>". */
+const GRAPHICS_STATE_FAULTS: Record<Exclude<GraphicsStateBalance, 'balanced'>, string> = {
+  restores_below_start: 'restores a graphics state it did not save',
+  unreadable: 'cannot be read to its end',
+  path_left_open: 'leaves a path neither painted nor ended, at its end or before another operator',
+  path_in_text_object: 'builds a path inside a text object',
+  text_left_open: 'ends inside a text object',
+  clip_without_path: 'marks a clip with no path open',
+  xobject_in_text_object: 'runs a Do inside a text object',
+  text_end_without_begin: 'runs ET with no BT before it',
+  text_object_in_glyph: 'runs BT or ET',
+  glyph_metrics_misplaced: 'runs d0 or d1 other than as a Type3 glyph\'s first operator',
+  glyph_marks_outside_box: 'may mark outside the box its d1 declares',
+};
+
 /** A stream with /PatternType 1: a tiling pattern, whose content is its cell. */
 function isTilingPattern(stream: PDFStream): boolean {
   const type = stream.dict.lookup(PDFName.of('PatternType'));
@@ -341,9 +370,13 @@ function isTilingPattern(stream: PDFStream): boolean {
  * for `doc`'s pages keeps its `Q`s to its own `q`s, reads to its end, and
  * ends with no path or text object open, nor runs anything but path
  * construction or `W`/`W*` with a path open, nor builds a path inside a
- * text object (content-lexer.ts). Checked: each page's `/Contents` joined as
+ * text object, nor does anything else pdf.js clips otherwise than other
+ * viewers (content-lexer.ts: a clip with no path, a `Do` inside a text
+ * object, `d0`/`d1` other than first in a glyph, a `d1` glyph marking
+ * outside its box, ...). Checked: each page's `/Contents` joined as
  * pdf.js joins them, every stream whose /Subtype is /Form (pdf.js runs no
- * other XObject as content), every Type3 glyph procedure, every soft mask's
+ * other XObject as content), every Type3 glyph procedure (as a glyph, even
+ * when it is also another kind of stream), every soft mask's
  * /G, which pdf.js runs as a form (`handleSMask`) whatever its /Subtype, in
  * line with the content that set the ExtGState, and every tiling pattern's
  * cell (/PatternType 1). pdf.js draws a cell with a CanvasGraphics of its
@@ -362,7 +395,7 @@ function isTilingPattern(stream: PDFStream): boolean {
  * `withPdfDecodeBudget`.
  */
 export function assertGraphicsStateBalanced(doc: PDFDocument): void {
-  const check = (stream: PDFStream | PDFDict, what: string) => {
+  const check = (stream: PDFStream | PDFDict, what: string, glyph = false) => {
     let bytes: Uint8Array | undefined;
     try {
       bytes = stream instanceof PDFStream ? decodedBytes(doc, stream) : joinedPageContents(doc, stream);
@@ -371,12 +404,8 @@ export function assertGraphicsStateBalanced(doc: PDFDocument): void {
       throw new GraphicsStateError(`A ${what} cannot be decoded as pdf.js decodes it`);
     }
     if (bytes === undefined) return;
-    const balance = graphicsStateBalance(bytes);
-    if (balance === 'restores_below_start') throw new GraphicsStateError(`A ${what} restores a graphics state it did not save`);
-    if (balance === 'unreadable') throw new GraphicsStateError(`A ${what} cannot be read to its end`);
-    if (balance === 'path_left_open') throw new GraphicsStateError(`A ${what} leaves a path neither painted nor ended, at its end or before another operator`);
-    if (balance === 'path_in_text_object') throw new GraphicsStateError(`A ${what} builds a path inside a text object`);
-    if (balance === 'text_left_open') throw new GraphicsStateError(`A ${what} ends inside a text object`);
+    const balance = graphicsStateBalance(bytes, { glyph });
+    if (balance !== 'balanced') throw new GraphicsStateError(`A ${what} ${GRAPHICS_STATE_FAULTS[balance]}`);
   };
   for (const page of doc.getPages()) check(page.node, 'page content stream');
   const scanned = new Set<PDFStream>();
@@ -391,11 +420,12 @@ export function assertGraphicsStateBalanced(doc: PDFDocument): void {
     }
   }
   const { glyphs, softMasks } = glyphAndSoftMaskStreams(doc);
-  for (const [streams, what] of [[glyphs, 'Type3 glyph'], [softMasks, 'soft mask']] as const) {
-    for (const stream of streams) {
-      if (scanned.has(stream)) continue;
-      scanned.add(stream);
-      check(stream, what);
-    }
+  for (const stream of softMasks) {
+    if (scanned.has(stream)) continue;
+    scanned.add(stream);
+    check(stream, 'soft mask');
   }
+  // A glyph is checked as a glyph even when it is also checked as another
+  // kind of stream: a glyph has rules of its own (`d1` first, no `BT`/`ET`).
+  for (const stream of new Set(glyphs)) check(stream, 'Type3 glyph', true);
 }

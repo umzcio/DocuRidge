@@ -705,6 +705,12 @@ class Parser {
   }
 }
 
+/** An operator pdf.js runs, with the operands it runs it with. */
+interface Operation {
+  operator: string;
+  operands: Value[];
+}
+
 /** EvaluatorPreprocessor.read: the next operator pdf.js runs, or undefined at the end. */
 class Preprocessor {
   private readonly parser: Parser;
@@ -715,7 +721,7 @@ class Preprocessor {
     this.parser = new Parser(new Lexer(new ByteStream(bytes)));
   }
 
-  read(): string | undefined {
+  read(): Operation | undefined {
     let args: Value[] | null = null;
     for (;;) {
       const obj = this.parser.getObj();
@@ -743,7 +749,7 @@ class Preprocessor {
             continue;
           }
         }
-        return obj.cmd;
+        return { operator: obj.cmd, operands: args ?? [] };
       }
       if (obj === EOF) return undefined;
       if (obj !== null) {
@@ -761,6 +767,12 @@ export type GraphicsStateBalance =
   | 'path_left_open'
   | 'path_in_text_object'
   | 'text_left_open'
+  | 'clip_without_path'
+  | 'xobject_in_text_object'
+  | 'text_end_without_begin'
+  | 'text_object_in_glyph'
+  | 'glyph_metrics_misplaced'
+  | 'glyph_marks_outside_box'
   | 'unreadable';
 
 /** Operators that start or extend the current path. */
@@ -771,12 +783,167 @@ const PATH_CLIP = new Set(['W', 'W*']);
 const PATH_END = new Set(['S', 's', 'f', 'F', 'f*', 'B', 'B*', 'b', 'b*', 'n']);
 /** Operators that show text. pdf.js runs them outside a text object too. */
 const TEXT_SHOW = new Set(['Tj', 'TJ', "'", '"']);
+/** Painting operators that stroke the path (`B`, `b` and their `*` forms fill it too). */
+const PATH_STROKE = new Set(['S', 's', 'B', 'B*', 'b', 'b*']);
+/**
+ * Operators whose marks a `d1` glyph's bound cannot follow: text, an XObject
+ * or a shading (whose extent lives in resources this check does not read),
+ * and an ExtGState, which can set the line width, miter limit or a soft mask.
+ */
+const GLYPH_UNBOUNDED = new Set([...TEXT_SHOW, 'Do', 'sh', 'gs']);
+
+/** A PDF matrix `[a b c d e f]`: (x, y) maps to (a x + c y + e, b x + d y + f). */
+type Matrix = readonly [number, number, number, number, number, number];
+/** An axis-aligned box: [minX, minY, maxX, maxY]. */
+type Box = readonly [number, number, number, number];
+
+/** `m` then `n`, as `cm` concatenates `m` onto the current matrix `n`. */
+const multiply = (m: Matrix, n: Matrix): Matrix => [
+  m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3],
+  m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
+  m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5],
+];
+
+/** The box holding `box` mapped by `m`. */
+function transformBox(box: Box, m: Matrix): Box {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (const [x, y] of [[box[0], box[1]], [box[2], box[1]], [box[0], box[3]], [box[2], box[3]]] as const) {
+    xs.push(m[0] * x + m[2] * y + m[4]);
+    ys.push(m[1] * x + m[3] * y + m[5]);
+  }
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
+/** The operands as `count` finite numbers, or undefined. */
+function finiteNumbers(operands: Value[], count: number): number[] | undefined {
+  if (operands.length !== count) return undefined;
+  return operands.every((value) => typeof value === 'number' && Number.isFinite(value)) ? (operands as number[]) : undefined;
+}
+
+/** What a `d1` glyph's marks are bounded with: its matrix, and the line width and miter limit it set itself. */
+interface BoundState {
+  ctm: Matrix;
+  /** Undefined until the glyph sets it: the caller's carries into the glyph. */
+  lineWidth: number | undefined;
+  miterLimit: number | undefined;
+}
+
+/**
+ * Follows a Type3 glyph whose first operator is `d1`, and tells whether
+ * every mark it makes lies inside the box `d1` declares, in glyph space. A
+ * mark's bound is conservative: a path's points with its curves' control
+ * points (a Bézier curve lies in their hull), padded for a stroke by half
+ * the line width times the larger of the miter limit and √2 (no miter
+ * join, square cap or round one reaches further from the path), and an
+ * inline image's unit square, each mapped by the glyph's own `cm`s. pdf.js
+ * clips the glyph to the box; PDFium does not, and MuPDF only to a
+ * /FontBBox that holds it, so a mark past the box shows only there.
+ */
+class GlyphBounds {
+  private state: BoundState = { ctm: [1, 0, 0, 1, 0, 0], lineWidth: undefined, miterLimit: undefined };
+  private readonly saved: BoundState[] = [];
+  /** The open path's points, in the space they were built in. */
+  private path: [number, number, number, number] | undefined;
+  /** Rounding slack, a millionth of the box. */
+  private readonly slack: number;
+
+  private constructor(private readonly box: Box) {
+    this.slack = 1e-6 * Math.max(1, box[2] - box[0], box[3] - box[1]);
+  }
+
+  /** The bound for the box `d1`'s operands declare, or undefined when they are not six finite numbers. */
+  static from(operands: Value[]): GlyphBounds | undefined {
+    const n = finiteNumbers(operands, 6);
+    if (!n) return undefined;
+    return new GlyphBounds([Math.min(n[2]!, n[4]!), Math.min(n[3]!, n[5]!), Math.max(n[2]!, n[4]!), Math.max(n[3]!, n[5]!)]);
+  }
+
+  /** Runs one operator after `d1`; false when it may mark outside the box, or its bound cannot be followed. */
+  run(operator: string, operands: Value[]): boolean {
+    if (GLYPH_UNBOUNDED.has(operator)) return false;
+    switch (operator) {
+      case 'q':
+        this.saved.push(this.state);
+        return true;
+      case 'Q':
+        // A `Q` with no `q` of its own is refused by the caller.
+        this.state = this.saved.pop() ?? this.state;
+        return true;
+      case 'cm': {
+        const m = finiteNumbers(operands, 6);
+        if (!m) return false;
+        this.state = { ...this.state, ctm: multiply(m as [number, number, number, number, number, number], this.state.ctm) };
+        return true;
+      }
+      case 'w':
+      case 'M': {
+        // A canvas ignores a negative width or a miter limit below 1 and
+        // keeps the one before, which may be the caller's.
+        const value = finiteNumbers(operands, 1)?.[0];
+        if (value === undefined || value < (operator === 'w' ? 0 : 1)) return false;
+        this.state = operator === 'w' ? { ...this.state, lineWidth: value } : { ...this.state, miterLimit: value };
+        return true;
+      }
+      case 'm': case 'l': case 'c': case 'v': case 'y': {
+        const n = finiteNumbers(operands, operator === 'c' ? 6 : operator === 'v' || operator === 'y' ? 4 : 2);
+        if (!n) return false;
+        for (let i = 0; i < n.length; i += 2) this.addPoint(n[i]!, n[i + 1]!);
+        return true;
+      }
+      case 're': {
+        const n = finiteNumbers(operands, 4);
+        if (!n) return false;
+        const [x, y, w, h] = n as [number, number, number, number];
+        this.addPoint(x, y);
+        this.addPoint(x + w, y + h);
+        return true;
+      }
+      case 'n':
+        this.path = undefined;
+        return true;
+      case 'EI':
+        return this.inside(transformBox([0, 0, 1, 1], this.state.ctm));
+      default:
+        if (!PATH_END.has(operator)) return true;
+    }
+    // A painting operator.
+    const path = this.path;
+    this.path = undefined;
+    if (!path) return true;
+    let pad = 0;
+    if (PATH_STROKE.has(operator)) {
+      const { lineWidth, miterLimit } = this.state;
+      if (lineWidth === undefined || miterLimit === undefined) return false;
+      pad = (lineWidth / 2) * Math.max(miterLimit, Math.SQRT2);
+    }
+    return this.inside(transformBox([path[0] - pad, path[1] - pad, path[2] + pad, path[3] + pad], this.state.ctm));
+  }
+
+  private addPoint(x: number, y: number): void {
+    const p = this.path;
+    this.path = p ? [Math.min(p[0], x), Math.min(p[1], y), Math.max(p[2], x), Math.max(p[3], y)] : [x, y, x, y];
+  }
+
+  /**
+   * Whether a mark bounded by `mark` lies inside the box. Any mark is
+   * outside a box of no area: pdf.js then drops the `d1` and clips nothing,
+   * where Ghostscript clips the glyph away.
+   */
+  private inside(mark: Box): boolean {
+    const [x0, y0, x1, y1] = this.box;
+    if (!(x1 > x0 && y1 > y0)) return false;
+    const s = this.slack;
+    // Written so that a NaN bound is outside.
+    return mark[0] >= x0 - s && mark[1] >= y0 - s && mark[2] <= x1 + s && mark[3] <= y1 + s;
+  }
+}
 
 /**
  * How pdf.js runs one content stream (a page's `/Contents` joined as pdf.js
- * joins them, a Form XObject, a Type3 glyph, a soft mask's /G, a tiling
- * pattern's cell) in what it leaves to the content that runs after it, or
- * where it parts ways with other viewers inside the stream:
+ * joins them, a Form XObject, a Type3 glyph with `glyph`, a soft mask's
+ * /G, a tiling pattern's cell) in what it leaves to the content that runs
+ * after it, or where it parts ways with other viewers inside the stream:
  *
  *   - `'restores_below_start'`: some `Q` comes when every `q` of the stream
  *     is already closed, so pdf.js pops a state its caller saved;
@@ -810,6 +977,30 @@ const TEXT_SHOW = new Set(['Tj', 'TJ', "'", '"']);
  *     or after text shown outside one, which pdf.js runs too) with no `ET`.
  *     Text shown in a clipping mode (`Tr` 4 to 7) is held for a clip that
  *     pdf.js applies at the next `ET` it runs, even one of the caller's;
+ *   - `'clip_without_path'`: `W` or `W*` comes with no path open. pdf.js
+ *     drops such a pending clip at the next restore (`Q`, and the ones it
+ *     runs itself around `Do`, `sh`, inline images and Type3 glyphs), where
+ *     PDFium keeps it for the next painted path; `W n` alone clips pdf.js
+ *     to its empty canvas path;
+ *   - `'xobject_in_text_object'`: a `Do` comes inside a text object, or
+ *     after text shown outside one with no `ET` since. ISO 32000 allows no
+ *     `Do` there, and pdf.js hands the text held for a clip to the form,
+ *     whose own `ET` applies it;
+ *   - `'text_end_without_begin'`: an `ET` comes with no `BT` of the same
+ *     stream open. pdf.js applies the clip held for text at any `ET`, so
+ *     the stream would end its caller's text object;
+ *   - `'text_object_in_glyph'`: a Type3 glyph (`glyph`) runs `BT` or `ET`.
+ *     pdf.js runs the glyph inside the caller's text object, so its `ET`
+ *     would apply the clip held for the caller's text;
+ *   - `'glyph_metrics_misplaced'`: `d0` or `d1` comes anywhere but as the
+ *     first operator of a Type3 glyph. pdf.js runs `d1` as a clip to the box
+ *     it declares in any stream, where other viewers read it as glyph
+ *     metrics only, and strips a glyph's colour operators only when `d1` is
+ *     its first;
+ *   - `'glyph_marks_outside_box'`: a glyph whose first operator is `d1` may
+ *     mark outside the box `d1` declares, which pdf.js alone clips away
+ *     (GlyphBounds), or draws with an operator whose marks cannot be
+ *     bounded here;
  *   - `'unreadable'`: pdf.js stops reading the stream before its end (it
  *     cannot tokenize something), or this port does (nesting deeper than it
  *     follows, an inline image whose filter is an indirect reference). What
@@ -820,35 +1011,52 @@ const TEXT_SHOW = new Set(['Tj', 'TJ', "'", '"']);
  * Text is judged only at the end of the stream, where a text object left
  * open would carry a held clip into the content that runs next.
  */
-export function graphicsStateBalance(bytes: Uint8Array): GraphicsStateBalance {
+export function graphicsStateBalance(bytes: Uint8Array, options: { glyph?: boolean } = {}): GraphicsStateBalance {
+  const glyph = options.glyph === true;
   let depth = 0;
   let pathOpen = false;
   // pdf.js's `parsingText`: from `BT` to `ET` only, unlike `textOpen`.
   let inTextObject = false;
   let textOpen = false;
+  // Set by a glyph's first operator when it is `d1`.
+  let bounds: GlyphBounds | undefined;
   try {
     const preprocessor = new Preprocessor(bytes);
-    for (let operator = preprocessor.read(); operator !== undefined; operator = preprocessor.read()) {
+    let first = true;
+    for (let operation = preprocessor.read(); operation !== undefined; operation = preprocessor.read(), first = false) {
+      const { operator, operands } = operation;
       if (pathOpen) {
         if (PATH_END.has(operator)) pathOpen = false;
         else if (!PATH_CONSTRUCTION.has(operator) && !PATH_CLIP.has(operator)) return 'path_left_open';
       } else if (PATH_CONSTRUCTION.has(operator)) {
         if (inTextObject) return 'path_in_text_object';
         pathOpen = true;
+      } else if (PATH_CLIP.has(operator)) {
+        return 'clip_without_path';
+      } else if (operator === 'd0' || operator === 'd1') {
+        if (!glyph || !first) return 'glyph_metrics_misplaced';
+        if (operator === 'd1' && !(bounds = GlyphBounds.from(operands))) return 'glyph_marks_outside_box';
+        continue;
       } else if (operator === 'q') {
         depth++;
       } else if (operator === 'Q') {
         if (depth === 0) return 'restores_below_start';
         depth--;
       } else if (operator === 'BT') {
+        if (glyph) return 'text_object_in_glyph';
         inTextObject = true;
         textOpen = true;
       } else if (TEXT_SHOW.has(operator)) {
         textOpen = true;
       } else if (operator === 'ET') {
+        if (glyph) return 'text_object_in_glyph';
+        if (!inTextObject) return 'text_end_without_begin';
         inTextObject = false;
         textOpen = false;
+      } else if (operator === 'Do') {
+        if (textOpen) return 'xobject_in_text_object';
       }
+      if (bounds && !bounds.run(operator, operands)) return 'glyph_marks_outside_box';
     }
   } catch (err) {
     if (err instanceof Stop || err instanceof RangeError) return 'unreadable';

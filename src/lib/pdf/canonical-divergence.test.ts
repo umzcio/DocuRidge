@@ -26,6 +26,7 @@ import {
   sharedWidgetPdf, softMaskRestorePdf, splitInlineOptionalContentPdf, surplusRestorePdf, widgetAppearancePdf,
   widgetSurplusRestorePdf, formCallPdf, LEFTOVER_PATH_FORM, PATH_AT_DO, TEXT_CLIP_LEFT_OPEN, widgetAfterPageEndPdf,
   PATH_AT_TEXT_SHOW, type3GlyphPdf, OPERATOR_IN_OPEN_PATH, CLIP_IN_TEXT_OBJECT, ET_IN_PATTERN_CELL, tilingPatternPdf,
+  type0Type3GlyphPdf, TYPE0_TYPE3_GLYPH, PAGE_LEVEL_D1, GLYPH_OUTSIDE_D1_BOX, CLIP_WITHOUT_PATH, RUN_IN_TEXT_OBJECT,
 } from './__fixtures__/divergence-pdf';
 import {
   layeredFormsPdf, markedSquarePdf, ocg, softMaskedSquarePdf, squareFormPdf, squareImagePdf, tiledSquarePdf,
@@ -111,6 +112,18 @@ describe('content that restores a graphics state it did not save is refused', ()
       unbalancedCanonical(await contentArrayPdf(['0 g 100 100 200 200 re f 100 300 200 -200 re']))],
     ['a tiling pattern cell that runs `ET` with a path open (version 3 copy)', async () =>
       unbalancedCanonical(await tilingPatternPdf(ET_IN_PATTERN_CELL.attack), true)],
+    ['page content that runs `d1` outside a glyph (version 4 copy)', async () =>
+      unbalancedCanonical(await contentArrayPdf([PAGE_LEVEL_D1.attack]), true)],
+    ['a glyph a Type0 font with a Type3 descendant lists (version 4 copy)', async () =>
+      unbalancedCanonical(await type0Type3GlyphPdf(TYPE0_TYPE3_GLYPH.attack.page, TYPE0_TYPE3_GLYPH.attack.glyph), true)],
+    ['a `d1` glyph that draws outside its box (version 4 copy)', async () =>
+      unbalancedCanonical(await type3GlyphPdf(GLYPH_OUTSIDE_D1_BOX.page, GLYPH_OUTSIDE_D1_BOX.attack), true)],
+    ['a clip marked with no path open (version 4 copy)', async () =>
+      unbalancedCanonical(await contentArrayPdf([CLIP_WITHOUT_PATH.attack]), true)],
+    ['a form run inside a text object (version 4 copy)', async () =>
+      unbalancedCanonical(await formCallPdf(RUN_IN_TEXT_OBJECT.formWithTextObject.attack), true)],
+    ['a Type3 glyph that runs `BT` and `ET` (version 4 copy)', async () =>
+      unbalancedCanonical(await type3GlyphPdf(RUN_IN_TEXT_OBJECT.glyph.attack.page, RUN_IN_TEXT_OBJECT.glyph.attack.glyph), true)],
   ])('refuses to seal a stored canonical copy with content the upload check refuses now: %s', async (_name, stored) => {
     const bytes = await stored();
     const input: SealRenderInput = {
@@ -238,6 +251,72 @@ describe('a path or text clip left open does not cross into other content', () =
     const sealed = await renderSealedEnvelope(input, async () => new TextEncoder().encode('{}'));
     expect(await pageInk(sealed, { x: 30, y: 680, width: 30, height: 32 })).toBeGreaterThan(0);
     expect(await pageInk(sealed, lineRegion)).toBe(0);
+  });
+});
+
+describe('content pdf.js clips otherwise than other viewers is refused', () => {
+  it('refuses page content that runs `d1` outside a glyph, which pdf.js alone clips to', async () => {
+    const original = await contentArrayPdf([PAGE_LEVEL_D1.attack]);
+    expect(await pageInk(original, SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await contentArrayPdf([PAGE_LEVEL_D1.control])));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it('refuses a Type0 font with a Type3 descendant, whose /CharProcs pdf.js alone runs', async () => {
+    const { attack, control } = TYPE0_TYPE3_GLYPH;
+    const original = await type0Type3GlyphPdf(attack.page, attack.glyph);
+    // In the copy version 4 made, the page drawn from its content form, the
+    // glyph pops the copy's wrappers and hides the square in pdf.js.
+    const source = await PDFDocument.load(original);
+    isolatePageContents(source, pageTreeLeaves(source, { mode: 'source', maxPages: 10 }));
+    expect(await pageInk(await uprightCopy(await source.save({ useObjectStreams: false })), SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await type3GlyphPdf(control.page, control.glyph)));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it('refuses a `d1` glyph that draws outside its box, which pdf.js alone clips away', async () => {
+    const original = await type3GlyphPdf(GLYPH_OUTSIDE_D1_BOX.page, GLYPH_OUTSIDE_D1_BOX.attack);
+    expect(await pageInk(original, SQUARE_REGION)).toBeLessThan(0.01);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await type3GlyphPdf(GLYPH_OUTSIDE_D1_BOX.page, GLYPH_OUTSIDE_D1_BOX.control)));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it('refuses a clip marked with no path open, which pdf.js drops at the next restore', async () => {
+    // pdf.js inks the square; PDFium clips it to the unit square painted next.
+    const original = await contentArrayPdf([CLIP_WITHOUT_PATH.attack]);
+    expect(await pageInk(original, SQUARE_REGION)).toBeGreaterThan(0.99);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await contentArrayPdf([CLIP_WITHOUT_PATH.control])));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it.each([
+    ['a form that starts with `ET`', RUN_IN_TEXT_OBJECT.form],
+    ['a form with a text object of its own', RUN_IN_TEXT_OBJECT.formWithTextObject],
+  ])('refuses a `Do` inside a text object held for a clip, %s, whose content pdf.js alone hides', async (_name, { attack, control }) => {
+    const original = await formCallPdf(attack);
+    expect(await pageInk(original, SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await formCallPdf(control)));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it('refuses a Type3 glyph that runs `BT` and `ET`, whose `ET` pdf.js alone applies the caller\'s text clip at', async () => {
+    const { attack, control } = RUN_IN_TEXT_OBJECT.glyph;
+    const original = await type3GlyphPdf(attack.page, attack.glyph);
+    expect(await pageInk(original, SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await type3GlyphPdf(control.page, control.glyph)));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
   });
 });
 

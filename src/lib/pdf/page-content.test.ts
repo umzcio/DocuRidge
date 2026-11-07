@@ -184,7 +184,7 @@ describe('assertGraphicsStateBalanced', () => {
   );
 
   it('refuses a Type3 glyph that leaves a path or a text object open', async () => {
-    for (const [proc, message] of [['10 0 d0 0 0 5 5 re', /Type3 glyph leaves a path/], ['10 0 d0 BT', /Type3 glyph ends inside a text object/]] as const) {
+    for (const [proc, message] of [['10 0 d0 0 0 5 5 re', /Type3 glyph leaves a path/], ['10 0 d0 (x) Tj', /Type3 glyph ends inside a text object/]] as const) {
       const d = await doc((d) => {
         const glyph = d.context.register(d.context.stream(proc));
         const font = d.context.register(d.context.obj({
@@ -197,6 +197,89 @@ describe('assertGraphicsStateBalanced', () => {
       });
       expect(() => assertGraphicsStateBalanced(d)).toThrow(message);
     }
+  });
+
+  /** A page that shows `a` (`<0061>` for a Type0 font) in a font `font(doc, glyph)` builds. */
+  const glyphPage = (glyph: string, font: (d: PDFDocument, glyph: PDFRef) => PDFRef, show = 'BT /T 12 Tf (a) Tj ET') => doc((d) => {
+    const page = d.addPage([100, 100]);
+    page.node.set(PDFName.of('Resources'), d.context.obj({ Font: { T: font(d, d.context.register(d.context.stream(glyph))) } }));
+    page.node.set(PDFName.of('Contents'), d.context.register(d.context.stream(show)));
+  });
+  const type3 = (d: PDFDocument, glyph: PDFRef) => d.context.register(d.context.obj({
+    Type: 'Font', Subtype: 'Type3', FontBBox: [0, 0, 1000, 1000], FontMatrix: [0.001, 0, 0, 0.001, 0, 0],
+    CharProcs: { a: glyph }, Encoding: { Type: 'Encoding', Differences: [97, 'a'] }, FirstChar: 97, LastChar: 97, Widths: [1000],
+  } as never));
+
+  it('refuses a Type3 glyph that runs `d0` or `d1` after its first operator, or draws outside its `d1` box', async () => {
+    for (const [proc, message] of [
+      ['q 1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f Q', /Type3 glyph runs d0 or d1 other than as a Type3 glyph's first operator/],
+      ['1000 0 d0 0 0 1 1 0 0 d1 0 0 1000 1000 re f', /Type3 glyph runs d0 or d1/],
+      ['1000 0 0 0 1 1 d1 0 0 1000 1000 re f', /Type3 glyph may mark outside the box its d1 declares/],
+      ['1000 0 0 0 0 0 d1 0 0 1000 1000 re f', /Type3 glyph may mark outside the box/],
+      ['1000 0 d0 BT ET', /Type3 glyph runs BT or ET/],
+    ] as const) {
+      await expect(glyphPage(proc, type3).then(assertGraphicsStateBalanced)).rejects.toThrow(message);
+    }
+    await expect(glyphPage('1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f', type3).then(assertGraphicsStateBalanced)).resolves.toBeUndefined();
+  });
+
+  it('checks a glyph that is also a Form XObject as a glyph too', async () => {
+    const d = await doc((d) => {
+      const glyph = d.context.register(d.context.stream('BT ET 0 g 0 0 1 1 re f', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 1, 1] } as never));
+      const page = d.addPage([100, 100]);
+      page.node.set(PDFName.of('Resources'), d.context.obj({ Font: { T: type3(d, glyph) } }));
+      page.node.set(PDFName.of('Contents'), d.context.register(d.context.stream('BT /T 12 Tf (a) Tj ET')));
+    });
+    expect(() => assertGraphicsStateBalanced(d)).toThrow(/Type3 glyph runs BT or ET/);
+  });
+
+  it('refuses `d0` or `d1` in page content and forms, whatever pdf.js would clip', async () => {
+    const page = (content: string) => doc((d) => {
+      d.addPage([100, 100]).node.set(PDFName.of('Contents'), d.context.register(d.context.stream(content)));
+    });
+    await expect(page('q 0 0 0 0 0 0 d1 0 g 10 10 20 20 re f Q').then(assertGraphicsStateBalanced))
+      .rejects.toThrow(/page content stream runs d0 or d1 other than as a Type3 glyph's first operator/);
+    await expect(page('0 0 d0').then(assertGraphicsStateBalanced)).rejects.toThrow(/page content stream runs d0 or d1/);
+  });
+
+  it('refuses a clip with no path, a `Do` inside a text object and an `ET` with no `BT`', async () => {
+    const page = (content: string, form = '0 g 0 0 1 1 re f') => doc((d) => {
+      const p = d.addPage([100, 100]);
+      const fx = d.context.register(d.context.stream(form, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 100, 100] }));
+      p.node.set(PDFName.of('Resources'), d.context.obj({ XObject: { Fx: fx } }));
+      p.node.set(PDFName.of('Contents'), d.context.register(d.context.stream(content)));
+    });
+    await expect(page('0 g W q Q 0 0 1 1 re f').then(assertGraphicsStateBalanced)).rejects.toThrow(/page content stream marks a clip with no path open/);
+    await expect(page('BT 7 Tr (.) Tj /Fx Do ET').then(assertGraphicsStateBalanced)).rejects.toThrow(/page content stream runs a Do inside a text object/);
+    await expect(page('BT ET /Fx Do', 'ET 0 g 0 0 1 1 re f').then(assertGraphicsStateBalanced)).rejects.toThrow(/Form XObject runs ET with no BT before it/);
+    await expect(page('BT 7 Tr (.) Tj ET /Fx Do', 'q 0 0 1 1 re W n 0 g 0 0 1 1 re f Q').then(assertGraphicsStateBalanced)).resolves.toBeUndefined();
+  });
+
+  describe('a glyph procedure under /CharProcs of a font that is not /Type3', () => {
+    // pdf.js takes a Type0 font's type from its first descendant, but reads
+    // /CharProcs and /Resources from the Type0 dictionary itself.
+    const type0 = (descendant: string) => (d: PDFDocument, glyph: PDFRef) => d.context.register(d.context.obj({
+      Type: 'Font', Subtype: 'Type0', BaseFont: 'X', Encoding: 'Identity-H',
+      DescendantFonts: [d.context.register(d.context.obj({
+        Type: 'Font', Subtype: descendant, FontBBox: [0, 0, 1000, 1000], FontMatrix: [0.001, 0, 0, 0.001, 0, 0],
+      } as never))],
+      CharProcs: { a: glyph },
+    } as never));
+
+    it('refuses a Type0 font whose descendant is /Type3, whatever its glyphs', async () => {
+      await expect(glyphPage('1000 0 d0 0 0 1000 1000 re f', type0('Type3'), 'BT /T 12 Tf <0061> Tj ET').then(assertGraphicsStateBalanced))
+        .rejects.toThrow(/Type0 font has a Type3 descendant/);
+    });
+
+    it('checks /CharProcs on any font dictionary', async () => {
+      await expect(glyphPage('1000 0 d0 Q Q Q 0 0 0 0 re W n', type0('CIDFontType2'), 'BT /T 12 Tf <0061> Tj ET').then(assertGraphicsStateBalanced))
+        .rejects.toThrow(/Type3 glyph restores a graphics state it did not save/);
+      const type1 = (d: PDFDocument, glyph: PDFRef) => d.context.register(d.context.obj({
+        Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', CharProcs: { a: glyph },
+      } as never));
+      await expect(glyphPage('1000 0 d0 0 0 1 1 re W', type1).then(assertGraphicsStateBalanced)).rejects.toThrow(/Type3 glyph leaves a path/);
+      await expect(glyphPage('1000 0 d0 0 0 1 1 re f', type1).then(assertGraphicsStateBalanced)).resolves.toBeUndefined();
+    });
   });
 
   it('accepts a balanced soft mask /G', async () => {

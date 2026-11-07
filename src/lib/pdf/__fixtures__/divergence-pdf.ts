@@ -495,9 +495,10 @@ export const TEXT_CLIP_LEFT_OPEN = {
 
 /**
  * One page that runs `pageContent` with /T3 a Type3 font whose one glyph,
- * `a`, is drawn by `glyph`. pdf.js runs a glyph's procedure on the page's
- * canvas without starting a new path, so a path the page leaves open at a
- * text-show operator is the one the glyph's own `f` fills.
+ * `a`, is drawn by `glyph` (and /Helv, Helvetica). pdf.js runs a glyph's
+ * procedure on the page's canvas without starting a new path, so a path
+ * the page leaves open at a text-show operator is the one the glyph's own
+ * `f` fills.
  */
 export async function type3GlyphPdf(pageContent: string, glyph: string): Promise<Uint8Array> {
   const doc = await PDFDocument.create();
@@ -506,9 +507,94 @@ export async function type3GlyphPdf(pageContent: string, glyph: string): Promise
     CharProcs: { a: stream(doc, glyph) }, Encoding: { Type: 'Encoding', Differences: [97, 'a'] },
     FirstChar: 97, LastChar: 97, Widths: [1000], Resources: {},
   } as never));
-  page(doc, stream(doc, pageContent), { Font: { T3: font } });
+  const helvetica = doc.context.register(doc.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', Encoding: 'WinAnsiEncoding' } as never));
+  page(doc, stream(doc, pageContent), { Font: { T3: font, Helv: helvetica } });
   return save(doc);
 }
+
+/**
+ * One page that runs `pageContent` with /T0 a Type0 font whose descendant
+ * is a Type3 font, and whose glyph `a` (code `<0061>`) is drawn by `glyph`
+ * from the Type0 dictionary's own /CharProcs, where pdf.js reads it. ISO
+ * 32000 allows no Type3 descendant, and other viewers run no such glyph.
+ */
+export async function type0Type3GlyphPdf(pageContent: string, glyph: string): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const descendant = doc.context.register(doc.context.obj({
+    Type: 'Font', Subtype: 'Type3', FontBBox: [0, 0, 1000, 1000], FontMatrix: [0.001, 0, 0, 0.001, 0, 0], Resources: {},
+  } as never));
+  const font = doc.context.register(doc.context.obj({
+    Type: 'Font', Subtype: 'Type0', BaseFont: 'X', Encoding: 'Identity-H', DescendantFonts: [descendant],
+    CharProcs: { a: stream(doc, glyph) }, Resources: {},
+  } as never));
+  page(doc, stream(doc, pageContent), { Font: { T0: font } });
+  return save(doc);
+}
+
+/**
+ * The glyph pops the states pdf.js saved around it and clips to nothing,
+ * so pdf.js hides the square the page fills after showing it. The control
+ * shows the same page through a plain Type3 font with a glyph that pops
+ * nothing.
+ */
+export const TYPE0_TYPE3_GLYPH = {
+  attack: { page: 'BT /T0 200 Tf 100 100 Td <0061> Tj ET 0 g 100 100 200 200 re f', glyph: '1000 0 d0 Q Q Q Q Q 0 0 0 0 re W n' },
+  control: { page: 'BT /T3 200 Tf 100 100 Td (a) Tj ET 0 g 100 100 200 200 re f', glyph: '1000 0 d0 q 0 0 0 0 re W n Q' },
+} as const;
+
+/**
+ * Page content that runs `d1` outside any glyph: pdf.js clips what follows
+ * to the box it declares (none here) until the `Q`; other viewers read it
+ * as glyph metrics only and ink the square. The control has no `d1`.
+ */
+export const PAGE_LEVEL_D1 = {
+  attack: '0 g q 0 0 0 0 0 0 d1 100 100 200 200 re f Q',
+  control: '0 g q 100 100 200 200 re f Q',
+} as const;
+
+/**
+ * A glyph shown 200 units square over the square, which fills its whole
+ * cell: pdf.js clips it to the box its `d1` declares, a corner one unit
+ * square in the attack, while PDFium draws it all. The control declares the
+ * whole cell.
+ */
+export const GLYPH_OUTSIDE_D1_BOX = {
+  page: '0 g BT /T3 200 Tf 100 100 Td (a) Tj ET',
+  attack: '1000 0 0 0 1 1 d1 0 0 1000 1000 re f',
+  control: '1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f',
+} as const;
+
+/**
+ * A clip marked with no path open, before a restore: pdf.js drops it there
+ * and inks the square, where PDFium clips the square to the next painted
+ * path, a unit square at the origin. The control clips to the page.
+ */
+export const CLIP_WITHOUT_PATH = {
+  attack: '0 g W q Q 0 0 1 1 re f 100 100 200 200 re f',
+  control: '0 g 0 0 600 800 re W n q Q 0 0 1 1 re f 100 100 200 200 re f',
+} as const;
+
+/**
+ * Text shown in a clipping mode, then a form run before the `ET`: the
+ * form's own `ET` (bare, or after a `BT` of its own) applies the held clip
+ * in pdf.js, which hides the square; other viewers ink it. A Type3 glyph
+ * that runs `BT ET` does the same. The controls run the form, or show the
+ * glyph, after the `ET` and a restore that ends the clip.
+ */
+export const RUN_IN_TEXT_OBJECT = {
+  form: {
+    attack: ['BT /Helv 1 Tf 7 Tr (.) Tj /F1 Do ET', 'ET 0 g 100 100 200 200 re f'],
+    control: ['q BT /Helv 1 Tf 7 Tr (.) Tj ET Q /F1 Do', '0 g 100 100 200 200 re f'],
+  },
+  formWithTextObject: {
+    attack: ['BT /Helv 1 Tf 7 Tr (.) Tj /F1 Do ET', 'BT ET 0 g 100 100 200 200 re f'],
+    control: ['q BT /Helv 1 Tf 7 Tr (.) Tj ET Q /F1 Do', '0 g 100 100 200 200 re f'],
+  },
+  glyph: {
+    attack: { page: 'BT /Helv 1 Tf 7 Tr (.) Tj 0 Tr /T3 1000 Tf 0 0 Td (a) Tj ET', glyph: '1000 0 d0 BT ET 0 g 100 100 200 200 re f' },
+    control: { page: 'q BT /Helv 1 Tf 7 Tr (.) Tj ET Q BT /T3 1000 Tf 0 0 Td (a) Tj ET', glyph: '1000 0 d0 0 g 100 100 200 200 re f' },
+  },
+} as const;
 
 /**
  * The page inks the square, then builds it again and shows `a` before ending
