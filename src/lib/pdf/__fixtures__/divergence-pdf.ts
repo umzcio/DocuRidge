@@ -749,3 +749,17 @@ export const EVALUATOR_STOP = {
   },
   control: '/Pattern cs /P1 scn',
 } as const;
+
+/**
+ * One page that runs `content` with /P0 an uncoloured (/PaintType 2) tiling
+ * pattern whose 20-unit cell is filled in whatever colour it is given, and
+ * /CSG a pattern colour space over DeviceGray.
+ */
+export async function uncolouredPatternPdf(content: string): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const pattern = stream(doc, '0 0 20 20 re f', {
+    Type: 'Pattern', PatternType: 1, PaintType: 2, TilingType: 1, BBox: [0, 0, 20, 20], XStep: 20, YStep: 20, Resources: {},
+  });
+  page(doc, stream(doc, content), { ColorSpace: { CSG: ['Pattern', 'DeviceGray'] }, Pattern: { P0: pattern } });
+  return save(doc);
+}

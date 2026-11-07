@@ -130,6 +130,41 @@ describe('a Type3 glyph pdf.js draws empty is refused', () => {
   });
 });
 
+describe('an uncoloured tiling pattern painted with no colour is refused', () => {
+  // pdf.js builds its operator list without a word, then its canvas throws
+  // when it paints the pattern (makeHexColor of a null colour), so the
+  // signing page shows its load error; PDFium draws nothing.
+  const uncoloured = (doc: PDFDocument, cell = '0 0 20 20 re f') => stream(doc, cell, {
+    Type: 'Pattern', PatternType: 1, PaintType: 2, TilingType: 1, BBox: [0, 0, 20, 20], XStep: 20, YStep: 20, Resources: {},
+  });
+  const colourSpaces = { CSG: ['Pattern', 'DeviceGray'] };
+
+  it.each([
+    ['on the page', '/Pattern cs /P0 scn 100 100 200 200 re f', (d: PDFDocument) => ({ Pattern: { P0: uncoloured(d) } })],
+    ['as a stroke', '/Pattern CS /P0 SCN 100 100 200 200 re S', (d: PDFDocument) => ({ Pattern: { P0: uncoloured(d) } })],
+    ['in a form', '/F1 Do', (d: PDFDocument) => ({
+      XObject: { F1: form(d, '/Pattern cs /P0 scn 100 100 200 200 re f', { Pattern: { P0: uncoloured(d) } }) },
+    })],
+    ['in a coloured pattern\'s cell', '/Pattern cs /P1 scn 100 100 200 200 re f', (d: PDFDocument) => ({ Pattern: {
+      P1: stream(d, '/Pattern cs /P0 scn 0 0 20 20 re f', {
+        Type: 'Pattern', PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 20, 20], XStep: 20, YStep: 20,
+        Resources: { Pattern: { P0: uncoloured(d) } },
+      }),
+    } })],
+    ['in a Type3 glyph', 'BT /T3 100 Tf 100 100 Td (a) Tj ET', (d: PDFDocument) => ({
+      Font: { T3: type3(d, stream(d, '1000 0 d0 /Pattern cs /P0 scn 0 0 1000 1000 re f'), { Pattern: { P0: uncoloured(d) } }) },
+    })],
+  ])('%s', async (_name, content, resources) => {
+    const err = await refusal(content, resources);
+    expect(err.kind).toBe('uncoloured_pattern_without_colour');
+  });
+
+  it('accepts one painted through a pattern colour space with a base, given its colour', async () => {
+    expect(await accepted('/CSG cs 0 /P0 scn 100 100 200 200 re f', (d) => ({ ColorSpace: colourSpaces, Pattern: { P0: uncoloured(d) } })))
+      .toEqual([]);
+  });
+});
+
 describe('what pdf.js only warns about, and draws past, is accepted', () => {
   it('a resolvable pattern colour (the control)', async () => {
     expect(await accepted(`${SHOWN}/Pattern cs /P1 scn${HIDDEN}`, (doc) => ({ Pattern: { P1: tilingPattern(doc) } }))).toEqual([]);

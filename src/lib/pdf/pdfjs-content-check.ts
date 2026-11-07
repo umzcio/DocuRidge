@@ -18,7 +18,12 @@
  * What is refused is exactly those two warnings. pdf.js warns about many
  * things honest files do (unsupported shading types, TrueType fonts it
  * repairs, missing standard font data) without dropping content after them,
- * so the rest are ignored. `stopAtErrors` (ignoreErrors off) is no help: it
+ * so the rest are ignored. One more thing is refused from the operator
+ * lists themselves, which pdf.js builds without a warning but its canvas
+ * throws on: an uncoloured tiling pattern set with no colour
+ * (`setsUncolouredWithoutColour`).
+ *
+ * `stopAtErrors` (ignoreErrors off) is no help: it
  * turns those benign warnings into failures too, and stops at the first one,
  * so it neither reads as the viewer does nor sees what follows. pdf.js has no
  * other hook for them (`onUnsupportedFeature` is gone since 3.x): its
@@ -75,28 +80,45 @@ export const PDFJS_CONTENT_SEAL_MESSAGE =
 export class PdfjsContentError extends Error {
   readonly code = 'pdf_pdfjs_content';
   constructor(
-    readonly kind: 'stream_cut_short' | 'type3_glyph_dropped',
-    /** pdf.js's own warning, without its "Warning: " prefix. For logs and tests; never shown to users. */
+    readonly kind: 'stream_cut_short' | 'type3_glyph_dropped' | 'uncoloured_pattern_without_colour',
+    /**
+     * pdf.js's own warning, without its "Warning: " prefix, or what was
+     * found in its operator list. For logs and tests; never shown to users.
+     */
     readonly warning: string,
   ) {
     super(kind === 'stream_cut_short'
       ? 'pdf.js stops drawing a content stream partway'
-      : 'pdf.js draws a Type3 glyph empty');
+      : kind === 'type3_glyph_dropped'
+        ? 'pdf.js draws a Type3 glyph empty'
+        : 'pdf.js cannot paint an uncoloured tiling pattern given no colour');
     this.name = 'PdfjsContentError';
   }
 }
 
+/** What `assertPdfjsDrawsAllContent` reports for an uncoloured pattern painted with no colour. */
+export const PDFJS_UNCOLOURED_PATTERN_WITHOUT_COLOUR = 'an uncoloured (/PaintType 2) tiling pattern set with no colour';
+
 /**
  * Throws PdfjsContentError when pdf.js, reading `bytes` as the signer's
  * viewer does, drops the rest of a content stream or a whole Type3 glyph on
- * any page. `doc` is `bytes` as pdf-lib loaded them (the caller has it
- * already); it is read, never changed. A PdfDecodeLimitError means a stream
- * pdf.js would decode is over the decode limits.
+ * any page, or builds an operator list its canvas cannot paint: an
+ * uncoloured tiling pattern set as a colour with no colour of its own
+ * (`/Pattern cs /P0 scn`, no base colour space), which pdf.js accepts while
+ * evaluating and then throws on when it paints (makeHexColor of null), so
+ * the signing page shows nothing and PDFium draws nothing either. `doc` is
+ * `bytes` as pdf-lib loaded them (the caller has it already); it is read,
+ * never changed. A PdfDecodeLimitError means a stream pdf.js would decode is
+ * over the decode limits.
  */
 export async function assertPdfjsDrawsAllContent(bytes: Uint8Array, doc: PDFDocument): Promise<void> {
-  for (const warning of await pdfjsEvaluatorWarnings(bytes, doc)) {
+  const { warnings, uncolouredWithoutColour } = await runPdfjs(bytes, doc);
+  for (const warning of warnings) {
     if (PDFJS_STREAM_CUT_SHORT.test(warning)) throw new PdfjsContentError('stream_cut_short', warning);
     if (PDFJS_TYPE3_GLYPH_DROPPED.test(warning)) throw new PdfjsContentError('type3_glyph_dropped', warning);
+  }
+  if (uncolouredWithoutColour) {
+    throw new PdfjsContentError('uncoloured_pattern_without_colour', PDFJS_UNCOLOURED_PATTERN_WITHOUT_COLOUR);
   }
 }
 
@@ -107,11 +129,22 @@ export async function assertPdfjsDrawsAllContent(bytes: Uint8Array, doc: PDFDocu
  * nothing for it either.
  */
 export async function pdfjsEvaluatorWarnings(bytes: Uint8Array, doc: PDFDocument): Promise<string[]> {
+  return (await runPdfjs(bytes, doc)).warnings;
+}
+
+/**
+ * pdf.js's operator lists for every page of `bytes`: the warnings it gave,
+ * and whether any list, a form's, a pattern cell's or a Type3 glyph's
+ * included, sets an uncoloured tiling pattern with no colour.
+ */
+async function runPdfjs(bytes: Uint8Array, doc: PDFDocument): Promise<{ warnings: string[]; uncolouredWithoutColour: boolean }> {
   const stubs = stubImageXObjects(doc);
   await boundPdfjsDecodes(doc, new Set(stubs.map((stub) => stub.stream)));
   const checked = withStubs(bytes, doc, stubs);
   const pdfjs = await loadPdfjs();
-  return oneAtATime(() => capturingWarnings(async () => {
+  const colourOps = new Set([pdfjs.OPS.setFillColorN, pdfjs.OPS.setStrokeColorN]);
+  let uncolouredWithoutColour = false;
+  const warnings = await oneAtATime(() => capturingWarnings(async () => {
     const task = pdfjs.getDocument({
       // pdf.js may transfer (detach) the buffer it is given.
       data: checked.slice(),
@@ -133,13 +166,44 @@ export async function pdfjsEvaluatorWarnings(bytes: Uint8Array, doc: PDFDocument
       const pdf = await task.promise;
       for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
         const page = await pdf.getPage(pageNumber);
-        await settleDependencies(page, await page.getOperatorList(), pdfjs.OPS.dependency);
+        const list = await page.getOperatorList();
+        const lists = [list, ...await settleDependencies(page, list, pdfjs.OPS.dependency)];
+        if (!uncolouredWithoutColour) uncolouredWithoutColour = lists.some((l) => setsUncolouredWithoutColour(l, colourOps));
         page.cleanup();
       }
     } finally {
       await task.destroy();
     }
   }));
+  return { warnings, uncolouredWithoutColour };
+}
+
+/** An operator list as pdf.js's API returns it, or as a tiling pattern's IR carries its cell's. */
+interface OperatorListIR {
+  fnArray: number[];
+  argsArray: unknown[];
+}
+
+/** pdf.js's PaintType for an uncoloured tiling pattern. */
+const UNCOLOURED_PAINT_TYPE = 2;
+
+/**
+ * Whether `list` sets, as a fill or stroke colour, an uncoloured tiling
+ * pattern whose colour is null: pdf.js's IR for a tiling pattern is
+ * `['TilingPattern', color, cellOperatorList, matrix, bbox, xstep, ystep,
+ * paintType, tilingType]` (getTilingPatternIR), `color` null when the
+ * colour space has no base. A coloured pattern's cell is searched too.
+ */
+function setsUncolouredWithoutColour(list: OperatorListIR, colourOps: Set<number>): boolean {
+  for (let i = 0; i < list.fnArray.length; i++) {
+    if (!colourOps.has(list.fnArray[i]!)) continue;
+    const args = list.argsArray[i];
+    if (!Array.isArray(args) || args[0] !== 'TilingPattern') continue;
+    if (args[7] === UNCOLOURED_PAINT_TYPE && args[1] == null) return true;
+    const cell = args[2] as OperatorListIR | undefined;
+    if (cell && Array.isArray(cell.fnArray) && setsUncolouredWithoutColour(cell, colourOps)) return true;
+  }
+  return false;
 }
 
 type Pdfjs = typeof import('pdfjs-dist/legacy/build/pdf.mjs');
@@ -221,21 +285,28 @@ async function capturingWarnings(fn: () => Promise<void>): Promise<string[]> {
  * each one (canvas.js, `OPS.dependency`). An image XObject's decode runs
  * apart from the operator list and sends its image, or null when it fails,
  * only once it is done, so its warnings land in this check, not the next.
+ * Returns the operator lists of the glyphs of each Type3 font among them,
+ * which the page's own list only names.
  */
 async function settleDependencies(
   page: Awaited<ReturnType<Awaited<ReturnType<Pdfjs['getDocument']>['promise']>['getPage']>>,
-  list: { fnArray: number[]; argsArray: unknown[][] },
+  list: OperatorListIR,
   dependency: number,
-): Promise<void> {
-  const pending: Promise<unknown>[] = [];
+): Promise<OperatorListIR[]> {
+  const settled: Promise<unknown>[] = [];
   list.fnArray.forEach((fn, i) => {
     if (fn !== dependency) return;
     for (const id of list.argsArray[i] as string[]) {
       const pool = id.startsWith('g_') ? page.commonObjs : page.objs;
-      if (!pool.has(id)) pending.push(new Promise((resolve) => pool.get(id, resolve)));
+      settled.push(pool.has(id) ? Promise.resolve(pool.get(id)) : new Promise((resolve) => pool.get(id, resolve)));
     }
   });
-  await Promise.all(pending);
+  const glyphLists: OperatorListIR[] = [];
+  for (const object of await Promise.all(settled)) {
+    const glyphs = (object as { charProcOperatorList?: Record<string, OperatorListIR> } | null)?.charProcOperatorList;
+    if (glyphs) glyphLists.push(...Object.values(glyphs));
+  }
+  return glyphLists;
 }
 
 /** `bytes` as the check gives them to pdf.js: with its image XObjects stubbed (exported for tests). */

@@ -27,7 +27,7 @@ import {
   sharedWidgetPdf, softMaskRestorePdf, splitInlineOptionalContentPdf, surplusRestorePdf, widgetAppearancePdf,
   widgetSurplusRestorePdf, formCallPdf, LEFTOVER_PATH_FORM, PATH_AT_DO, TEXT_CLIP_LEFT_OPEN, widgetAfterPageEndPdf,
   PATH_AT_TEXT_SHOW, type3GlyphPdf, OPERATOR_IN_OPEN_PATH, CLIP_IN_TEXT_OBJECT, ET_IN_PATTERN_CELL, tilingPatternPdf,
-  EVALUATOR_STOP, evaluatorStopPdf,
+  EVALUATOR_STOP, evaluatorStopPdf, uncolouredPatternPdf,
   type0Type3GlyphPdf, TYPE0_TYPE3_GLYPH, PAGE_LEVEL_D1, GLYPH_OUTSIDE_D1_BOX, CLIP_WITHOUT_PATH, RUN_IN_TEXT_OBJECT, type3GlyphFormPdf,
 } from './__fixtures__/divergence-pdf';
 import {
@@ -787,5 +787,15 @@ describe('content pdf.js stops evaluating partway is refused', () => {
     const original = await type3GlyphPdf('0 g BT /T3 200 Tf 100 100 Td (a) Tj ET', glyph);
     expect(await pageInk(original, SQUARE_REGION)).toBe(0);
     expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('refuses an uncoloured tiling pattern set with no colour, which pdf.js\'s canvas cannot paint', async () => {
+    // The operator list is built without a warning; painting it throws.
+    const original = await uncolouredPatternPdf('/Pattern cs /P0 scn 100 100 200 200 re f');
+    await expect(rasterPage(original)).rejects.toThrow(/Cannot read properties of null/);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await uncolouredPatternPdf('/CSG cs 0 /P0 scn 100 100 200 200 re f')));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
   });
 });
