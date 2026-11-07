@@ -700,3 +700,31 @@ export async function widgetAfterPageEndPdf(pageEnd: string): Promise<Uint8Array
   doc.catalog.set(PDFName.of('AcroForm'), doc.context.obj({ Fields: [widget] } as never));
   return save(doc);
 }
+
+/**
+ * One page that runs `content` with /Helv a Type1 font and /P1 a coloured
+ * tiling pattern whose cell draws nothing.
+ */
+export async function evaluatorStopPdf(content: string): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const font = doc.context.register(doc.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', Encoding: 'WinAnsiEncoding' } as never));
+  const pattern = stream(doc, '', {
+    Type: 'Pattern', PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 1, 1], XStep: 1, YStep: 1, Resources: {},
+  });
+  page(doc, stream(doc, content), { Font: { Helv: font }, Pattern: { P1: pattern } });
+  return save(doc);
+}
+
+/**
+ * Operators pdf.js 4.10's evaluator throws on (under `ignoreErrors` it then
+ * drops the rest of the stream, which other viewers draw), each to be
+ * followed by the square; the control names a pattern that is there.
+ */
+export const EVALUATOR_STOP = {
+  attacks: {
+    'a pattern colour naming no pattern': '/Pattern cs /X scn',
+    '`TJ` with a number for its array': 'BT /Helv 10 Tf 0 TJ ET',
+    '`EI` without an inline image': '(x) EI',
+  },
+  control: '/Pattern cs /P1 scn',
+} as const;

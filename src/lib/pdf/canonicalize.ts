@@ -9,11 +9,11 @@
  * structure tree, metadata, optional-content properties), an Info dictionary
  * holding only /Producer, and no object the trailer does not reach. Same
  * input, same bytes. Each page's content is first given its own Form
- * XObject, read as pdf.js reads the original (page-content.ts), and no
- * content stream of the result may restore a graphics state it did not save.
- * No XObject keeps an /OC, and no pattern, XObject, soft mask or optional
- * content may be one pdf.js draws otherwise than other viewers
- * (resource-check.ts).
+ * XObject, read as pdf.js reads the original (page-content.ts), no content
+ * stream of the result may restore a graphics state it did not save, and
+ * pdf.js must draw all of it (pdfjs-content-check.ts). No XObject keeps an
+ * /OC, and no pattern, XObject, soft mask or optional content may be one
+ * pdf.js draws otherwise than other viewers (resource-check.ts).
  *
  * Runs in the PDF worker (and inline under unit tests), so it must not import
  * the database, the env loader, keys, the audit log or the logger, and must
@@ -26,6 +26,7 @@ import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } fro
 import { flattenPdfFormAppearances } from './form-appearance';
 import { GraphicsStateError, assertGraphicsStateBalanced, isolatePageContents } from './page-content';
 import { pageTreeLeaves, sealedMaxParseObjects } from './page-tree';
+import { PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
 import { PdfComplexityError, assertSealCost, getPdfSealLimits, type PdfSealCost } from './seal-limits';
 import { SourcePolicyError, assertNoNeedAppearances, assertNoVisibleAnnotations, optionalContentPolicy } from './source-policy';
 import { appendUprightPages } from './upright-page';
@@ -376,6 +377,15 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
   // outgrow the upload (see CANONICAL_GROWTH_FACTOR).
   const sealCost = assertSealCost(canonical);
   assertCanonicalGrowth(sealCost, contentBytes, bytes.length);
+  // 12. pdf.js must draw every page to the end: its evaluator drops the rest
+  // of a content stream at an operator it throws on, where other viewers
+  // draw on (pdfjs-content-check.ts). Run last, on a copy known to be bounded.
+  try {
+    await assertPdfjsDrawsAllContent(written, canonical);
+  } catch (err) {
+    if (err instanceof PdfjsContentError) refuse('unreadable_pdf');
+    throw err;
+  }
   return { ok: true, bytes: written, pageCount, sealCost };
 }
 

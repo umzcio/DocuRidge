@@ -32,6 +32,7 @@ import { uiToPdf } from './coords';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
 import { assertGraphicsStateBalanced } from './page-content';
 import { assertResourcesDrawAlike } from './resource-check';
+import { PDFJS_CONTENT_SEAL_MESSAGE, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
 import { SealedContentStructureError, sealedMaxParseObjects } from './page-tree';
 import {
   PdfComplexityError,
@@ -206,6 +207,8 @@ export async function renderSealedEnvelope(
         () => withPdfDecodeBudget(async () => assertGraphicsStateBalanced(source)),
         CANONICAL_GRAPHICS_STATE_MESSAGE,
       );
+      // And that pdf.js draws all of it, as canonicalization now requires.
+      await sourceStep(() => assertPdfjsDrawsAllContent(item.bytes, source), PDFJS_CONTENT_SEAL_MESSAGE);
     }
     // Patterns, XObjects, soft masks and optional content pdf.js draws
     // otherwise than other viewers (resource-check.ts). Copies made before

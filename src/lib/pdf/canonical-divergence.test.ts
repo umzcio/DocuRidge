@@ -26,6 +26,7 @@ import {
   sharedWidgetPdf, softMaskRestorePdf, splitInlineOptionalContentPdf, surplusRestorePdf, widgetAppearancePdf,
   widgetSurplusRestorePdf, formCallPdf, LEFTOVER_PATH_FORM, PATH_AT_DO, TEXT_CLIP_LEFT_OPEN, widgetAfterPageEndPdf,
   PATH_AT_TEXT_SHOW, type3GlyphPdf, OPERATOR_IN_OPEN_PATH, CLIP_IN_TEXT_OBJECT, ET_IN_PATTERN_CELL, tilingPatternPdf,
+  EVALUATOR_STOP, evaluatorStopPdf,
   type0Type3GlyphPdf, TYPE0_TYPE3_GLYPH, PAGE_LEVEL_D1, GLYPH_OUTSIDE_D1_BOX, CLIP_WITHOUT_PATH, RUN_IN_TEXT_OBJECT,
 } from './__fixtures__/divergence-pdf';
 import {
@@ -36,6 +37,9 @@ function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true 
   if (!result.ok) throw new Error(`expected a canonical file, got the refusal ${result.key}`);
   return result;
 }
+
+/** Inks SQUARE_REGION. */
+const SQUARE = '0 g 100 100 200 200 re f';
 
 /** Ink of `region` on each page, original vs canonical, both through pdf.js. */
 async function inkPerPage(bytes: Uint8Array, region: typeof SQUARE_REGION, pages: number): Promise<number[]> {
@@ -112,6 +116,8 @@ describe('content that restores a graphics state it did not save is refused', ()
       unbalancedCanonical(await contentArrayPdf(['0 g 100 100 200 200 re f 100 300 200 -200 re']))],
     ['a tiling pattern cell that runs `ET` with a path open (version 3 copy)', async () =>
       unbalancedCanonical(await tilingPatternPdf(ET_IN_PATTERN_CELL.attack), true)],
+    ['content pdf.js stops evaluating at a pattern colour naming no pattern (version 4 copy)', async () =>
+      unbalancedCanonical(await evaluatorStopPdf(`${EVALUATOR_STOP.attacks['a pattern colour naming no pattern']} ${SQUARE}`), true)],
     ['page content that runs `d1` outside a glyph (version 4 copy)', async () =>
       unbalancedCanonical(await contentArrayPdf([PAGE_LEVEL_D1.attack]), true)],
     ['a glyph a Type0 font with a Type3 descendant lists (version 4 copy)', async () =>
@@ -663,5 +669,32 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
     expect((err as Error).message).toBe(
       "A document's canonical copy has content that viewers would draw differently, so it cannot be sealed.",
     );
+  });
+});
+
+describe('content pdf.js stops evaluating partway is refused', () => {
+  // pdf.js's evaluator throws on these operators and, under `ignoreErrors`,
+  // drops the rest of the stream; poppler, Ghostscript and PDFium skip the
+  // operator and draw the square after it.
+  it.each(Object.entries(EVALUATOR_STOP.attacks))('%s, after which pdf.js alone draws nothing', async (_name, operator) => {
+    const original = await evaluatorStopPdf(`${operator} ${SQUARE}`);
+    expect(await pageInk(original, SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('accepts a pattern colour that names a pattern, and draws what follows', async () => {
+    const control = await evaluatorStopPdf(`${EVALUATOR_STOP.control} ${SQUARE}`);
+    expect(await pageInk(control, SQUARE_REGION)).toBeGreaterThan(0.99);
+    const { bytes } = ok(await canonicalizeUploadedPdf(control));
+    expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
+  });
+
+  it('refuses a Type3 glyph pdf.js draws empty because its procedure throws partway', async () => {
+    // The glyph inks the square's left half, names no pattern, then inks its
+    // right half: pdf.js drops the whole glyph, other viewers draw both halves.
+    const glyph = `1000 0 d0 0 0 500 1000 re f ${EVALUATOR_STOP.attacks['a pattern colour naming no pattern']} 500 0 500 1000 re f`;
+    const original = await type3GlyphPdf('0 g BT /T3 200 Tf 100 100 Td (a) Tj ET', glyph);
+    expect(await pageInk(original, SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 });

@@ -1,0 +1,397 @@
+/**
+ * The check that pdf.js draws all of a canonical copy: its evaluator run on
+ * every page, refused when it stops partway through content.
+ *
+ * pdf.js 4.10 builds each page's operator list with `ignoreErrors` on (the
+ * signer's viewer, document-view.tsx, keeps the default), so an operator its
+ * evaluator throws on (`/Pattern cs /X scn` naming no pattern, `0 TJ`, `EI`
+ * without an inline image, ...) does not fail the page: the stream's catch
+ * warns "getOperatorList - ignoring errors during ..." and drops everything
+ * after that operator, while poppler, Ghostscript and PDFium skip it and
+ * draw on. A Type3 glyph is built with `ignoreErrors` off, so any such error
+ * in its procedure drops the whole glyph ("Type3 font resource ... is not
+ * available") where other viewers draw what it has. Either way a signer
+ * would sign a page missing content that the sealed file shows. The
+ * content-lexer.ts rules model where pdf.js's tokenizer stops; this models
+ * the evaluator by running it, on the bytes signers are served.
+ *
+ * What is refused is exactly those two warnings. pdf.js warns about many
+ * things honest files do (unsupported shading types, TrueType fonts it
+ * repairs, missing standard font data) without dropping content after them,
+ * so the rest are ignored. `stopAtErrors` (ignoreErrors off) is no help: it
+ * turns those benign warnings into failures too, and stops at the first one,
+ * so it neither reads as the viewer does nor sees what follows. pdf.js has no
+ * other hook for them (`onUnsupportedFeature` is gone since 3.x): its
+ * `warn()` is `console.log("Warning: " + msg)` when the verbosity is at least
+ * WARNINGS, in both the API and the worker module. So the warnings are taken
+ * from `console.log` while one check runs, with the verbosity set to
+ * WARNINGS on the document (which sets it in the worker module too), and the
+ * checks in one process run one at a time. The tests pin both messages on
+ * the cases that produce them: a pdf.js that rewords them fails CI rather
+ * than passing everything.
+ *
+ * Cost. The check runs in the PDF worker child, within its wall-clock limit
+ * (PDF_JOB_TIMEOUT_*_MS) and heap cap, one page at a time, each page's
+ * objects released after it. pdf.js parses in pure JS (no canvas: an
+ * operator list needs none, and the worker module is loaded in-process as
+ * pdf.js's "fake worker"). Its own decoders are not under the decode budget
+ * (decode-limits.ts), and the heap cap does not bound the typed arrays they
+ * fill, so every stream pdf.js may decode in full (fonts, CMaps, functions,
+ * shadings, content) is first decoded by pdf-lib under a fresh budget, which
+ * refuses a bomb as too complex before pdf.js inflates it; font parsing
+ * after that is bounded by the decoded size and the job's time limit.
+ * Image XObjects are what pdf.js would spend the most on (about 150 ms a
+ * page for a 300 dpi scan), and decoding one cannot drop other content: it
+ * runs apart from the operator list, and a failure loses only that image.
+ * They are stubbed (`stubImageXObjects`). `maxImageSize` would skip them
+ * too, but it skips inline images and image masks alike, before the steps
+ * that can cut a stream short (an inline image's /OC, a mask's decode, both
+ * run inside the operator list), and in a Type3 glyph a removed image throws
+ * and drops a glyph the viewer draws; so it stays -1, as in the viewer.
+ *
+ * Worker-side, like page-content.ts: pdf-lib, decode-limits.ts and
+ * pdfjs-dist (loaded on first use, so the Next.js server, which imports the
+ * job table, never loads it). No prisma, env, crypto, audit or logger
+ * imports, and no file reads.
+ */
+
+import {
+  PDFArray, PDFBool, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFRef, decodePDFRawStream, type PDFDocument, type PDFObject,
+} from 'pdf-lib';
+import { PdfDecodeLimitError, withPdfDecodeBudget } from './decode-limits';
+
+/** pdf.js 4.10's warning when a content stream's evaluation throws and the rest of the stream is dropped. */
+export const PDFJS_STREAM_CUT_SHORT = /^getOperatorList - ignoring errors during "/;
+/** pdf.js 4.10's warning when a Type3 glyph's procedure throws and the whole glyph is drawn empty. */
+export const PDFJS_TYPE3_GLYPH_DROPPED = /^Type3 font resource "[^]*" is not available\.$/;
+
+/** The seal's text for a canonical copy this check refuses. */
+export const PDFJS_CONTENT_SEAL_MESSAGE =
+  "A document's canonical copy has content that the signing page stops drawing partway, so it cannot be sealed.";
+
+/** A copy whose content pdf.js stops drawing partway. */
+export class PdfjsContentError extends Error {
+  readonly code = 'pdf_pdfjs_content';
+  constructor(
+    readonly kind: 'stream_cut_short' | 'type3_glyph_dropped',
+    /** pdf.js's own warning, without its "Warning: " prefix. For logs and tests; never shown to users. */
+    readonly warning: string,
+  ) {
+    super(kind === 'stream_cut_short'
+      ? 'pdf.js stops drawing a content stream partway'
+      : 'pdf.js draws a Type3 glyph empty');
+    this.name = 'PdfjsContentError';
+  }
+}
+
+/**
+ * Throws PdfjsContentError when pdf.js, reading `bytes` as the signer's
+ * viewer does, drops the rest of a content stream or a whole Type3 glyph on
+ * any page. `doc` is `bytes` as pdf-lib loaded them (the caller has it
+ * already); it is read, never changed. A PdfDecodeLimitError means a stream
+ * pdf.js would decode is over the decode limits.
+ */
+export async function assertPdfjsDrawsAllContent(bytes: Uint8Array, doc: PDFDocument): Promise<void> {
+  for (const warning of await pdfjsEvaluatorWarnings(bytes, doc)) {
+    if (PDFJS_STREAM_CUT_SHORT.test(warning)) throw new PdfjsContentError('stream_cut_short', warning);
+    if (PDFJS_TYPE3_GLYPH_DROPPED.test(warning)) throw new PdfjsContentError('type3_glyph_dropped', warning);
+  }
+}
+
+/**
+ * Every warning pdf.js gives while building the operator list of each page
+ * of `bytes`, in order, without the "Warning: " prefix. A document pdf.js
+ * cannot open, or a page it cannot load, rejects: the viewer shows signers
+ * nothing for it either.
+ */
+export async function pdfjsEvaluatorWarnings(bytes: Uint8Array, doc: PDFDocument): Promise<string[]> {
+  const stubs = stubImageXObjects(doc);
+  await boundPdfjsDecodes(doc, new Set(stubs.map((stub) => stub.stream)));
+  const checked = withStubs(bytes, doc, stubs);
+  const pdfjs = await loadPdfjs();
+  return oneAtATime(() => capturingWarnings(async () => {
+    const task = pdfjs.getDocument({
+      // pdf.js may transfer (detach) the buffer it is given.
+      data: checked.slice(),
+      verbosity: pdfjs.VerbosityLevel.WARNINGS,
+      // As the viewer reads it: errors are skipped (and warned about), images kept.
+      stopAtErrors: false,
+      maxImageSize: -1,
+      // What Node needs: no eval, no FontFace or OffscreenCanvas, no system fonts.
+      isEvalSupported: false,
+      disableFontFace: true,
+      useSystemFonts: false,
+      isOffscreenCanvasSupported: false,
+      isImageDecoderSupported: false,
+      // Neither is set by the viewer, and the worker child may not read files.
+      cMapUrl: undefined,
+      standardFontDataUrl: undefined,
+    });
+    try {
+      const pdf = await task.promise;
+      for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+        const page = await pdf.getPage(pageNumber);
+        await page.getOperatorList();
+        page.cleanup();
+      }
+    } finally {
+      await task.destroy();
+    }
+  }));
+}
+
+type Pdfjs = typeof import('pdfjs-dist/legacy/build/pdf.mjs');
+let pdfjsModule: Promise<Pdfjs> | undefined;
+
+/**
+ * pdf.js, with its worker module installed as `globalThis.pdfjsWorker`, so
+ * the API runs the worker in this thread instead of importing it from a
+ * path (which the bundled, sandboxed child could not read). Both are loaded
+ * with `webpackIgnore`: the Next.js server reaches this module through the
+ * job table (for inline mode, which production refuses) and must not bundle
+ * pdf.js; esbuild, which bundles the worker child, ignores the comment.
+ */
+function loadPdfjs(): Promise<Pdfjs> {
+  pdfjsModule ??= (async () => {
+    const worker = await import(/* webpackIgnore: true */ 'pdfjs-dist/legacy/build/pdf.worker.mjs');
+    (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker ??= worker;
+    return import(/* webpackIgnore: true */ 'pdfjs-dist/legacy/build/pdf.mjs');
+  })();
+  return pdfjsModule;
+}
+
+let last: Promise<unknown> = Promise.resolve();
+
+/** Run `fn` after every check already started in this process has finished. */
+function oneAtATime<T>(fn: () => Promise<T>): Promise<T> {
+  const run = last.then(fn, fn);
+  last = run.catch(() => {});
+  return run;
+}
+
+const WARNING_PREFIX = 'Warning: ';
+
+/**
+ * Run `fn` with pdf.js's warnings taken from `console.log` and returned;
+ * anything else logged goes through. (`console.log` is replaced, not
+ * called: pdf.js writes its warnings there and nowhere else.)
+ */
+async function capturingWarnings(fn: () => Promise<void>): Promise<string[]> {
+  const warnings: string[] = [];
+  /* eslint-disable no-console */
+  const log = console.log;
+  console.log = (...args: unknown[]) => {
+    if (args.length === 1 && typeof args[0] === 'string' && args[0].startsWith(WARNING_PREFIX)) {
+      warnings.push(args[0].slice(WARNING_PREFIX.length));
+      return;
+    }
+    log.apply(console, args);
+  };
+  try {
+    await fn();
+  } finally {
+    console.log = log;
+  }
+  /* eslint-enable no-console */
+  return warnings;
+}
+
+/** `bytes` as the check gives them to pdf.js: with its image XObjects stubbed (exported for tests). */
+export function stubbedForPdfjs(bytes: Uint8Array, doc: PDFDocument): Uint8Array {
+  return withStubs(bytes, doc, stubImageXObjects(doc));
+}
+
+/** An image XObject to stub, and the dictionary its stub gets. */
+interface ImageStub {
+  ref: PDFRef;
+  stream: PDFRawStream;
+  dict: PDFDict;
+}
+
+/**
+ * Bytes of an image's data a stub keeps: enough for every filter in a chain
+ * to read the header bytes its constructor checks (FlateDecode's two), which
+ * pdf.js reads before the image itself, and too few for a decoder to reach
+ * the image data.
+ */
+const STUB_DATA_BYTES = 64;
+
+const SUBTYPE = PDFName.of('Subtype');
+const IMAGE = PDFName.of('Image');
+const XOBJECT = PDFName.of('XObject');
+/** The keys an image's own dictionary may reference another image under. */
+const IMAGE_MASK_KEYS = new Set(['/SMask', '/Mask']);
+
+/**
+ * The image XObjects whose decoding is replaced by a stub's: the same
+ * dictionary, but 1 by 1, with no /SMask, /Mask or /SMaskInData, and only
+ * the first STUB_DATA_BYTES of its data. pdf.js then takes the same path
+ * through each one up to its decode (the name and reference caches, the
+ * fetch that builds its filters, the /W and /H test, its /OC), which is all
+ * of it that runs inside the operator list, so its warnings are the same,
+ * and the decode, which runs apart and only warns, fails or draws a pixel at
+ * once.
+ *
+ * Only an image pdf.js decodes apart is stubbed: one whose /IM (else
+ * /ImageMask) is absent or `false` (an image mask is decoded inside the
+ * operator list), whose /W (else /Width) and /H (else /Height) are non-zero
+ * numbers (pdf.js returns before anything else otherwise), and that nothing
+ * references except an /XObject resource dictionary, or an image's /SMask
+ * or /Mask. A stream that is also a glyph procedure, a pattern cell, a font
+ * file or anything else pdf.js reads whatever its /Subtype says keeps its
+ * data, as does every stream when the walk below cannot vouch for that.
+ */
+function stubImageXObjects(doc: PDFDocument): ImageStub[] {
+  const candidates = new Map<PDFRawStream, PDFRef>();
+  for (const [ref, object] of doc.context.enumerateIndirectObjects()) {
+    if (object instanceof PDFRawStream && object.dict.lookup(SUBTYPE) === IMAGE && decodedApart(doc, object.dict)) {
+      candidates.set(object, ref);
+    }
+  }
+  if (candidates.size === 0) return [];
+  const usedOnlyAsImage = imagesUsedOnlyAsImages(doc, candidates);
+  const stubs: ImageStub[] = [];
+  for (const [stream, ref] of candidates) {
+    if (!usedOnlyAsImage.has(stream)) continue;
+    const dict = stream.dict.clone(doc.context);
+    for (const key of ['W', 'Width', 'H', 'Height', 'SMask', 'Mask', 'SMaskInData', 'Length']) dict.delete(PDFName.of(key));
+    dict.set(PDFName.of('Width'), PDFNumber.of(1));
+    dict.set(PDFName.of('Height'), PDFNumber.of(1));
+    stubs.push({ ref, stream, dict });
+  }
+  return stubs;
+}
+
+/** Whether pdf.js decodes this image apart from the operator list (see stubImageXObjects). */
+function decodedApart(doc: PDFDocument, dict: PDFDict): boolean {
+  const entry = (key: string, alias: string): PDFObject | undefined => {
+    const own = dict.get(PDFName.of(key), true);
+    const value = own !== undefined ? own : dict.get(PDFName.of(alias), true);
+    return value instanceof PDFRef ? doc.context.lookup(value) : value;
+  };
+  const mask = entry('IM', 'ImageMask');
+  if (mask !== undefined && mask !== PDFBool.False) return false;
+  const nonZero = (value: PDFObject | undefined) => value instanceof PDFNumber && value.asNumber() !== 0;
+  return nonZero(entry('W', 'Width')) && nonZero(entry('H', 'Height'));
+}
+
+/**
+ * The candidates that every reference in the file reaches only as an image:
+ * from a dictionary held only under /XObject keys, or under /SMask or /Mask
+ * in another candidate's dictionary. Walks every object once.
+ */
+function imagesUsedOnlyAsImages(doc: PDFDocument, candidates: Map<PDFRawStream, PDFRef>): Set<PDFRawStream> {
+  const lookup = (ref: PDFRef) => doc.context.lookup(ref);
+  // For each container, the keys it is held under ('[]' for an array element, '' for the trailer).
+  const heldUnder = new Map<PDFObject, Set<string>>();
+  // For each candidate, every container and key it is referenced from.
+  const references = new Map<PDFRawStream, Array<{ container: PDFObject; key: string }>>();
+  const hold = (object: PDFObject, key: string) => {
+    let keys = heldUnder.get(object);
+    if (!keys) heldUnder.set(object, (keys = new Set()));
+    keys.add(key);
+  };
+  const pending: PDFObject[] = [];
+  const visit = (container: PDFObject, key: string, value: PDFObject) => {
+    if (value instanceof PDFRef) {
+      const target = lookup(value);
+      if (target === undefined) return;
+      if (target instanceof PDFRawStream && candidates.has(target)) {
+        let list = references.get(target);
+        if (!list) references.set(target, (list = []));
+        list.push({ container, key });
+      }
+      hold(target instanceof PDFRawStream ? target.dict : target, key);
+    } else if (value instanceof PDFDict || value instanceof PDFArray) {
+      hold(value, key);
+      pending.push(value);
+    }
+  };
+  for (const [, object] of doc.context.enumerateIndirectObjects()) {
+    pending.push(object instanceof PDFRawStream ? object.dict : object);
+  }
+  for (const value of Object.values(doc.context.trailerInfo)) {
+    if (value instanceof PDFRef) hold(lookup(value) ?? value, '');
+  }
+  const seen = new Set<PDFObject>();
+  while (pending.length > 0) {
+    const object = pending.pop()!;
+    if (seen.has(object)) continue;
+    seen.add(object);
+    if (object instanceof PDFDict) {
+      for (const [key, value] of object.entries()) visit(object, key.asString(), value);
+    } else if (object instanceof PDFArray) {
+      for (const value of object.asArray()) visit(object, '[]', value);
+    }
+  }
+  const candidateDicts = new Set([...candidates.keys()].map((stream) => stream.dict));
+  const only = new Set<PDFRawStream>();
+  for (const stream of candidates.keys()) {
+    const uses = references.get(stream) ?? [];
+    const asImage = uses.every(({ container, key }) => {
+      if (candidateDicts.has(container as PDFDict)) return IMAGE_MASK_KEYS.has(key);
+      const keys = heldUnder.get(container);
+      return container instanceof PDFDict && keys !== undefined && [...keys].every((k) => k === XOBJECT.asString());
+    });
+    if (asImage) only.add(stream);
+  }
+  return only;
+}
+
+/**
+ * Decode, under a fresh budget (decode-limits.ts), every stream pdf.js may
+ * decode in full: all but the stubbed images. Only the limits matter here
+ * (a PdfDecodeLimitError is thrown); a stream pdf-lib cannot decode (an
+ * image filter, a corrupt one) is left for pdf.js to fail on as the viewer
+ * does.
+ */
+async function boundPdfjsDecodes(doc: PDFDocument, stubbed: Set<PDFRawStream>): Promise<void> {
+  await withPdfDecodeBudget(async () => {
+    for (const [, object] of doc.context.enumerateIndirectObjects()) {
+      if (!(object instanceof PDFRawStream) || stubbed.has(object)) continue;
+      try {
+        decodePDFRawStream(object).decode();
+      } catch (err) {
+        if (err instanceof PdfDecodeLimitError) throw err;
+      }
+    }
+  });
+}
+
+const latin1 = (text: string) => Buffer.from(text, 'latin1');
+
+/**
+ * `bytes` with the stubs appended as an incremental update: each stub
+ * redefines its image's object, and every other object is read from the
+ * file as it is. pdf-lib writes a classic cross-reference table and a final
+ * `startxref`, which the update's table chains to with /Prev; a file
+ * without one is checked unstubbed (slower, never less exact).
+ */
+function withStubs(bytes: Uint8Array, doc: PDFDocument, stubs: ImageStub[]): Uint8Array {
+  if (stubs.length === 0) return bytes;
+  const tail = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).subarray(-64).toString('latin1');
+  const startxref = /startxref\s+(\d+)\s+%%EOF\s*$/.exec(tail);
+  const root = doc.context.trailerInfo.Root;
+  if (!startxref || !(root instanceof PDFRef)) return bytes;
+  const parts: Uint8Array[] = [bytes, latin1('\n')];
+  let offset = bytes.length + 1;
+  const entries: Array<{ ref: PDFRef; offset: number }> = [];
+  for (const stub of [...stubs].sort((a, b) => a.ref.objectNumber - b.ref.objectNumber)) {
+    const data = stub.stream.contents.subarray(0, STUB_DATA_BYTES);
+    stub.dict.set(PDFName.of('Length'), PDFNumber.of(data.length));
+    const head = latin1(`${stub.ref.objectNumber} ${stub.ref.generationNumber} obj\n${stub.dict.toString()}\nstream\n`);
+    const foot = latin1('\nendstream\nendobj\n');
+    entries.push({ ref: stub.ref, offset });
+    parts.push(head, data, foot);
+    offset += head.length + data.length + foot.length;
+  }
+  let xref = 'xref\n';
+  for (const entry of entries) {
+    xref += `${entry.ref.objectNumber} 1\n${String(entry.offset).padStart(10, '0')} ${String(entry.ref.generationNumber).padStart(5, '0')} n \n`;
+  }
+  const size = Math.max(doc.context.largestObjectNumber, ...entries.map((entry) => entry.ref.objectNumber)) + 1;
+  xref += `trailer\n<< /Size ${size} /Root ${root.toString()} /Prev ${startxref[1]} >>\nstartxref\n${offset}\n%%EOF\n`;
+  parts.push(latin1(xref));
+  // pdf.js takes a plain Uint8Array only.
+  return new Uint8Array(Buffer.concat(parts));
+}

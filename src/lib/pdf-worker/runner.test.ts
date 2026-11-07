@@ -529,6 +529,17 @@ describe('the bundled worker under the permission model', () => {
     expect(out.answer).toBe('hi!');
   }, 10_000);
 
+  it('runs pdf.js\'s evaluator over a canonical copy in the sandbox, without reading files', async () => {
+    const { EVALUATOR_STOP, evaluatorStopPdf } = await import('../pdf/__fixtures__/divergence-pdf');
+    const square = '0 g 100 100 200 200 re f';
+    const control = await runPdfJob('canonicalize', { bytes: await evaluatorStopPdf(`${EVALUATOR_STOP.control} ${square}`) });
+    expect(control.ok).toBe(true);
+    const attack = await runPdfJob('canonicalize', {
+      bytes: await evaluatorStopPdf(`${EVALUATOR_STOP.attacks['`EI` without an inline image']} ${square}`),
+    });
+    expect(attack).toEqual({ ok: false, key: 'unreadable_pdf', version: expect.any(Number) });
+  }, 20_000);
+
   it('answers the ping smoke job in production, with diagnostics off', async () => {
     (process.env as Record<string, string>).NODE_ENV = 'production';
     delete process.env.PDF_WORKER_DIAGNOSTICS;

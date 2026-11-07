@@ -65,6 +65,10 @@ vi.mock('./page-content', async (orig) => {
   const actual = await orig<typeof import('./page-content')>();
   return { ...actual, assertGraphicsStateBalanced: vi.fn(actual.assertGraphicsStateBalanced) };
 });
+vi.mock('./pdfjs-content-check', async (orig) => {
+  const actual = await orig<typeof import('./pdfjs-content-check')>();
+  return { ...actual, assertPdfjsDrawsAllContent: vi.fn(actual.assertPdfjsDrawsAllContent) };
+});
 
 const { buildSealedEnvelope } = await import('./seal');
 const { SealedContentStructureError } = await import('./page-tree');
@@ -78,9 +82,11 @@ const { appendIncrementalUpdate } = await import('../verify/__fixtures__/pdf-sur
 const { geometryPdf } = await import('./__fixtures__/geometry-pdf');
 const { encryptedPdf } = await import('./__fixtures__/encrypted-pdf');
 const { opaqueSquareOverText } = await import('./__fixtures__/policy-pdfs');
-const { surplusRestorePdf } = await import('./__fixtures__/divergence-pdf');
+const { surplusRestorePdf, evaluatorStopPdf, EVALUATOR_STOP } = await import('./__fixtures__/divergence-pdf');
 const { appendUprightPages } = await import('./upright-page');
-const { assertGraphicsStateBalanced } = await import('./page-content');
+const { assertGraphicsStateBalanced, isolatePageContents } = await import('./page-content');
+const { assertPdfjsDrawsAllContent, PDFJS_CONTENT_SEAL_MESSAGE } = await import('./pdfjs-content-check');
+const { pageTreeLeaves } = await import('./page-tree');
 const { CURRENT_CANONICAL_VERSION } = await import('./canonical-source');
 const { writeCanonicalPdf } = await import('../storage');
 
@@ -380,11 +386,13 @@ describe('the seal-time content re-check', () => {
     for (const id of ids) await seedCanonicalDocument(state.rows, uploadsDir, id, await textPdf(1, id));
     state.envelope = envelopeOver(ids, [{ id: 'sig', type: 'SIGNATURE', page: 1, x: 0.1, y: 0.8, w: 0.2, h: 0.1 }]);
     vi.mocked(assertGraphicsStateBalanced).mockClear();
+    vi.mocked(assertPdfjsDrawsAllContent).mockClear();
 
     const build = await buildSealedEnvelope({ envelopeId: 'env1' });
 
     expect(sealItemFlags()).toEqual(ids.map(() => true));
     expect(assertGraphicsStateBalanced).not.toHaveBeenCalled();
+    expect(assertPdfjsDrawsAllContent).not.toHaveBeenCalled();
     expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
   });
 
@@ -404,6 +412,35 @@ describe('the seal-time content re-check', () => {
     expect((err as Error).message).toBe(
       "A document's canonical copy has content that would hide or move the signatures and field values drawn on it, so it cannot be sealed.",
     );
+    expect(signHex).not.toHaveBeenCalled();
+  });
+
+  it('runs pdf.js over a copy recorded with an older canonical version, and refuses one it stops drawing partway', async () => {
+    // A copy as the version 4 canonicalizer wrote it: the page's content in
+    // its own form, balanced, but pdf.js drops the square after `scn`.
+    const source = await PDFDocument.load(await evaluatorStopPdf(
+      `${EVALUATOR_STOP.attacks['a pattern colour naming no pattern']} 0 g 100 100 200 200 re f`,
+    ));
+    isolatePageContents(source, pageTreeLeaves(source, { mode: 'source', maxPages: 10 }));
+    const drawn = await PDFDocument.create({ updateMetadata: false });
+    await appendUprightPages(drawn, source.getPages());
+    const out = await PDFDocument.create({ updateMetadata: false });
+    for (const page of await out.copyPages(drawn, drawn.getPageIndices())) out.addPage(page);
+    const stopped = await out.save({ useObjectStreams: false });
+
+    const { row: current } = await seedCanonicalDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'CURRENT'));
+    const older = seedLegacyDocument(state.rows, uploadsDir, 'df2', await textPdf(1, 'OLDER'));
+    await recordCopy(older, stopped, CURRENT_CANONICAL_VERSION - 1);
+    Object.assign(older, { canonicalPageCount: 1, canonicalSealCost: current.canonicalSealCost });
+    state.envelope = envelopeOver(['df1', 'df2']);
+    vi.mocked(assertPdfjsDrawsAllContent).mockClear();
+
+    const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
+
+    expect(sealItemFlags()).toEqual([true, undefined]);
+    expect(assertPdfjsDrawsAllContent).toHaveBeenCalledOnce();
+    expect(err).toBeInstanceOf(SealedContentStructureError);
+    expect((err as Error).message).toBe(PDFJS_CONTENT_SEAL_MESSAGE);
     expect(signHex).not.toHaveBeenCalled();
   });
 
