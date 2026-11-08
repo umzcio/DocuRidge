@@ -139,7 +139,7 @@ Flags:
   PDFium otherwise: a number with an exponent (`2e2`), a sign after its first
   character or doubled, or a second decimal point, and a token run into the
   next one; inline-image dictionaries are held to the Image XObject rules
-  below. A version 1 to 4 copy holding any of these is refused when it is
+  below, and may hold no indirect reference and no /SMask. A version 1 to 4 copy holding any of these is refused when it is
   sealed, in the same way. Version 5 copies also drop /OC from every Form and
   Image XObject, and optional content PDFium would hide with every group on
   is refused as `hidden_layers`. An uncoloured tiling pattern whose cell sets

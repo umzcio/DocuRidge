@@ -488,8 +488,11 @@ function inlineComponentCount(space: Value | undefined): number | undefined {
 /**
  * An inline image's dictionary must read alike in pdf.js and PDFium, by
  * the rules resource-check.ts (`checkImageDictionary`) holds an Image
- * XObject to, read through the inline abbreviations:
+ * XObject to, read through the inline abbreviations, and two of its own:
  *
+ *   - no indirect reference anywhere in it (pdf.js follows one through
+ *     the file; PDFium's inline parser cannot read one), and no /SMask
+ *     (pdf.js applies one, PDFium ignores it);
  *   - no key given both abbreviated and in full, nor any key twice;
  *   - /ImageMask, if present, a boolean (pdf.js takes any truthy value);
  *   - an image mask's /Decode exactly [0 1] or [1 0] (pdf.js inverts when
@@ -510,6 +513,14 @@ function checkInlineImageDictionary(dict: Map<string, Value>): void {
     throw new Stop(`An inline image has ${what} viewers read differently`);
   }
   for (const [short, full] of INLINE_IMAGE_KEYS) if (dict.has(short) && dict.has(full)) bad(`/${short} and /${full}`);
+  // pdf.js follows a reference through the file; PDFium's inline-image
+  // parser cannot read one.
+  const holdsReference = (value: Value | undefined): boolean => value instanceof Ref
+    || (Array.isArray(value) && value.some(holdsReference))
+    || (value instanceof Map && [...value.values()].some(holdsReference));
+  for (const [key, value] of dict) if (holdsReference(value)) bad(`an indirect reference under /${key}`);
+  // pdf.js applies an inline image's /SMask (by reference); PDFium ignores it.
+  if (dict.has('SMask')) bad('an /SMask');
   const get = (short: string, full: string) => (dict.has(short) ? dict.get(short) : dict.get(full));
   const imageMask = get('IM', 'ImageMask');
   if (imageMask !== undefined && typeof imageMask !== 'boolean') bad('an /ImageMask');

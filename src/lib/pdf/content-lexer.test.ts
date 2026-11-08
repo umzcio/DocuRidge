@@ -76,6 +76,11 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
       '/W 1 /H 1 /CS /G /Mask [0 1]', '/IM true /W 1 /H 1 /Mask [0 0]',
       // A key abbreviated and in full, or twice.
       '/IM true /W 1 /H 1 /D [1 0] /Decode [1 0]', '/W 1 /Width 1 /H 1 /BPC 8 /CS /G', '/W 1 /W 2 /H 1 /BPC 8 /CS /G',
+      // An indirect reference anywhere (pdf.js follows it, PDFium's inline
+      // parser cannot read one), and any /SMask.
+      '/W 5 0 R /H 1 /BPC 8 /CS /G', '/W 1 /H 1 /BPC 8 /CS /G /Mask [0 5 0 R]', '/W 1 /H 1 /BPC 8 /CS [/I /G 5 0 R]',
+      '/W 1 /H 1 /BPC 8 /CS /G /F /Fl /DP << /Predictor 5 0 R >>', '/IM true /W 1 /H 1 /SMask 5 0 R',
+      '/W 1 /H 1 /BPC 8 /CS /G /SMask 5 0 R', '/W 1 /H 1 /BPC 8 /CS /G /SMask /S0', '/W 1 /H 1 /BPC 8 /CS /G /SMask null',
     ]) {
       expect(image(dict)).toBe('unreadable');
     }

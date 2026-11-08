@@ -379,6 +379,26 @@ describe('content pdf.js clips otherwise than other viewers is refused', () => {
     expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.99);
   });
 
+  it.each<[string, (ref: string) => string, string, number]>([
+    // pdf.js follows a reference in an inline image's dictionary through the
+    // file; PDFium's inline parser cannot read one.
+    ['an /SMask by reference to an all-zero mask, which pdf.js alone applies', (ref) => `/W 8 /H 8 /BPC 8 /CS /G /SMask ${ref}`, '\x00'.repeat(64), 0],
+    ['a /W by reference, which PDFium cannot read', (ref) => `/W ${ref} /H 8 /BPC 8 /CS /G`, '\x00'.repeat(64), 1],
+  ])('refuses an inline image dictionary with %s', async (_name, dict, data, pdfJsInk) => {
+    const doc = await PDFDocument.create();
+    const smask = doc.context.register(doc.context.stream(new Uint8Array(64), {
+      Type: 'XObject', Subtype: 'Image', Width: 8, Height: 8, ColorSpace: 'DeviceGray', BitsPerComponent: 8,
+    } as never));
+    const width = doc.context.register(doc.context.obj(8));
+    const ref = dict('').includes('/SMask') ? `${smask.objectNumber} 0 R` : `${width.objectNumber} 0 R`;
+    const page = doc.addPage([600, 800]);
+    page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.stream(`0 g q 200 0 0 200 100 100 cm BI ${dict(ref)} ID ${data} EI Q`)));
+    page.node.set(PDFName.of('Resources'), doc.context.obj({}));
+    const original = await doc.save({ useObjectStreams: false });
+    expect(await pageInk(original, SQUARE_REGION)).toBeCloseTo(pdfJsInk, 2);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
   it('refuses a form a Type3 glyph runs that holds `BT` and `ET`, which uses up the caller\'s text clip in pdf.js alone', async () => {
     // Other viewers clip the square to the `M` (about a third of it inked).
     const original = await type3GlyphFormPdf('BT ET');
