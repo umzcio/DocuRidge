@@ -506,6 +506,30 @@ const PREDICTOR_BITS = new Set([1, 2, 4, 8, 16]);
 export const IMAGE_DECODE_STREAM_BYTES = 256 * 1024 * 1024;
 /** The most the images of one document may decode to in all (a few seconds of decoding). */
 export const IMAGE_DECODE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
+/**
+ * The most the images of all of an envelope's documents may decode to in
+ * one seal job, across the copies it checks (those an earlier canonicalizer
+ * wrote; seal-render.ts). Decoding runs at about 1.5 to 1.8 s a GiB, so this
+ * is at most about 15 s of the job's 60 s (PDF_JOB_TIMEOUT_SEAL_MS), leaving
+ * the rest for the other checks, the copy, the stamps and the digest; four
+ * copies at the per-document total fit. Past it the seal fails at once,
+ * rather than timing out on every retry.
+ */
+export const SEAL_IMAGE_DECODE_TOTAL_BYTES = 8 * 1024 * 1024 * 1024;
+
+/** Image bytes one job may still decode, shared across documents (`assertImagesDecodeAlike`); decreased as images decode. */
+export interface ImageDecodeBudget {
+  remaining: number;
+}
+
+/** A shared ImageDecodeBudget ran out before every image was checked. */
+export class ImageDecodeBudgetError extends Error {
+  readonly code = 'pdf_image_decode_budget';
+  constructor() {
+    super('The images to check decode past the bytes this job may decode');
+    this.name = 'ImageDecodeBudgetError';
+  }
+}
 
 /** How an image's data is read: the bytes pdf.js asks for, and the PNG predictor rows over them. */
 interface ImageRead {
@@ -605,7 +629,7 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead | undefine
  * Flate decoder throws where pdf.js ends the stream quietly in one place (a
  * block header cut off at the end), which can only refuse more.
  */
-export async function assertImagesDecodeAlike(doc: PDFDocument): Promise<void> {
+export async function assertImagesDecodeAlike(doc: PDFDocument, shared?: ImageDecodeBudget): Promise<void> {
   // Every Image XObject, and every /Mask or /SMask stream of one, which
   // both viewers decode as an image whatever its /Subtype.
   const images = new Set<PDFRawStream>();
@@ -622,34 +646,55 @@ export async function assertImagesDecodeAlike(doc: PDFDocument): Promise<void> {
     const read = imageRead(doc, image);
     if (!read) continue;
     const remaining = IMAGE_DECODE_TOTAL_BYTES - used;
+    const sharedRemaining = shared ? shared.remaining : Infinity;
     // What this image will reserve, when its dictionary says: refused
-    // before decoding when the document's images are past their total.
+    // before decoding when the document's images, or the job's, are past
+    // their total.
     const reserved = read.length === undefined ? 0 : read.pngRow === undefined
       ? read.length
       : Math.ceil(read.length / read.pngRow) * (read.pngRow + 1);
     if (reserved > remaining) throw new PdfDecodeLimitError('total', IMAGE_DECODE_TOTAL_BYTES);
-    const limits = { maxStreamBytes: IMAGE_DECODE_STREAM_BYTES, maxTotalBytes: Math.min(IMAGE_DECODE_STREAM_BYTES, remaining) };
-    used += await withPdfDecodeBudget(async () => {
-      try {
-        const decoded = decodePDFRawStream(image);
-        if (read.pngRow === undefined) {
-          return Math.max(reserved, decoded.getBytes(read.length ?? 0).length); // 0: all of it
-        }
-        const row = read.pngRow;
-        const rows = read.length === undefined ? undefined : Math.ceil(read.length / row);
-        const raw = decoded.getBytes(rows === undefined ? 0 : rows * (row + 1));
-        // pdf.js reads each row's tag, then its bytes; it stops at a row
-        // with no bytes, and throws on a tag other than 0 to 4.
-        for (let offset = 0; offset + 1 < raw.length; offset += row + 1) {
-          if (raw[offset]! > 4) throw new ResourceDrawError('An image\'s PNG predictor row has an unknown tag');
-        }
-        return Math.max(reserved, raw.length);
-      } catch (err) {
-        if (err instanceof PdfDecodeLimitError || err instanceof ResourceDrawError) throw err;
-        throw new ResourceDrawError('An image\'s data cannot be decoded as pdf.js decodes it');
-      }
-    }, limits);
+    if (reserved > sharedRemaining) throw new ImageDecodeBudgetError();
+    const cap = Math.min(IMAGE_DECODE_STREAM_BYTES, remaining);
+    const limits = { maxStreamBytes: IMAGE_DECODE_STREAM_BYTES, maxTotalBytes: Math.min(cap, sharedRemaining) };
+    let decoded: number;
+    try {
+      decoded = await decodeImage(image, read, reserved, limits);
+    } catch (err) {
+      // An image its dictionary does not size can run past the shared
+      // budget only while decoding.
+      if (err instanceof PdfDecodeLimitError && err.limit === 'total' && sharedRemaining < cap) throw new ImageDecodeBudgetError();
+      throw err;
+    }
+    used += decoded;
+    if (shared) shared.remaining -= decoded;
   }
+}
+
+/** Decode `image` as `assertImagesDecodeAlike` reads it, under `limits`; the bytes it took. */
+async function decodeImage(
+  image: PDFRawStream, read: ImageRead, reserved: number, limits: { maxStreamBytes: number; maxTotalBytes: number },
+): Promise<number> {
+  return withPdfDecodeBudget(async () => {
+    try {
+      const decoded = decodePDFRawStream(image);
+      if (read.pngRow === undefined) {
+        return Math.max(reserved, decoded.getBytes(read.length ?? 0).length); // 0: all of it
+      }
+      const row = read.pngRow;
+      const rows = read.length === undefined ? undefined : Math.ceil(read.length / row);
+      const raw = decoded.getBytes(rows === undefined ? 0 : rows * (row + 1));
+      // pdf.js reads each row's tag, then its bytes; it stops at a row
+      // with no bytes, and throws on a tag other than 0 to 4.
+      for (let offset = 0; offset + 1 < raw.length; offset += row + 1) {
+        if (raw[offset]! > 4) throw new ResourceDrawError('An image\'s PNG predictor row has an unknown tag');
+      }
+      return Math.max(reserved, raw.length);
+    } catch (err) {
+      if (err instanceof PdfDecodeLimitError || err instanceof ResourceDrawError) throw err;
+      throw new ResourceDrawError('An image\'s data cannot be decoded as pdf.js decodes it');
+    }
+  }, limits);
 }
 
 /**

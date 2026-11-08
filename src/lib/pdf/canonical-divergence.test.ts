@@ -598,12 +598,20 @@ async function olderCopy(original: Uint8Array): Promise<Uint8Array> {
 
 /** Seal `bytes` as the one document of an envelope, with one signature on page 1. */
 function sealOne(bytes: Uint8Array, contentChecked?: boolean): Promise<Uint8Array> {
+  return sealDocuments([bytes], { contentChecked });
+}
+
+/** Seal `documents` as one envelope, with one signature on page 1 of the first. */
+function sealDocuments(
+  documents: Uint8Array[], options: { contentChecked?: boolean; imageDecodeBudgetBytes?: number } = {},
+): Promise<Uint8Array> {
+  const { contentChecked, imageDecodeBudgetBytes } = options;
   const input: SealRenderInput = {
     fieldFont: 'sans',
-    items: [{
+    items: documents.map((bytes, i) => ({
       bytes, ...(contentChecked ? { contentChecked } : {}),
-      fields: [{ type: 'SIGNATURE', page: 1, x: 0.6, y: 0.1, w: 0.3, h: 0.1, value: null, recipientId: 'r1' }],
-    }],
+      fields: i > 0 ? [] : [{ type: 'SIGNATURE', page: 1, x: 0.6, y: 0.1, w: 0.3, h: 0.1, value: null, recipientId: 'r1' }],
+    })),
     recipients: [{
       id: 'r1', name: 'Alice', email: 'alice@example.com',
       signatures: [{ imagePngBase64: solidPng(0, 0, 0, 8).toString('base64'), typedSignature: null, fieldId: 'f1' }],
@@ -611,11 +619,13 @@ function sealOne(bytes: Uint8Array, contentChecked?: boolean): Promise<Uint8Arra
     fieldsById: { f1: { type: 'SIGNATURE' } },
     auditPage: {
       id: 'e1', title: 'T', createdBy: null, org: null,
-      items: [{ title: 'd.pdf', documentFile: { sha256: '0'.repeat(64) }, canonicalSha256: '1'.repeat(64) }],
+      items: documents.map(() => ({ title: 'd.pdf', documentFile: { sha256: '0'.repeat(64) }, canonicalSha256: '1'.repeat(64) })),
       recipients: [], fields: [], auditEvents: [],
     },
   };
-  return renderSealedEnvelope(input, async () => new TextEncoder().encode('{}'));
+  return renderSealedEnvelope(input, async () => new TextEncoder().encode('{}'), {
+    ...(imageDecodeBudgetBytes !== undefined ? { imageDecodeBudgetBytes } : {}),
+  });
 }
 
 /** `raw` with dark noise in place of its values, so that half its Flate data is half the image. */
@@ -752,6 +762,20 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
   ])('accepts %s and draws it', async (_name, options) => {
     const { bytes } = ok(await canonicalizeUploadedPdf(await imageSquarePdf(options)));
     expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.45);
+  });
+
+  it('bounds the image bytes a seal decodes across all of an envelope\'s older copies', async () => {
+    // Each copy's one image decodes to 200 x 200 = 40,000 bytes.
+    const older = await olderCopy(await imageSquarePdf());
+    const budget = 60_000;
+    await sealDocuments([older], { imageDecodeBudgetBytes: budget });
+    const err = await sealDocuments([older, older], { imageDecodeBudgetBytes: budget }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SealedContentStructureError);
+    expect((err as Error).message).toBe(
+      "The envelope's documents were prepared by an earlier version of DocuRidge and hold too much image data to check in one seal, so it cannot be sealed.",
+    );
+    // Copies the current canonicalizer checked are not decoded again, so not counted.
+    await sealDocuments([older, older], { imageDecodeBudgetBytes: budget, contentChecked: true });
   });
 
   it('accepts a 600 dpi RGB Letter page in Flate, 101 MB decoded, past the general per-stream cap', async () => {

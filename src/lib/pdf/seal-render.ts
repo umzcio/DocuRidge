@@ -31,7 +31,9 @@ import {
 import { uiToPdf } from './coords';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
 import { assertGraphicsStateBalanced } from './page-content';
-import { assertImagesDecodeAlike, assertResourcesDrawAlike } from './resource-check';
+import {
+  ImageDecodeBudgetError, SEAL_IMAGE_DECODE_TOTAL_BYTES, assertImagesDecodeAlike, assertResourcesDrawAlike, type ImageDecodeBudget,
+} from './resource-check';
 import { PDFJS_CONTENT_SEAL_MESSAGE, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
 import { SealedContentStructureError, sealedMaxParseObjects } from './page-tree';
 import {
@@ -151,7 +153,11 @@ export interface SealJobOutput {
 export async function renderSealedEnvelope(
   input: SealRenderInput,
   signManifest: (sealedContent: SealedContentDigest) => Promise<Uint8Array>,
-  options: { onWarning?: (warning: SealRenderWarning) => void } = {},
+  options: {
+    onWarning?: (warning: SealRenderWarning) => void;
+    /** For tests: the envelope's image decode budget, in place of SEAL_IMAGE_DECODE_TOTAL_BYTES. */
+    imageDecodeBudgetBytes?: number;
+  } = {},
 ): Promise<Uint8Array> {
   const onWarning = options.onWarning ?? (() => {});
   const out = await PDFDocument.create();
@@ -190,6 +196,10 @@ export async function renderSealedEnvelope(
   assertSealImagePixels(sealImageSet(input.recipients, input.items.flatMap((item) => item.fields)));
   const imageCache: ImageEmbedCache = new Map();
   const itemCosts: PdfSealCost[] = [];
+  // The image bytes the copies checked below may decode, across the
+  // envelope, so that a seal of many older copies fails at once rather
+  // than running past the job's time limit on every retry.
+  const imageBudget: ImageDecodeBudget = { remaining: options.imageDecodeBudgetBytes ?? SEAL_IMAGE_DECODE_TOTAL_BYTES };
   for (const item of input.items) {
     // The copy must still be what canonicalization wrote: one pdf-lib
     // revision that every reader resolves alike, with a page tree every
@@ -210,7 +220,14 @@ export async function renderSealedEnvelope(
       // And that pdf.js draws all of it, as canonicalization now requires.
       await sourceStep(() => assertPdfjsDrawsAllContent(item.bytes, source), PDFJS_CONTENT_SEAL_MESSAGE);
       // And that pdf.js decodes every image other viewers draw (resource-check.ts).
-      await sourceStep(() => assertImagesDecodeAlike(source), CANONICAL_RESOURCES_MESSAGE);
+      await sourceStep(async () => {
+        try {
+          await assertImagesDecodeAlike(source, imageBudget);
+        } catch (err) {
+          if (err instanceof ImageDecodeBudgetError) throw new SealedContentStructureError(CANONICAL_IMAGE_BUDGET_MESSAGE);
+          throw err;
+        }
+      }, CANONICAL_RESOURCES_MESSAGE);
     }
     // Patterns, XObjects, soft masks and optional content pdf.js draws
     // otherwise than other viewers (resource-check.ts). Copies made before
@@ -320,6 +337,10 @@ const CANONICAL_GRAPHICS_STATE_MESSAGE =
 /** The fixed message for a canonical copy with a resource pdf.js draws otherwise than other viewers (resource-check.ts). */
 const CANONICAL_RESOURCES_MESSAGE =
   "A document's canonical copy has content that viewers would draw differently, so it cannot be sealed.";
+
+/** The fixed message for older copies whose images, together, decode past SEAL_IMAGE_DECODE_TOTAL_BYTES. */
+const CANONICAL_IMAGE_BUDGET_MESSAGE =
+  "The envelope's documents were prepared by an earlier version of DocuRidge and hold too much image data to check in one seal, so it cannot be sealed.";
 
 /** The entries canonicalization writes on a page. `copyPages` would carry any other one into the seal. */
 const CANONICAL_PAGE_KEYS = new Set(['/Type', '/Parent', '/MediaBox', '/Resources', '/Contents', '/Annots']);

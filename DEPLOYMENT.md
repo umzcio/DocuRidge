@@ -153,7 +153,12 @@ Flags:
   upload, and at seal time for a copy of any version. Version 5 also decodes
   every Flate, LZW, ASCIIHex, ASCII85 or RunLength image at upload and refuses
   one pdf.js would drop; a version 1 to 4 copy's images are decoded when it
-  is sealed, and refused in the same way. Version 5 also runs pdf.js's
+  is sealed, and refused in the same way. That decoding is bounded: a copy
+  whose images decode past 2 GiB is refused at upload, and so is a version 1
+  to 4 copy when it is sealed; and the version 1 to 4 copies of one envelope
+  may decode 8 GiB of images in all in one seal (about 15 s of the seal job's
+  60 s), past which the seal is refused at once rather than timing out on
+  every retry. Version 5 also runs pdf.js's
   evaluator over every page of the copy and refuses one where pdf.js drops
   the rest of a content stream at an operator it throws on (a pattern colour
   naming no pattern, `TJ` with a number, `EI` without an inline image),

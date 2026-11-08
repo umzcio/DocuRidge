@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNull, PDFNumber, PDFStream, PDFString, type PDFRef } from 'pdf-lib';
 import {
-  ResourceDrawError, assertImagesDecodeAlike, assertOptionalContentAlike, assertResourcesDrawAlike, stripXObjectOptionalContent,
+  ImageDecodeBudgetError, ResourceDrawError, assertImagesDecodeAlike, assertOptionalContentAlike, assertResourcesDrawAlike, stripXObjectOptionalContent,
 } from './resource-check';
 import { PdfDecodeLimitError } from './decode-limits';
 import { SourcePolicyError } from './source-policy';
@@ -412,6 +412,28 @@ describe('assertImagesDecodeAlike', () => {
       }));
       await expect(assertImagesDecodeAlike(doc)).rejects.toBeInstanceOf(ResourceDrawError);
     }
+  });
+
+  it('draws on a budget shared with other documents, and says when that runs out', async () => {
+    const doc = await withResources((d) => ({
+      XObject: {
+        A: d.context.register(d.context.stream(flate, { Type: 'XObject', Subtype: 'Image', Width: 20, Height: 20, ColorSpace: 'DeviceGray', BitsPerComponent: 8, Filter: 'FlateDecode' } as never)),
+        B: d.context.register(d.context.stream(flate, { Type: 'XObject', Subtype: 'Image', Width: 20, Height: 20, ColorSpace: 'DeviceGray', BitsPerComponent: 8, Filter: 'FlateDecode', Name: 'B' } as never)),
+      },
+    }));
+    const shared = { remaining: 1000 };
+    await assertImagesDecodeAlike(doc, shared);
+    expect(shared.remaining).toBe(200);
+    await expect(assertImagesDecodeAlike(doc, shared)).rejects.toBeInstanceOf(ImageDecodeBudgetError);
+    // An image whose size its dictionary does not give runs out mid-decode.
+    const unsized = await withResources((d) => ({
+      XObject: {
+        A: d.context.register(d.context.stream(deflateSync(new Uint8Array(40_000)), {
+          Type: 'XObject', Subtype: 'Image', Width: 200, Height: 200, ColorSpace: 'CS0', BitsPerComponent: 8, Filter: 'FlateDecode',
+        } as never)),
+      },
+    }));
+    await expect(assertImagesDecodeAlike(unsized, { remaining: 10_000 })).rejects.toBeInstanceOf(ImageDecodeBudgetError);
   });
 
   it('bounds the image bytes one document decodes in all to 2 GiB', async () => {
