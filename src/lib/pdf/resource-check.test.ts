@@ -447,6 +447,23 @@ describe('assertImagesDecodeAlike', () => {
     }
   });
 
+  it('charges every filter stage\'s output, not only the last, to the totals', async () => {
+    // Flate over two ASCIIHex stages: the stages put out 4, 2 and 1 times the image.
+    const hex = (bytes: Uint8Array) => new TextEncoder().encode(Buffer.from(bytes).toString('hex'));
+    const raw = new Uint8Array(100_000).fill(7);
+    const doc = await withResources((d) => ({
+      XObject: {
+        A: d.context.register(d.context.stream(deflateSync(hex(hex(raw))), {
+          Type: 'XObject', Subtype: 'Image', Width: 1000, Height: 100, ColorSpace: 'DeviceGray', BitsPerComponent: 8,
+          Filter: ['FlateDecode', 'ASCIIHexDecode', 'ASCIIHexDecode'],
+        } as never)),
+      },
+    }));
+    const shared = { remaining: 10_000_000 };
+    await assertImagesDecodeAlike(doc, shared);
+    expect(10_000_000 - shared.remaining).toBeGreaterThanOrEqual(6 * raw.length);
+  });
+
   it('draws on a budget shared with other documents, and says when that runs out', async () => {
     const doc = await withResources((d) => ({
       XObject: {

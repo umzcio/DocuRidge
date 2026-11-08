@@ -131,10 +131,23 @@ export async function withPdfDecodeBudget<T>(
   fn: () => Promise<T>,
   limits: PdfDecodeLimits = getPdfDecodeLimits(),
 ): Promise<T> {
+  return (await withPdfDecodeBudgetUsage(fn, limits)).result;
+}
+
+/**
+ * `withPdfDecodeBudget`, also giving what the budget counted: the bytes
+ * every stream decoded inside it asked for, each stage of a filter chain
+ * counted on its own (so a chain of cheap stages is charged for all the
+ * data it moves, not only what comes out of the last).
+ */
+export async function withPdfDecodeBudgetUsage<T>(
+  fn: () => Promise<T>,
+  limits: PdfDecodeLimits = getPdfDecodeLimits(),
+): Promise<{ result: T; used: number }> {
   const budget: Budget = { limits, used: 0 };
   const result = await budgets.run(budget, fn);
   if (budget.error) throw budget.error;
-  return result;
+  return { result, used: budget.used };
 }
 
 /** Filters whose /DecodeParms may carry a /Predictor. */

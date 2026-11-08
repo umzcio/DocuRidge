@@ -64,7 +64,7 @@ import {
   PDFArray, PDFBool, PDFContentStream, PDFDict, PDFHexString, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString,
   decodePDFRawStream, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
-import { PdfDecodeLimitError, usesPredictor, withPdfDecodeBudget } from './decode-limits';
+import { PdfDecodeLimitError, usesPredictor, withPdfDecodeBudget, withPdfDecodeBudgetUsage } from './decode-limits';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { SourcePolicyError } from './source-policy';
 
@@ -674,11 +674,11 @@ export async function assertImagesDecodeAlike(doc: PDFDocument, shared?: ImageDe
   }
 }
 
-/** Decode `image` as `assertImagesDecodeAlike` reads it, under `limits`; the bytes it took. */
+/** Decode `image` as `assertImagesDecodeAlike` reads it, under `limits`; the bytes it took, every filter stage counted. */
 async function decodeImage(
   image: PDFRawStream, read: ImageRead, reserved: number, limits: { maxStreamBytes: number; maxTotalBytes: number },
 ): Promise<number> {
-  return withPdfDecodeBudget(async () => {
+  const { result, used } = await withPdfDecodeBudgetUsage(async () => {
     try {
       const decoded = decodePDFRawStream(image);
       if (read.pngRow === undefined) {
@@ -698,6 +698,8 @@ async function decodeImage(
       throw new ResourceDrawError('An image\'s data cannot be decoded as pdf.js decodes it');
     }
   }, limits);
+  // Every stage of the chain counts, as the per-image budget counted it.
+  return Math.max(result, used);
 }
 
 /**

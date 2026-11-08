@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
+import { deflateSync } from 'node:zlib';
 import { PDFDocument, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
 import {
   PdfDecodeLimitError,
   loadPdfWithDecodeLimits,
   withPdfDecodeBudget,
+  withPdfDecodeBudgetUsage,
 } from './decode-limits';
 import { appendUprightPage } from './upright-page';
 import { SealedContentStructureError, sealedContentDigestFromBytes } from './content-digest';
@@ -15,6 +17,17 @@ const ORIGINAL = {
   stream: process.env.PDF_MAX_DECODED_STREAM_BYTES,
   total: process.env.PDF_MAX_DECODED_TOTAL_BYTES,
 };
+
+describe('withPdfDecodeBudgetUsage', () => {
+  it('reports the bytes every stream decoded inside it requested, each filter stage counted', async () => {
+    const doc = await PDFDocument.create();
+    const hex = Buffer.from(Buffer.alloc(50_000, 1).toString('hex'), 'latin1');
+    const stream = doc.context.stream(deflateSync(hex), { Filter: ['FlateDecode', 'ASCIIHexDecode'] });
+    const { result, used } = await withPdfDecodeBudgetUsage(async () => decodePDFRawStream(stream).decode().length);
+    expect(result).toBe(50_000);
+    expect(used).toBeGreaterThanOrEqual(150_000);
+  });
+});
 
 describe('PDF decode limits', () => {
   beforeEach(() => {
