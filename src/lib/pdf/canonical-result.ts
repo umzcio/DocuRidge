@@ -66,27 +66,34 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      regular characters as one token, reads otherwise: a number with an
  *      exponent (`2e2`), a sign after its first character or doubled, or a
  *      second decimal point, and a token run into the next one. Inline-image
- *      dictionaries are held to the rules for Image XObjects below. The
+ *      dictionaries are held to the rules for Image XObjects below, and may
+ *      hold no indirect reference and no /SMask. The
  *      seal's check runs on copies of earlier versions and refuses all of
  *      these too.
  *      Version 5 copies also carry no /OC on any Form or Image XObject
  *      (resource-check.ts), so every viewer draws them, and optional content
  *      PDFium would hide with every group on (a /ViewState or /PrintState
  *      /OFF, a membership dictionary hidden then) is refused as
- *      `hidden_layers`. Resources pdf.js draws otherwise than PDFium are
- *      refused at upload and, for copies of any version, at seal time: an
- *      uncoloured tiling pattern whose cell sets a colour or colour space
- *      or runs `Do`, `sh`, `gs`, an inline image or text (one that only
- *      builds and paints paths is accepted), a malformed soft mask, an
- *      XObject /Subtype, /Group or /OC pdf.js rejects, and an Image
- *      XObject with an inline-image abbreviation as a key, an /ImageMask
- *      that is not a boolean, a mask /Decode other than [0 1] or [1 0], a
- *      /Decode that does not fit its colour space component by component,
- *      or a colour-key /Mask array that does not. Images whose filters
+ *      `hidden_layers` (a state written as a string, and a /Usage or /View
+ *      that is a stream, read as PDFium reads them). Resources pdf.js draws
+ *      otherwise than PDFium are refused at upload and, for copies of any
+ *      version, at seal time: an uncoloured tiling pattern whose cell sets a
+ *      colour or colour space or runs `Do`, `sh`, `gs`, an inline image or
+ *      text (one that only builds and paints paths is accepted), a
+ *      malformed soft mask, an XObject /Subtype, /Group or /OC pdf.js
+ *      rejects, a transparency group's /I or /K or a shading's /Extend that
+ *      is not a direct boolean, and an Image XObject with an inline-image
+ *      abbreviation as a key, an /ImageMask that is not a direct boolean, no
+ *      /ColorSpace when it is not an image mask (unless its first filter is
+ *      JPXDecode), a mask /Decode other than [0 1] or [1 0], a /Decode that
+ *      does not fit its colour space component by component, a /Mask that
+ *      is neither an image-mask stream nor a colour-key array that fits,
+ *      or, on an image mask, any /Mask or /SMask. Images whose filters
  *      pdf-lib decodes as pdf.js does (Flate, LZW, ASCIIHex, ASCII85,
  *      RunLength) are decoded at upload and refused when pdf.js would drop
- *      them; copies of earlier versions were never decoded so, and the seal
- *      decodes theirs.
+ *      them, within 2 GiB of decoded bytes per copy, every filter stage
+ *      counted; copies of earlier versions were never decoded so, and the
+ *      seal decodes theirs, within 8 GiB across the envelope.
  *      And pdf.js's evaluator is run over every page of a version 5 copy
  *      (canonicalize.ts step 12, pdfjs-content-check.ts): a copy is refused
  *      when pdf.js drops the rest of a content stream at an operator it

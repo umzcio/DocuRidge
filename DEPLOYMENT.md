@@ -147,14 +147,18 @@ Flags:
   (one that only builds and paints paths, such as TikZ hatching, is
   accepted), a malformed soft mask, an XObject /Subtype, /Group or /OC
   pdf.js rejects, and an Image XObject with an inline-image abbreviation as a
-  key, an `/ImageMask` that is not a boolean, a mask `/Decode` other than
-  `[0 1]` or `[1 0]`, a `/Decode` that does not fit its colour space component
-  by component, or a colour-key `/Mask` array that does not, is refused at
-  upload, and at seal time for a copy of any version. Version 5 also decodes
+  key, an `/ImageMask` that is not a direct boolean, no `/ColorSpace` when it
+  is not an image mask (unless its first filter is JPXDecode), a mask
+  `/Decode` other than `[0 1]` or `[1 0]`, a `/Decode` that does not fit its
+  colour space component by component, a colour-key `/Mask` array that does
+  not, or any `/Mask` or `/SMask` on an image mask, and a transparency group's
+  `/I` or `/K` or a shading's `/Extend` that is not a direct boolean, is
+  refused at upload, and at seal time for a copy of any version. Version 5 also decodes
   every Flate, LZW, ASCIIHex, ASCII85 or RunLength image at upload and refuses
   one pdf.js would drop; a version 1 to 4 copy's images are decoded when it
-  is sealed, and refused in the same way. That decoding is bounded: a copy
-  whose images decode past 2 GiB is refused at upload, and so is a version 1
+  is sealed, and refused in the same way. That decoding is bounded, every
+  stage of a filter chain counted: a copy whose images decode past 2 GiB is
+  refused at upload, and so is a version 1
   to 4 copy when it is sealed; and the version 1 to 4 copies of one envelope
   may decode 8 GiB of images in all in one seal (about 15 s of the seal job's
   60 s), past which the seal is refused at once rather than timing out on
