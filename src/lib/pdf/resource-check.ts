@@ -333,8 +333,18 @@ function uncolouredCellSetsColour(doc: PDFDocument, cell: PDFStream): boolean {
 /** The inline-image abbreviations, which pdf.js also reads on an Image XObject (`dict.get("W", "Width")`) and PDFium does not. */
 const INLINE_IMAGE_KEYS = ['IM', 'D', 'W', 'H', 'BPC', 'CS', 'F', 'DP', 'I', 'L'];
 
-const DEVICE_COMPONENTS = new Map([['DeviceGray', 1], ['G', 1], ['DeviceRGB', 3], ['RGB', 3], ['DeviceCMYK', 4], ['CMYK', 4]]);
-const ARRAY_COMPONENTS = new Map([['CalGray', 1], ['Indexed', 1], ['I', 1], ['Separation', 1], ['CalRGB', 3], ['Lab', 3]]);
+/**
+ * Colour-space component counts, for device spaces (as a name or a
+ * one-element array) and for parameterised ones. content-lexer.ts, which
+ * imports nothing, keeps a copy (INLINE_DEVICE_COMPONENTS,
+ * INLINE_ARRAY_COMPONENTS) for inline images; a test holds them equal.
+ */
+export const DEVICE_COMPONENTS: ReadonlyMap<string, number> = new Map([
+  ['DeviceGray', 1], ['G', 1], ['DeviceRGB', 3], ['RGB', 3], ['DeviceCMYK', 4], ['CMYK', 4],
+]);
+export const ARRAY_COMPONENTS: ReadonlyMap<string, number> = new Map([
+  ['CalGray', 1], ['Indexed', 1], ['I', 1], ['Separation', 1], ['CalRGB', 3], ['Lab', 3],
+]);
 
 /**
  * The number of components of an image colour space, as both viewers count

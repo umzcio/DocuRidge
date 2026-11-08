@@ -2,9 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNull, PDFNumber, PDFStream, PDFString, type PDFRef } from 'pdf-lib';
 import {
-  ImageDecodeBudgetError, ResourceDrawError, assertImagesDecodeAlike, assertOptionalContentAlike, assertResourcesDrawAlike, stripXObjectOptionalContent,
+  ARRAY_COMPONENTS, DEVICE_COMPONENTS, ImageDecodeBudgetError, ResourceDrawError, assertImagesDecodeAlike, assertOptionalContentAlike, assertResourcesDrawAlike, stripXObjectOptionalContent,
 } from './resource-check';
 import { PdfDecodeLimitError } from './decode-limits';
+import { INLINE_ARRAY_COMPONENTS, INLINE_DEVICE_COMPONENTS } from './content-lexer';
 import { SourcePolicyError } from './source-policy';
 
 type Build = (doc: PDFDocument) => Record<string, unknown>;
@@ -516,6 +517,13 @@ describe('assertImagesDecodeAlike', () => {
     expect((err as PdfDecodeLimitError).limit).toBe('total');
     expect(performance.now() - started).toBeLessThan(15_000);
   }, 60_000);
+});
+
+describe('colour-space component tables', () => {
+  it('match the copy content-lexer.ts keeps for inline images', () => {
+    expect([...INLINE_DEVICE_COMPONENTS]).toEqual([...DEVICE_COMPONENTS]);
+    expect([...INLINE_ARRAY_COMPONENTS]).toEqual([...ARRAY_COMPONENTS]);
+  });
 });
 
 describe('stripXObjectOptionalContent', () => {

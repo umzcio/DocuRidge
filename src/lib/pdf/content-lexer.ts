@@ -464,8 +464,17 @@ const INLINE_IMAGE_KEYS: ReadonlyArray<readonly [string, string]> = [
   ['IM', 'ImageMask'], ['D', 'Decode'], ['CS', 'ColorSpace'], ['BPC', 'BitsPerComponent'], ['W', 'Width'], ['H', 'Height'],
   ['F', 'Filter'], ['DP', 'DecodeParms'], ['I', 'Interpolate'],
 ];
-const INLINE_DEVICE_COMPONENTS = new Map([['DeviceGray', 1], ['G', 1], ['DeviceRGB', 3], ['RGB', 3], ['DeviceCMYK', 4], ['CMYK', 4]]);
-const INLINE_ARRAY_COMPONENTS = new Map([['CalGray', 1], ['Indexed', 1], ['I', 1], ['Separation', 1], ['CalRGB', 3], ['Lab', 3]]);
+/**
+ * Colour-space component counts: a copy of DEVICE_COMPONENTS and
+ * ARRAY_COMPONENTS in resource-check.ts, kept here because this module has
+ * no imports. A test (resource-check.test.ts) holds the two copies equal.
+ */
+export const INLINE_DEVICE_COMPONENTS: ReadonlyMap<string, number> = new Map([
+  ['DeviceGray', 1], ['G', 1], ['DeviceRGB', 3], ['RGB', 3], ['DeviceCMYK', 4], ['CMYK', 4],
+]);
+export const INLINE_ARRAY_COMPONENTS: ReadonlyMap<string, number> = new Map([
+  ['CalGray', 1], ['Indexed', 1], ['I', 1], ['Separation', 1], ['CalRGB', 3], ['Lab', 3],
+]);
 
 /**
  * The number of components of an inline image's colour space, as pdf.js
