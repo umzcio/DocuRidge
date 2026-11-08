@@ -314,6 +314,13 @@ describe('assertResourcesDrawAlike: image dictionaries', () => {
     ['/Mask in a named colour space', gray({ ColorSpace: 'CS0', Mask: [0, 1] }), 'draw'],
     ['/Mask /None, a name', gray({ Mask: 'None' }), 'draw'],
     ['/Mask an image-mask stream', (doc) => gray({ Mask: image(doc) })(doc), 'ok'],
+    // An image mask may carry neither: pdf.js and poppler ignore them and
+    // draw the mark, PDFium and MuPDF apply them.
+    ['an image mask with a /Mask image-mask stream', (doc) => image(doc, { Mask: image(doc) }), 'draw'],
+    ['an image mask with a colour-key /Mask', (doc) => image(doc, { Mask: [0, 0] }), 'draw'],
+    ['an image mask with an /SMask', (doc) => image(doc, { SMask: stream(doc, { Subtype: 'Image', Width: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8 }, '\x00') }), 'draw'],
+    ['an image mask with /SMask null', (doc) => image(doc, { SMask: PDFNull }), 'draw'],
+    ['an image mask with /ImageMask false and an /SMask', (doc) => gray({ SMask: stream(doc, { Subtype: 'Image', Width: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8 }, '\x00') })(doc), 'ok'],
     ['/Mask a stream that is not an image mask', (doc) => gray({ Mask: image(doc, { ImageMask: false }) })(doc), 'draw'],
     ['/Mask an image-mask stream with no /Subtype and /Decode [0.5 0]', (doc) =>
       gray({ Mask: stream(doc, { Width: 1, Height: 1, ImageMask: true, Decode: [PDFNumber.of(0.5), 0] }, '\x00') })(doc), 'draw'],

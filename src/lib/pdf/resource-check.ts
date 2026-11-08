@@ -403,10 +403,18 @@ export function colourKeyMaskReadsAlike(
  * whatever their /Subtype: a /Mask is an image-mask stream (/ImageMask true)
  * or a colour-key array (`colourKeyMaskReadsAlike`), and either stream's
  * own dictionary is held to `checkImageDictionary` (its own /Mask and /SMask,
- * which neither viewer reads there, are not followed).
+ * which neither viewer reads there, are not followed). An image mask
+ * (/ImageMask true) may carry neither.
  */
 function checkImageMasks(doc: PDFDocument, dict: PDFDict): void {
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
+  // An image mask may carry neither: pdf.js (and poppler) ignore them and
+  // paint the mark, PDFium (and MuPDF) apply them. `get(key, true)`: a
+  // null counts, as the inline rule counts it (content-lexer.ts).
+  if (resolve(dict.get(N('ImageMask'))) === PDFBool.True
+    && (dict.get(N('Mask'), true) !== undefined || dict.get(N('SMask'), true) !== undefined)) {
+    throw new ResourceDrawError('An image mask has a /Mask or /SMask');
+  }
   const raw = dict.get(N('Mask'));
   if (raw !== undefined) {
     const mask = resolve(raw);

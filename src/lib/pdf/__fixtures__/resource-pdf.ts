@@ -108,7 +108,10 @@ const SIDE = 200;
  * are all 0 (painted in black).
  */
 export async function imageSquarePdf(options: {
-  mask?: boolean; extra?: Record<string, unknown>; data?: (raw: Uint8Array) => Uint8Array;
+  mask?: boolean;
+  /** More dictionary entries, or a function of the document making them (for an indirect /Mask or /SMask). */
+  extra?: Record<string, unknown> | ((doc: PDFDocument) => Record<string, unknown>);
+  data?: (raw: Uint8Array) => Uint8Array;
 } = {}): Promise<Uint8Array> {
   const raw = options.mask ? new Uint8Array((SIDE / 8) * SIDE) : new Uint8Array(SIDE * SIDE).fill(40);
   const data = options.data ? options.data(raw) : deflateSync(raw);
@@ -118,7 +121,7 @@ export async function imageSquarePdf(options: {
         Type: 'XObject', Subtype: 'Image', Width: SIDE, Height: SIDE,
         ...(options.mask ? { ImageMask: true } : { ColorSpace: 'DeviceGray', BitsPerComponent: 8 }),
         ...(options.data ? {} : { Filter: 'FlateDecode' }),
-        ...options.extra,
+        ...(typeof options.extra === 'function' ? options.extra(doc) : options.extra),
       } as never)),
     },
   }));

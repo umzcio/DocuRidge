@@ -713,6 +713,24 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
     // Colour-key masks: pdf.js masks everything for `[]` and nothing for a
     // fraction or a short array, where PDFium does the opposite.
     ['a gray image with /Mask []', { extra: { Mask: [] } }, 0],
+    // An image mask carrying a /Mask or /SMask: pdf.js (and poppler) ignore
+    // it and paint the mark; PDFium (and MuPDF) mask the mark away.
+    ['an image mask with a /Mask stream of all 1 bits', {
+      mask: true,
+      extra: (doc) => ({
+        Mask: doc.context.register(doc.context.stream(new Uint8Array(25 * 200).fill(0xff), {
+          Type: 'XObject', Subtype: 'Image', Width: 200, Height: 200, ImageMask: true,
+        } as never)),
+      }),
+    }, 1],
+    ['an image mask with an all-zero /SMask', {
+      mask: true,
+      extra: (doc) => ({
+        SMask: doc.context.register(doc.context.stream(new Uint8Array(200 * 200), {
+          Type: 'XObject', Subtype: 'Image', Width: 200, Height: 200, ColorSpace: 'DeviceGray', BitsPerComponent: 8,
+        } as never)),
+      }),
+    }, 1],
     ['a gray image of 0 with /Mask [0.5 255]', { data: (raw) => deflateSync(raw.fill(0)), extra: { Filter: 'FlateDecode', Mask: [PDFNumber.of(0.5), 255] } }, 1],
     ['an RGB image of 0 with a /Mask of four values', {
       data: () => deflateSync(new Uint8Array(200 * 200 * 3)), extra: { Filter: 'FlateDecode', ColorSpace: 'DeviceRGB', Mask: [10, 255, 10, 255] },
