@@ -6,7 +6,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { deflateSync } from 'node:zlib';
-import { PDFDict, PDFDocument, PDFName, PDFNumber, PDFStream, PDFString } from 'pdf-lib';
+import { PDFBool, PDFDict, PDFDocument, PDFName, PDFNumber, PDFStream, PDFString } from 'pdf-lib';
 import {
   CANONICAL_CONTENT_CAP, CANONICAL_GROWTH_FACTOR, CANONICAL_GROWTH_SLACK, CanonicalizeRefusal, assertCanonicalGrowth,
   canonicalizeUploadedPdf, type CanonicalizeResult,
@@ -776,6 +776,46 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
     );
     // Copies the current canonicalizer checked are not decoded again, so not counted.
     await sealDocuments([older, older], { imageDecodeBudgetBytes: budget, contentChecked: true });
+  });
+
+  it('refuses an /ImageMask given by reference, which pdf.js follows and PDFium reads as false', async () => {
+    // Painted in white: pdf.js reads an image mask and paints the square
+    // white; PDFium reads a 1-bit gray image of 0 and draws it black.
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([600, 800]);
+    const image = doc.context.register(doc.context.stream(new Uint8Array(8), {
+      Type: 'XObject', Subtype: 'Image', Width: 8, Height: 8, ColorSpace: 'DeviceGray', BitsPerComponent: 1,
+      ImageMask: doc.context.register(PDFBool.True),
+    } as never));
+    page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.stream('1 g q 200 0 0 200 100 100 cm /Im1 Do Q')));
+    page.node.set(PDFName.of('Resources'), doc.context.obj({ XObject: { Im1: image } } as never));
+    const original = await doc.save({ useObjectStreams: false });
+    expect(await pageInk(original, SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it('refuses a shading whose /Extend values are references, which pdf.js follows and PDFium reads as false', async () => {
+    // An axial shading from x 100 to 300: only an extended one inks the strip left of 100.
+    const strip = { x: 50, y: 500, width: 40, height: 200 };
+    const build = async (extend: (doc: PDFDocument) => unknown[]) => {
+      const doc = await PDFDocument.create();
+      const page = doc.addPage([600, 800]);
+      page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.stream('q 0 0 600 800 re W n /Sh0 sh Q')));
+      page.node.set(PDFName.of('Resources'), doc.context.obj({
+        Shading: {
+          Sh0: {
+            ShadingType: 2, ColorSpace: 'DeviceGray', Coords: [100, 0, 300, 0],
+            Function: { FunctionType: 2, Domain: [0, 1], C0: [0], C1: [0.2], N: 1 }, Extend: extend(doc),
+          },
+        },
+      } as never));
+      return doc.save({ useObjectStreams: false });
+    };
+    const original = await build((doc) => [doc.context.register(PDFBool.True), doc.context.register(PDFBool.True)]);
+    expect(await pageInk(original, strip)).toBeGreaterThan(0.99);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+    const { bytes } = ok(await canonicalizeUploadedPdf(await build(() => [true, true])));
+    expect(await pageInk(bytes, strip)).toBeGreaterThan(0.99);
   });
 
   it('accepts a 600 dpi RGB Letter page in Flate, 101 MB decoded, past the general per-stream cap', async () => {

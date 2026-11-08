@@ -441,7 +441,8 @@ function checkImageMasks(doc: PDFDocument, dict: PDFDict): void {
  *   - no inline-image abbreviation as a key (/IM, /D, /W, /H, /BPC, /CS, /F,
  *     /DP, /I, /L): pdf.js reads them on an XObject too, ahead of the full
  *     names (`/D [1 0]` inverts an image mask in pdf.js alone), PDFium never;
- *   - /ImageMask, if present, a boolean (pdf.js takes any truthy value);
+ *   - /ImageMask, if present, a direct boolean (pdf.js takes any truthy
+ *     value, and follows a reference that PDFium reads as false);
  *   - an image mask's /Decode, if present, exactly [0 1] or [1 0]: pdf.js
  *     inverts when the first value is above 0, PDFium when its integer part
  *     is not 0, so `[0.5 0]` inverts in pdf.js alone;
@@ -459,9 +460,11 @@ function checkImageDictionary(doc: PDFDocument, dict: PDFDict, options: { nested
       throw new ResourceDrawError(`An Image XObject has the inline-image key /${key}`);
     }
   }
-  const imageMask = resolve(dict.get(N('ImageMask')));
+  // Direct: PDFium reads a boolean without following a reference
+  // (`GetBooleanFor`, false), where pdf.js follows it.
+  const imageMask = dict.get(N('ImageMask'));
   if (imageMask !== undefined && !(imageMask instanceof PDFBool)) {
-    throw new ResourceDrawError('An Image XObject\'s /ImageMask is not a boolean');
+    throw new ResourceDrawError('An Image XObject\'s /ImageMask is not a direct boolean');
   }
   if (!options.nested) checkImageMasks(doc, dict);
   const raw = dict.get(N('Decode'));
@@ -597,7 +600,7 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead | undefine
   // dictionary sizes the image.
   const width = positiveInteger(doc, dict, 'Width');
   const height = positiveInteger(doc, dict, 'Height');
-  const mask = resolve(dict.get(N('ImageMask'))) === PDFBool.True;
+  const mask = dict.get(N('ImageMask')) === PDFBool.True;
   const bits = mask ? 1 : positiveInteger(doc, dict, 'BitsPerComponent');
   const components = mask ? 1 : componentCount(doc, dict.get(N('ColorSpace')));
   const length = width && height && bits && components ? Math.ceil((width * components * bits) / 8) * height : undefined;
@@ -764,10 +767,28 @@ export function assertResourcesDrawAlike(doc: PDFDocument): void {
         }
       }
       const group = dict.get(N('Group'));
-      if (group !== undefined && resolve(dict.get(SUBTYPE)) === FORM && !isPlainDict(resolve(group))) {
-        throw new ResourceDrawError('A Form XObject\'s /Group is not a dictionary');
+      if (group !== undefined && resolve(dict.get(SUBTYPE)) === FORM) {
+        const groupDict = resolve(group);
+        if (!isPlainDict(groupDict)) throw new ResourceDrawError('A Form XObject\'s /Group is not a dictionary');
+        // /I (isolated) and /K (knockout): PDFium reads them without
+        // following a reference, pdf.js follows one and takes any truthy value.
+        for (const flag of ['I', 'K']) {
+          const value = groupDict.get(N(flag));
+          if (value !== undefined && !(value instanceof PDFBool)) {
+            throw new ResourceDrawError(`A transparency group's /${flag} is not a direct boolean`);
+          }
+        }
       }
       if (resolve(dict.get(SUBTYPE)) === IMAGE) checkImageDictionary(doc, dict);
+    }
+    // A shading's /Extend: PDFium reads each value without following a
+    // reference (false), and reads a number as false; pdf.js follows a
+    // reference and takes any truthy value.
+    if (dict.get(N('ShadingType')) !== undefined && dict.get(N('Extend')) !== undefined) {
+      const extend = resolve(dict.get(N('Extend')));
+      if (!(extend instanceof PDFArray && extend.size() === 2 && extend.asArray().every((value) => value instanceof PDFBool))) {
+        throw new ResourceDrawError('A shading\'s /Extend is not two direct booleans');
+      }
     }
     const xobjects = resolve(dict.get(N('XObject')));
     if (isPlainDict(xobjects)) {

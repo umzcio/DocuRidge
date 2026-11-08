@@ -94,6 +94,35 @@ describe('assertResourcesDrawAlike: tiling patterns', () => {
     expect(await refusal((doc) => ({ Pattern: { P1: tiling(doc, 2, '0 0 10 10 re f', { DecodeParms: { Predictor: 12 }, Filter: 'FlateDecode' }) } }))).toBe('draw');
   });
 
+  // PDFium reads /Extend's values without following a reference (false),
+  // pdf.js follows them; a number is true to pdf.js only.
+  it.each<[string, (doc: PDFDocument) => unknown, string]>([
+    ['no /Extend', () => undefined, 'ok'],
+    ['/Extend [true false]', () => [true, false], 'ok'],
+    ['/Extend [ref ref], references to true', (doc) => [doc.context.register(PDFBool.True), doc.context.register(PDFBool.True)], 'draw'],
+    ['/Extend [1 1]', () => [1, 1], 'draw'],
+    ['/Extend [true]', () => [true], 'draw'],
+    ['/Extend true', () => true, 'draw'],
+  ])('a shading with %s', async (_name, extend, expected) => {
+    expect(await refusal((doc) => {
+      const value = extend(doc);
+      return {
+        Shading: {
+          Sh0: { ShadingType: 2, ColorSpace: 'DeviceGray', Coords: [0, 0, 1, 0], Function: { FunctionType: 2, Domain: [0, 1], C0: [0], C1: [1], N: 1 }, ...(value === undefined ? {} : { Extend: value }) },
+        },
+      };
+    })).toBe(expected);
+  });
+
+  it.each<[string, (doc: PDFDocument) => Record<string, unknown>, string]>([
+    ['/I true /K false', () => ({ I: true, K: false }), 'ok'],
+    ['/I a reference to true', (doc) => ({ I: doc.context.register(PDFBool.True) }), 'draw'],
+    ['/K a reference to true', (doc) => ({ K: doc.context.register(PDFBool.True) }), 'draw'],
+    ['/I 1', () => ({ I: 1 }), 'draw'],
+  ])('a transparency group with %s', async (_name, flags, expected) => {
+    expect(await refusal((doc) => ({ XObject: { F1: form(doc, { Group: { S: 'Transparency', ...flags(doc) } }) } }))).toBe(expected);
+  });
+
   it('leaves a shading pattern alone', async () => {
     expect(await refusal((doc) => ({ Pattern: { P1: { PatternType: 2, Shading: {} } } }))).toBe('ok');
   });
@@ -284,6 +313,10 @@ describe('assertResourcesDrawAlike: image dictionaries', () => {
     ['an image mask with /Decode [1 1]', (doc) => image(doc, { Decode: [1, 1] }), 'draw'],
     ['an image mask with /Decode [1]', (doc) => image(doc, { Decode: [1] }), 'draw'],
     ['an image mask with /ImageMask 1', (doc) => image(doc, { ImageMask: 1 }), 'draw'],
+    // PDFium reads /ImageMask without following a reference (false), pdf.js follows it.
+    ['an image with /ImageMask a reference to true', (doc) => image(doc, { ImageMask: doc.context.register(PDFBool.True) }), 'draw'],
+    ['an image whose /Mask stream has /ImageMask a reference to true', (doc) =>
+      gray({ Mask: image(doc, { ImageMask: doc.context.register(PDFBool.True) }) })(doc), 'draw'],
     ...['IM', 'D', 'W', 'H', 'BPC', 'CS', 'F', 'DP', 'I', 'L'].map((key): [string, (doc: PDFDocument) => PDFRef, string] =>
       [`an image with the inline-image key /${key}`, (doc) => image(doc, { [key]: 1 }), 'draw']),
     ['a gray image with /Decode [1 0]', gray({ Decode: [1, 0] }), 'ok'],
