@@ -814,6 +814,25 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
     expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
   });
 
+  it.each([
+    ['an Image XObject', (doc: PDFDocument) => {
+      const image = doc.context.register(doc.context.stream(new Uint8Array(8), {
+        Type: 'XObject', Subtype: 'Image', Width: 8, Height: 8, BitsPerComponent: 1,
+      } as never));
+      return { content: '0 g q 200 0 0 200 100 100 cm /Im1 Do Q', resources: { XObject: { Im1: image } } };
+    }],
+    ['an inline image', () => ({ content: `0 g q 200 0 0 200 100 100 cm BI /W 8 /H 8 /BPC 1 ID ${'\x00'.repeat(8)} EI Q`, resources: {} })],
+  ])('refuses %s with no colour space, which pdf.js drops and PDFium paints as a stencil', async (_name, build) => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([600, 800]);
+    const { content, resources } = build(doc);
+    page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.stream(content)));
+    page.node.set(PDFName.of('Resources'), doc.context.obj(resources as never));
+    const original = await doc.save({ useObjectStreams: false });
+    expect(await pageInk(original, SQUARE_REGION)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
   it('refuses a shading whose /Extend values are references, which pdf.js follows and PDFium reads as false', async () => {
     // An axial shading from x 100 to 300: only an extended one inks the strip left of 100.
     const strip = { x: 50, y: 500, width: 40, height: 200 };

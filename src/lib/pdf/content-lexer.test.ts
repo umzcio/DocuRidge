@@ -52,9 +52,9 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     // An `EI` inside the data that is not followed by operators is data.
     expect(balance('q BI /W 1 /H 1 /CS /G /BPC 8 ID QQ EI \xff\xfe Q EI Q')).toBe('balanced');
     // ASCIIHex data ends at `>`, so a later EI is the operator.
-    expect(balance('q BI /W 1 /H 1 /F /AHx ID 51>EI Q')).toBe('balanced');
+    expect(balance('q BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID 51>EI Q')).toBe('balanced');
     // But a restore after the image is still read.
-    expect(balance('BI /W 1 /H 1 ID x EI Q')).toBe('restores_below_start');
+    expect(balance('BI /W 1 /H 1 /CS /G /BPC 8 ID x EI Q')).toBe('restores_below_start');
     // The end search reads what follows an `EI` as pdf.js does, leniently
     // (`1-1` is a number to it, `xy` no operator), so this `EI` is data...
     expect(balance('q BI /W 4 /H 1 /CS /G /BPC 8 ID ab EI 1-1xy EI Q')).toBe('balanced');
@@ -81,6 +81,8 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
       '/W 5 0 R /H 1 /BPC 8 /CS /G', '/W 1 /H 1 /BPC 8 /CS /G /Mask [0 5 0 R]', '/W 1 /H 1 /BPC 8 /CS [/I /G 5 0 R]',
       '/W 1 /H 1 /BPC 8 /CS /G /F /Fl /DP << /Predictor 5 0 R >>', '/IM true /W 1 /H 1 /SMask 5 0 R',
       '/W 1 /H 1 /BPC 8 /CS /G /SMask 5 0 R', '/W 1 /H 1 /BPC 8 /CS /G /SMask /S0', '/W 1 /H 1 /BPC 8 /CS /G /SMask null',
+      // No colour space on an image that is not a mask (pdf.js drops it, PDFium paints a stencil).
+      '/W 1 /H 1 /BPC 1', '/W 1 /H 1 /BPC 8 /CS null', '/ImageMask false /W 1 /H 1 /BPC 1',
     ]) {
       expect(image(dict)).toBe('unreadable');
     }

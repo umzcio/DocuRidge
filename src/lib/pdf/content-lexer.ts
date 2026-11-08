@@ -495,6 +495,8 @@ function inlineComponentCount(space: Value | undefined): number | undefined {
  *     (pdf.js applies one, PDFium ignores it);
  *   - no key given both abbreviated and in full, nor any key twice;
  *   - /ImageMask, if present, a boolean (pdf.js takes any truthy value);
+ *   - a /ColorSpace unless it is an image mask (pdf.js drops an image with
+ *     none, PDFium paints it as a stencil);
  *   - an image mask's /Decode exactly [0 1] or [1 0] (pdf.js inverts when
  *     the first value is above 0, PDFium when its integer part is not 0);
  *   - another image's /Decode numbers, two per component of its colour
@@ -525,6 +527,9 @@ function checkInlineImageDictionary(dict: Map<string, Value>): void {
   const imageMask = get('IM', 'ImageMask');
   if (imageMask !== undefined && typeof imageMask !== 'boolean') bad('an /ImageMask');
   const space = get('CS', 'ColorSpace');
+  // pdf.js drops an image that is not a mask and has no colour space,
+  // PDFium paints it as a stencil (JPX, which carries one, is not inline).
+  if (imageMask !== true && (space === undefined || space === null)) bad('no /ColorSpace');
   const components = inlineComponentCount(space);
   const bpc = get('BPC', 'BitsPerComponent');
   const bits = typeof bpc === 'number' && Number.isInteger(bpc) && bpc > 0 ? bpc : undefined;

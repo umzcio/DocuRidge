@@ -451,6 +451,8 @@ function checkImageMasks(doc: PDFDocument, dict: PDFDict): void {
  *     what is there and zeros for the rest); exactly 0 and 1 in either order
  *     at one bit per component, where pdf.js only inverts; and for an
  *     /Indexed space only [0 2^bpc-1], the default;
+ *   - a /ColorSpace, unless it is an image mask or its first filter is
+ *     JPXDecode;
  *   - its /Mask and /SMask as `checkImageMasks` says.
  */
 function checkImageDictionary(doc: PDFDocument, dict: PDFDict, options: { nested?: boolean } = {}): void {
@@ -465,6 +467,16 @@ function checkImageDictionary(doc: PDFDocument, dict: PDFDict, options: { nested
   const imageMask = dict.get(N('ImageMask'));
   if (imageMask !== undefined && !(imageMask instanceof PDFBool)) {
     throw new ResourceDrawError('An Image XObject\'s /ImageMask is not a direct boolean');
+  }
+  // pdf.js drops an image that is not a mask and has no colour space
+  // (`Images with undefined color components`), unless its first filter is
+  // JPX, which carries one; PDFium paints it as a stencil. An /SMask with
+  // none is dropped by both, but is held to this too: the same stream could
+  // also be drawn as an image.
+  const filter = resolve(dict.get(N('Filter')));
+  const first = filter instanceof PDFArray ? resolve(filter.get(0)) : filter;
+  if (imageMask !== PDFBool.True && dict.get(N('ColorSpace')) === undefined && first !== N('JPXDecode')) {
+    throw new ResourceDrawError('An image that is not a mask has no /ColorSpace');
   }
   if (!options.nested) checkImageMasks(doc, dict);
   const raw = dict.get(N('Decode'));

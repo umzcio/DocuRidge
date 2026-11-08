@@ -332,6 +332,17 @@ describe('assertResourcesDrawAlike: image dictionaries', () => {
     ['an Indexed image with its default /Decode', gray({ ColorSpace: ['Indexed', 'DeviceGray', 0, PDFString.of('x')], Decode: [0, 255] }), 'ok'],
     ['an Indexed image with /Decode [255 0]', gray({ ColorSpace: ['Indexed', 'DeviceGray', 0, PDFString.of('x')], Decode: [255, 0] }), 'draw'],
     ['an image in a named colour space with a /Decode', gray({ ColorSpace: 'CS0', Decode: [1, 0] }), 'draw'],
+    // pdf.js drops a non-mask image with no colour space (unless its first
+    // filter is JPX, which carries one); PDFium paints it as a stencil.
+    ['an image with no /ColorSpace', (doc) => stream(doc, { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, BitsPerComponent: 1 }, '\x00'), 'draw'],
+    ['an image with /ColorSpace null', (doc) => stream(doc, { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, BitsPerComponent: 1, ColorSpace: PDFNull }, '\x00'), 'draw'],
+    ['a JBIG2 image with no /ColorSpace', (doc) => stream(doc, { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, BitsPerComponent: 1, Filter: 'JBIG2Decode' }, '\x00'), 'draw'],
+    ['a JPX image with no /ColorSpace', (doc) => stream(doc, { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, Filter: 'JPXDecode' }, '\x00'), 'ok'],
+    ['a JPX image in a chain with no /ColorSpace', (doc) => stream(doc, { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, Filter: ['JPXDecode'] }, '\x00'), 'ok'],
+    // Both viewers drop an image whose /SMask has no colour space, but the
+    // same stream drawn as an image would not draw alike: refused too.
+    ['an image whose /SMask has no /ColorSpace', (doc) => gray({ SMask: stream(doc, { Subtype: 'Image', Width: 1, Height: 1, BitsPerComponent: 8 }, '\x00') })(doc), 'draw'],
+    ['an image whose /SMask has no /Subtype and no /ColorSpace', (doc) => gray({ SMask: stream(doc, { Width: 1, Height: 1, BitsPerComponent: 8 }, '\x00') })(doc), 'draw'],
     // Colour-key masking (/Mask an array): two direct integers per
     // component, each range within 0 to 2^bpc - 1.
     ['a gray colour-key /Mask [10 255]', gray({ Mask: [10, 255] }), 'ok'],
