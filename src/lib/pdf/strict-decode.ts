@@ -15,7 +15,9 @@
  * So each Flate or LZW stage of a stream in a canonical copy is read both
  * ways and the two readings must agree (`flateReadsAlike`, `lzwReadsAlike`):
  * in full, or, for an image's last stage, in the bytes the image is drawn
- * from. Nothing is rewritten: a stream is refused or kept as it is.
+ * from (and for LZW, which PDFium decodes whole before it draws, in the
+ * soundness of every code after them). Nothing is rewritten: a stream is
+ * refused or kept as it is.
  *
  * The other filters pdf-lib decodes (ASCIIHex, ASCII85, RunLength) part in
  * fewer places, all of them a matter of which bytes end the data or are
@@ -290,6 +292,14 @@ const LZW_TABLE = 4096;
  *     pads what it decoded with zero bytes to the end of its 512-code
  *     block, PDFium does not.
  *
+ * The first two are a difference wherever in the data they stand, past
+ * `expected` too: PDFium decodes the whole of an LZW stream before it draws
+ * anything from it, an image included, so a fault after the image's last
+ * byte still sends it to the stored bytes, where pdf.js, which stops
+ * reading once it has the image, never meets it. Without `whole` the bytes
+ * are compared as far as `expected` goes and the codes read on to the
+ * end-of-data code, or the end of the data, for their soundness alone.
+ *
  * Sound data (literals, table codes, the next free entry, a clear, an end)
  * is read as both read it: codes widen at 512, 1024 and 2048 entries less
  * `early`, and a full table stays at twelve bits.
@@ -298,8 +308,11 @@ export function lzwReadsAlike(data: Uint8Array, early: 0 | 1, expected: Uint8Arr
   const prefix = new Uint16Array(LZW_TABLE);
   const suffix = new Uint8Array(LZW_TABLE);
   const lengths = new Uint16Array(LZW_TABLE);
+  // The first byte of each entry's string: what the entry after it ends with.
+  const firsts = new Uint8Array(LZW_TABLE);
   for (let i = 0; i < 256; i++) {
     suffix[i] = i;
+    firsts[i] = i;
     lengths[i] = 1;
   }
   const stack = new Uint8Array(LZW_TABLE + 1);
@@ -311,7 +324,6 @@ export function lzwReadsAlike(data: Uint8Array, early: 0 | 1, expected: Uint8Arr
   let matched = 0;
   let bytes = 0;
   const differs = (): LzwReading => ({ alike: false, bytes });
-  if (!whole && expected.length === 0) return { alike: true, bytes };
   while (position + width <= bits) {
     // The next `width` bits, most significant first.
     let code = 0;
@@ -329,24 +341,36 @@ export function lzwReadsAlike(data: Uint8Array, early: 0 | 1, expected: Uint8Arr
       continue;
     }
     if (code === LZW_END) {
-      return { alike: bytes > 0 && matched === expected.length, bytes, consumed: Math.ceil(position / 8) };
+      return { alike: (bytes > 0 || !whole) && matched === expected.length, bytes, consumed: Math.ceil(position / 8) };
     }
+    // The string the code stands for: an entry, or the one being defined
+    // (the previous string and its own first byte).
     let length: number;
+    let first: number;
     if (code < 256 || code < next) {
       length = lengths[code]!;
-      for (let i = length - 1, c = code; i >= 0; i--, c = prefix[c]!) stack[i] = suffix[c]!;
+      first = firsts[code]!;
     } else if (code === next && previous >= 0) {
-      // The entry being defined: the previous string and its own first byte.
       length = lengths[previous]! + 1;
-      for (let i = length - 2, c = previous; i >= 0; i--, c = prefix[c]!) stack[i] = suffix[c]!;
-      stack[length - 1] = stack[0]!;
+      first = firsts[previous]!;
     } else {
       return differs();
+    }
+    // Past `expected`, without `whole`, only the codes are followed.
+    const compared = whole || matched < expected.length;
+    if (compared) {
+      if (code < next) {
+        for (let i = length - 1, c = code; i >= 0; i--, c = prefix[c]!) stack[i] = suffix[c]!;
+      } else {
+        for (let i = length - 2, c = previous; i >= 0; i--, c = prefix[c]!) stack[i] = suffix[c]!;
+        stack[length - 1] = first;
+      }
     }
     if (previous >= 0) {
       if (next < LZW_TABLE) {
         prefix[next] = previous;
-        suffix[next] = stack[0]!;
+        suffix[next] = first;
+        firsts[next] = firsts[previous]!;
         lengths[next] = lengths[previous]! + 1;
       }
       next++;
@@ -357,13 +381,13 @@ export function lzwReadsAlike(data: Uint8Array, early: 0 | 1, expected: Uint8Arr
     }
     previous = code;
     bytes += length;
+    if (!compared) continue;
     const take = Math.min(length, expected.length - matched);
     for (let i = 0; i < take; i++) if (stack[i] !== expected[matched + i]) return differs();
     matched += take;
-    // More than pdf.js decodes, or all that was to be compared.
-    if (take < length) return whole ? differs() : { alike: true, bytes };
-    if (!whole && matched === expected.length) return { alike: true, bytes };
+    // More than pdf.js decodes.
+    if (take < length && whole) return differs();
   }
   // The data stopped with no end-of-data code.
-  return { alike: !whole && bytes > 0 && matched === expected.length, bytes };
+  return { alike: !whole && matched === expected.length && (bytes > 0 || expected.length === 0), bytes };
 }

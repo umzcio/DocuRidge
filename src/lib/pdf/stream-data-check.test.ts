@@ -21,7 +21,7 @@ import { pageInk } from './__fixtures__/raster';
 import {
   BLACK_JPEG, BLACK_SQUARE, DRAW_IMAGE, LzwCodes, ascii85, asciiHex, contentPdf, filled, flate, flateThenBadBlocks, flateWithBadEmptyEnd,
   flateWithEarlyMatch, formPdf, imagePdf, inlineImage, lzwEncoded, lzwEndThenStored, lzwForEarlyChange2, lzwLiterals,
-  lzwStartingInTable, pagePdf, runLength, streamOf, withWrongChecksum,
+  lzwStartingInTable, lzwThenCodes, pagePdf, runLength, streamOf, withWrongChecksum,
 } from './__fixtures__/stream-data-pdf';
 import { olderCopy, sealOne } from './__fixtures__/stored-copy';
 
@@ -301,6 +301,8 @@ describe('image data that ends early (find_01W3jQAwKgGbLehCegvgeZak)', () => {
       ...G, BitsPerComponent: 8, Mask: streamOf(doc, filled(100, 0), { ImageMask: true, Width: 40, Height: 40 }),
     }))],
     ['a PNG-predicted image short of a row', half({ ...G, Filter: 'FlateDecode', DecodeParms: { Predictor: 12, Columns: 40 } }, flate(filled(39 * 41, 0)))],
+    // Its 1600 bytes are sound; PDFium reads on, fails at the code after the clear and draws the stored bytes: pdf.js 1.00, PDFium 0.23.
+    ['an LZW image of its size whose data goes wrong after it', half({ ...G, Filter: 'LZWDecode' }, lzwThenCodes(filled(1600, 0x55), [0x55, 256, 258]))],
   ];
   refusesEach(cases);
 
@@ -312,6 +314,7 @@ describe('image data that ends early (find_01W3jQAwKgGbLehCegvgeZak)', () => {
     ['a RunLength gray image of its size', half({ ...G, Filter: 'RunLengthDecode' }, runLength(filled(1600, 0))), 1],
     ['an LZW gray image of its size', half({ ...G, Filter: 'LZWDecode' }, lzwEncoded(filled(1600, 0))), 1],
     ['an LZW gray image of its size with no end-of-data code', half({ ...G, Filter: 'LZWDecode' }, lzwLiterals(filled(1600, 0), 1, false)), 1],
+    ['an LZW gray image with sound data to spare', half({ ...G, Filter: 'LZWDecode' }, lzwThenCodes(filled(1600, 0), [0, 0, 258, 256, 0])), 1],
     ['a Flate CMYK image of its size', half({ ...CMYK, Filter: 'FlateDecode' }, flate(filled(1600, 0xff))), 1],
     ['a PNG-predicted image of its rows', half({ ...G, Filter: 'FlateDecode', DecodeParms: { Predictor: 12, Columns: 40 } }, flate(filled(40 * 41, 0))), 1],
   ]);

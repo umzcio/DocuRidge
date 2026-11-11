@@ -866,7 +866,9 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead {
  * a Flate or LZW stage is not counted against that total, so what a
  * document may hold is unchanged: it puts out no more than the first, save
  * for data zlib reports an error in, which is read once or twice more
- * (`flateReadsAlike`). A budget shared across documents (`shared`, the
+ * (`flateReadsAlike`), and for LZW data that goes on after the image, whose
+ * codes are followed without being decoded (`lzwReadsAlike`: a table
+ * update a code, so bounded by the stream's own size). A budget shared across documents (`shared`, the
  * seal's) is a bound on time, and is charged for every reading. A /Mask or /SMask stream is decoded as an
  * image whatever its /Subtype. pdf-lib's Flate decoder throws where pdf.js
  * ends the stream quietly in one place (a block header cut off at the

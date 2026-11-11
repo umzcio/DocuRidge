@@ -7,7 +7,7 @@ import {
 } from './strict-decode';
 import {
   LzwCodes, filled, flate, flateThenBadBlocks, flateWithBadEmptyEnd, flateWithEarlyMatch, lzwEncoded, lzwEndThenStored,
-  lzwLiterals, lzwStartingInTable, withWrongChecksum,
+  lzwLiterals, lzwStartingInTable, lzwThenCodes, withWrongChecksum,
 } from './__fixtures__/stream-data-pdf';
 
 /** What pdf-lib (and so pdf.js) decodes from `data` under `dict`. */
@@ -222,6 +222,45 @@ describe('lzwReadsAlike: PDFium\'s reading against pdf.js\'s', () => {
     expect(lzwReadsAlike(data, 1, text, false).alike).toBe(true);
     // The zeros are pdf.js's own: PDFium has no such bytes.
     expect(lzwReadsAlike(data, 1, read.subarray(0, text.length + 1), false).alike).toBe(false);
+  });
+});
+
+describe('lzwReadsAlike reads to the end of the data, however much of it is compared', () => {
+  // PDFium decodes a whole LZW stream before it draws from it, and on a
+  // fault anywhere draws from the stored bytes: an image whose first bytes
+  // are sound and whose data goes wrong after them is one picture in pdf.js,
+  // which stops reading once it has the image, and another in PDFium.
+  const pixels = filled(1000, 0x55);
+
+  it.each([
+    ['a clear, then a table code with none before it', [0x55, 256, 258]],
+    ['a table code with none before it, straight after a clear', [256, 300]],
+    ['a code past the next table entry', [0x55, 500]],
+  ] as Array<[string, number[]]>)('refuses %s, after the bytes compared', (_name, tail) => {
+    const data = lzwThenCodes(pixels, tail);
+    expect(lzwReadsAlike(data, 1, pixels, false).alike).toBe(false);
+    // And with the fault before the end of what is compared, as before.
+    expect(lzwReadsAlike(data, 1, pixels, true).alike).toBe(false);
+  });
+
+  it('accepts sound data after the bytes compared, with or without an end-of-data code', () => {
+    expect(lzwReadsAlike(lzwThenCodes(pixels, []), 1, pixels, false)).toMatchObject({ alike: true, bytes: 1000 });
+    const longer = lzwThenCodes(pixels, [0x55, 0x55, 258, 256, 0x55]);
+    expect(lzwReadsAlike(longer, 1, pixels, false)).toMatchObject({ alike: true, bytes: 1005, consumed: longer.length });
+    expect(lzwReadsAlike(lzwThenCodes(pixels, [0x55], false), 1, pixels, false).alike).toBe(true);
+    // Nothing is compared past them: only that the codes are sound.
+    expect(lzwReadsAlike(longer, 1, pixels.subarray(0, 10), false).alike).toBe(true);
+    expect(lzwReadsAlike(longer, 1, new Uint8Array(0), false).alike).toBe(true);
+  });
+
+  it('through codes that widen after the bytes compared', async () => {
+    const mixed = Uint8Array.from([...noise(3000), ...filled(2000, 65)]);
+    for (const early of [0, 1] as const) {
+      const data = lzwEncoded(mixed, early);
+      expect(lzwReadsAlike(data, early, mixed.subarray(0, 100), false)).toMatchObject({ alike: true, bytes: mixed.length, consumed: data.length });
+      // The same data with its last bytes cut off still reads as sound: it only stops.
+      expect(lzwReadsAlike(data.subarray(0, -40), early, mixed.subarray(0, 100), false).alike).toBe(true);
+    }
   });
 });
 

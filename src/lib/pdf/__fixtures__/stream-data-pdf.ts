@@ -211,6 +211,22 @@ export function lzwLiterals(bytes: Uint8Array, early: 0 | 1 = 1, end = true): Ui
 }
 
 /**
+ * `bytes` as LZW data of literals with a clear code every 200, so that the
+ * codes never widen past 9 bits, then the codes of `tail` as they are, then
+ * (unless `end` is false) the end-of-data code.
+ */
+export function lzwThenCodes(bytes: Uint8Array, tail: number[], end = true): Uint8Array {
+  const codes = new LzwCodes().put(LZW_CLEAR, 9);
+  bytes.forEach((byte, i) => {
+    if (i > 0 && i % 200 === 0) codes.put(LZW_CLEAR, 9);
+    codes.put(byte, 9);
+  });
+  for (const code of tail) codes.put(code, 9);
+  if (end) codes.put(LZW_END, 9);
+  return codes.done();
+}
+
+/**
  * `bytes` as LZW data that uses its table (the usual greedy encoding, with
  * a clear code first and when the table fills), under /EarlyChange `early`.
  */
