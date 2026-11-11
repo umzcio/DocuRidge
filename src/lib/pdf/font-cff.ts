@@ -477,9 +477,10 @@ export class CffProgram {
   /**
    * The outline FreeType loads for glyph index `gid` (not a CID), in the
    * charstring's units; empty for a glyph it fails to load or one past the
-   * last.
+   * last. With `flex1AsPdfjs`, the same but for `flex1`, read as pdf.js's
+   * outline builder reads it (font-charstring.ts).
    */
-  glyphPath(gid: number, budget: FontReadBudget = { steps: FONT_READ_STEP_BUDGET }): GlyphPath {
+  glyphPath(gid: number, budget: FontReadBudget = { steps: FONT_READ_STEP_BUDGET }, flex1AsPdfjs = false): GlyphPath {
     if (!Number.isInteger(gid) || gid < 0 || gid >= this.glyphCount) return [];
     try {
       const dict = this.dictFor(gid);
@@ -492,6 +493,7 @@ export class CffProgram {
         globalBias: subrBias(this.globalSubrs.length),
         localBias: subrBias(dict.subrs.length),
         seacComponent: (code) => this.seacComponent(code),
+        flex1AsPdfjs,
       };
       return charstringPath(charstring, font, budget);
     } catch (err) {

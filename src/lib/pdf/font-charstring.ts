@@ -52,6 +52,14 @@ export interface CharstringFont {
    * fails the glyph.
    */
   seacComponent(code: number): Uint8Array | undefined;
+  /**
+   * Read `flex1` as pdf.js's own outline builder does (font_renderer.js),
+   * not as FreeType does: the curve ends level with its fifth point, or in
+   * line with it, where FreeType ends it level, or in line, with its start.
+   * Everything else stays FreeType's reading. For telling that reading
+   * apart from any other difference (pdfjs-font-check.ts).
+   */
+  flex1AsPdfjs?: boolean;
 }
 
 /** FreeType's `CF2_MAX_SUBR`, and its default `T1_MAX_SUBRS_CALLS`. */
@@ -437,11 +445,12 @@ class Interpreter {
     if (conditionalLastRead) {
       const lastIsX = Math.abs(sub32(vals[10]!, curX)) > Math.abs(sub32(vals[11]!, curY));
       const last = this.real(index);
+      const asPdfjs = this.load.font.flex1AsPdfjs === true;
       if (lastIsX) {
         vals[12] = add32(vals[10]!, last);
-        vals[13] = curY;
+        vals[13] = asPdfjs ? vals[11]! : curY;
       } else {
-        vals[12] = curX;
+        vals[12] = asPdfjs ? vals[10]! : curX;
         vals[13] = add32(vals[11]!, last);
       }
     } else {

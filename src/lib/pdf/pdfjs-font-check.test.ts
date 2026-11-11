@@ -213,6 +213,45 @@ describe('a glyph the two fill differently inside one control box is refused', (
     expect(await verdict(show('(B)'), cff(far))).toMatchObject({ kind: 'font_glyph_differs', ...refused });
   });
 
+  // The same reading over a long outline: FontAwesome's icon 644, as
+  // Ghostscript rewrites the font, is 0.008 em to one side along enough
+  // contour to add up to 0.046 of an em square. Here a level `flex1` whose
+  // fifth point is `lift` units up, then five bars, which pdf.js draws that
+  // much higher: every point `lift` thousandths of an em from its twin.
+  const lifted = (lift: number, bars = 5): Charstring => {
+    const out: Charstring = [100, 0, 'rmoveto', 100, 0, 100, 0, 100, 0, 100, 0, 100, lift, 300, 'flex1', 0, 60, 'rlineto', -800, 0, 'rlineto'];
+    for (let i = 0; i < bars; i++) out.push(0, i === 0 ? 100 : 40, 'rmoveto', 800, 0, 'rlineto', 0, 60, 'rlineto', -800, 0, 'rlineto');
+    return [...out, 'endchar'];
+  };
+
+  it('accepts what is proven to be that reading, however long the outline it moves', async () => {
+    const result = await verdict(show('(B)'), cff(lifted(8)));
+    expect(result).toMatchObject(accepted);
+  });
+
+  it('but not when it moves the outline further than a sliver is wide', async () => {
+    const result = await verdict(show('(B)'), cff(lifted(12, 2)));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/fill different shapes/);
+  });
+
+  it('nor past what such a reading may add up to', async () => {
+    // Thirty bars 0.01 em high, each moved by most of its height.
+    const out: Charstring = [100, 0, 'rmoveto', 100, 0, 100, 0, 100, 0, 100, 0, 100, 8, 300, 'flex1', 0, 10, 'rlineto', -800, 0, 'rlineto'];
+    for (let i = 0; i < 9; i++) {
+      out.push(0, 10, 'rmoveto');
+      for (let k = 0; k < 3; k++) out.push(800, 0, 0, 10, -800, 0, 0, 10, 'rlineto');
+    }
+    const result = await verdict(show('(B)'), cff([...out, 'endchar']));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+  });
+
+  it('nor for text pdf.js draws from its own outline, which is where it reads the curve so', async () => {
+    const clip = 'q BT 7 Tr /F1 100 Tf 1 0 0 1 100 500 Tm (B) Tj ET 0 g 0 0 600 800 re f Q';
+    expect(await verdict(clip, cff(lifted(8)))).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(await verdict(clip, cff(lifted(8, 0)))).toMatchObject(accepted);
+  });
+
   it('but not thin slats that add up to more than a sliver', async () => {
     // Twelve slats 0.004 em high across the rectangle, cut by pdf.js alone: 0.0384 of an em square.
     const slats: Charstring = [];

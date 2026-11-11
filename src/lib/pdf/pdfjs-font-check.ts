@@ -33,7 +33,9 @@
  *   segments, point for point, which is told first and is all most glyphs
  *   cost; any other pair may differ by GLYPH_AREA_TOLERANCE of an em
  *   square, measured exactly, and past that only by a sliver along its
- *   edges (GLYPH_SLIVER_WIDTH), never by more for a longer outline;
+ *   edges (GLYPH_SLIVER_WIDTH), never by more for a longer outline, unless
+ *   the difference is proven to be pdf.js's reading of `flex1` and nothing
+ *   else (GLYPH_FLEX1_AREA);
  * - a shown glyph that cannot be compared refuses it too
  *   (`font_glyph_unreadable`): its program is one the readers do not read
  *   as FreeType does, pdf.js built no outline for it, or the font cannot be
@@ -138,12 +140,29 @@ export const GLYPH_POINT_TOLERANCE = 0.002;
  * font pdf.js rewrote, end it level with its start, and what follows in the
  * contour is then a few units to one side (two of FontAwesome's 705 icons:
  * up to 0.0034 em along a whole contour as WeasyPrint and cairo embed the
- * font, up to 0.008 em as Ghostscript rewrites it, 0.014 of an em square
- * at most). A hole is not a sliver, however small its area is made, and
- * thin slats that add up to more than this are refused for their sum.
+ * font, up to 0.008 em as Ghostscript rewrites it; 0.014 of an em square
+ * at most but for one icon, which GLYPH_FLEX1_AREA is for). A hole is not
+ * a sliver, however small its area is made, and thin slats that add up to
+ * more than this are refused for their sum.
  */
 export const GLYPH_SLIVER_WIDTH = 0.01;
 export const GLYPH_SLIVER_AREA = 0.02;
+/**
+ * What a difference proven to be that reading of `flex1`, and nothing else,
+ * may add up to. The strip is as long as the contour that follows the
+ * curve, so its area is the outline's doing, not the reading's: one
+ * FontAwesome icon, as Ghostscript rewrites the font, is 0.008 em to one
+ * side along 0.046 of an em square. It is proven by reading the program
+ * once more with pdf.js's rule for the curve: pdf.js's outline must be that
+ * one, point for point (GLYPH_POINT_TOLERANCE), so nothing else in the glyph
+ * differs, and no point of it further than GLYPH_SLIVER_WIDTH from
+ * FreeType's. Only where the signing page draws the text from the font
+ * pdf.js rewrote, whose `flex1` the browser reads as FreeType does: text
+ * pdf.js draws from its own outline keeps to GLYPH_SLIVER_AREA. The bound
+ * that remains is for contours laid within a sliver's width of each other,
+ * which a shift that small could still merge or part.
+ */
+export const GLYPH_FLEX1_AREA = 0.1;
 
 /** What a font rule found. */
 export interface FontFinding {
@@ -698,7 +717,7 @@ export class PdfjsFontCheck {
         glyphId = glyphIdOf(String.fromCodePoint(composed));
       }
       if (drawn === undefined) throw new FontProgramError('pdf.js built an outline that is not a path');
-      const { path: outline, matrix, browserShift } = source(glyphId);
+      const { path: outline, matrix, browserShift, flex1AsPdfjs: variant } = source(glyphId);
       const expected = bounded(pathBox(outline, matrix));
       const drawnBox = pathBox(drawn, IDENTITY);
       this.compared.glyphs++;
@@ -729,7 +748,10 @@ export class PdfjsFontCheck {
         const sliver = difference <= GLYPH_SLIVER_AREA && Math.min(
           wide, wide <= GLYPH_AREA_TOLERANCE ? 0 : coverageDifference(transposed(drawnEdges), transposed(edges), this.budget, GLYPH_SLIVER_WIDTH).wide,
         ) <= GLYPH_AREA_TOLERANCE;
-        if (difference > GLYPH_AREA_TOLERANCE && !sliver) {
+        // Or pdf.js's reading of `flex1`, proven to be that and no more.
+        const flexed = !sliver && !asPath && difference <= GLYPH_FLEX1_AREA && variant !== undefined
+          && readsFlex1AsPdfjs(drawnEdges, variant(), outline, matrix);
+        if (difference > GLYPH_AREA_TOLERANCE && !sliver && !flexed) {
           this.find(
             'font_glyph_differs',
             `glyph ${glyphId} of a ${original.kind} font: pdf.js and the font program fill different shapes, ${difference.toFixed(4)} of an em square apart`,
@@ -741,11 +763,39 @@ export class PdfjsFontCheck {
   }
 }
 
+/**
+ * Whether pdf.js's outline of a glyph (`drawnEdges`) is the program's own,
+ * read with pdf.js's rule for `flex1` (`variant`), and that reading leaves
+ * every point within GLYPH_SLIVER_WIDTH of where FreeType's (`outline`)
+ * puts it. The two readings are compared operator for operator, which a
+ * line that closes a contour may break (the curve's end is where pdf.js
+ * and FreeType part, so one contour ends short of its start); pdf.js's own
+ * outline may also hold a line of no length, so it is compared as edges.
+ */
+function readsFlex1AsPdfjs(drawnEdges: number[], variant: GlyphPath, outline: GlyphPath, matrix: Matrix): boolean {
+  if (!sameEdges(drawnEdges, outlineEdges(variant, matrix), GLYPH_POINT_TOLERANCE)) return false;
+  const [a, b, c, d, e, f] = matrix;
+  const inEms = variant.slice();
+  for (let i = 0; i < inEms.length;) {
+    const count = inEms[i] === OP_QUAD ? 4 : inEms[i] === OP_CUBIC ? 6 : 2;
+    for (let k = 1; k <= count; k += 2) {
+      const x = variant[i + k]!;
+      const y = variant[i + k + 1]!;
+      inEms[i + k] = a * x + c * y + e;
+      inEms[i + k + 1] = b * x + d * y + f;
+    }
+    i += count + 1;
+  }
+  return samePath(inEms, 0, outline, matrix, GLYPH_SLIVER_WIDTH);
+}
+
 /** A glyph of the original program: its outline, the matrix that takes it to ems, and how far (in ems) the browser moves pdf.js's copy of it. */
 interface SourceGlyph {
   path: GlyphPath;
   matrix: Matrix;
   browserShift: number;
+  /** A CFF glyph's outline with `flex1` read as pdf.js's outline builder reads it. */
+  flex1AsPdfjs?: () => GlyphPath;
 }
 
 /**
@@ -780,7 +830,12 @@ function glyphSource(original: Original, rewritten: Uint8Array, budget: FontRead
     const originalGlyph = sameGlyphs(program.glyphCount);
     return (glyphId) => {
       const gid = originalGlyph(glyphId);
-      return { path: program.glyphPath(gid, budget), matrix: program.glyphMatrix(gid), browserShift: 0 };
+      return {
+        path: program.glyphPath(gid, budget),
+        matrix: program.glyphMatrix(gid),
+        browserShift: 0,
+        flex1AsPdfjs: () => program.glyphPath(gid, budget, true),
+      };
     };
   }
   // A Type 1 program becomes a CFF one: an empty `.notdef`, then the
