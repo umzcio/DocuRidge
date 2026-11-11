@@ -127,6 +127,30 @@ describe('a glyph FreeType fails where pdf.js draws it is refused', () => {
   });
 });
 
+describe('a glyph the two fill differently inside one control box is refused', () => {
+  // A rectangle, then a second `hintmask`, then a hole in the rectangle.
+  // Given two operands, the second `hintmask` is one FreeType steps over
+  // without reading its mask bytes, so the byte after it runs as an
+  // operator: 14, `endchar`, and the glyph is the solid rectangle. pdf.js
+  // takes the operands for one more stem and skips two mask bytes, so it
+  // goes on to cut the hole. PDFium 151 fills the hole; the signing page
+  // would not.
+  const stems = new Array<number>(8).fill(10);
+  const hole: Charstring = [200, -500, 'rmoveto', 0, 300, 'rlineto', 400, 0, 'rlineto', 0, -300, 'rlineto', 'endchar'];
+  const hinted = (...second: Charstring): Charstring =>
+    [...stems, 'hstemhm', ...stems, 'hintmask', Uint8Array.of(0xff), ...type2Box(), ...second, ...hole];
+
+  it('a CFF glyph whose mask bytes FreeType runs as operators', async () => {
+    const result = await verdict(show('(B)'), cff(hinted(1, 2, 'hintmask', Uint8Array.of(14, 14))));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/fill different shapes, 0\.1\d+ of an em square apart/);
+  });
+
+  it('accepts the same glyph when both read the mask, and both cut the hole', async () => {
+    expect(await verdict(show('(B)'), cff(hinted('hintmask', Uint8Array.of(0xff))))).toMatchObject(accepted);
+  });
+});
+
 describe('a TrueType glyph pdf.js\'s repair empties where FreeType draws it is refused', () => {
   it('a composite whose contour count is -2', async () => {
     const result = await verdict(show('<0002>'), trueType([trueTypeComposite(1, -2)]));

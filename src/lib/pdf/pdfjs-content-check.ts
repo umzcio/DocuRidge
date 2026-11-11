@@ -78,12 +78,12 @@
  * run inside the operator list), and in a Type3 glyph a removed image throws
  * and drops a glyph the viewer draws; so it stays -1, as in the viewer.
  * The font rules add little: pdf.js already outlines every shown glyph, and
- * reading the same glyphs from the original programs took at most 35 ms a
- * file over 378 files from real tools (about 11,000 glyphs in 415 fonts;
- * the whole check went from 2.7 s to 3.1 s over them), and 0.2 s for a font
- * of 60,000 glyphs with every one shown. A budget on the work the readers
- * do across one document (`FONT_READ_STEP_BUDGET`) bounds what a hostile
- * font can make them spend, at about 0.3 s.
+ * reading the same glyphs from the original programs and comparing them
+ * took at most 35 ms a file over 378 files from real tools (about 11,000
+ * glyphs in 415 fonts; the whole check went from 2.7 s to 3.4 s over them),
+ * and 0.8 s for a font of 60,000 glyphs with every one shown. A budget on
+ * the work the readers do across one document (`FONT_READ_STEP_BUDGET`)
+ * bounds what a hostile font can make them spend, at about 0.3 s.
  *
  * Worker-side, like page-content.ts: pdf-lib, decode-limits.ts and
  * pdfjs-dist (loaded on first use, so the Next.js server, which imports the

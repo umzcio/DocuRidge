@@ -26,6 +26,12 @@
  * - one drawn and the other empty, or control boxes more than
  *   GLYPH_BOX_TOLERANCE of an em apart on any side, refuses the copy
  *   (`font_glyph_differs`);
+ * - so does a difference in what the two outlines fill (font-coverage.ts)
+ *   of more than GLYPH_AREA_TOLERANCE of an em square, past what whole
+ *   font units allow. A control box says where a glyph is, not which glyph
+ *   it is: a charstring can be written so that pdf.js cuts a hole FreeType
+ *   never reaches, inside one box. On real fonts the two outlines are the
+ *   same segments, and the difference is nothing;
  * - a shown glyph that cannot be compared refuses it too
  *   (`font_glyph_unreadable`): its program is one the readers do not read
  *   as FreeType does, pdf.js built no outline for it, or the font cannot be
@@ -86,14 +92,23 @@ import {
 } from 'pdf-lib';
 import { withPdfDecodeBudget } from './decode-limits';
 import { CffProgram } from './font-cff';
+import { coverageDifference, outlineEdges, outlineLength } from './font-coverage';
 import {
-  FONT_READ_STEP_BUDGET, FontProgramError, pathBox, unionBox, type FontReadBudget, type GlyphBox, type Matrix,
+  FONT_READ_STEP_BUDGET, FontProgramError, OP_CUBIC, OP_LINE, OP_MOVE, OP_QUAD, pathBox, type FontReadBudget, type GlyphBox,
+  type GlyphPath, type Matrix,
 } from './font-outline';
 import { TrueTypeProgram, sfntFlavour, sfntGlyphCount, sfntTable, sfntUnitsPerEm } from './font-truetype';
 import { Type1Program } from './font-type1';
 
 /** How far apart, in ems, a side of two control boxes may be. */
 export const GLYPH_BOX_TOLERANCE = 0.02;
+/**
+ * How much of an em square two outlines may fill differently, before what
+ * FreeType's whole units allow. A full stop fills about ten times this;
+ * over 10,959 glyphs of fonts from real tools the largest difference
+ * measured was 2e-16.
+ */
+export const GLYPH_AREA_TOLERANCE = 0.001;
 
 /** What a font rule found. */
 export interface FontFinding {
@@ -204,38 +219,20 @@ function readOriginal(data: Uint8Array): Original {
 }
 
 /**
- * The control box of the outline pdf.js sent for a glyph (an SVG path in
- * em units: `M`, `L`, `Q`, `C` with their numbers, `Z`), by the rule of
- * `pathBox`; `undefined` when the path holds anything else, such as the
- * `NaN` an operator short of operands leaves.
+ * The outline pdf.js sent for a glyph (an SVG path in em units: `M`, `L`,
+ * `Q`, `C` with their numbers, `Z`) as a `GlyphPath`; `undefined` when the
+ * path holds anything else, such as the `NaN` an operator short of
+ * operands leaves.
  */
-export function pdfjsPathBox(path: string): GlyphBox | null | undefined {
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
+export function pdfjsGlyphPath(path: string): GlyphPath | undefined {
+  const out: GlyphPath = [];
   const token = /([MLQCZ])|(-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)|(\s+)|(.)/g;
   let command = '';
   let numbers: number[] = [];
-  let pending: [number, number] | null = null;
-  const add = (x: number, y: number) => {
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
-  };
   const flush = (): boolean => {
     const wanted = command === 'M' || command === 'L' ? 2 : command === 'Q' ? 4 : command === 'C' ? 6 : 0;
     if (numbers.length !== wanted) return false;
-    if (command === 'M') {
-      pending = [numbers[0]!, numbers[1]!];
-    } else if (wanted > 0) {
-      if (pending) {
-        add(pending[0], pending[1]);
-        pending = null;
-      }
-      for (let i = 0; i < wanted; i += 2) add(numbers[i]!, numbers[i + 1]!);
-    }
+    if (wanted > 0) out.push(command === 'M' ? OP_MOVE : command === 'L' ? OP_LINE : command === 'Q' ? OP_QUAD : OP_CUBIC, ...numbers);
     return true;
   };
   for (let match = token.exec(path); match; match = token.exec(path)) {
@@ -251,8 +248,15 @@ export function pdfjsPathBox(path: string): GlyphBox | null | undefined {
       return undefined;
     }
   }
-  if (!flush()) return undefined;
-  return minX === Infinity ? null : [minX, minY, maxX, maxY];
+  return flush() ? out : undefined;
+}
+
+const IDENTITY: Matrix = [1, 0, 0, 1, 0, 0];
+
+/** The control box of the outline pdf.js sent for a glyph, by the rule of `pathBox`; `undefined` when it is not a path. */
+export function pdfjsPathBox(path: string): GlyphBox | null | undefined {
+  const outline = pdfjsGlyphPath(path);
+  return outline && pathBox(outline, IDENTITY);
 }
 
 /** Whether two control boxes are of different glyphs: one empty, or a side further apart than the tolerance. */
@@ -263,6 +267,20 @@ function boxesDiffer(a: GlyphBox | null, b: GlyphBox | null): boolean {
 
 const boxText = (box: GlyphBox | null) => (box ? `[${box.map((v) => v.toFixed(3)).join(' ')}]` : 'empty');
 const moved = (box: GlyphBox | null, dx: number): GlyphBox | null => (box && dx !== 0 ? [box[0] + dx, box[1], box[2] + dx, box[3]] : box);
+
+/** `path` moved by `(dx, dy)`. */
+function translated(path: GlyphPath, dx: number, dy: number): GlyphPath {
+  const out = path.slice();
+  for (let i = 0; i < out.length;) {
+    const count = out[i] === OP_QUAD ? 4 : out[i] === OP_CUBIC ? 6 : 2;
+    for (let k = 1; k <= count; k += 2) {
+      out[i + k]! += dx;
+      out[i + k + 1]! += dy;
+    }
+    i += count + 1;
+  }
+  return out;
+}
 
 /**
  * The glyph index pdf.js's own renderer draws for a character of the font
@@ -328,7 +346,7 @@ export class PdfjsFontCheck {
   /** The first thing a rule found. */
   finding: FontFinding | null = null;
   /** How much rule A compared, for tests and measurements. */
-  readonly compared = { fonts: 0, glyphs: 0 };
+  readonly compared = { fonts: 0, glyphs: 0, largestDifference: 0 };
 
   private readonly showOps: Set<number>;
   private readonly used = new Map<string, FontUse>();
@@ -598,43 +616,59 @@ export class PdfjsFontCheck {
       if (path === undefined || (glyph.accent && accentPath === undefined)) {
         throw new FontProgramError('pdf.js built no outline for a glyph it shows');
       }
-      let drawn = pdfjsPathBox(path);
+      let drawn = pdfjsGlyphPath(path);
       // A glyph pdf.js composes of two (`seac`) is drawn as its base, then its accent moved into place.
       let glyphId = glyphIdOf(glyph.fontChar);
       if (glyph.accent) {
-        const accent = pdfjsPathBox(accentPath!);
-        if (accent === undefined) drawn = undefined;
-        else if (drawn !== undefined) {
-          const { x, y } = glyph.accent.offset;
-          drawn = unionBox(drawn, accent && [accent[0] + x, accent[1] + y, accent[2] + x, accent[3] + y]);
-        }
+        const accent = pdfjsGlyphPath(accentPath!);
+        const { x, y } = glyph.accent.offset;
+        drawn = drawn && accent && [...drawn, ...translated(accent, x, y)];
         const composed = use.font.toFontChar?.[glyph.originalCharCode];
         if (typeof composed !== 'number') throw new FontProgramError('a composed glyph pdf.js does not name');
         glyphId = glyphIdOf(String.fromCodePoint(composed));
       }
       if (drawn === undefined) throw new FontProgramError('pdf.js built an outline that is not a path');
-      const { box: expected, browserShift } = source(glyphId);
+      const { path: outline, matrix, browserShift } = source(glyphId);
+      const expected = bounded(pathBox(outline, matrix));
+      const drawnBox = pathBox(drawn, IDENTITY);
       this.compared.glyphs++;
       // The browser moves a glyph of the font pdf.js rewrote as FreeType
       // moves one of the original; pdf.js's own outline stays where it is.
-      const views: Array<GlyphBox | null> = [];
-      if (asText) views.push(moved(drawn, browserShift));
-      if (asPath) views.push(drawn);
-      for (const view of views) {
-        if (!boxesDiffer(view, expected)) continue;
-        this.find(
-          'font_glyph_differs',
-          `glyph ${glyphId} of a ${original.kind} font: pdf.js draws ${boxText(view)}, the font program ${boxText(expected)}`,
-        );
-        return;
+      const shifts: number[] = [];
+      if (asText) shifts.push(browserShift);
+      if (asPath && !(asText && browserShift === 0)) shifts.push(0);
+      for (const shift of shifts) {
+        const view = moved(drawnBox, shift);
+        if (boxesDiffer(view, expected)) {
+          this.find(
+            'font_glyph_differs',
+            `glyph ${glyphId} of a ${original.kind} font: pdf.js draws ${boxText(view)}, the font program ${boxText(expected)}`,
+          );
+          return;
+        }
+        // The boxes agree; what the outlines fill must too. FreeType keeps a
+        // CFF or Type 1 outline in whole font units where pdf.js keeps it as
+        // written, so each point may sit up to a unit apart.
+        const edges = outlineEdges(outline, matrix);
+        const difference = coverageDifference(outlineEdges(drawn, IDENTITY, shift), edges);
+        if (difference > this.compared.largestDifference) this.compared.largestDifference = difference;
+        const unit = Math.max(Math.abs(matrix[0]), Math.abs(matrix[1]), Math.abs(matrix[2]), Math.abs(matrix[3]));
+        if (difference > GLYPH_AREA_TOLERANCE + 2 * unit * outlineLength(edges)) {
+          this.find(
+            'font_glyph_differs',
+            `glyph ${glyphId} of a ${original.kind} font: pdf.js and the font program fill different shapes, ${difference.toFixed(4)} of an em square apart`,
+          );
+          return;
+        }
       }
     }
   }
 }
 
-/** What a glyph of the original program draws, and how far the browser moves pdf.js's copy of it (both in ems). */
+/** A glyph of the original program: its outline, the matrix that takes it to ems, and how far (in ems) the browser moves pdf.js's copy of it. */
 interface SourceGlyph {
-  box: GlyphBox | null;
+  path: GlyphPath;
+  matrix: Matrix;
   browserShift: number;
 }
 
@@ -660,7 +694,8 @@ function glyphSource(original: Original, rewritten: Uint8Array, budget: FontRead
     const em = program.unitsPerEm;
     const matrix: Matrix = [1 / em, 0, 0, 1 / em, 0, 0];
     return (glyphId) => ({
-      box: bounded(pathBox(program.glyphPath(originalGlyph(glyphId), budget), matrix)),
+      path: program.glyphPath(originalGlyph(glyphId), budget),
+      matrix,
       browserShift: -written.glyphOutline(glyphId, budget).origin / written.unitsPerEm,
     });
   }
@@ -669,7 +704,7 @@ function glyphSource(original: Original, rewritten: Uint8Array, budget: FontRead
     const originalGlyph = sameGlyphs(program.glyphCount);
     return (glyphId) => {
       const gid = originalGlyph(glyphId);
-      return { box: bounded(pathBox(program.glyphPath(gid, budget), program.glyphMatrix(gid))), browserShift: 0 };
+      return { path: program.glyphPath(gid, budget), matrix: program.glyphMatrix(gid), browserShift: 0 };
     };
   }
   // A Type 1 program becomes a CFF one: an empty `.notdef`, then the
@@ -693,10 +728,10 @@ function glyphSource(original: Original, rewritten: Uint8Array, budget: FontRead
     && order.every((entry, i) => i + 2 > order.length || written.glyphName(i + 2) === entry.name);
   if (!sameOrder) throw new FontProgramError('a Type 1 font program pdf.js finds other charstrings in than FreeType does');
   return (glyphId) => {
-    if (glyphId === 0) return { box: null, browserShift: 0 };
+    if (glyphId === 0) return { path: [], matrix: program.matrix, browserShift: 0 };
     const entry = order[glyphId - 1];
     if (!entry) throw new FontProgramError('a glyph past the last of a Type 1 font program');
-    return { box: bounded(pathBox(program.glyphPath(entry.index, budget), program.matrix)), browserShift: 0 };
+    return { path: program.glyphPath(entry.index, budget), matrix: program.matrix, browserShift: 0 };
   };
 }
 
