@@ -9,11 +9,14 @@
  * structure tree, metadata, optional-content properties), an Info dictionary
  * holding only /Producer, and no object the trailer does not reach. Same
  * input, same bytes. Each page's content is first given its own Form
- * XObject, read as pdf.js reads the original (page-content.ts), no content
- * stream of the result may restore a graphics state it did not save, and
- * pdf.js must draw all of it (pdfjs-content-check.ts). No XObject keeps an
- * /OC, and no pattern, XObject, soft mask or optional content may be one
- * pdf.js draws otherwise than other viewers (resource-check.ts).
+ * XObject, read as pdf.js reads the original (page-content.ts). No XObject
+ * keeps an /OC, and every /ICCBased colour space becomes the space pdf.js
+ * reads it as (colour-check.ts). The copy that results must then be one
+ * pdf.js, which signers review it in, and PDFium, which the sealed file is
+ * opened in, draw alike: its dictionaries, its content, its stream and
+ * image data, and pdf.js's own reading of every page with the fonts it
+ * draws from (copy-checks.ts, which lists the checks and runs them here and
+ * at the seal).
  *
  * Runs in the PDF worker (and inline under unit tests), so it must not import
  * the database, the env loader, keys, the audit log or the logger, and must
@@ -25,23 +28,20 @@ import { checkPdfStructure } from '../verify/pdf-structure';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
 import { flattenPdfFormAppearances } from './form-appearance';
 import { rewriteIccBasedColourSpaces } from './colour-check';
-import { GraphicsStateError, assertColourOperandsAgree, assertGraphicsStateBalanced, isolatePageContents } from './page-content';
+import { CopyCheckError, assertCopyContentDrawsAlike, assertCopyResourcesDrawAlike } from './copy-checks';
+import { isolatePageContents } from './page-content';
 import { pageTreeLeaves, sealedMaxParseObjects } from './page-tree';
-import { PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
 import { PdfComplexityError, assertSealCost, getPdfSealLimits, type PdfSealCost } from './seal-limits';
 import { SourcePolicyError, assertNoNeedAppearances, assertNoVisibleAnnotations, optionalContentPolicy } from './source-policy';
 import { appendUprightPages } from './upright-page';
 import { streamsHoldInlineOptionalContent } from './optional-content-scan';
-import { assertStreamDataReadsAlike } from './stream-data-check';
 import { UploadSyntaxError, withUploadSyntaxWatch } from './upload-syntax';
 import {
   UploadPasswordError, assertEncryptedOriginalAgreement, assertXrefAgreement, withUploadXrefRecord, type UploadParseRecord,
 } from './upload-xref';
 import { assertParseObjectCeiling, getParseObjectCeiling, withParseObjectCeiling } from './object-ceiling';
 import { CANONICAL_GROWTH_MESSAGE } from './canonical-result';
-import {
-  ResourceDrawError, assertImagesDecodeAlike, assertOptionalContentAlike, assertResourcesDrawAlike, stripXObjectOptionalContent,
-} from './resource-check';
+import { ResourceDrawError, assertOptionalContentAlike, stripXObjectOptionalContent } from './resource-check';
 
 export type CanonicalRefusalKey =
   | 'need_appearances'
@@ -60,7 +60,7 @@ export type CanonicalRefusalKey =
  * (canonical-result.ts), which the parent stamps on rows and checks each
  * reported version against: bump both together.
  */
-export const CANONICALIZER_VERSION = 5;
+export const CANONICALIZER_VERSION = 6;
 
 export type CanonicalizeResult =
   | { ok: true; bytes: Uint8Array; pageCount: number; sealCost: PdfSealCost }
@@ -365,47 +365,24 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
   });
 
   const canonical = await selfCheck(written, pageCount);
-  // 10. No content stream may restore a graphics state it did not save:
-  // pdf.js would pop the copy's own wrappers, and later the stamps' (see
-  // page-content.ts). Nor may one leave a path or a text object open, which
-  // pdf.js carries into the content after it, where it can clip away what
-  // other viewers draw. Checked on what was written, which holds every stream
-  // the pages can run.
-  try {
-    await withPdfDecodeBudget(async () => assertGraphicsStateBalanced(canonical));
-    // Nor may a colour operator come with operands its colour space does
-    // not take, or `cs` name a space the stream's resources lack: pdf.js
-    // and PDFium then paint different colours (page-content.ts).
-    await withPdfDecodeBudget(async () => assertColourOperandsAgree(canonical));
-  } catch (err) {
-    if (err instanceof GraphicsStateError) refuse('unreadable_pdf');
-    throw err;
-  }
-  // 10b. Nor may it hold a pattern, XObject, soft mask or optional content
-  // that pdf.js draws otherwise than other viewers (resource-check.ts).
-  await withPdfDecodeBudget(async () => drawnAlike(() => assertResourcesDrawAlike(canonical)));
-  // 10c. Nor an image whose data pdf.js cannot decode, which it drops where
-  // other viewers draw what they decoded (resource-check.ts), nor any stream
-  // or inline image whose data PDFium reads otherwise than pdf.js
-  // (stream-data-check.ts).
-  try {
-    await assertImagesDecodeAlike(canonical);
-    await assertStreamDataReadsAlike(canonical);
-  } catch (err) {
-    if (err instanceof ResourceDrawError) refuse('unreadable_pdf');
-    throw err;
-  }
-  // 11. What sealing will copy out of the canonical file, which may not
-  // outgrow the upload (see CANONICAL_GROWTH_FACTOR).
+  // 10. What sealing will copy out of the canonical file, which may not
+  // outgrow the upload (see CANONICAL_GROWTH_FACTOR). Counted before
+  // anything in the copy is decoded, so the checks below run on a copy known
+  // to be bounded.
   const sealCost = assertSealCost(canonical);
   assertCanonicalGrowth(sealCost, contentBytes, bytes.length);
-  // 12. pdf.js must draw every page to the end: its evaluator drops the rest
-  // of a content stream at an operator it throws on, where other viewers
-  // draw on (pdfjs-content-check.ts). Run last, on a copy known to be bounded.
+  // 11. pdf.js, which signers review the copy in, and PDFium, which relying
+  // parties open the sealed file in, must draw it alike: its dictionaries,
+  // its content, its stream and image data, and what pdf.js's own evaluator
+  // makes of every page (copy-checks.ts, which gives the order and the
+  // budgets; the seal runs the same checks on a copy written before one of
+  // them existed). Checked on what was written, which holds every stream
+  // the pages can run.
   try {
-    await assertPdfjsDrawsAllContent(written, canonical);
+    await assertCopyResourcesDrawAlike(canonical);
+    await assertCopyContentDrawsAlike(written, canonical);
   } catch (err) {
-    if (err instanceof PdfjsContentError) refuse('unreadable_pdf');
+    if (err instanceof CopyCheckError) refuse('unreadable_pdf');
     throw err;
   }
   return { ok: true, bytes: written, pageCount, sealCost };

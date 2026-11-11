@@ -12,14 +12,10 @@ import { PDFDocument, PDFNull, PDFNumber, PDFString } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import { INLINE_IMAGE_BITS, graphicsStateBalance, inlineImagesOf } from './content-lexer';
 import { PdfDecodeLimitError } from './decode-limits';
-import { isolatePageContents } from './page-content';
-import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
-import { PDFJS_CONTENT_SEAL_MESSAGE, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
+import { SealedContentStructureError } from './page-tree';
+import { PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
 import { IMAGE_BITS, ResourceDrawError, assertImagesDecodeAlike, assertResourcesDrawAlike } from './resource-check';
-import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
 import { assertStreamDataReadsAlike } from './stream-data-check';
-import { appendUprightPages } from './upright-page';
-import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 import { SQUARE_REGION } from './__fixtures__/divergence-pdf';
 import { pageInk } from './__fixtures__/raster';
 import {
@@ -27,6 +23,7 @@ import {
   flateWithEarlyMatch, formPdf, imagePdf, inlineImage, lzwEncoded, lzwEndThenStored, lzwForEarlyChange2, lzwLiterals,
   lzwStartingInTable, pagePdf, runLength, streamOf, withWrongChecksum,
 } from './__fixtures__/stream-data-pdf';
+import { olderCopy, sealOne } from './__fixtures__/stored-copy';
 
 const latin1 = (text: string) => Buffer.from(text, 'latin1');
 const REFUSED = { ok: false, key: 'unreadable_pdf' };
@@ -55,49 +52,13 @@ function acceptsEach(cases: Array<[string, Pdf, number]>): void {
   });
 }
 
-/**
- * A canonical copy as an earlier version wrote it, before these checks:
- * each page's content form, drawn upright, every stream as uploaded.
- */
-async function olderCopy(original: Uint8Array): Promise<Uint8Array> {
-  const source = await PDFDocument.load(original);
-  isolatePageContents(source, pageTreeLeaves(source, { mode: 'source', maxPages: 10 }));
-  const drawn = await PDFDocument.create({ updateMetadata: false });
-  await appendUprightPages(drawn, source.getPages());
-  const out = await PDFDocument.create({ updateMetadata: false });
-  for (const page of await out.copyPages(drawn, drawn.getPageIndices())) out.addPage(page);
-  return out.save({ useObjectStreams: false });
-}
-
-/** Seal `bytes` as the one document of an envelope; `contentChecked` as for a copy the current canonicalizer wrote. */
-function seal(bytes: Uint8Array, contentChecked = false): Promise<Uint8Array> {
-  const input: SealRenderInput = {
-    fieldFont: 'sans',
-    items: [{
-      bytes, ...(contentChecked ? { contentChecked } : {}),
-      fields: [{ type: 'SIGNATURE', page: 1, x: 0.6, y: 0.1, w: 0.3, h: 0.1, value: null, recipientId: 'r1' }],
-    }],
-    recipients: [{
-      id: 'r1', name: 'Alice', email: 'alice@example.com',
-      signatures: [{ imagePngBase64: solidPng(0, 0, 0, 8).toString('base64'), typedSignature: null, fieldId: 'f1' }],
-    }],
-    fieldsById: { f1: { type: 'SIGNATURE' } },
-    auditPage: {
-      id: 'e1', title: 'T', createdBy: null, org: null,
-      items: [{ title: 'd.pdf', documentFile: { sha256: '0'.repeat(64) }, canonicalSha256: '1'.repeat(64) }],
-      recipients: [], fields: [], auditEvents: [],
-    },
-  };
-  return renderSealedEnvelope(input, async () => new TextEncoder().encode('{}'));
-}
-
 /** The seal of an older copy of `pdf` fails with `message`; with `always`, a copy marked as checked fails too. */
 async function sealRefuses(pdf: Pdf, message = RESOURCES_MESSAGE, always = false): Promise<void> {
   const older = await olderCopy(await pdf());
-  const err = await seal(older).catch((e: unknown) => e);
+  const err = await sealOne(older).catch((e: unknown) => e);
   expect(err).toBeInstanceOf(SealedContentStructureError);
   expect((err as Error).message).toBe(message);
-  if (always) await expect(seal(older, true)).rejects.toThrow(message);
+  if (always) await expect(sealOne(older, true)).rejects.toThrow(message);
 }
 
 const GRAY = { BitsPerComponent: 8, ColorSpace: 'DeviceGray' };
@@ -470,8 +431,8 @@ describe('inline image data (find_01Xac5K2b47BbVx1RjVdfsZe, find_01BjBE4oWgqkA4H
 
   it('refuses them at seal time in a copy an earlier canonicalizer wrote', async () => {
     await sealRefuses(inPage(shortFlate));
-    // pdf.js's own warning for the image it drops comes first.
-    await sealRefuses(inForm(corrupt), PDFJS_CONTENT_SEAL_MESSAGE);
+    // The data rule comes before pdf.js's own warning for the image it drops.
+    await sealRefuses(inForm(corrupt));
     // A rule of the content lexer's own fails the content check before either.
     await sealRefuses(inPage(early2), GRAPHICS_MESSAGE);
   });
@@ -510,7 +471,10 @@ describe('where an inline image ends (find_01Fy6ApcyDCzyTa9xxm33T4c)', () => {
     const inner = 'aa EI 0 g 100 100 200 200 re f %';
     return Buffer.concat([latin1(`q 1 0 0 1 0 0 cm BI /W 60 /H 1 /CS ${space} /BPC 8 ID ${inner}${'x'.repeat(60 - inner.length)}`), latin1(' EI Q\n')]);
   };
-  const named = (doc: PDFDocument) => ({ ColorSpace: { Cs1: ['CalGray', doc.context.obj({ WhitePoint: [1, 1, 1] })] } });
+  // A one-component space only resources can name, black at 0 (colour-check.ts refuses /CalGray).
+  const named = (doc: PDFDocument) => ({
+    ColorSpace: { Cs1: ['Separation', 'Spot', 'DeviceGray', doc.context.obj({ FunctionType: 2, Domain: [0, 1], C0: [0], C1: [1], N: 1 })] },
+  });
   refusesEach([
     // pdf.js ends the image at the planted `EI` and paints the square
     // (1.00); PDFium takes the 60 bytes the dictionary sizes (0.00).
@@ -608,7 +572,7 @@ describe('a canonical copy holding none of these still seals', () => {
     }));
     const canonical = accepted(await canonicalizeUploadedPdf(original));
     expect(await pageInk(canonical, SQUARE_REGION)).toBeCloseTo(1, 1);
-    await seal(canonical);
-    await seal(await olderCopy(original));
+    await sealOne(canonical);
+    await sealOne(await olderCopy(original));
   });
 });

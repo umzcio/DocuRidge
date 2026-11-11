@@ -9,6 +9,7 @@
  * with PDFium (pypdfium2); only the pdf.js side can be rendered in tests.
  */
 import { PDFDocument, PDFName, PDFNumber, type PDFRef } from 'pdf-lib';
+import { boxTextFont } from './font-programs';
 
 /** The square `100 100 200 200 re` of a 600x800 page, in page pixels (origin top-left). */
 export const GRAPHICS_SQUARE_REGION = { x: 100, y: 500, width: 200, height: 200 };
@@ -96,6 +97,13 @@ export const helvetica = (doc: PDFDocument): PDFRef =>
   objectRef(doc, { Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', Encoding: 'WinAnsiEncoding' });
 
 /**
+ * An embedded font whose every letter is one rectangle, for text shown in a
+ * clipping mode: such text must be in a font pdf.js has outlines for
+ * (pdfjs-font-check.ts), which a Helvetica that is not embedded is not.
+ */
+export const clipFont = (doc: PDFDocument): PDFRef => boxTextFont(doc, [100, 0, 500, 400]);
+
+/**
  * A Type3 font whose glyph `a` runs `glyph`; `over` replaces or adds
  * entries (`undefined` removes one).
  */
@@ -120,10 +128,3 @@ export const softMaskState = (doc: PDFDocument, group: string, extra: Record<str
 
 /** A soft mask's /G that lets everything through. */
 export const MASK_ALL = '1 g 0 0 600 800 re f';
-
-/**
- * A big `H` shown in clipping mode (`7 Tr`), `inText` run before its `ET`,
- * then the black square: clipped to the letter (about 9% ink) unless
- * something uses up the clip first.
- */
-export const clippedByText = (inText: string): string => `q BT 7 Tr /F1 150 Tf 110 130 Td (H) Tj ${inText} ET ${BLACK_SQUARE} Q`;

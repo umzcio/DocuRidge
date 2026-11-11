@@ -15,23 +15,23 @@
  * content-lexer.ts rules model where pdf.js's tokenizer stops; this models
  * the evaluator by running it, on the bytes signers are served.
  *
- * Of what pdf.js says, exactly those two warnings are refused, a third of
- * the same kind ("handleTilingType - ignoring pattern", given when pdf.js
- * cannot build a tiling pattern and paints with the colour set before it,
- * where other viewers paint the pattern they read; resource-check.ts
+ * What pdf.js says is refused in two cases. Where it stops drawing: those
+ * two warnings, and one thing it builds without a warning but its canvas
+ * throws on, an uncoloured tiling pattern set with no colour
+ * (`setsUncolouredWithoutColour`, read from the operator lists). And where
+ * it goes on with something other than the file says, which other viewers
+ * use as written: a tiling pattern it cannot build, painting with the
+ * colour set before it (PDFJS_TILING_PATTERN_DROPPED; resource-check.ts
  * refuses the dictionaries known to cause it, the warning catches any
- * other), two kinds that mean pdf.js went on with something else than the
- * file says (a colour space it could not build and replaced with gray,
- * PDFJS_COLOUR_SPACE_REPLACED, and an ExtGState it dropped whole,
- * PDFJS_EXT_GSTATE_DROPPED), an image painted larger than one pixel whose
+ * other), a colour space it replaced with gray
+ * (PDFJS_COLOUR_SPACE_REPLACED), an ExtGState it dropped whole
+ * (PDFJS_EXT_GSTATE_DROPPED), an image painted larger than one pixel whose
  * data it could not decode (PDFJS_INLINE_IMAGE_DROPPED,
- * PDFJS_IMAGE_DROPPED), and one about fonts (below). pdf.js warns about
- * many things honest files do (unsupported shading types, font tables it
- * repairs, missing standard font data) without dropping content after them,
- * so the rest are ignored. One more thing is refused from the operator
- * lists themselves, which pdf.js builds without a warning but its canvas
- * throws on: an uncoloured tiling pattern set with no colour
- * (`setsUncolouredWithoutColour`).
+ * PDFJS_IMAGE_DROPPED), and a charstring it cut short (fonts, below).
+ * `PdfjsContentError.stopsDrawing` tells the two cases apart, for the
+ * seal's message. pdf.js warns about many things honest files do
+ * (unsupported shading types, font tables it repairs, missing standard font
+ * data) without dropping content after them, so the rest are ignored.
  *
  * Fonts are judged by what is drawn, not by warnings. pdf.js rewrites every
  * embedded font program before it draws from it, and that a font was
@@ -85,17 +85,18 @@
  * the work the readers do across one document (`FONT_READ_STEP_BUDGET`)
  * bounds what a hostile font can make them spend, at about 0.3 s.
  *
- * Worker-side, like page-content.ts: pdf-lib, decode-limits.ts and
- * pdfjs-dist (loaded on first use, so the Next.js server, which imports the
- * job table, never loads it). No prisma, env, crypto, audit or logger
- * imports, and no file reads.
+ * Worker-side, like page-content.ts: pdf-lib, decode-limits.ts,
+ * pdf-update.ts, pdfjs-font-check.ts and pdfjs-dist (loaded on first use,
+ * so the Next.js server, which imports the job table, never loads it). No
+ * prisma, env, crypto, audit or logger imports, and no file reads.
  */
 
 import {
   PDFArray, PDFBool, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFRef, decodePDFRawStream, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
 import { PdfDecodeLimitError, withPdfDecodeBudget } from './decode-limits';
-import { PdfjsFontCheck, type FontFinding } from './pdfjs-font-check';
+import { PdfjsFontCheck, type FontFinding, type OperatorListIR } from './pdfjs-font-check';
+import { latin1, withIncrementalUpdate, type UpdateObject } from './pdf-update';
 
 /** pdf.js 4.10's warning when a content stream's evaluation throws and the rest of the stream is dropped. */
 export const PDFJS_STREAM_CUT_SHORT = /^getOperatorList - ignoring errors during "/;
@@ -149,11 +150,14 @@ export const PDFJS_EXT_GSTATE_DROPPED =
  */
 export const PDFJS_CHARSTRING_OPERANDS_SHORT = /^Not enough parameters for /;
 
-/** The seal's text for a canonical copy this check refuses. */
+/** The seal's text for a canonical copy pdf.js stops drawing (`PdfjsContentError.stopsDrawing`). */
 export const PDFJS_CONTENT_SEAL_MESSAGE =
   "A document's canonical copy has content that the signing page stops drawing partway, so it cannot be sealed.";
 
-/** A copy whose content pdf.js stops drawing partway. */
+/** The kinds of `PdfjsContentError` for content pdf.js stops drawing, or cannot draw; with the others it draws on, but not what other viewers draw. */
+const STOPS_DRAWING: ReadonlySet<string> = new Set(['stream_cut_short', 'type3_glyph_dropped', 'uncoloured_pattern_without_colour']);
+
+/** A copy pdf.js stops drawing partway, or draws otherwise than other viewers (`stopsDrawing`). */
 export class PdfjsContentError extends Error {
   readonly code = 'pdf_pdfjs_content';
   constructor(
@@ -169,6 +173,16 @@ export class PdfjsContentError extends Error {
   ) {
     super(PDFJS_CONTENT_ERRORS[kind]);
     this.name = 'PdfjsContentError';
+  }
+
+  /**
+   * Whether pdf.js stops drawing here (the rest of a content stream, a
+   * whole glyph, a page its canvas throws on), rather than drawing on with
+   * something else than other viewers use (a colour space, an ExtGState, a
+   * pattern, an image or a glyph outline). The seal words the two apart.
+   */
+  get stopsDrawing(): boolean {
+    return STOPS_DRAWING.has(this.kind);
   }
 }
 
@@ -311,12 +325,6 @@ async function runPdfjs(
     }
   }));
   return { warnings, uncolouredWithoutColour, sizedImages, fontFinding: fontCheck.finding };
-}
-
-/** An operator list as pdf.js's API returns it, or as a tiling pattern's IR carries its cell's. */
-interface OperatorListIR {
-  fnArray: number[];
-  argsArray: unknown[];
 }
 
 /** pdf.js's PaintType for an uncoloured tiling pattern. */
@@ -627,40 +635,20 @@ async function boundPdfjsDecodes(doc: PDFDocument, stubbed: Set<PDFRawStream>): 
   });
 }
 
-const latin1 = (text: string) => Buffer.from(text, 'latin1');
-
 /**
- * `bytes` with the stubs appended as an incremental update: each stub
- * redefines its image's object, and every other object is read from the
- * file as it is. pdf-lib writes a classic cross-reference table and a final
- * `startxref`, which the update's table chains to with /Prev; a file
- * without one is checked unstubbed (slower, never less exact).
+ * `bytes` with the stubs appended as an incremental update (pdf-update.ts):
+ * each stub redefines its image's object, and every other object is read
+ * from the file as it is. A file no update can be appended to is checked
+ * unstubbed (slower, never less exact).
  */
 function withStubs(bytes: Uint8Array, doc: PDFDocument, stubs: ImageStub[]): Uint8Array {
-  if (stubs.length === 0) return bytes;
-  const tail = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).subarray(-64).toString('latin1');
-  const startxref = /startxref\s+(\d+)\s+%%EOF\s*$/.exec(tail);
   const root = doc.context.trailerInfo.Root;
-  if (!startxref || !(root instanceof PDFRef)) return bytes;
-  const parts: Uint8Array[] = [bytes, latin1('\n')];
-  let offset = bytes.length + 1;
-  const entries: Array<{ ref: PDFRef; offset: number }> = [];
-  for (const stub of [...stubs].sort((a, b) => a.ref.objectNumber - b.ref.objectNumber)) {
+  if (stubs.length === 0 || !(root instanceof PDFRef)) return bytes;
+  const objects = stubs.map((stub): UpdateObject => {
     const data = stub.stream.contents.subarray(0, STUB_DATA_BYTES);
     stub.dict.set(PDFName.of('Length'), PDFNumber.of(data.length));
-    const head = latin1(`${stub.ref.objectNumber} ${stub.ref.generationNumber} obj\n${stub.dict.toString()}\nstream\n`);
-    const foot = latin1('\nendstream\nendobj\n');
-    entries.push({ ref: stub.ref, offset });
-    parts.push(head, data, foot);
-    offset += head.length + data.length + foot.length;
-  }
-  let xref = 'xref\n';
-  for (const entry of entries) {
-    xref += `${entry.ref.objectNumber} 1\n${String(entry.offset).padStart(10, '0')} ${String(entry.ref.generationNumber).padStart(5, '0')} n \n`;
-  }
-  const size = Math.max(doc.context.largestObjectNumber, ...entries.map((entry) => entry.ref.objectNumber)) + 1;
-  xref += `trailer\n<< /Size ${size} /Root ${root.toString()} /Prev ${startxref[1]} >>\nstartxref\n${offset}\n%%EOF\n`;
-  parts.push(latin1(xref));
-  // pdf.js takes a plain Uint8Array only.
-  return new Uint8Array(Buffer.concat(parts));
+    return { ref: stub.ref, body: [latin1(`${stub.dict.toString()}\nstream\n`), data, latin1('\nendstream')] };
+  });
+  const size = Math.max(doc.context.largestObjectNumber, ...stubs.map((stub) => stub.ref.objectNumber)) + 1;
+  return withIncrementalUpdate(bytes, objects, { size, root }) ?? bytes;
 }

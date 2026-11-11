@@ -88,6 +88,11 @@ const { assertGraphicsStateBalanced, isolatePageContents } = await import('./pag
 const { assertPdfjsDrawsAllContent, PDFJS_CONTENT_SEAL_MESSAGE } = await import('./pdfjs-content-check');
 const { pageTreeLeaves } = await import('./page-tree');
 const { CURRENT_CANONICAL_VERSION } = await import('./canonical-source');
+const { olderCopy } = await import('./__fixtures__/stored-copy');
+const { formPdf, flateWithEarlyMatch } = await import('./__fixtures__/stream-data-pdf');
+const { scenePdf } = await import('./__fixtures__/graphics-pdf');
+const { colourPdf } = await import('./__fixtures__/colour-pdf');
+const { boxTextFont, fontPagePdf, helveticaFont } = await import('./__fixtures__/font-programs');
 const { writeCanonicalPdf } = await import('../storage');
 
 const realRun = vi.mocked(runPdfJob).getMockImplementation()!;
@@ -442,6 +447,92 @@ describe('the seal-time content re-check', () => {
     expect(err).toBeInstanceOf(SealedContentStructureError);
     expect((err as Error).message).toBe(PDFJS_CONTENT_SEAL_MESSAGE);
     expect(signHex).not.toHaveBeenCalled();
+  });
+
+  // Version 6 added rules that only the content, data and pdf.js checks can
+  // apply (copy-checks.ts, `assertCopyContentDrawsAlike`), which the seal
+  // runs on a copy only when its row records an older version. Every copy
+  // stored before them is recorded as version 5 or below: these pin that the
+  // bump reaches such copies, with one attack from each family of rules.
+  // Each was accepted by the version 5 canonicalizer, and pdf.js and PDFium
+  // (pypdfium2) draw two different pages from it.
+  describe('a copy recorded as version 5, which the version 6 rules never met', () => {
+    const GRAPHICS = "A document's canonical copy has content that would hide or move the signatures and field values drawn on it, so it cannot be sealed.";
+    const DIFFERS = "A document's canonical copy has content that viewers would draw differently, so it cannot be sealed.";
+    const SQUARE = '100 100 200 200 re f';
+    const attacks: Array<[string, () => Promise<Uint8Array>, string]> = [
+      // Stream data: a form whose Flate data opens with a match before any
+      // output. pdf.js copies zeros and runs the form; zlib, and so PDFium,
+      // stops with no output.
+      ['a form whose Flate data PDFium cannot decode', () => formPdf(
+        flateWithEarlyMatch(new TextEncoder().encode(`0 g ${SQUARE} `)), { Filter: 'FlateDecode' },
+      ), DIFFERS],
+      // Operators: pdf.js skips the keyword it does not know and keeps the
+      // operand before it for `g` (white); PDFium drops it (black).
+      ['operands pdf.js pairs with another operator', () => scenePdf(() => ({ content: `0 g 1 zz g ${SQUARE}`, resources: {} })), GRAPHICS],
+      // Colour: one operand in /DeviceRGB is red to pdf.js and no change to PDFium.
+      ['a colour given fewer operands than its space takes', () => colourPdf(() => ({
+        content: `0 0 0 rg /DeviceRGB cs 1 sc ${SQUARE}`, resources: {},
+      })), DIFFERS],
+      // Fonts: text that clips in a font pdf.js has no outlines for clips
+      // everything away there, and to the letter in PDFium.
+      ['text that clips in a font that is not embedded', () => fontPagePdf(
+        'q BT 7 Tr /F1 600 Tf 1 0 0 1 20 200 Tm (W) Tj ET 0 g 0 0 600 800 re f Q', (doc) => ({ Font: { F1: helveticaFont(doc) } }),
+      ), DIFFERS],
+    ];
+
+    /** One envelope over one document whose stored copy is `copy`, recorded with `version`. */
+    async function envelopeWithCopy(copy: Uint8Array, version: number): Promise<void> {
+      const { row: sound } = await seedCanonicalDocument(state.rows, uploadsDir, 'sound', await textPdf(1, 'SOUND'));
+      const row = seedLegacyDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'ORIGINAL'));
+      await recordCopy(row, copy, version);
+      Object.assign(row, { canonicalPageCount: 1, canonicalSealCost: sound.canonicalSealCost });
+      state.envelope = envelopeOver(['df1'], [{ id: 'sig', type: 'SIGNATURE', page: 1, x: 0.1, y: 0.8, w: 0.2, h: 0.1 }]);
+    }
+
+    it('is version 5 no longer', () => {
+      expect(CURRENT_CANONICAL_VERSION).toBe(6);
+    });
+
+    it.each(attacks)('is refused when it holds %s', async (_name, build, message) => {
+      const copy = await olderCopy(await build());
+      await envelopeWithCopy(copy, 5);
+
+      const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
+
+      expect(sealItemFlags()).toEqual([undefined]);
+      expect(err).toBeInstanceOf(SealedContentStructureError);
+      expect((err as Error).message).toBe(message);
+      expect(signHex).not.toHaveBeenCalled();
+    });
+
+    it.each(attacks)('is refused for its version alone: the rule against %s is not one every seal runs', async (_name, build) => {
+      // The same bytes recorded as the current version are trusted to have
+      // been checked when they were written, so nothing but the version
+      // stands between a stored copy and these rules.
+      await envelopeWithCopy(await olderCopy(await build()), CURRENT_CANONICAL_VERSION);
+
+      await buildSealedEnvelope({ envelopeId: 'env1' });
+
+      expect(sealItemFlags()).toEqual([true]);
+    });
+
+    it('seals when it is sound, after every check has run on it', async () => {
+      const original = await fontPagePdf(
+        `0.2 g ${SQUARE} BT /F1 40 Tf 100 400 Td (Terms) Tj ET q BT 7 Tr /F1 100 Tf 100 500 Td (A) Tj ET 0 g 0 0 600 800 re f Q`,
+        (doc) => ({ Font: { F1: boxTextFont(doc) } }),
+      );
+      await envelopeWithCopy(await olderCopy(original), 5);
+      vi.mocked(assertGraphicsStateBalanced).mockClear();
+      vi.mocked(assertPdfjsDrawsAllContent).mockClear();
+
+      const build = await buildSealedEnvelope({ envelopeId: 'env1' });
+
+      expect(sealItemFlags()).toEqual([undefined]);
+      expect(assertGraphicsStateBalanced).toHaveBeenCalledOnce();
+      expect(assertPdfjsDrawsAllContent).toHaveBeenCalledOnce();
+      expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
+    });
   });
 
   it('checks a copy whose row has no canonical version, or one made while sealing', async () => {

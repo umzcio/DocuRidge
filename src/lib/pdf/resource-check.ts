@@ -65,40 +65,40 @@
  *     operators name something in is a dictionary of the pattern's own
  *     (`tilingCellResourceFault`, pattern-resources.ts): pdf.js fills each
  *     category the pattern lacks from the page's resources, PDFium gives
- *     the cell the pattern's own and nothing else.
+ *     the cell the pattern's own and nothing else;
+ *   - colour spaces, functions, shadings and transfer functions only in
+ *     shapes both turn into the same colours
+ *     (`assertColourResourcesDrawAlike`, colour-check.ts).
  *
  * Every indirect object, and the dictionaries and arrays nested in it, is
  * visited, so resources of forms, patterns, Type3 fonts and soft masks are
  * checked as well as a page's. `assertResourcesDrawAlike` decodes only
  * tiling pattern cells (with the forms and glyphs that run against their
- * resources) and sampled functions, which are small (run it under a decode
- * budget);
+ * resources), sampled functions, ICC profiles and calculator programs,
+ * which are small (run it under a decode budget);
  * `assertImagesDecodeAlike` decodes images, and runs where that is paid for.
+ * copy-checks.ts says where each runs, and in what order with the other
+ * checks of a copy.
  *
- * Worker-side: pdf-lib, decode-limits.ts and strict-decode.ts (node:zlib)
- * only. No prisma, env, crypto, audit or logger imports, and no file reads.
+ * Worker-side: pdf-lib, decode-limits.ts, pdf-values.ts, strict-decode.ts
+ * (node:zlib) and the three modules named above. No prisma, env, crypto,
+ * audit or logger imports, and no file reads.
  */
 
 import {
-  PDFArray, PDFBool, PDFContentStream, PDFDict, PDFHexString, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString,
+  PDFArray, PDFBool, PDFDict, PDFHexString, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString,
   decodePDFRawStream, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
 import { assertColourResourcesDrawAlike } from './colour-check';
-import { PdfDecodeLimitError, usesPredictor, withPdfDecodeBudget, withPdfDecodeBudgetUsage } from './decode-limits';
+import { PdfDecodeLimitError, withPdfDecodeBudgetUsage } from './decode-limits';
 import { geometryFault } from './geometry-check';
 import { tilingCellResourceFault, type CategoryCache } from './pattern-resources';
+import { ResourceDrawError, decodedAsPdfjs, dictionaryOf, everyDictionary, isPdfWhiteSpace, isPlainDict } from './pdf-values';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { SourcePolicyError } from './source-policy';
 import { flateReadsAlike, lzwReadsAlike, type LzwReading } from './strict-decode';
 
-/** A resource pdf.js would draw otherwise than other viewers (the caller refuses the copy as unreadable). */
-export class ResourceDrawError extends Error {
-  readonly code = 'pdf_resource_draw';
-  constructor(message: string) {
-    super(message);
-    this.name = 'ResourceDrawError';
-  }
-}
+export { ResourceDrawError };
 
 const N = (name: string) => PDFName.of(name);
 const SUBTYPE = N('Subtype');
@@ -109,17 +109,6 @@ const OC = N('OC');
 const MASK_GROUP_SPACES = new Map([[N('DeviceGray'), 1], [N('DeviceRGB'), 3], [N('DeviceCMYK'), 4]]);
 /** Nesting accepted in a /VE visibility expression (pdf.js's own limit). */
 const MAX_EXPRESSION_NESTING = 10;
-/** Nesting of direct dictionaries and arrays the walk descends. */
-const MAX_DIRECT_DEPTH = 256;
-
-const isPlainDict = (value: unknown): value is PDFDict => value instanceof PDFDict && !(value instanceof PDFStream);
-
-/**
- * A dictionary as PDFium reads one where it expects a dictionary
- * (`GetDictFor`): a dictionary, or a stream's own.
- */
-const dictionaryOf = (value: unknown): PDFDict | undefined =>
-  value instanceof PDFStream ? value.dict : isPlainDict(value) ? value : undefined;
 
 /**
  * A name or string as PDFium reads it where it expects one
@@ -145,36 +134,6 @@ export function stripXObjectOptionalContent(doc: PDFDocument): void {
     if (!(object instanceof PDFStream)) continue;
     const subtype = object.dict.lookup(SUBTYPE);
     if (subtype === FORM || subtype === IMAGE) object.dict.delete(OC);
-  }
-}
-
-/**
- * Every dictionary of `doc`: each indirect object's (a stream's own), and
- * each dictionary nested directly in one, with the stream it belongs to.
- * Bounded by PDF_MAX_SEAL_OBJECTS, as the other whole-file walks are.
- */
-function* everyDictionary(doc: PDFDocument): Generator<{ dict: PDFDict; stream?: PDFStream }> {
-  const maxObjects = getPdfSealLimits().maxSealObjects;
-  const seen = new Set<PDFObject>();
-  const pending: Array<{ object: PDFObject; depth: number }> = doc.context
-    .enumerateIndirectObjects()
-    .map(([, object]) => ({ object, depth: 0 }));
-  let visits = 0;
-  while (pending.length) {
-    const { object, depth } = pending.pop()!;
-    const dict = object instanceof PDFStream ? object.dict : object instanceof PDFDict ? object : undefined;
-    if (!dict && !(object instanceof PDFArray)) continue;
-    if (seen.has(object)) continue;
-    seen.add(object);
-    if (++visits > maxObjects || depth > MAX_DIRECT_DEPTH) {
-      throw new PdfComplexityError('seal_objects', `PDF pages reach more than ${maxObjects} objects`);
-    }
-    if (dict) yield object instanceof PDFStream ? { dict, stream: object } : { dict };
-    const children = dict ? dict.values() : (object as PDFArray).asArray();
-    // References are not followed: every indirect object is visited anyway.
-    for (const child of children) {
-      if (child instanceof PDFDict || child instanceof PDFArray) pending.push({ object: child, depth: depth + 1 });
-    }
   }
 }
 
@@ -286,7 +245,6 @@ export function assertOptionalContentAlike(doc: PDFDocument): void {
  */
 const UNCOLOURED_CELL_FORBIDDEN = ['g', 'G', 'k', 'K', 'cs', 'CS', 'sc', 'SC', 'Do', 'sh', 'BI', 'Tj', 'TJ', "'", '"'];
 
-const isContentWhiteSpace = (c: number) => c === 0x00 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d || c === 0x20;
 /** ( ) < > [ ] { } / % */
 const isContentDelimiter = (c: number) =>
   c === 0x28 || c === 0x29 || c === 0x3c || c === 0x3e || c === 0x5b || c === 0x5d || c === 0x7b || c === 0x7d || c === 0x2f || c === 0x25;
@@ -305,25 +263,13 @@ const isContentDelimiter = (c: number) =>
  * one. Decodes the cell: run it under a decode budget.
  */
 function uncolouredCellSetsColour(doc: PDFDocument, cell: PDFStream): boolean {
-  let bytes: Uint8Array;
-  try {
-    if (cell instanceof PDFRawStream) {
-      if (usesPredictor(doc, cell)) return true;
-      bytes = decodePDFRawStream(cell).decode();
-    } else if (cell instanceof PDFContentStream) {
-      bytes = cell.getUnencodedContents();
-    } else {
-      return true;
-    }
-  } catch (err) {
-    if (err instanceof PdfDecodeLimitError) throw err;
-    return true;
-  }
+  const bytes = decodedAsPdfjs(doc, cell);
+  if (!bytes) return true;
   const n = bytes.length;
   let i = 0;
   while (i < n) {
     const c = bytes[i]!;
-    if (isContentWhiteSpace(c)) {
+    if (isPdfWhiteSpace(c)) {
       i++;
     } else if (c === 0x25) { // % comment, to the end of the line
       while (i < n && bytes[i] !== 0x0a && bytes[i] !== 0x0d) i++;
@@ -340,12 +286,12 @@ function uncolouredCellSetsColour(doc: PDFDocument, cell: PDFStream): boolean {
       i++;
     } else if (c === 0x2f) { // /name
       i++;
-      while (i < n && !isContentWhiteSpace(bytes[i]!) && !isContentDelimiter(bytes[i]!)) i++;
+      while (i < n && !isPdfWhiteSpace(bytes[i]!) && !isContentDelimiter(bytes[i]!)) i++;
     } else if (isContentDelimiter(c)) {
       i += c === 0x3c ? 2 : 1;
     } else {
       const start = i;
-      while (i < n && !isContentWhiteSpace(bytes[i]!) && !isContentDelimiter(bytes[i]!)) i++;
+      while (i < n && !isPdfWhiteSpace(bytes[i]!) && !isContentDelimiter(bytes[i]!)) i++;
       const run = Buffer.from(bytes.subarray(start, i)).toString('latin1');
       if (UNCOLOURED_CELL_FORBIDDEN.some((op) => run.includes(op))) return true;
     }

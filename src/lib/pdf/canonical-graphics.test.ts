@@ -11,19 +11,16 @@
 import { describe, expect, it } from 'vitest';
 import { PDFDocument } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
-import { isolatePageContents } from './page-content';
 import {
   PDFJS_TILING_PATTERN_DROPPED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings,
 } from './pdfjs-content-check';
-import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
-import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
-import { appendUprightPages } from './upright-page';
-import { solidPng } from '../verify/__fixtures__/sealed-pdf';
+import { SealedContentStructureError } from './page-tree';
 import { pageInk } from './__fixtures__/raster';
 import {
-  BLACK_SQUARE, GRAPHICS_SQUARE_REGION, MASK_ALL, WHITE_SQUARE, axialShading, exponential, formOf, helvetica, numberRef, objectRef,
+  BLACK_SQUARE, GRAPHICS_SQUARE_REGION, MASK_ALL, WHITE_SQUARE, axialShading, clipFont, exponential, formOf, helvetica, numberRef, objectRef,
   patternFill, scenePdf, shadingFill, softMaskState, streamOf, tilingOf, type3Font, type Scene,
 } from './__fixtures__/graphics-pdf';
+import { olderCopy, sealOne } from './__fixtures__/stored-copy';
 
 const REFUSED = { ok: false, key: 'unreadable_pdf' };
 
@@ -36,44 +33,12 @@ const upload = async (build: (doc: PDFDocument) => Scene) => canonicalizeUploade
 const squareInk = (bytes: Uint8Array) => pageInk(bytes, GRAPHICS_SQUARE_REGION);
 
 /**
- * A canonical copy of `original` as an earlier canonicalizer wrote one:
- * each page's content in a form of its own, drawn upright, with none of the
- * checks a copy is held to now.
- */
-async function storedCopy(original: Uint8Array): Promise<Uint8Array> {
-  const source = await PDFDocument.load(original);
-  isolatePageContents(source, pageTreeLeaves(source, { mode: 'source', maxPages: 10 }));
-  const drawn = await PDFDocument.create({ updateMetadata: false });
-  await appendUprightPages(drawn, source.getPages());
-  const out = await PDFDocument.create({ updateMetadata: false });
-  for (const page of await out.copyPages(drawn, drawn.getPageIndices())) out.addPage(page);
-  return out.save({ useObjectStreams: false });
-}
-
-/**
  * Whether the seal refuses the stored copy `bytes`. With `contentChecked`,
  * as a copy of the current version is sealed: only the checks every seal
  * runs. Without, as a copy of an earlier version is.
  */
 async function sealRefuses(bytes: Uint8Array, contentChecked = false): Promise<boolean> {
-  const input: SealRenderInput = {
-    fieldFont: 'sans',
-    items: [{
-      bytes, ...(contentChecked ? { contentChecked } : {}),
-      fields: [{ type: 'SIGNATURE', page: 1, x: 0.6, y: 0.1, w: 0.3, h: 0.1, value: null, recipientId: 'r1' }],
-    }],
-    recipients: [{
-      id: 'r1', name: 'Alice', email: 'alice@example.com',
-      signatures: [{ imagePngBase64: solidPng(0, 0, 0, 8).toString('base64'), typedSignature: null, fieldId: 'f1' }],
-    }],
-    fieldsById: { f1: { type: 'SIGNATURE' } },
-    auditPage: {
-      id: 'e1', title: 'T', createdBy: null, org: null,
-      items: [{ title: 'd.pdf', documentFile: { sha256: '0'.repeat(64) }, canonicalSha256: '1'.repeat(64) }],
-      recipients: [], fields: [], auditEvents: [],
-    },
-  };
-  const result = await renderSealedEnvelope(input, async () => new TextEncoder().encode('{}')).catch((err: unknown) => err);
+  const result = await sealOne(bytes, contentChecked).catch((err: unknown) => err);
   if (result instanceof Uint8Array) return false;
   if (result instanceof SealedContentStructureError) return true;
   throw result;
@@ -92,7 +57,7 @@ describe('a pattern\'s numbers pdf.js and PDFium read differently are refused (g
     })));
     expect(await squareInk(attack)).toBe(0);
     expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
-    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+    expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
 
     const { bytes } = ok(await upload((doc) => whiteTile(doc, {})));
     expect(await squareInk(bytes)).toBe(0);
@@ -115,7 +80,7 @@ describe('a pattern\'s numbers pdf.js and PDFium read differently are refused (g
   ])('refuses %s, at upload and at any seal', async (_name, build) => {
     const attack = await scenePdf(build);
     expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
-    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+    expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
   });
 
   it('refuses a tiling pattern whose /TilingType is a name, which pdf.js drops and PDFium paints', async () => {
@@ -160,7 +125,7 @@ describe('a form\'s /BBox and /Matrix pdf.js and PDFium read differently are ref
     const attack = await scenePdf(squareForm(extra));
     expect(await squareInk(attack)).toBeGreaterThan(0.99);
     expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
-    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+    expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
   });
 
   it.each<[string, Record<string, unknown>]>([
@@ -170,7 +135,7 @@ describe('a form\'s /BBox and /Matrix pdf.js and PDFium read differently are ref
   ])('refuses a form with %s', async (name, extra) => {
     const attack = await scenePdf((doc) => squareForm(name.includes('reference') ? { BBox: [0, 0, 600, numberRef(doc, 800)] } : extra)(doc));
     expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
-    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+    expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
   });
 
   it('refuses a form with a /Group and no /BBox, which stops the signing page\'s render', async () => {
@@ -206,7 +171,7 @@ describe('shading, function and Type3 font numbers pdf.js and PDFium read differ
     const attack = await boxed([100, 100, 300, 'x']);
     expect(await pageInk(attack, STRIP)).toBeGreaterThan(0.99);
     expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
-    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+    expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
 
     const { bytes } = ok(await canonicalizeUploadedPdf(await boxed([100, 100, 300, 300])));
     expect(await pageInk(bytes, STRIP)).toBe(0);
@@ -226,7 +191,7 @@ describe('shading, function and Type3 font numbers pdf.js and PDFium read differ
   ])('refuses an axial shading %s', async (_name, over) => {
     const attack = await scenePdf(() => shadingFill(axialShading(over)));
     expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
-    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+    expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
   });
 
   it('refuses a sampled function with fewer samples than its /Size says, which pdf.js reads as 0', async () => {
@@ -260,7 +225,7 @@ describe('shading, function and Type3 font numbers pdf.js and PDFium read differ
       const attack = await scenePdf(glyphSquare({ FontMatrix: matrix }));
       expect(await squareInk(attack)).toBeGreaterThan(0.99);
       expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
-      expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+      expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
     }
     const { bytes } = ok(await upload(glyphSquare({})));
     expect(await squareInk(bytes)).toBeGreaterThan(0.99);
@@ -288,7 +253,7 @@ describe('operands pdf.js and PDFium pair with operators differently are refused
     expect(await squareInk(attack)).toBe(pdfjs === 'hidden' ? 0 : 1);
     expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
     // A copy an earlier canonicalizer stored of it is refused when it is sealed.
-    expect(await sealRefuses(await storedCopy(attack))).toBe(true);
+    expect(await sealRefuses(await olderCopy(attack))).toBe(true);
   });
 
   it('refuses a stray word between a font and its size, 150 points to pdf.js and none to PDFium', async () => {
@@ -308,7 +273,7 @@ describe('operands pdf.js and PDFium pair with operators differently are refused
   it('accepts a word neither knows with no operand before it, which both skip', async () => {
     const { bytes } = ok(await canonicalizeUploadedPdf(await page(`0 g xyz 100 100 200 200 re f`)));
     expect(await squareInk(bytes)).toBe(1);
-    expect(await sealRefuses(await storedCopy(await page(`0 g xyz 100 100 200 200 re f`)))).toBe(false);
+    expect(await sealRefuses(await olderCopy(await page(`0 g xyz 100 100 200 200 re f`)))).toBe(false);
   });
 });
 
@@ -327,7 +292,7 @@ describe('a tiling pattern cell that names the page\'s resources is refused (pat
       const attack = await scenePdf((doc) => cell('/W Do', own, { XObject: { W: whiteForm(doc) } })(doc));
       expect(await squareInk(attack)).toBe(0);
       expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
-      expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+      expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
     }
     // With /W in the pattern's own /Resources both draw the white form.
     const { bytes } = ok(await upload((doc) => cell('/W Do', { XObject: { W: whiteForm(doc) } }, {})(doc)));
@@ -346,7 +311,7 @@ describe('a tiling pattern cell that names the page\'s resources is refused (pat
     const attack = await scenePdf(cell('/GS0 gs 0 g 0 0 200 200 re f', {}, { ExtGState: { GS0: { Type: 'ExtGState', ca: 0 } } }, ''));
     expect(await squareInk(attack)).toBe(0);
     expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
-    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+    expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
   });
 
   it('refuses a cell whose form, having no /Resources, finds the page\'s through the cell', async () => {
@@ -371,10 +336,12 @@ describe('a soft mask set inside a text object may not run a text object of its 
   // caller's canvas state: a `BT ... ET` in it applies, and uses up, the
   // clip held for the caller's text. PDFium draws /G apart, so the caller's
   // own `ET` still clips there. With the clip gone the square is all ink.
+  // The text that clips is in an embedded font, as pdfjs-font-check.ts
+  // requires of it: every letter one rectangle, 9% of the square.
   const clipped = (ink: number) => ink > 0.04 && ink < 0.2;
   const textAndMask = (inText: string, state: (doc: PDFDocument) => unknown, outside = '') => (doc: PDFDocument): Scene => ({
     content: `q ${outside} BT 7 Tr /F1 150 Tf 110 130 Td (H) Tj ${inText} ET ${BLACK_SQUARE} Q`,
-    resources: { Font: { F1: helvetica(doc) }, ExtGState: { GS0: state(doc) } },
+    resources: { Font: { F1: clipFont(doc) }, ExtGState: { GS0: state(doc) } },
   });
   const textObject = `${MASK_ALL} BT ET`;
 
@@ -383,7 +350,7 @@ describe('a soft mask set inside a text object may not run a text object of its 
     expect(await squareInk(attack)).toBeGreaterThan(0.99);
     expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
     // A copy an earlier canonicalizer stored of it is refused when it is sealed.
-    expect(await sealRefuses(await storedCopy(attack))).toBe(true);
+    expect(await sealRefuses(await olderCopy(attack))).toBe(true);
 
     // Without the mask, the square is clipped to the letter.
     const { bytes } = ok(await upload(textAndMask('', () => ({ Type: 'ExtGState' }))));
@@ -403,31 +370,31 @@ describe('a soft mask set inside a text object may not run a text object of its 
     ['a /G with no /Resources that runs `Do`, against whatever set it', (doc) => ({
       content: `q BT 7 Tr /F1 150 Tf 110 130 Td (H) Tj /GS0 gs ET ${BLACK_SQUARE} Q`,
       resources: {
-        Font: { F1: helvetica(doc) }, XObject: { I: formOf(doc, 'BT ET') },
+        Font: { F1: clipFont(doc) }, XObject: { I: formOf(doc, 'BT ET') },
         ExtGState: { GS0: softMaskState(doc, `${MASK_ALL} /I Do`, { Resources: undefined }) },
       },
     })],
     ['a mask set after text shown with no `BT`', (doc) => ({
       content: `q 7 Tr /F1 150 Tf (H) Tj /GS0 gs BT ET ${BLACK_SQUARE} Q`,
-      resources: { Font: { F1: helvetica(doc) }, ExtGState: { GS0: softMaskState(doc, textObject) } },
+      resources: { Font: { F1: clipFont(doc) }, ExtGState: { GS0: softMaskState(doc, textObject) } },
     })],
     ['a form with no /Resources that sets it, by a name the page\'s resources hold', (doc) => ({
       content: '/Fx Do',
       resources: {
-        Font: { F1: helvetica(doc) }, ExtGState: { GS0: softMaskState(doc, textObject) },
+        Font: { F1: clipFont(doc) }, ExtGState: { GS0: softMaskState(doc, textObject) },
         XObject: { Fx: formOf(doc, `q BT 7 Tr /F1 150 Tf 110 130 Td (H) Tj /GS0 gs ET ${BLACK_SQUARE} Q`, { Resources: undefined }) },
       },
     })],
     ['a Type3 glyph that sets it', (doc) => ({
       content: `q BT 7 Tr /F1 150 Tf 110 130 Td (H) Tj /F3 10 Tf (a) Tj ET ${BLACK_SQUARE} Q`,
       resources: {
-        Font: { F1: helvetica(doc), F3: type3Font(doc, '0 0 d0 /GS0 gs', { Resources: { ExtGState: { GS0: softMaskState(doc, textObject) } } }) },
+        Font: { F1: clipFont(doc), F3: type3Font(doc, '0 0 d0 /GS0 gs', { Resources: { ExtGState: { GS0: softMaskState(doc, textObject) } } }) },
       },
     })],
     ['a Type3 glyph whose font has no /Resources, by a name the page\'s resources hold', (doc) => ({
       content: `q BT 7 Tr /F1 150 Tf 110 130 Td (H) Tj /F3 10 Tf (a) Tj ET ${BLACK_SQUARE} Q`,
       resources: {
-        Font: { F1: helvetica(doc), F3: type3Font(doc, '0 0 d0 /GS0 gs', { Resources: undefined }) },
+        Font: { F1: clipFont(doc), F3: type3Font(doc, '0 0 d0 /GS0 gs', { Resources: undefined }) },
         ExtGState: { GS0: softMaskState(doc, textObject) },
       },
     })],
@@ -435,7 +402,7 @@ describe('a soft mask set inside a text object may not run a text object of its 
       content: `q BT 7 Tr /F1 150 Tf 110 130 Td (H) Tj /F3 10 Tf (a) Tj ET ${BLACK_SQUARE} Q`,
       resources: {
         Font: {
-          F1: helvetica(doc),
+          F1: clipFont(doc),
           F3: type3Font(doc, '0 0 d0 /X Do', {
             Resources: { XObject: { X: formOf(doc, '/GS0 gs', { Resources: { ExtGState: { GS0: softMaskState(doc, textObject) } } }) } },
           }),
@@ -445,7 +412,7 @@ describe('a soft mask set inside a text object may not run a text object of its 
   ])('refuses %s', async (_name, build) => {
     const attack = await scenePdf(build);
     expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
-    expect(await sealRefuses(await storedCopy(attack))).toBe(true);
+    expect(await sealRefuses(await olderCopy(attack))).toBe(true);
   });
 
   it('accepts a mask set inside a text object whose /G runs no text object', async () => {
@@ -458,7 +425,7 @@ describe('a soft mask set inside a text object may not run a text object of its 
       Resources: { Font: { F1: helvetica(doc) } },
     }), '/GS0 gs')));
     expect(clipped(await squareInk(bytes))).toBe(true);
-    expect(await sealRefuses(await storedCopy(await scenePdf(textAndMask('', (doc) => softMaskState(doc, textObject), '/GS0 gs'))))).toBe(false);
+    expect(await sealRefuses(await olderCopy(await scenePdf(textAndMask('', (doc) => softMaskState(doc, textObject), '/GS0 gs'))))).toBe(false);
   });
 
   it('accepts an ExtGState with no mask set inside a text object, beside a mask that holds text set outside one', async () => {
@@ -467,7 +434,7 @@ describe('a soft mask set inside a text object may not run a text object of its 
     const original = await scenePdf((doc) => ({
       content: `q BT /GS0 gs 7 Tr /F1 150 Tf 110 130 Td (H) Tj ET ${BLACK_SQUARE} Q /Fx Do`,
       resources: {
-        Font: { F1: helvetica(doc) }, ExtGState: { GS0: { Type: 'ExtGState', ca: 1, SMask: 'None' } },
+        Font: { F1: clipFont(doc) }, ExtGState: { GS0: { Type: 'ExtGState', ca: 1, SMask: 'None' } },
         XObject: { Fx: formOf(doc, 'q /GS0 gs Q', { Resources: { ExtGState: { GS0: softMaskState(doc, textObject) } } }) },
       },
     }));

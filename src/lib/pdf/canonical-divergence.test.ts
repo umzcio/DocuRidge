@@ -33,6 +33,7 @@ import {
 import {
   imageSquarePdf, layeredFormsPdf, markedSquarePdf, ocg, pngRows, softMaskedSquarePdf, squareFormPdf, squareImagePdf, tiledSquarePdf,
 } from './__fixtures__/resource-pdf';
+import { olderCopy, sealDocuments, sealOne } from './__fixtures__/stored-copy';
 
 function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true }> {
   if (!result.ok) throw new Error(`expected a canonical file, got the refusal ${result.key}`);
@@ -600,53 +601,6 @@ describe('a canonical copy stays a small multiple of its upload', () => {
     expect(() => assertCanonicalGrowth(cost(bound + 11), 10, upload)).toThrow(PdfComplexityError);
   });
 });
-
-/**
- * A canonical copy as an earlier version wrote it, before the resource
- * checks (resource-check.ts): each page's content form, drawn upright, with
- * every dictionary as uploaded, XObject /OC included.
- */
-async function olderCopy(original: Uint8Array): Promise<Uint8Array> {
-  const source = await PDFDocument.load(original);
-  isolatePageContents(source, pageTreeLeaves(source, { mode: 'source', maxPages: 10 }));
-  const drawn = await PDFDocument.create({ updateMetadata: false });
-  await appendUprightPages(drawn, source.getPages());
-  const out = await PDFDocument.create({ updateMetadata: false });
-  for (const page of await out.copyPages(drawn, drawn.getPageIndices())) out.addPage(page);
-  return out.save({ useObjectStreams: false });
-}
-
-/** Seal `bytes` as the one document of an envelope, with one signature on page 1. */
-function sealOne(bytes: Uint8Array, contentChecked?: boolean): Promise<Uint8Array> {
-  return sealDocuments([bytes], { contentChecked });
-}
-
-/** Seal `documents` as one envelope, with one signature on page 1 of the first. */
-function sealDocuments(
-  documents: Uint8Array[], options: { contentChecked?: boolean; imageDecodeBudgetBytes?: number } = {},
-): Promise<Uint8Array> {
-  const { contentChecked, imageDecodeBudgetBytes } = options;
-  const input: SealRenderInput = {
-    fieldFont: 'sans',
-    items: documents.map((bytes, i) => ({
-      bytes, ...(contentChecked ? { contentChecked } : {}),
-      fields: i > 0 ? [] : [{ type: 'SIGNATURE', page: 1, x: 0.6, y: 0.1, w: 0.3, h: 0.1, value: null, recipientId: 'r1' }],
-    })),
-    recipients: [{
-      id: 'r1', name: 'Alice', email: 'alice@example.com',
-      signatures: [{ imagePngBase64: solidPng(0, 0, 0, 8).toString('base64'), typedSignature: null, fieldId: 'f1' }],
-    }],
-    fieldsById: { f1: { type: 'SIGNATURE' } },
-    auditPage: {
-      id: 'e1', title: 'T', createdBy: null, org: null,
-      items: documents.map(() => ({ title: 'd.pdf', documentFile: { sha256: '0'.repeat(64) }, canonicalSha256: '1'.repeat(64) })),
-      recipients: [], fields: [], auditEvents: [],
-    },
-  };
-  return renderSealedEnvelope(input, async () => new TextEncoder().encode('{}'), {
-    ...(imageDecodeBudgetBytes !== undefined ? { imageDecodeBudgetBytes } : {}),
-  });
-}
 
 /** `raw` with dark noise in place of its values, so that half its Flate data is half the image. */
 const noise = (raw: Uint8Array) => raw.map((_, i) => (i * 37) & 0x3f);

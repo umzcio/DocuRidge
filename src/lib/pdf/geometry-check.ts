@@ -39,28 +39,22 @@
  *   - a shading's `/BBox`, if present: four numbers; an axial shading's
  *     `/Coords` four numbers and a radial one's six (pdf.js paints a
  *     placeholder for any other, PDFium the shading it reads). Its `/Domain`
- *     may not reach outside the `/Domain` of a Type 2 function it runs:
- *     pdf.js never clamps a Type 2 function's input, PDFium does;
+ *     has rules in colour-check.ts;
  *   - a function (`/FunctionType` 0, 2 or 3; Type 4 has rules of its own):
  *     its `/Domain` and `/Range` pairs of numbers, each pair in order; and
  *     by type what `functionFault` lists;
  *   - a Type3 font's `/FontMatrix`: six numbers (pdf.js falls back to
  *     thousandths, PDFium to whatever it read).
  *
- * Worker-side: pdf-lib and decode-limits.ts only. No prisma, env, crypto,
+ * Worker-side: pdf-lib and pdf-values.ts only. No prisma, env, crypto,
  * audit or logger imports, and no file reads.
  */
 
-import {
-  PDFArray, PDFContentStream, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFRef, PDFStream, decodePDFRawStream,
-  type PDFDocument, type PDFObject,
-} from 'pdf-lib';
-import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
+import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRef, PDFStream, type PDFDocument, type PDFObject } from 'pdf-lib';
+import { decodedAsPdfjs, dictionaryOf, directNumbers, isPlainDict } from './pdf-values';
 
 const N = (name: string) => PDFName.of(name);
 const SUBTYPE = N('Subtype');
-
-const isPlainDict = (value: unknown): value is PDFDict => value instanceof PDFDict && !(value instanceof PDFStream);
 
 /**
  * The numbers of `dict`'s `key`: an array, direct or by one reference,
@@ -70,14 +64,7 @@ const isPlainDict = (value: unknown): value is PDFDict => value instanceof PDFDi
 function numbersOf(doc: PDFDocument, dict: PDFDict, key: string): number[] | 'absent' | undefined {
   const raw = dict.get(N(key));
   if (raw === undefined) return 'absent';
-  const value = raw instanceof PDFRef ? doc.context.lookup(raw) : raw;
-  if (!(value instanceof PDFArray)) return undefined;
-  const numbers: number[] = [];
-  for (const entry of value.asArray()) {
-    if (!(entry instanceof PDFNumber)) return undefined;
-    numbers.push(entry.asNumber());
-  }
-  return numbers;
+  return directNumbers(raw instanceof PDFRef ? doc.context.lookup(raw) : raw);
 }
 
 /** Whether `dict`'s `key` is absent, or exactly `count` numbers. */
@@ -105,8 +92,7 @@ const orderedPairs = (numbers: readonly number[]) =>
 
 /** A function as a viewer reads one: a dictionary, or a stream's own. */
 function functionDict(doc: PDFDocument, value: PDFObject | undefined): PDFDict | undefined {
-  const resolved = value instanceof PDFRef ? doc.context.lookup(value) : value;
-  return resolved instanceof PDFStream ? resolved.dict : isPlainDict(resolved) ? resolved : undefined;
+  return dictionaryOf(value instanceof PDFRef ? doc.context.lookup(value) : value);
 }
 
 /** The `/Domain` of a Type 2 function, when it has the two numbers one must have; else undefined. */
@@ -147,21 +133,10 @@ function sampledFault(doc: PDFDocument, dict: PDFDict, stream: PDFStream | undef
   const bits = directNumber(dict, 'BitsPerSample');
   if (bits === undefined || !SAMPLE_BITS.has(bits)) return 'A sampled function\'s /BitsPerSample is not one viewers read alike';
   const needed = Math.ceil((size.reduce((product, n) => product * n, outputs) * bits) / 8);
-  let length: number;
-  try {
-    if (stream instanceof PDFRawStream) {
-      if (usesPredictor(doc, stream)) return 'A sampled function\'s data cannot be decoded as pdf.js decodes it';
-      length = decodePDFRawStream(stream).decode().length;
-    } else if (stream instanceof PDFContentStream) {
-      length = stream.getUnencodedContents().length;
-    } else {
-      return 'A sampled function is not a stream';
-    }
-  } catch (err) {
-    if (err instanceof PdfDecodeLimitError) throw err;
-    return 'A sampled function\'s data cannot be decoded as pdf.js decodes it';
-  }
-  return length < needed ? 'A sampled function has fewer samples than its /Size says' : undefined;
+  if (!stream) return 'A sampled function is not a stream';
+  const samples = decodedAsPdfjs(doc, stream);
+  if (!samples) return 'A sampled function\'s data cannot be decoded as pdf.js decodes it';
+  return samples.length < needed ? 'A sampled function has fewer samples than its /Size says' : undefined;
 }
 
 /**
@@ -235,9 +210,8 @@ function stitchingFault(doc: PDFDocument, dict: PDFDict): string | undefined {
 
 /**
  * What is wrong with a shading's arrays, or undefined (see the module
- * comment). `/Domain`'s own shape and order are held elsewhere; here only
- * that a well-formed one stays inside the `/Domain` of each Type 2 function
- * the shading runs, directly or as one of an array of functions.
+ * comment). Its `/Domain` is colour-check.ts's: the shape and order of it,
+ * and that it stays inside the `/Domain` of each function the shading runs.
  */
 function shadingFault(doc: PDFDocument, dict: PDFDict): string | undefined {
   if (!absentOrCount(doc, dict, 'BBox', 4)) return 'A shading\'s /BBox is not four numbers';
@@ -246,17 +220,6 @@ function shadingFault(doc: PDFDocument, dict: PDFDict): string | undefined {
   const coords = numbersOf(doc, dict, 'Coords');
   if (coords === 'absent' || coords?.length !== (type === 2 ? 4 : 6)) {
     return 'A shading\'s /Coords is not the four numbers an axial shading takes, or the six a radial one does';
-  }
-  const given = numbersOf(doc, dict, 'Domain');
-  const domain = given === 'absent' ? [0, 1] : given;
-  if (domain?.length !== 2) return undefined;
-  const raw = dict.get(N('Function'));
-  const fn = raw instanceof PDFRef ? doc.context.lookup(raw) : raw;
-  for (const entry of fn instanceof PDFArray ? fn.asArray() : [fn]) {
-    const inner = exponentialDomain(doc, functionDict(doc, entry));
-    if (inner && !(inner[0] <= Math.min(domain[0]!, domain[1]!) && Math.max(domain[0]!, domain[1]!) <= inner[1])) {
-      return 'A shading\'s /Domain reaches outside the /Domain of a function it runs';
-    }
   }
   return undefined;
 }

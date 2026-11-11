@@ -1,0 +1,157 @@
+/**
+ * The checks a canonical copy passes before anyone signs it, in the one
+ * order they run in. Signers review the copy in pdf.js; relying parties open
+ * the sealed file in Chrome or Edge (PDFium). Each check below refuses a
+ * copy the two would draw differently, and each lives in a module of its
+ * own; this one only says which run, in what order, under which budgets,
+ * for the two places that run them:
+ *
+ *   - canonicalize.ts, on the copy it has just written: all of them;
+ *   - seal-render.ts, on each copy it is about to seal:
+ *     `assertCopyResourcesDrawAlike` always, and
+ *     `assertCopyContentDrawsAlike` for a copy an earlier canonicalizer
+ *     wrote (a copy of the current version passed it, on these same bytes,
+ *     when it was written).
+ *
+ * So a rule added to either function is run at upload and, for every copy
+ * stored before it, at seal time, with no second list to keep in step:
+ * add it here, then bump CURRENT_CANONICAL_VERSION (canonical-result.ts) so
+ * that stored copies count as older.
+ *
+ * The order is cheapest first, so a copy that will be refused costs little:
+ *
+ *   1. dictionaries (resource-check.ts, and through it geometry-check.ts,
+ *      pattern-resources.ts and colour-check.ts). Nothing is decoded but
+ *      pattern cells, sampled functions, ICC profiles and calculator
+ *      programs, which are small;
+ *   2. content: every content stream is decoded and lexed once
+ *      (`CopyContent`, page-content.ts) for its graphics state and operands
+ *      (content-lexer.ts), then for its colour operators, then for its
+ *      inline images, whose data is read as both viewers read it
+ *      (stream-data-check.ts);
+ *   3. stream data: every other stream that is not an image, read both ways
+ *      (stream-data-check.ts);
+ *   4. images, read both ways (resource-check.ts): the most data by far;
+ *   5. pdf.js itself, over every page, and the fonts it draws from
+ *      (pdfjs-content-check.ts, pdfjs-font-check.ts): last, on a copy the
+ *      rest have bounded.
+ *
+ * Budgets. Each numbered step decodes under one budget of its own, so what
+ * a document may hold is what each kind of data is bounded to, not a sum
+ * that honest documents would share out: content and the dictionary rules'
+ * small streams under the general decode limits (decode-limits.ts), each
+ * decoded once; stream data and inline-image data under twice the general
+ * total, for the two readings; images under the image budget
+ * (IMAGE_DECODE_TOTAL_BYTES a document, and `imageBudget` across a seal);
+ * pdf.js under the general limits again (`boundPdfjsDecodes`), with a step
+ * budget for the fonts.
+ *
+ * A copy that fails is reported as a `CopyCheckError` saying which kind of
+ * fault it was: the upload refuses every kind alike, the seal words each.
+ * Decode and complexity limits, and a hidden layer (`SourcePolicyError`),
+ * pass through as they are.
+ *
+ * Worker-side: the check modules named above and decode-limits.ts. No
+ * prisma, env, crypto, audit or logger imports, and no file reads.
+ */
+
+import type { PDFDocument } from 'pdf-lib';
+import { PdfDecodeLimitError, withPdfDecodeBudget } from './decode-limits';
+import { CopyContent, GraphicsStateError, assertColourOperandsAgree, assertGraphicsStateBalanced } from './page-content';
+import { PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
+import {
+  ImageDecodeBudgetError, assertImagesDecodeAlike, assertResourcesDrawAlike, type ImageDecodeBudget,
+} from './resource-check';
+import { PdfComplexityError } from './seal-limits';
+import { SourcePolicyError } from './source-policy';
+import { assertInlineImagesReadAlike, assertStreamsReadAlike } from './stream-data-check';
+
+/**
+ * What kind of fault a copy has:
+ *
+ *   - `'graphics_state'`: content that pops a graphics state it did not
+ *     save, leaves a path or a text clip open, or cannot be read to its end
+ *     as every viewer reads it: it could hide or move what is drawn after
+ *     it, the signatures included;
+ *   - `'draws_differently'`: something pdf.js and other viewers draw
+ *     differently;
+ *   - `'stops_drawing'`: content pdf.js stops drawing partway, or cannot
+ *     draw at all;
+ *   - `'image_budget'`: the copies of one seal hold more image data than
+ *     one job may decode (`imageBudget`).
+ */
+export type CopyFault = 'graphics_state' | 'draws_differently' | 'stops_drawing' | 'image_budget';
+
+/** A canonical copy that one of the checks refuses. `reason` is what the check threw: for logs and tests, never shown to users. */
+export class CopyCheckError extends Error {
+  readonly code = 'pdf_copy_check';
+  constructor(readonly fault: CopyFault, readonly reason: unknown) {
+    super(`A canonical copy is refused (${fault}): ${reason instanceof Error ? reason.message : String(reason)}`);
+    this.name = 'CopyCheckError';
+  }
+}
+
+/** The fault an error of a check's own names, whatever step threw it. */
+function faultOf(err: unknown): CopyFault | undefined {
+  if (err instanceof GraphicsStateError) return 'graphics_state';
+  if (err instanceof ImageDecodeBudgetError) return 'image_budget';
+  if (err instanceof PdfjsContentError) return err.stopsDrawing ? 'stops_drawing' : 'draws_differently';
+  return undefined;
+}
+
+/**
+ * Run one check. A limit or a source-policy finding passes through; anything
+ * else it throws on the untrusted file (its own error, or pdf-lib's) is the
+ * copy's fault: the one the error names, else the step's.
+ */
+async function step(fault: CopyFault, check: () => Promise<void>): Promise<void> {
+  try {
+    await check();
+  } catch (err) {
+    if (
+      err instanceof PdfDecodeLimitError || err instanceof PdfComplexityError ||
+      err instanceof SourcePolicyError || err instanceof CopyCheckError
+    ) {
+      throw err;
+    }
+    throw new CopyCheckError(faultOf(err) ?? fault, err);
+  }
+}
+
+/**
+ * The dictionary rules (step 1 of the module comment). They decode next to
+ * nothing, so they run on every canonical copy at every seal, whatever
+ * version wrote it: a rule added here reaches stored copies at once.
+ * Throws `CopyCheckError`, a limit error, or `SourcePolicyError` for
+ * optional content that would hide something.
+ */
+export async function assertCopyResourcesDrawAlike(doc: PDFDocument): Promise<void> {
+  await step('draws_differently', () => withPdfDecodeBudget(async () => assertResourcesDrawAlike(doc)));
+}
+
+/**
+ * The content, data and pdf.js rules (steps 2 to 5 of the module comment),
+ * which decode the whole copy: run when it is written, and at seal time
+ * only for a copy an earlier canonicalizer wrote. `bytes` is the copy as
+ * stored (what pdf.js is given), `doc` the same bytes as pdf-lib loaded
+ * them. `imageBudget` is the image data the copies of one seal may still
+ * decode between them; without it only the per-document bound applies.
+ * Throws `CopyCheckError` or a limit error.
+ */
+export async function assertCopyContentDrawsAlike(
+  bytes: Uint8Array,
+  doc: PDFDocument,
+  options: { imageBudget?: ImageDecodeBudget } = {},
+): Promise<void> {
+  // One reading of the content for all three: each stream is decoded, and
+  // counted against the budget, once.
+  const content = new CopyContent(doc);
+  await withPdfDecodeBudget(async () => {
+    await step('graphics_state', async () => assertGraphicsStateBalanced(doc, content));
+    await step('draws_differently', async () => assertColourOperandsAgree(doc, content));
+  });
+  await step('draws_differently', () => assertInlineImagesReadAlike(doc, content));
+  await step('draws_differently', () => assertStreamsReadAlike(doc));
+  await step('draws_differently', () => assertImagesDecodeAlike(doc, options.imageBudget));
+  await step('stops_drawing', () => assertPdfjsDrawsAllContent(bytes, doc));
+}

@@ -29,13 +29,10 @@ import {
   type SealedContentDigest,
 } from './content-digest';
 import { uiToPdf } from './coords';
+import { CopyCheckError, assertCopyContentDrawsAlike, assertCopyResourcesDrawAlike, type CopyFault } from './copy-checks';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
-import { assertColourOperandsAgree, assertGraphicsStateBalanced } from './page-content';
-import {
-  ImageDecodeBudgetError, SEAL_IMAGE_DECODE_TOTAL_BYTES, assertImagesDecodeAlike, assertResourcesDrawAlike, type ImageDecodeBudget,
-} from './resource-check';
-import { PDFJS_CONTENT_SEAL_MESSAGE, PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
-import { assertStreamDataReadsAlike } from './stream-data-check';
+import { SEAL_IMAGE_DECODE_TOTAL_BYTES, type ImageDecodeBudget } from './resource-check';
+import { PDFJS_CONTENT_SEAL_MESSAGE } from './pdfjs-content-check';
 import { SealedContentStructureError, sealedMaxParseObjects } from './page-tree';
 import {
   PdfComplexityError,
@@ -98,10 +95,12 @@ export interface SealRenderInput {
     /**
      * Set by the parent only for a copy the current canonicalizer wrote and
      * checked: its row records CURRENT_CANONICAL_VERSION and these bytes
-     * are the ones the row names (seal.ts). Its content was checked for
-     * graphics-state balance when it was made, the same check on the same
-     * bytes, so the seal does not decode and lex it again. Unset, the copy
-     * is checked here.
+     * are the ones the row names (seal.ts). Its content, its data and
+     * pdf.js's reading of it were checked when it was made, the same checks
+     * on the same bytes (`assertCopyContentDrawsAlike`, copy-checks.ts), so
+     * the seal does not decode and lex it again. Unset, the copy is checked
+     * here: every copy of an older version, whose canonicalizer ran fewer
+     * of those checks.
      */
     contentChecked?: boolean;
   }>;
@@ -186,7 +185,7 @@ export async function renderSealedEnvelope(
   // the copied content would pop those brackets and leave its clip or
   // transform over the stamps; nor leaves a path or text clip open, which
   // pdf.js carries across a form's end. Each copy is checked for that before it is
-  // copied (assertGraphicsStateBalanced), including copies made before
+  // copied (copy-checks.ts), including copies made before
   // canonicalization refused such content. A copy the current canonicalizer
   // made (`contentChecked`) passed that same check when it was written; it
   // is not run again, so one seal job never decodes and lexes every
@@ -213,50 +212,19 @@ export async function renderSealedEnvelope(
       loadPdfWithDecodeLimits(item.bytes, { pageTreeMode: 'sealed', maxParseObjects: sealedMaxParseObjects() }),
     );
     await sourceStep(async () => assertCanonicalPages(source), CANONICAL_STRUCTURE_MESSAGE);
+    // And it must be drawn alike by pdf.js, which the signers reviewed it
+    // in, and by the viewers the sealed file will be opened in
+    // (copy-checks.ts). The dictionary rules decode next to nothing and run
+    // on every copy, so one added since a copy was stored still reaches it
+    // (copies made before they existed hold patterns, XObjects, soft masks
+    // and XObject /OC as uploaded). The rest decode the whole copy: its
+    // content, its stream and image data, and pdf.js's own reading of every
+    // page. A copy the current canonicalizer wrote passed them on these
+    // same bytes; one an earlier canonicalizer wrote is held to them here.
+    await copyStep(() => assertCopyResourcesDrawAlike(source));
     if (item.contentChecked !== true) {
-      await sourceStep(
-        () => withPdfDecodeBudget(async () => assertGraphicsStateBalanced(source)),
-        CANONICAL_GRAPHICS_STATE_MESSAGE,
-      );
-      // And that every colour operator has the operands its colour space
-      // takes, in every viewer (page-content.ts); a budget of its own, as
-      // it decodes the content again.
-      await sourceStep(
-        () => withPdfDecodeBudget(async () => assertColourOperandsAgree(source)),
-        CANONICAL_RESOURCES_MESSAGE,
-      );
-      // And that pdf.js draws all of it, as canonicalization now requires.
-      await sourceStep(async () => {
-        try {
-          await assertPdfjsDrawsAllContent(item.bytes, source);
-        } catch (err) {
-          // Not content cut short: a colour space or an ExtGState pdf.js
-          // replaced or dropped, which other viewers draw with.
-          if (err instanceof PdfjsContentError && (err.kind === 'colour_space_replaced' || err.kind === 'ext_gstate_dropped')) {
-            throw new SealedContentStructureError(CANONICAL_RESOURCES_MESSAGE);
-          }
-          throw err;
-        }
-      }, PDFJS_CONTENT_SEAL_MESSAGE);
-      // And that pdf.js decodes every image other viewers draw (resource-check.ts).
-      await sourceStep(async () => {
-        try {
-          await assertImagesDecodeAlike(source, imageBudget);
-        } catch (err) {
-          if (err instanceof ImageDecodeBudgetError) throw new SealedContentStructureError(CANONICAL_IMAGE_BUDGET_MESSAGE);
-          throw err;
-        }
-      }, CANONICAL_RESOURCES_MESSAGE);
-      // And that every other stream, and every inline image, holds data both
-      // read alike (stream-data-check.ts).
-      await sourceStep(() => assertStreamDataReadsAlike(source), CANONICAL_RESOURCES_MESSAGE);
+      await copyStep(() => assertCopyContentDrawsAlike(item.bytes, source, { imageBudget }));
     }
-    // Patterns, XObjects, soft masks and optional content pdf.js draws
-    // otherwise than other viewers (resource-check.ts). Copies made before
-    // that check hold them as uploaded, XObject /OC included. It reads
-    // dictionaries, decoding only tiling pattern cells and sampled
-    // functions, so it runs on every copy.
-    await sourceStep(() => withPdfDecodeBudget(async () => assertResourcesDrawAlike(source)), CANONICAL_RESOURCES_MESSAGE);
     // Every field must land on a page of its document. Send checks this
     // against the canonical page count; a field that still misses (a row
     // changed since) fails the seal rather than vanishing from it.
@@ -363,6 +331,31 @@ const CANONICAL_RESOURCES_MESSAGE =
 /** The fixed message for older copies whose images, together, decode past SEAL_IMAGE_DECODE_TOTAL_BYTES. */
 const CANONICAL_IMAGE_BUDGET_MESSAGE =
   "The envelope's documents were prepared by an earlier version of DocuRidge and hold too much image data to check in one seal, so it cannot be sealed.";
+
+/** The seal's fixed text for each kind of fault the copy checks find (copy-checks.ts). */
+const COPY_FAULT_MESSAGES: Record<CopyFault, string> = {
+  graphics_state: CANONICAL_GRAPHICS_STATE_MESSAGE,
+  draws_differently: CANONICAL_RESOURCES_MESSAGE,
+  stops_drawing: PDFJS_CONTENT_SEAL_MESSAGE,
+  image_budget: CANONICAL_IMAGE_BUDGET_MESSAGE,
+};
+
+/**
+ * Run copy checks as a `sourceStep`: a copy they refuse fails the seal with
+ * the fixed text for its fault, and anything else thrown on the untrusted
+ * file (optional content that would hide something, in a copy stored before
+ * that was refused) with the text for content viewers draw differently.
+ */
+function copyStep(checks: () => Promise<void>): Promise<void> {
+  return sourceStep(async () => {
+    try {
+      await checks();
+    } catch (err) {
+      if (err instanceof CopyCheckError) throw new SealedContentStructureError(COPY_FAULT_MESSAGES[err.fault]);
+      throw err;
+    }
+  }, CANONICAL_RESOURCES_MESSAGE);
+}
 
 /** The entries canonicalization writes on a page. `copyPages` would carry any other one into the seal. */
 const CANONICAL_PAGE_KEYS = new Set(['/Type', '/Parent', '/MediaBox', '/Resources', '/Contents', '/Annots']);

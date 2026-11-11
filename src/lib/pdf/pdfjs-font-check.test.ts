@@ -7,22 +7,17 @@
  * What FreeType draws for each program here was checked against PDFium 151
  * (pypdfium2); the reader tests (font-*.test.ts) pin it.
  */
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { PDFArray, PDFDict, PDFDocument, PDFName, type PDFRef } from 'pdf-lib';
 import { canonicalizeUploadedPdf } from './canonicalize';
-import { isolatePageContents } from './page-content';
-import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
-import {
-  PDFJS_CHARSTRING_OPERANDS_SHORT, PDFJS_CONTENT_SEAL_MESSAGE, PdfjsContentError, assertPdfjsDrawsAllContent,
-} from './pdfjs-content-check';
+import { SealedContentStructureError } from './page-tree';
+import { PDFJS_CHARSTRING_OPERANDS_SHORT, PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
 import { pdfjsPathBox } from './pdfjs-font-check';
-import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
-import { appendUprightPages } from './upright-page';
-import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 import {
   boxTextFont, cffFont, cidTrueTypeFont, fontPagePdf, fontPageStream, helveticaFont, trueTypeBox, trueTypeComposite, trueTypeFont,
   type1Box, type1CFont, type1Font, type1FontDict, type2Box, type Charstring,
 } from './__fixtures__/font-programs';
+import { olderCopy, sealOne } from './__fixtures__/stored-copy';
 
 type Fonts = (doc: PDFDocument) => Record<string, unknown>;
 
@@ -343,38 +338,6 @@ describe('an outline pdf.js sends is read as a path or not at all', () => {
 });
 
 describe('a stored copy with such a font is refused at seal time', () => {
-  /** A canonical copy of `original` as an older canonicalizer wrote it, with no font check. */
-  async function olderCopy(original: Uint8Array): Promise<Uint8Array> {
-    const source = await PDFDocument.load(original);
-    isolatePageContents(source, pageTreeLeaves(source, { mode: 'source', maxPages: 10 }));
-    const drawn = await PDFDocument.create({ updateMetadata: false });
-    await appendUprightPages(drawn, source.getPages());
-    const out = await PDFDocument.create({ updateMetadata: false });
-    for (const page of await out.copyPages(drawn, drawn.getPageIndices())) out.addPage(page);
-    return out.save({ useObjectStreams: false });
-  }
-
-  function seal(bytes: Uint8Array, contentChecked?: boolean): Promise<Uint8Array> {
-    const input: SealRenderInput = {
-      fieldFont: 'sans',
-      items: [{
-        bytes, ...(contentChecked ? { contentChecked } : {}),
-        fields: [{ type: 'SIGNATURE', page: 1, x: 0.1, y: 0.1, w: 0.3, h: 0.1, value: null, recipientId: 'r1' }],
-      }],
-      recipients: [{
-        id: 'r1', name: 'Alice', email: 'alice@example.com',
-        signatures: [{ imagePngBase64: solidPng(0, 0, 0, 8).toString('base64'), typedSignature: null, fieldId: 'f1' }],
-      }],
-      fieldsById: { f1: { type: 'SIGNATURE' } },
-      auditPage: {
-        id: 'e1', title: 'T', createdBy: null, org: null,
-        items: [{ title: 'd.pdf', documentFile: { sha256: '0'.repeat(64) }, canonicalSha256: '1'.repeat(64) }],
-        recipients: [], fields: [], auditEvents: [],
-      },
-    };
-    return renderSealedEnvelope(input, vi.fn(async () => new TextEncoder().encode('{}')));
-  }
-
   it.each([
     ['a CFF glyph pdf.js empties', show('(B)'), cff([-107, 'callsubr', 'endchar'], chain(11, 107, type2Box()))],
     ['a TrueType glyph its repair empties', show('<0002>'), trueType([trueTypeComposite(1, -2)])],
@@ -382,15 +345,16 @@ describe('a stored copy with such a font is refused at seal time', () => {
       (doc: PDFDocument) => ({ Font: { F1: helveticaFont(doc) } })],
   ] as Array<[string, string, Fonts]>)('%s', async (_name, content, resources) => {
     const stored = await olderCopy(await fontPagePdf(content, resources));
-    const err = await seal(stored).catch((e: unknown) => e);
+    const err = await sealOne(stored).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(SealedContentStructureError);
-    expect((err as Error).message).toBe(PDFJS_CONTENT_SEAL_MESSAGE);
+    // The viewers draw on, each its own glyphs: not content pdf.js stops drawing.
+    expect((err as Error).message).toBe("A document's canonical copy has content that viewers would draw differently, so it cannot be sealed.");
   });
 
   it('seals an older copy whose fonts the viewers read alike', async () => {
     const stored = await olderCopy(await fontPagePdf(`${show('(AB)')} q BT 7 Tr /F2 100 Tf 100 300 Td (A) Tj ET Q`, (doc) => ({
       Font: { F1: type1CFont(doc, cffFont([[...type2Box(), 'endchar'], [...type2Box([300, 300, 400, 400]), 'endchar']])), F2: boxTextFont(doc) },
     })));
-    expect((await seal(stored)).length).toBeGreaterThan(stored.length);
+    expect((await sealOne(stored)).length).toBeGreaterThan(stored.length);
   });
 });

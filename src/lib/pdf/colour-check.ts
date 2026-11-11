@@ -62,19 +62,17 @@
  * as a page's. Decodes ICC profiles and Type 4 programs, which are small:
  * run under a decode budget.
  *
- * Worker-side: pdf-lib, decode-limits.ts and the two pure readers. No
- * prisma, env, crypto, audit or logger imports, and no file reads.
+ * Worker-side: pdf-lib, pdf-values.ts and the two pure readers
+ * (icc-profile.ts, ps-function.ts). No prisma, env, crypto, audit or logger
+ * imports, and no file reads.
  */
 
 import {
-  PDFArray, PDFBool, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString,
-  decodePDFRawStream, type PDFDocument, type PDFObject,
+  PDFArray, PDFBool, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRef, PDFStream, PDFString, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
-import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
 import { iccProfileFault } from './icc-profile';
+import { ResourceDrawError, decodedAsPdfjs, dictionaryOf, directNumbers, everyContainer, isPlainDict } from './pdf-values';
 import { postScriptFunctionFault } from './ps-function';
-import { ResourceDrawError } from './resource-check';
-import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 
 const N = (name: string) => PDFName.of(name);
 const DEVICE_COMPONENTS = new Map([['DeviceGray', 1], ['DeviceRGB', 3], ['DeviceCMYK', 4]]);
@@ -82,12 +80,7 @@ const DEVICE_BY_COMPONENTS: Record<number, string> = { 1: 'DeviceGray', 3: 'Devi
 const DEFAULT_SPACES: ReadonlyArray<readonly [string, number]> = [['DefaultGray', 1], ['DefaultRGB', 3], ['DefaultCMYK', 4]];
 /** Nesting of colour spaces (an /Indexed over a /Separation over ...) and of stitched functions this check follows. */
 const MAX_SPACE_DEPTH = 8;
-/** Nesting of direct dictionaries and arrays the walk descends. */
-const MAX_DIRECT_DEPTH = 256;
 
-const isPlainDict = (value: unknown): value is PDFDict => value instanceof PDFDict && !(value instanceof PDFStream);
-const dictionaryOf = (value: unknown): PDFDict | undefined =>
-  value instanceof PDFStream ? value.dict : isPlainDict(value) ? value : undefined;
 const nameOf = (value: unknown): string | undefined => (value instanceof PDFName ? value.decodeText() : undefined);
 
 /**
@@ -168,54 +161,6 @@ function deviceComponents(doc: PDFDocument, value: PDFObject | undefined): numbe
 }
 
 /**
- * Every dictionary and array of `doc`: each indirect object (a stream's
- * dictionary, with the stream), and each one nested directly in another.
- * Bounded by PDF_MAX_SEAL_OBJECTS, as the other whole-file walks are.
- */
-function* everyContainer(doc: PDFDocument): Generator<{ dict?: PDFDict; array?: PDFArray; stream?: PDFStream }> {
-  const maxObjects = getPdfSealLimits().maxSealObjects;
-  const seen = new Set<PDFObject>();
-  const pending: Array<{ object: PDFObject; depth: number }> = doc.context
-    .enumerateIndirectObjects()
-    .map(([, object]) => ({ object, depth: 0 }));
-  let visits = 0;
-  while (pending.length) {
-    const { object, depth } = pending.pop()!;
-    const dict = object instanceof PDFStream ? object.dict : object instanceof PDFDict ? object : undefined;
-    if (!dict && !(object instanceof PDFArray)) continue;
-    if (seen.has(object)) continue;
-    seen.add(object);
-    if (++visits > maxObjects || depth > MAX_DIRECT_DEPTH) {
-      throw new PdfComplexityError('seal_objects', `PDF pages reach more than ${maxObjects} objects`);
-    }
-    if (dict) yield object instanceof PDFStream ? { dict, stream: object } : { dict };
-    else yield { array: object as PDFArray };
-    // References are not followed: every indirect object is visited anyway.
-    for (const child of dict ? dict.values() : (object as PDFArray).asArray()) {
-      if (child instanceof PDFDict || child instanceof PDFArray) pending.push({ object: child, depth: depth + 1 });
-    }
-  }
-}
-
-/** A stream's decoded data, or undefined when pdf-lib cannot decode it as pdf.js does. */
-function decoded(doc: PDFDocument, stream: PDFStream): Uint8Array | undefined {
-  try {
-    if (!(stream instanceof PDFRawStream) || usesPredictor(doc, stream)) return undefined;
-    return decodePDFRawStream(stream).decode();
-  } catch (err) {
-    if (err instanceof PdfDecodeLimitError) throw err;
-    return undefined;
-  }
-}
-
-/** The entries of `value` as numbers when it is an array of direct numbers, else undefined. */
-function directNumbers(value: PDFObject | undefined): number[] | undefined {
-  if (!(value instanceof PDFArray)) return undefined;
-  const entries = value.asArray();
-  return entries.every((entry) => entry instanceof PDFNumber) ? entries.map((entry) => (entry as PDFNumber).asNumber()) : undefined;
-}
-
-/**
  * Throws `ResourceDrawError` unless every colour space, function, shading
  * and transfer function of `doc` is one pdf.js and PDFium turn into the same
  * colours (see the module comment). Called by `assertResourcesDrawAlike`,
@@ -241,7 +186,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     if (shape) return shape;
     const domain = directNumbers(resolve(fn.dict.get(N('Domain'))));
     const range = directNumbers(resolve(fn.dict.get(N('Range'))));
-    const program = decoded(doc, fn);
+    const program = decodedAsPdfjs(doc, fn);
     const fault = !domain || !range
       ? 'a /Domain or /Range that is not an array of direct numbers'
       : !program ? 'data that cannot be decoded as pdf.js decodes it' : postScriptFunctionFault(program, domain, range);
@@ -274,7 +219,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       refuse('An /ICCBased colour space has an /Alternate other than the device space of its /N');
     }
     if (!profiles.has(profile)) {
-      const data = decoded(doc, profile);
+      const data = decodedAsPdfjs(doc, profile);
       profiles.set(profile, data ? iccProfileFault(data, components) : 'cannot be decoded as pdf.js decodes it');
     }
     const fault = profiles.get(profile);

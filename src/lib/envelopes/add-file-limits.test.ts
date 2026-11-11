@@ -82,7 +82,7 @@ describe('addEnvelopeFile canonical copy', () => {
         sha256: 'a'.repeat(64),
         canonicalStoragePath: `org1/canonical/${'c'.repeat(64)}.pdf`,
         canonicalSha256: 'c'.repeat(64),
-        canonicalVersion: 5,
+        canonicalVersion: 6,
         canonicalPageCount: 2,
         canonicalSealCost: { pages: 2, objects: 40, bytes: 100 },
       }),

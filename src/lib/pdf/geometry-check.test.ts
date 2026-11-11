@@ -197,7 +197,8 @@ describe('geometry arrays: shadings', () => {
     expect(await verdict(mesh)).toBe('ok');
   });
 
-  // pdf.js never clamps a Type 2 function's input to its /Domain; PDFium does.
+  // pdf.js never clamps a Type 2 function's input to its /Domain; PDFium does
+  // (the rule is colour-check.ts's, which holds any function's /Domain to it).
   it.each<[string, Record<string, unknown>, boolean]>([
     ['the default over a function of 0 to 1', {}, true],
     ['0 to 2 over a function of 0 to 2', { Domain: [0, 2], Function: exponential({ Domain: [0, 2] }) }, true],
@@ -206,7 +207,7 @@ describe('geometry arrays: shadings', () => {
     ['0 to 2 over an array of functions, one of 0 to 1', { Domain: [0, 2], Function: [exponential({ Domain: [0, 2] }), exponential()] }, false],
   ])('a shading\'s /Domain: %s', async (_name, over, accepted) => {
     const result = await verdict(() => ({ Shading: { Sh0: axialShading(over) } }));
-    expect(result).toBe(accepted ? 'ok' : 'A shading\'s /Domain reaches outside the /Domain of a function it runs');
+    expect(result).toBe(accepted ? 'ok' : 'A shading\'s /Domain runs past its function\'s');
   });
 });
 
@@ -366,11 +367,13 @@ describe('geometry arrays: functions', () => {
       .toBe('A Type 2 function\'s /C0 and /C1 are not numbers, as many in each');
   });
 
-  it('leaves a Type 4 function, which has rules of its own, alone', async () => {
-    const calculator: Build = (doc) => ({
-      ColorSpace: { CS0: ['Separation', 'Spot', 'DeviceGray', streamOf(doc, '{ }', { FunctionType: 4, Domain: [1, 0], Range: [0] })] },
+  it('leaves a Type 4 function to rules of its own (colour-check.ts)', async () => {
+    const calculator = (dict: Record<string, unknown>): Build => (doc) => ({
+      ColorSpace: { CS0: ['Separation', 'Spot', 'DeviceGray', streamOf(doc, '{ }', { FunctionType: 4, ...dict })] },
     });
-    expect(await verdict(calculator)).toBe('ok');
+    expect(await verdict(calculator({ Domain: [0, 1], Range: [0, 1] }))).toBe('ok');
+    expect(await verdict(calculator({ Domain: [1, 0], Range: [0] })))
+      .toBe('A PostScript calculator function (/FunctionType 4) has a /Domain or /Range that is not pairs of numbers in order');
   });
 });
 

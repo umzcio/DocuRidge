@@ -5,6 +5,9 @@ import { axialShading, formOf, helvetica, objectRef, streamOf, tilingOf, type3Fo
 
 type Build = (doc: PDFDocument) => Record<string, unknown>;
 
+/** A one-component colour space that only resources can name, and that every viewer converts alike. */
+const SPOT = ['Separation', 'Spot', 'DeviceGray', { FunctionType: 2, Domain: [0, 1], C0: [1], C1: [0], N: 1 }];
+
 /** What `assertResourcesDrawAlike` says of a page whose resources are `build`'s: 'ok', or the refusal's message. */
 async function verdict(build: Build): Promise<string> {
   const doc = await PDFDocument.create();
@@ -25,7 +28,7 @@ const cellWith = (cell: string, own: (doc: PDFDocument) => unknown): Build => (d
   ExtGState: { GS0: { Type: 'ExtGState', ca: 0 } },
   Shading: { Sh0: axialShading() },
   Font: { F1: helvetica(doc) },
-  ColorSpace: { Cs1: ['CalGray', { WhitePoint: [1, 1, 1] }] },
+  ColorSpace: { Cs1: SPOT },
   Properties: { MC0: { Type: 'OCG', Name: 'Layer' } },
   Pattern: { P1: tilingOf(doc, cell, { Resources: own(doc) }), P2: tilingOf(doc, '') },
 });
@@ -43,13 +46,13 @@ describe('a tiling pattern\'s cell names only resources of the pattern\'s own', 
     ['`sh`', '/Sh0 sh', 'Shading', () => ({ Sh0: axialShading() })],
     ['`Tf`', 'BT /F1 12 Tf ET', 'Font', (doc) => ({ F1: helvetica(doc) })],
     ['text shown with no `Tf` of the cell\'s own', 'BT (a) Tj ET', 'Font', (doc) => ({ F1: helvetica(doc) })],
-    ['`cs` naming a colour space', '/Cs1 cs 0 sc', 'ColorSpace', () => ({ Cs1: ['CalGray', { WhitePoint: [1, 1, 1] }] })],
+    ['`cs` naming a colour space', '/Cs1 cs 0 sc', 'ColorSpace', () => ({ Cs1: SPOT })],
     ['`CS` naming one by an inline-image abbreviation, which PDFium looks up', '/G CS', 'ColorSpace', () => ({ G: ['DeviceGray'] })],
     ['`scn` naming a pattern', '/Pattern cs /P2 scn', 'Pattern', (doc) => ({ P2: tilingOf(doc, '') })],
     ['`BDC` naming a property list', '/OC /MC0 BDC EMC', 'Properties', () => ({ MC0: { Type: 'OCG', Name: 'Layer' } })],
     ['`DP` naming a property list', '/Tag /MC0 DP', 'Properties', () => ({ MC0: { Type: 'OCG', Name: 'Layer' } })],
-    ['an inline image naming its colour space', 'BI /W 1 /H 1 /BPC 8 /CS /Cs1 ID x EI', 'ColorSpace', () => ({ Cs1: ['CalGray', { WhitePoint: [1, 1, 1] }] })],
-    ['an inline image whose /Indexed space names its base', 'BI /W 1 /H 1 /BPC 8 /CS [/I /Cs1 0 <00>] ID x EI', 'ColorSpace', () => ({ Cs1: ['CalGray', { WhitePoint: [1, 1, 1] }] })],
+    ['an inline image naming its colour space', 'BI /W 1 /H 1 /BPC 8 /CS /Cs1 ID x EI', 'ColorSpace', () => ({ Cs1: SPOT })],
+    ['an inline image whose /Indexed space names its base', 'BI /W 1 /H 1 /BPC 8 /CS [/I /Cs1 0 <00>] ID x EI', 'ColorSpace', () => ({ Cs1: SPOT })],
   ])('refuses a cell that runs %s against a category only the page holds', async (_name, cell, category, entries) => {
     expect(await verdict(cellWith(cell, () => ({})))).toBe(lacks(category));
     expect(await verdict(cellWith(cell, () => undefined))).toBe(NONE);

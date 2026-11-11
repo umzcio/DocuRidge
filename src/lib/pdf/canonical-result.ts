@@ -95,14 +95,51 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      counted; copies of earlier versions were never decoded so, and the
  *      seal decodes theirs, within 8 GiB across the envelope.
  *      And pdf.js's evaluator is run over every page of a version 5 copy
- *      (canonicalize.ts step 12, pdfjs-content-check.ts): a copy is refused
+ *      (pdfjs-content-check.ts): a copy is refused
  *      when pdf.js drops the rest of a content stream at an operator it
  *      throws on, draws a Type3 glyph empty, or sets an uncoloured tiling
  *      pattern with no colour (`/Pattern cs /P0 scn`, which its canvas
  *      cannot paint). Copies of earlier versions were never run through
  *      it, so the seal runs it on them and refuses one it stops drawing.
+ *   6. More that pdf.js (the signer's view) and PDFium (Chrome, Edge) read
+ *      differently is refused; copy-checks.ts lists every check and the
+ *      order they run in, at upload and at the seal alike. In content:
+ *      operands the two pair with operators differently (a keyword pdf.js
+ *      does not know after operands, a fixed-arity operator with too few
+ *      or too many, an operand of another kind than its operator takes, a
+ *      `null`); a soft mask set inside a text object whose /G runs a text
+ *      object; a colour operator whose space the resources do not hold, or
+ *      whose operands that space does not take; an inline image whose
+ *      dictionary, data or end the two read differently. In data: a Flate
+ *      or LZW stage that zlib, or PDFium's LZW reader, reads otherwise than
+ *      pdf.js (in every stream, image and inline image); a stream that is
+ *      not an image under a filter not all decode alike; an image, mask or
+ *      soft mask with less data than its dictionary sizes; an image filter
+ *      anywhere but last in its chain. From pdf.js's own reading: a tiling
+ *      pattern, a colour space, an ExtGState or an image it drops or
+ *      replaces, a shown glyph it outlines otherwise than its font program
+ *      does in FreeType, and text that clips in a font it has no outlines
+ *      for. And every /ICCBased colour space is rewritten to the space
+ *      pdf.js reads it as, so a version 6 copy carries no ICC profile.
+ *      Copies of earlier versions were held to none of these, so the seal
+ *      runs all of them on such a copy (`assertCopyContentDrawsAlike`) and
+ *      refuses one that fails. Their profiles stay, as rewriting them would
+ *      change the bytes the stored hash names, and must be ones that can
+ *      shift colours but neither show nor hide (icc-profile.ts).
+ *      Added with these, and run at every seal on copies of any version
+ *      because they read dictionaries alone (`assertCopyResourcesDrawAlike`):
+ *      /F, /DP, /FFilter or /FDecodeParms on any stream; an LZW
+ *      /EarlyChange other than 0 or 1; a /BitsPerComponent other than 1, 2,
+ *      4, 8 or 16; an image in a colour space named through the resources;
+ *      the numbers and number arrays of patterns, forms, shadings,
+ *      functions and Type3 fonts (geometry-check.ts); a tiling pattern's
+ *      cell that names resources the pattern does not hold
+ *      (pattern-resources.ts); and the colour rules of colour-check.ts
+ *      (/CalGray, a /Lab image's /Decode, /Default* spaces, /Separation
+ *      /None, PostScript calculator functions, a shading's /Domain and
+ *      /Background, an ExtGState's /TR and /TR2).
  */
-export const CURRENT_CANONICAL_VERSION = 5;
+export const CURRENT_CANONICAL_VERSION = 6;
 
 /** Shown to the sender for each refusal; the child's own text never is (but see parseCanonicalizeResult). */
 export const CANONICAL_REFUSAL_MESSAGES: Record<CanonicalRefusalKey, string> = {

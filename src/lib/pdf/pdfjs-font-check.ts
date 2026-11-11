@@ -99,6 +99,7 @@ import {
 } from './font-outline';
 import { TrueTypeProgram, sfntFlavour, sfntGlyphCount, sfntTable, sfntUnitsPerEm } from './font-truetype';
 import { Type1Program } from './font-type1';
+import { latin1, withIncrementalUpdate, type UpdateObject } from './pdf-update';
 
 /** How far apart, in ems, a side of two control boxes may be. */
 export const GLYPH_BOX_TOLERANCE = 0.02;
@@ -117,8 +118,8 @@ export interface FontFinding {
   detail: string;
 }
 
-/** An operator list as pdf.js's API returns it. */
-interface OperatorListIR {
+/** An operator list as pdf.js's API returns it, or as a tiling pattern's IR carries its cell's. */
+export interface OperatorListIR {
   fnArray: number[];
   argsArray: unknown[];
 }
@@ -188,7 +189,6 @@ interface TextState {
 
 const N = (name: string) => PDFName.of(name);
 const FONT_FILE_KEYS = ['FontFile', 'FontFile2', 'FontFile3'];
-const latin1 = (text: string) => Buffer.from(text, 'latin1');
 
 /** A font program read as FreeType reads it. */
 type Original =
@@ -378,10 +378,8 @@ export class PdfjsFontCheck {
     const { doc } = this;
     const probes = embeddedFonts(doc);
     if (probes.length === 0) return bytes;
-    const tail = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).subarray(-64).toString('latin1');
-    const startxref = /startxref\s+(\d+)\s+%%EOF\s*$/.exec(tail);
     const rootRef = doc.context.trailerInfo.Root;
-    if (!startxref || !(rootRef instanceof PDFRef)) return bytes;
+    if (!(rootRef instanceof PDFRef)) return bytes;
     const catalog = doc.context.lookup(rootRef);
     if (!(catalog instanceof PDFDict)) return bytes;
     const pagesRef = catalog.get(N('Pages'));
@@ -391,11 +389,11 @@ export class PdfjsFontCheck {
     if (!(pagesRef instanceof PDFRef) || !(count instanceof PDFNumber) || count.asNumber() !== pageCount) return bytes;
 
     let next = doc.context.largestObjectNumber + 1;
-    const first = next;
-    const objects: string[] = [];
+    const objects: UpdateObject[] = [];
     const add = (body: string): PDFRef => {
-      objects.push(body);
-      return PDFRef.of(next++);
+      const ref = PDFRef.of(next++);
+      objects.push({ ref, body: [latin1(body)] });
+      return ref;
     };
     for (const probe of probes) if (probe.copy) probe.ref = add(probe.copy.toString());
     const stream = `BT ${probes.map((_, i) => `/P${i} 1 Tf`).join(' ')} ET`;
@@ -410,21 +408,11 @@ export class PdfjsFontCheck {
     newCatalog.set(N('Pages'), newPagesRef);
     const newRootRef = add(newCatalog.toString());
 
-    const parts: Uint8Array[] = [bytes, latin1('\n')];
-    let offset = bytes.length + 1;
-    let xref = `xref\n${first} ${objects.length}\n`;
-    objects.forEach((body, i) => {
-      const object = latin1(`${first + i} 0 obj\n${body}\nendobj\n`);
-      xref += `${String(offset).padStart(10, '0')} 00000 n \n`;
-      parts.push(object);
-      offset += object.length;
-    });
-    xref += `trailer\n<< /Size ${next} /Root ${newRootRef.toString()} /Prev ${startxref[1]} >>\nstartxref\n${offset}\n%%EOF\n`;
-    parts.push(latin1(xref));
+    const updated = withIncrementalUpdate(bytes, objects, { size: next, root: newRootRef });
+    if (!updated) return bytes;
     this.probes = probes;
     this.realPages = pageCount;
-    // pdf.js takes a plain Uint8Array only.
-    return new Uint8Array(Buffer.concat(parts));
+    return updated;
   }
 
   /** The pages of the document itself, of the `numPages` pdf.js counts in what it was given. */

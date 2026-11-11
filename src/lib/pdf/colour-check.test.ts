@@ -11,12 +11,10 @@ import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber } from 
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import { assertColourResourcesDrawAlike, colourSpaceShape, rewriteIccBasedColourSpaces } from './colour-check';
 import { colourOperandFault, colourProgram, type OperandSpace } from './content-lexer';
-import { GraphicsStateError, assertColourOperandsAgree, isolatePageContents } from './page-content';
-import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
+import { assertColourOperandsAgree } from './page-content';
+import { SealedContentStructureError } from './page-tree';
 import { PDFJS_COLOUR_SPACE_REPLACED, PDFJS_EXT_GSTATE_DROPPED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
 import { ResourceDrawError, assertResourcesDrawAlike } from './resource-check';
-import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
-import { appendUprightPages } from './upright-page';
 import { inkFraction, rasterPage } from './__fixtures__/raster';
 import { SQUARE_REGION } from './__fixtures__/divergence-pdf';
 import {
@@ -24,7 +22,7 @@ import {
   exponential, grayProfile, iccBased, rgbProfile, separation, shadingCase, spaceFill, spaceImage, stateCase, stream,
   type ColourCase,
 } from './__fixtures__/colour-pdf';
-import { solidPng } from '../verify/__fixtures__/sealed-pdf';
+import { olderCopy, sealOne } from './__fixtures__/stored-copy';
 
 const REFUSED = { ok: false, key: 'unreadable_pdf' };
 const upload = async (build: ColourCase) => canonicalizeUploadedPdf(await colourPdf(build));
@@ -44,37 +42,8 @@ const drawsAlike = async (build: ColourCase): Promise<'ok' | string> => {
 };
 const ink = async (bytes: Uint8Array) => inkFraction(await rasterPage(bytes), SQUARE_REGION);
 
-/** A canonical copy as a version before these rules wrote it: every colour space, function and ExtGState as uploaded. */
-async function olderCopy(original: Uint8Array): Promise<Uint8Array> {
-  const source = await PDFDocument.load(original);
-  isolatePageContents(source, pageTreeLeaves(source, { mode: 'source', maxPages: 10 }));
-  const drawn = await PDFDocument.create({ updateMetadata: false });
-  await appendUprightPages(drawn, source.getPages());
-  const out = await PDFDocument.create({ updateMetadata: false });
-  for (const page of await out.copyPages(drawn, drawn.getPageIndices())) out.addPage(page);
-  return out.save({ useObjectStreams: false });
-}
-
-/** Seal `bytes` as an envelope's one document, as a copy the current canonicalizer did not check. */
-function seal(bytes: Uint8Array): Promise<Uint8Array> {
-  const input: SealRenderInput = {
-    fieldFont: 'sans',
-    items: [{ bytes, fields: [{ type: 'SIGNATURE', page: 1, x: 0.6, y: 0.1, w: 0.3, h: 0.1, value: null, recipientId: 'r1' }] }],
-    recipients: [{
-      id: 'r1', name: 'Alice', email: 'alice@example.com',
-      signatures: [{ imagePngBase64: solidPng(0, 0, 0, 8).toString('base64'), typedSignature: null, fieldId: 'f1' }],
-    }],
-    fieldsById: { f1: { type: 'SIGNATURE' } },
-    auditPage: {
-      id: 'e1', title: 'T', createdBy: null, org: null,
-      items: [{ title: 'd.pdf', documentFile: { sha256: '0'.repeat(64) }, canonicalSha256: '1'.repeat(64) }],
-      recipients: [], fields: [], auditEvents: [],
-    },
-  };
-  return renderSealedEnvelope(input, async () => new TextEncoder().encode('{}'));
-}
 const sealRefused = async (original: Uint8Array) =>
-  (await seal(await olderCopy(original)).catch((e: unknown) => e)) instanceof SealedContentStructureError;
+  (await sealOne(await olderCopy(original)).catch((e: unknown) => e)) instanceof SealedContentStructureError;
 
 /** The tint transform of a two-ink /DeviceN space, as Adobe's PDF library writes them (`cvr`, `roll`, `index`). */
 const TWO_INK_MIX = '{ 2 copy 0.9 mul 1.000000 cvr exch sub exch 0.2 mul 1.000000 cvr exch sub mul 1.000000 cvr exch sub 3 1 roll '
@@ -272,7 +241,6 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
       ['a pattern space takes anything', '/Pattern cs /P0 scn 1 0 0 /P1 scn', undefined],
       ['restored by Q', 'q 0 0 0 rg Q 1 sc', undefined],
       ['an unresolved name', '/Nope cs', 'colour_space_unresolved'],
-      ['a non-name operand', '5 cs', 'colour_space_unresolved'],
       ['/RGB', '/RGB cs 0 0 0 sc', 'colour_space_unresolved'],
       ['/DeviceRGBA', '/DeviceRGBA cs', 'colour_space_unresolved'],
       ['a resolved four-component space', '/CS0 cs 0 0 0 1 scn', undefined],
@@ -286,6 +254,11 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
       expect(fault(content, {
         CS0: { components: 4, tint: false }, T0: { components: 1, tint: true }, I0: { components: 1, tint: false, high: 3 }, U0: 'unknown',
       })).toBe(expected);
+    });
+
+    it('has no program for a stream whose `cs` is given something other than a name', () => {
+      // The operand rules refuse such a stream as unreadable before any colour rule reads it.
+      expect(colourProgram(new TextEncoder().encode('5 cs'))).toBeUndefined();
     });
 
     it('hands the current spaces to each Do and gs', () => {
@@ -305,7 +278,7 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
       resources: { ExtGState: { GS0: { SMask: { S: 'Luminosity', G: stream(doc, group, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Group: { S: 'Transparency', CS: 'DeviceGray' } }) } } } },
     });
     // Three operands fit the caller's /DeviceRGB (pdf.js) and not the initial /DeviceGray (PDFium).
-    await expect(colourDocument(masked('1 1 1 sc 0 0 600 800 re f')).then(assertColourOperandsAgree)).rejects.toBeInstanceOf(GraphicsStateError);
+    await expect(colourDocument(masked('1 1 1 sc 0 0 600 800 re f')).then((doc) => assertColourOperandsAgree(doc))).rejects.toBeInstanceOf(ResourceDrawError);
     assertColourOperandsAgree(await colourDocument(masked('1 g 0 0 600 800 re f')));
   });
 });
@@ -400,7 +373,7 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
       const honest = await colourPdf(spaceFill((doc) => iccBased(doc, rgbProfile(), 3, { Alternate: 'DeviceRGB' }), '/CS0 cs 0 0 0 sc'));
       const older = await olderCopy(honest);
       expect(holdsIccBased(older)).toBe(true);
-      expect(await ink(await seal(older))).toBeGreaterThan(0.99);
+      expect(await ink(await sealOne(older))).toBeGreaterThan(0.99);
       expect(await sealRefused(await colourPdf(spaceFill((doc) => iccBased(doc, rgbProfile(TONE.reversed), 3), '/CS0 cs 0 0 0 sc')))).toBe(true);
     });
   });

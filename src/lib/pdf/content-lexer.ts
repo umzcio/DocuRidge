@@ -1347,16 +1347,7 @@ class GlyphBounds {
  * stops reading it (a stream it cannot read is refused on its own).
  */
 export function runsXObject(bytes: Uint8Array): boolean {
-  try {
-    const preprocessor = new Preprocessor(bytes);
-    for (let operation = preprocessor.read(); operation !== undefined; operation = preprocessor.read()) {
-      if (operation.operator === 'Do') return true;
-    }
-  } catch (err) {
-    if (err instanceof Stop || err instanceof RangeError) return false;
-    throw err;
-  }
-  return false;
+  return runsOperator(bytes, RUNS_XOBJECT);
 }
 
 /**
@@ -1443,6 +1434,30 @@ export function graphicsStateBalance(
   bytes: Uint8Array,
   options: { glyph?: boolean; runByGlyph?: boolean } = {},
 ): GraphicsStateBalance {
+  return balanceOf(bytes, options, undefined);
+}
+
+/**
+ * `graphicsStateBalance`, and from the same reading of the stream its
+ * `contentFacts`, for a caller that needs both: lexing is most of what a
+ * content check costs, and a stream read once for its balance need not be
+ * read again for what else it holds. `facts` is given only for a stream
+ * that is `'balanced'`.
+ */
+export function readContent(
+  bytes: Uint8Array,
+  options: { glyph?: boolean; runByGlyph?: boolean } = {},
+): { balance: GraphicsStateBalance; facts?: ContentFacts } {
+  const collector = new FactsCollector();
+  const balance = balanceOf(bytes, options, collector);
+  return balance === 'balanced' ? { balance, facts: collector.facts() } : { balance };
+}
+
+function balanceOf(
+  bytes: Uint8Array,
+  options: { glyph?: boolean; runByGlyph?: boolean },
+  collector: FactsCollector | undefined,
+): GraphicsStateBalance {
   const glyph = options.glyph === true;
   const noTextObjects = glyph || options.runByGlyph === true;
   let depth = 0;
@@ -1454,9 +1469,11 @@ export function graphicsStateBalance(
   let bounds: GlyphBounds | undefined;
   try {
     const preprocessor = new Preprocessor(bytes);
+    collector?.reading(preprocessor);
     let first = true;
     for (let operation = preprocessor.read(); operation !== undefined; operation = preprocessor.read(), first = false) {
       const { operator, operands } = operation;
+      collector?.see(operator, operands);
       if (pathOpen) {
         if (PATH_END.has(operator)) pathOpen = false;
         else if (!PATH_CONSTRUCTION.has(operator) && !PATH_CLIP.has(operator)) return 'path_left_open';
@@ -1520,14 +1537,7 @@ export function storedInlineDataEnds(bytes: Uint8Array, image: InlineImageRead, 
  * it, which refuses such a stream on its own.
  */
 export function inlineImagesOf(bytes: Uint8Array): InlineImageRead[] | undefined {
-  try {
-    const preprocessor = new Preprocessor(bytes);
-    while (preprocessor.read() !== undefined);
-    return preprocessor.inlineImages;
-  } catch (err) {
-    if (err instanceof Stop || err instanceof RangeError) return undefined;
-    throw err;
-  }
+  return contentFacts(bytes)?.inlineImages;
 }
 
 /** A category of a /Resources dictionary that content names things in. */
@@ -1567,32 +1577,10 @@ function inlineSpaceNamesResource(space: Value | undefined, depth = 0): boolean 
  * `graphicsStateBalance`).
  */
 export function resourceCategoriesUsed(bytes: Uint8Array): Set<ResourceCategory> | undefined {
-  const used = new Set<ResourceCategory>();
-  try {
-    const preprocessor = new Preprocessor(bytes);
-    for (let operation = preprocessor.read(); operation !== undefined; operation = preprocessor.read()) {
-      const { operator, operands } = operation;
-      const last = operands[operands.length - 1];
-      if (operator === 'Do') used.add('XObject');
-      else if (operator === 'gs') used.add('ExtGState');
-      else if (operator === 'sh') used.add('Shading');
-      else if (operator === 'Tf' || TEXT_SHOW.has(operator)) used.add('Font');
-      else if (operator === 'cs' || operator === 'CS') {
-        if (!(last instanceof Name) || !SPACES_WITHOUT_RESOURCES.has(last.name)) used.add('ColorSpace');
-      } else if (operator === 'scn' || operator === 'SCN') {
-        if (last instanceof Name) used.add('Pattern');
-      } else if (operator === 'BDC' || operator === 'DP') {
-        if (last instanceof Name) used.add('Properties');
-      } else if (operator === 'EI') {
-        if (last instanceof InlineImage && inlineSpaceNamesResource(last.colourSpace)) used.add('ColorSpace');
-      }
-    }
-  } catch (err) {
-    if (err instanceof Stop || err instanceof RangeError) return undefined;
-    throw err;
-  }
-  return used;
+  return contentFacts(bytes)?.categories;
 }
+
+const RUNS_XOBJECT: ReadonlySet<string> = new Set(['Do']);
 
 /**
  * Whether pdf.js runs one of `operators` in the stream, before any point
@@ -1622,26 +1610,8 @@ export function runsOperator(bytes: Uint8Array, operators: ReadonlySet<string>):
  * pdf.js cannot be shown to read as other viewers do.
  */
 export function extGStatesSetInText(bytes: Uint8Array, options: { always?: boolean } = {}): Set<string> | undefined {
-  const names = new Set<string>();
-  let textOpen = options.always === true;
-  try {
-    const preprocessor = new Preprocessor(bytes);
-    for (let operation = preprocessor.read(); operation !== undefined; operation = preprocessor.read()) {
-      const { operator, operands } = operation;
-      if (operator === 'BT' || TEXT_SHOW.has(operator)) {
-        textOpen = true;
-      } else if (operator === 'ET') {
-        textOpen = options.always === true;
-      } else if (operator === 'gs' && textOpen) {
-        const name = operands[0];
-        if (name instanceof Name) names.add(name.name);
-      }
-    }
-  } catch (err) {
-    if (err instanceof Stop || err instanceof RangeError) return undefined;
-    throw err;
-  }
-  return names;
+  const facts = contentFacts(bytes);
+  return facts && (options.always === true ? facts.statesSet : facts.statesSetInText);
 }
 
 /**
@@ -1688,48 +1658,157 @@ const DEVICE_SPACE_NAMES: Record<string, number> = Object.assign(Object.create(n
  * a page of a million coloured paths is a few megabytes.
  */
 export function colourProgram(bytes: Uint8Array): ColourProgram | undefined {
-  const codes: number[] = [];
-  const names: string[] = [];
-  const indexes = new Map<string, number>();
-  const nameIndex = (name: string): number => {
-    let index = indexes.get(name);
-    if (index === undefined) {
-      index = names.push(name) - 1;
-      indexes.set(name, index);
-    }
-    return index;
-  };
-  const emit = (code: number, stroke: boolean, payload: number) => codes.push(code | (stroke ? 8 : 0) | (payload << 4));
+  return contentFacts(bytes)?.colour;
+}
+
+/**
+ * What the checks of a canonical copy read from one content stream besides
+ * its balance, all from one reading of it (`contentFacts`, or
+ * `readContent` with the balance): each is what the function named gives
+ * on its own.
+ */
+export interface ContentFacts {
+  /** Every operator pdf.js runs in the stream (`runsOperator`, for a stream read to its end). */
+  operators: Set<string>;
+  /** `extGStatesSetInText`. */
+  statesSetInText: Set<string>;
+  /** `extGStatesSetInText` with `always`: every ExtGState the stream sets. */
+  statesSet: Set<string>;
+  /** `resourceCategoriesUsed`. */
+  categories: Set<ResourceCategory>;
+  /** `colourProgram`. */
+  colour: ColourProgram;
+  /** `inlineImagesOf`. */
+  inlineImages: InlineImageRead[];
+}
+
+/**
+ * The facts of a content stream (`ContentFacts`), or undefined when the
+ * stream cannot be read to its end as `graphicsStateBalance` reads it,
+ * which refuses such a stream on its own.
+ */
+export function contentFacts(bytes: Uint8Array): ContentFacts | undefined {
+  const collector = new FactsCollector();
   try {
     const preprocessor = new Preprocessor(bytes);
+    collector.reading(preprocessor);
     for (let operation = preprocessor.read(); operation !== undefined; operation = preprocessor.read()) {
-      const { operator, operands } = operation;
-      const first = operands[0];
-      if (operator === 'q') emit(COLOUR_SAVE, false, 0);
-      else if (operator === 'Q') emit(COLOUR_RESTORE, false, 0);
-      else if (operator === 'cs' || operator === 'CS') emit(COLOUR_SPACE, operator === 'CS', first instanceof Name ? nameIndex(first.name) + 1 : 0);
-      else if (operator === 'Do' && first instanceof Name) emit(COLOUR_XOBJECT, false, nameIndex(first.name));
-      else if (operator === 'gs' && first instanceof Name) emit(COLOUR_STATE, false, nameIndex(first.name));
-      else {
-        const colour = COLOUR_OPERATORS[operator];
-        if (!colour) continue;
-        if (colour[1] > 0) {
-          emit(COLOUR_DEVICE, colour[0], colour[1]);
-        } else {
-          const numbers = operands.every((value) => typeof value === 'number' && Number.isFinite(value));
-          const unit = numbers && operands.every((value) => (value as number) >= 0 && (value as number) <= 1);
-          // A lone integer from 0 to 255, as an /Indexed space takes: kept, plus one.
-          const index = operands.length === 1 && numbers && Number.isInteger(first) && (first as number) >= 0 && (first as number) <= 255
-            ? (first as number) + 1 : 0;
-          emit(COLOUR_SET, colour[0], operands.length | (numbers ? 64 : 0) | (unit ? 128 : 0) | (index << 8));
-        }
-      }
+      collector.see(operation.operator, operation.operands);
     }
   } catch (err) {
     if (err instanceof Stop || err instanceof RangeError) return undefined;
     throw err;
   }
-  return { codes, names };
+  return collector.facts();
+}
+
+/** Gathers a stream's `ContentFacts` from its operators, given one at a time in the order pdf.js runs them. */
+class FactsCollector {
+  private preprocessor: Preprocessor | undefined;
+  private readonly operators = new Set<string>();
+  private readonly statesSet = new Set<string>();
+  private readonly statesSetInText = new Set<string>();
+  private readonly categories = new Set<ResourceCategory>();
+  private readonly codes: number[] = [];
+  private readonly names: string[] = [];
+  private readonly nameIndexes = new Map<string, number>();
+  private textOpen = false;
+
+  /** The reader the operators come from, which holds the inline images it has read. */
+  reading(preprocessor: Preprocessor): void {
+    this.preprocessor = preprocessor;
+  }
+
+  /** The facts, once the stream has been read to its end. */
+  facts(): ContentFacts {
+    return {
+      operators: this.operators,
+      statesSet: this.statesSet,
+      statesSetInText: this.statesSetInText,
+      categories: this.categories,
+      colour: { codes: this.codes, names: this.names },
+      inlineImages: this.preprocessor?.inlineImages ?? [],
+    };
+  }
+
+  private nameIndex(name: string): number {
+    let index = this.nameIndexes.get(name);
+    if (index === undefined) {
+      index = this.names.push(name) - 1;
+      this.nameIndexes.set(name, index);
+    }
+    return index;
+  }
+
+  private emit(code: number, stroke: boolean, payload: number): void {
+    this.codes.push(code | (stroke ? 8 : 0) | (payload << 4));
+  }
+
+  see(operator: string, operands: Value[]): void {
+    this.operators.add(operator);
+    const first = operands[0];
+    const last = operands[operands.length - 1];
+    switch (operator) {
+      case 'q':
+        this.emit(COLOUR_SAVE, false, 0);
+        return;
+      case 'Q':
+        this.emit(COLOUR_RESTORE, false, 0);
+        return;
+      case 'BT':
+        this.textOpen = true;
+        return;
+      case 'ET':
+        this.textOpen = false;
+        return;
+      case 'Tj': case 'TJ': case "'": case '"':
+        this.textOpen = true;
+        this.categories.add('Font');
+        return;
+      case 'Tf':
+        this.categories.add('Font');
+        return;
+      case 'Do':
+        this.categories.add('XObject');
+        if (first instanceof Name) this.emit(COLOUR_XOBJECT, false, this.nameIndex(first.name));
+        return;
+      case 'gs':
+        this.categories.add('ExtGState');
+        if (first instanceof Name) {
+          this.statesSet.add(first.name);
+          if (this.textOpen) this.statesSetInText.add(first.name);
+          this.emit(COLOUR_STATE, false, this.nameIndex(first.name));
+        }
+        return;
+      case 'sh':
+        this.categories.add('Shading');
+        return;
+      case 'cs': case 'CS':
+        if (!(last instanceof Name) || !SPACES_WITHOUT_RESOURCES.has(last.name)) this.categories.add('ColorSpace');
+        this.emit(COLOUR_SPACE, operator === 'CS', first instanceof Name ? this.nameIndex(first.name) + 1 : 0);
+        return;
+      case 'BDC': case 'DP':
+        if (last instanceof Name) this.categories.add('Properties');
+        return;
+      case 'EI':
+        if (last instanceof InlineImage && inlineSpaceNamesResource(last.colourSpace)) this.categories.add('ColorSpace');
+        return;
+      default:
+    }
+    const colour = COLOUR_OPERATORS[operator];
+    if (!colour) return;
+    if (colour[1] > 0) {
+      this.emit(COLOUR_DEVICE, colour[0], colour[1]);
+      return;
+    }
+    if ((operator === 'scn' || operator === 'SCN') && last instanceof Name) this.categories.add('Pattern');
+    const numbers = operands.every((value) => typeof value === 'number' && Number.isFinite(value));
+    const unit = numbers && operands.every((value) => (value as number) >= 0 && (value as number) <= 1);
+    // A lone integer from 0 to 255, as an /Indexed space takes: kept, plus one.
+    const index = operands.length === 1 && numbers && Number.isInteger(first) && (first as number) >= 0 && (first as number) <= 255
+      ? (first as number) + 1 : 0;
+    this.emit(COLOUR_SET, colour[0], operands.length | (numbers ? 64 : 0) | (unit ? 128 : 0) | (index << 8));
+  }
 }
 
 /** Where a stream's colour operators run: the colour spaces it starts in, and what its resources hold. */
@@ -1753,9 +1832,10 @@ export type ColourFault = 'colour_space_unresolved' | 'colour_operands';
  *
  *   - `'colour_space_unresolved'`: `cs` or `CS` names a space the stream's
  *     resources do not hold as one both viewers build (pdf.js then paints
- *     in /DeviceGray, PDFium keeps the space it had), is given something
- *     other than a name, or names /G, /RGB, /CMYK or /DeviceRGBA, which
- *     pdf.js reads as device spaces without looking at the resources;
+ *     in /DeviceGray, PDFium keeps the space it had), or names /G, /RGB,
+ *     /CMYK or /DeviceRGBA, which pdf.js reads as device spaces without
+ *     looking at the resources (a `cs` given anything but a name is
+ *     unreadable to `Preprocessor`, before this);
  *   - `'colour_operands'`: `sc`, `SC`, `scn` or `SCN` in a space that is
  *     not a pattern space comes with operands that are not numbers, one for
  *     each component of the space (`/DeviceRGB cs 1 sc` is red to pdf.js,

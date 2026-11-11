@@ -1,0 +1,110 @@
+/**
+ * What the checks of a canonical copy share when they read pdf-lib objects
+ * (resource-check.ts and the modules it calls: geometry-check.ts,
+ * pattern-resources.ts, colour-check.ts; stream-data-check.ts): the error
+ * they refuse a copy with, the walk over every dictionary and array of a
+ * file, and a few small readers. One copy of each, so that two checks
+ * cannot come to read the same object differently.
+ *
+ * Worker-side: pdf-lib, decode-limits.ts and seal-limits.ts only. No prisma,
+ * env, crypto, audit or logger imports, and no file reads.
+ */
+
+import {
+  PDFArray, PDFContentStream, PDFDict, PDFNumber, PDFRawStream, PDFStream, decodePDFRawStream,
+  type PDFDocument, type PDFObject,
+} from 'pdf-lib';
+import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
+import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
+
+/** A resource pdf.js would draw otherwise than other viewers (the caller refuses the copy as unreadable). */
+export class ResourceDrawError extends Error {
+  readonly code = 'pdf_resource_draw';
+  constructor(message: string) {
+    super(message);
+    this.name = 'ResourceDrawError';
+  }
+}
+
+/** Nesting of direct dictionaries and arrays `everyContainer` descends. */
+const MAX_DIRECT_DEPTH = 256;
+
+/** A dictionary that is not a stream's. */
+export const isPlainDict = (value: unknown): value is PDFDict => value instanceof PDFDict && !(value instanceof PDFStream);
+
+/**
+ * A dictionary as PDFium reads one where it expects a dictionary
+ * (`GetDictFor`): a dictionary, or a stream's own.
+ */
+export const dictionaryOf = (value: unknown): PDFDict | undefined =>
+  value instanceof PDFStream ? value.dict : isPlainDict(value) ? value : undefined;
+
+/** The entries of `value` as numbers when it is an array of direct numbers, else undefined. */
+export function directNumbers(value: PDFObject | undefined): number[] | undefined {
+  if (!(value instanceof PDFArray)) return undefined;
+  const numbers: number[] = [];
+  for (const entry of value.asArray()) {
+    if (!(entry instanceof PDFNumber)) return undefined;
+    numbers.push(entry.asNumber());
+  }
+  return numbers;
+}
+
+/** White space between the tokens of a PDF (ISO 32000-1, table 1), which is pdf.js's and PDFium's too. */
+export const isPdfWhiteSpace = (c: number) => c === 0x00 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d || c === 0x20;
+
+/**
+ * Every dictionary and array of `doc`: each indirect object (a stream's
+ * dictionary, with the stream), and each one nested directly in another.
+ * References are not followed: every indirect object is visited anyway.
+ * Bounded by PDF_MAX_SEAL_OBJECTS, as the other whole-file walks are.
+ */
+export function* everyContainer(doc: PDFDocument): Generator<{ dict?: PDFDict; array?: PDFArray; stream?: PDFStream }> {
+  const maxObjects = getPdfSealLimits().maxSealObjects;
+  const seen = new Set<PDFObject>();
+  const pending: Array<{ object: PDFObject; depth: number }> = doc.context
+    .enumerateIndirectObjects()
+    .map(([, object]) => ({ object, depth: 0 }));
+  let visits = 0;
+  while (pending.length) {
+    const { object, depth } = pending.pop()!;
+    const dict = object instanceof PDFStream ? object.dict : object instanceof PDFDict ? object : undefined;
+    if (!dict && !(object instanceof PDFArray)) continue;
+    if (seen.has(object)) continue;
+    seen.add(object);
+    if (++visits > maxObjects || depth > MAX_DIRECT_DEPTH) {
+      throw new PdfComplexityError('seal_objects', `PDF pages reach more than ${maxObjects} objects`);
+    }
+    if (dict) yield object instanceof PDFStream ? { dict, stream: object } : { dict };
+    else yield { array: object as PDFArray };
+    for (const child of dict ? dict.values() : (object as PDFArray).asArray()) {
+      if (child instanceof PDFDict || child instanceof PDFArray) pending.push({ object: child, depth: depth + 1 });
+    }
+  }
+}
+
+/** `everyContainer`'s dictionaries alone, each with the stream it belongs to. */
+export function* everyDictionary(doc: PDFDocument): Generator<{ dict: PDFDict; stream?: PDFStream }> {
+  for (const { dict, stream } of everyContainer(doc)) {
+    if (dict) yield stream ? { dict, stream } : { dict };
+  }
+}
+
+/**
+ * A stream's data as pdf.js decodes it, or undefined when pdf-lib cannot be
+ * shown to decode it the same way: a filter it does not know, data it
+ * throws on, or a stream pdf.js would read through a /Predictor, /F or /DP
+ * (`usesPredictor`). A stream pdf-lib made itself is given as it holds it.
+ * Decodes: run it under a decode budget, whose `PdfDecodeLimitError` it
+ * lets through.
+ */
+export function decodedAsPdfjs(doc: PDFDocument, stream: PDFStream): Uint8Array | undefined {
+  try {
+    if (stream instanceof PDFContentStream) return stream.getUnencodedContents();
+    if (!(stream instanceof PDFRawStream) || usesPredictor(doc, stream)) return undefined;
+    return decodePDFRawStream(stream).decode();
+  } catch (err) {
+    if (err instanceof PdfDecodeLimitError) throw err;
+    return undefined;
+  }
+}

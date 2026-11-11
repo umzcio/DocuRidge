@@ -32,8 +32,15 @@
  * either (content-lexer.ts); a page's own content is ended with an `n`
  * instead (END_PATH).
  *
- * Worker-side: pdf-lib and decode-limits.ts only. No prisma, env, crypto,
- * audit or logger imports, and no file reads.
+ * The other checks that read content read it here too: the colour
+ * operators of every stream, followed from page to form in the colour
+ * state each runs in (`assertColourOperandsAgree`), and, for
+ * stream-data-check.ts, the list of content streams (`contentStreamsOf`).
+ * They share one reading of each stream through `CopyContent`.
+ *
+ * Worker-side: pdf-lib, content-lexer.ts, decode-limits.ts, pdf-values.ts
+ * and colour-check.ts (for the shape of a colour space). No prisma, env,
+ * crypto, audit or logger imports, and no file reads.
  */
 
 import {
@@ -42,10 +49,11 @@ import {
 } from 'pdf-lib';
 import { colourSpaceShape } from './colour-check';
 import {
-  colourOperandFault, colourProgram, extGStatesSetInText, graphicsStateBalance, runsOperator, runsXObject,
-  type ColourProgram, type GraphicsStateBalance, type OperandSpace,
+  colourOperandFault, contentFacts, graphicsStateBalance, readContent,
+  type ContentFacts, type GraphicsStateBalance, type OperandSpace,
 } from './content-lexer';
 import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
+import { ResourceDrawError } from './pdf-values';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { inheritedPageValues } from './source-policy';
 
@@ -107,6 +115,92 @@ export function joinedPageContents(doc: PDFDocument, leaf: PDFDict): Uint8Array 
 }
 
 const isPlainDict = (value: unknown): value is PDFDict => value instanceof PDFDict && !(value instanceof PDFStream);
+
+/** Content pdf.js runs: a stream (a form, a pattern cell, a glyph, a soft mask's /G), or a page, whose /Contents it joins. */
+export type ContentTarget = PDFStream | PDFDict;
+
+/**
+ * What one reading of a content stream found: `'none'` for a page with no
+ * /Contents, `'undecodable'` for content pdf-lib cannot decode as pdf.js
+ * would, `'unreadable'` for content pdf.js cannot be shown to read to its
+ * end as other viewers do, else its facts (content-lexer.ts).
+ */
+export type ContentReading =
+  | { kind: 'none' }
+  | { kind: 'undecodable' }
+  | { kind: 'unreadable' }
+  | { kind: 'read'; facts: ContentFacts };
+
+/**
+ * The content of one document as its checks read it, shared between them.
+ * `assertGraphicsStateBalanced`, `assertColourOperandsAgree` and the
+ * inline-image rules of stream-data-check.ts each go over every content
+ * stream, and decoding and lexing it is nearly all any of them costs. Given
+ * one `CopyContent`, they decode and lex each stream once between them: the
+ * first reading of a stream keeps its facts, and the later checks ask for
+ * those. The bytes are kept only where a later check needs them again
+ * (content with inline images, whose data is read from it), so no more is
+ * held than those streams decode to.
+ *
+ * Whatever is decoded is counted against the decode budget of the scope
+ * that asks for it: use one `CopyContent` inside one `withPdfDecodeBudget`,
+ * and a document's content is decoded once under one budget, however many
+ * checks read it.
+ */
+export class CopyContent {
+  private readonly readings = new Map<ContentTarget, ContentReading>();
+  private readonly kept = new Map<ContentTarget, Uint8Array>();
+
+  constructor(readonly doc: PDFDocument) {}
+
+  /**
+   * `target`'s content decoded as pdf.js decodes it (a page's /Contents
+   * joined as pdf.js joins them): undefined for a page with none,
+   * `'undecodable'` when pdf-lib cannot decode it as pdf.js would. Decodes,
+   * unless the bytes were kept.
+   */
+  bytesOf(target: ContentTarget): Uint8Array | 'undecodable' | undefined {
+    const kept = this.kept.get(target);
+    if (kept) return kept;
+    try {
+      return target instanceof PDFStream ? decodedBytes(this.doc, target) : joinedPageContents(this.doc, target);
+    } catch (err) {
+      if (err instanceof PdfDecodeLimitError) throw err;
+      return 'undecodable';
+    }
+  }
+
+  /** Record what a reading of `target` (its `bytes`) found, for the checks that come after. */
+  note(target: ContentTarget, bytes: Uint8Array, facts: ContentFacts | undefined): void {
+    this.readings.set(target, facts ? { kind: 'read', facts } : { kind: 'unreadable' });
+    if (facts && facts.inlineImages.length > 0) this.kept.set(target, bytes);
+  }
+
+  /** Whether `target` has been read already. */
+  has(target: ContentTarget): boolean {
+    return this.readings.has(target);
+  }
+
+  /** What reading `target` finds; it is decoded and read now unless an earlier check did. */
+  reading(target: ContentTarget): ContentReading {
+    const known = this.readings.get(target);
+    if (known) return known;
+    const bytes = this.bytesOf(target);
+    if (bytes === undefined || bytes === 'undecodable') {
+      const reading: ContentReading = { kind: bytes === undefined ? 'none' : 'undecodable' };
+      this.readings.set(target, reading);
+      return reading;
+    }
+    this.note(target, bytes, contentFacts(bytes));
+    return this.readings.get(target)!;
+  }
+
+  /** `target`'s facts, or undefined when it has no content or cannot be decoded or read. */
+  factsOf(target: ContentTarget): ContentFacts | undefined {
+    const reading = this.reading(target);
+    return reading.kind === 'read' ? reading.facts : undefined;
+  }
+}
 
 /**
  * The page's /Resources as pdf.js resolves them (`Page.resources`): the
@@ -449,7 +543,7 @@ function pageExtGStates(doc: PDFDocument, leaf: PDFDict): PDFDict | undefined {
 }
 
 /** Operators that run another stream in line: a form, or a soft mask's /G. */
-const RUNS_ANOTHER_STREAM: ReadonlySet<string> = new Set(['Do', 'gs']);
+const RUNS_ANOTHER_STREAM = ['Do', 'gs'] as const;
 
 /** A stream with /PatternType 1: a tiling pattern, whose content is its cell. */
 function isTilingPattern(stream: PDFStream): boolean {
@@ -503,30 +597,36 @@ function isTilingPattern(stream: PDFStream): boolean {
  *
  * A stream pdf-lib cannot decode as pdf.js would is refused too, since it
  * cannot be shown balanced. Decodes every such stream: bound it with
- * `withPdfDecodeBudget`.
+ * `withPdfDecodeBudget`. What each stream holds besides its balance is left
+ * in `content` for the checks that read the same streams after this one.
  */
-export function assertGraphicsStateBalanced(doc: PDFDocument): void {
-  const bytesOf = (stream: PDFStream | PDFDict, what: string) => {
-    try {
-      return stream instanceof PDFStream ? decodedBytes(doc, stream) : joinedPageContents(doc, stream);
-    } catch (err) {
-      if (err instanceof PdfDecodeLimitError) throw err;
-      throw new GraphicsStateError(`A ${what} cannot be decoded as pdf.js decodes it`);
-    }
-  };
-  const check = (stream: PDFStream | PDFDict, what: string, options: { glyph?: boolean; runByGlyph?: boolean } = {}) => {
-    const bytes = bytesOf(stream, what);
+export function assertGraphicsStateBalanced(doc: PDFDocument, content: CopyContent = new CopyContent(doc)): void {
+  // Checks `stream` as content of the kind `what`, and gives its facts
+  // (undefined for a page with no content). The first reading of a stream
+  // gathers them with its balance; a stream read again for another kind
+  // (a form that is also a glyph) is read for its balance alone.
+  const check = (stream: ContentTarget, what: string, options: { glyph?: boolean; runByGlyph?: boolean } = {}) => {
+    const bytes = content.bytesOf(stream);
     if (bytes === undefined) return undefined;
-    const balance = graphicsStateBalance(bytes, options);
+    if (bytes === 'undecodable') throw new GraphicsStateError(`A ${what} cannot be decoded as pdf.js decodes it`);
+    let balance: GraphicsStateBalance;
+    if (content.has(stream)) {
+      balance = graphicsStateBalance(bytes, options);
+    } else {
+      const read = readContent(bytes, options);
+      balance = read.balance;
+      // A stream with a fault is refused below, whatever its facts.
+      if (read.facts) content.note(stream, bytes, read.facts);
+    }
     if (balance !== 'balanced') throw new GraphicsStateError(`A ${what} ${GRAPHICS_STATE_FAULTS[balance]}`);
-    return bytes;
+    return content.factsOf(stream);
   };
   // The ExtGStates each stream sets while text is open, with the dictionary
   // their names are looked up in: 'any' for a stream whose resources are
   // its caller's, which are not known here.
   const setInText: Array<{ names: Set<string>; states: PDFDict | 'any' | undefined }> = [];
-  const note = (bytes: Uint8Array | undefined, states: PDFDict | 'any' | undefined, always = false) => {
-    const names = bytes && extGStatesSetInText(bytes, { always });
+  const note = (facts: ContentFacts | undefined, states: PDFDict | 'any' | undefined, always = false) => {
+    const names = facts && (always ? facts.statesSet : facts.statesSetInText);
     if (names && names.size > 0) setInText.push({ names, states });
   };
   const statesOf = (stream: PDFStream): PDFDict | 'any' | undefined => {
@@ -569,9 +669,9 @@ export function assertGraphicsStateBalanced(doc: PDFDocument): void {
   // whatever content shows them, whose forms cannot all be followed here;
   // an ExtGState such a glyph sets is looked up by its name anywhere.
   for (const glyph of new Set(glyphsWithoutResources)) {
-    const bytes = bytesOf(glyph, 'Type3 glyph');
-    if (bytes && runsXObject(bytes)) throw new GraphicsStateError('A Type3 glyph runs Do but its font has no /Resources of its own');
-    note(bytes, 'any', true);
+    const facts = content.factsOf(glyph);
+    if (facts?.operators.has('Do')) throw new GraphicsStateError('A Type3 glyph runs Do but its font has no /Resources of its own');
+    note(facts, 'any', true);
   }
   // The soft masks set while text is open (see above), by the names as
   // pdf.js reads them.
@@ -586,8 +686,8 @@ export function assertGraphicsStateBalanced(doc: PDFDocument): void {
   }
   for (const mask of masks) {
     if (isPlainDict(mask.dict.lookup(RESOURCES))) continue;
-    const bytes = bytesOf(mask, 'soft mask');
-    if (bytes && runsOperator(bytes, RUNS_ANOTHER_STREAM)) {
+    const operators = content.factsOf(mask)?.operators;
+    if (operators && RUNS_ANOTHER_STREAM.some((operator) => operators.has(operator))) {
       throw new GraphicsStateError('A soft mask set inside a text object runs Do or gs but has no /Resources of its own');
     }
   }
@@ -597,45 +697,32 @@ export function assertGraphicsStateBalanced(doc: PDFDocument): void {
   }
 }
 
-/** A content stream pdf.js could run for a page, decoded, with the resources its own dictionary gives it. */
+/** A content stream pdf.js could run for a page, with the resources its own dictionary gives it. */
 export interface RunContentStream {
-  bytes: Uint8Array;
+  target: ContentTarget;
   /** The stream's own /Resources (a page's, a form's, a pattern's), when it has a dictionary of them. */
   resources?: PDFDict;
 }
 
 /**
- * Every content stream `assertGraphicsStateBalanced` checks, decoded the
- * same way: each page's /Contents joined as pdf.js joins them, every Form
- * XObject, tiling-pattern cell, soft mask's /G and Type3 glyph procedure,
- * each once. For checks of what content holds beyond its operators (inline
- * images: stream-data-check.ts). Throws `GraphicsStateError` for a stream
- * pdf-lib cannot decode as pdf.js would. Decodes every such stream: bound it
- * with `withPdfDecodeBudget`.
+ * Every content stream `assertGraphicsStateBalanced` checks: each page
+ * (whose /Contents pdf.js joins), every Form XObject, tiling-pattern cell,
+ * soft mask's /G and Type3 glyph procedure, each once. For checks of what
+ * content holds beyond its operators (inline images: stream-data-check.ts),
+ * which read each through a `CopyContent`.
  */
 export function* contentStreamsOf(doc: PDFDocument): Generator<RunContentStream> {
-  const decoded = (stream: PDFStream | PDFDict) => {
-    try {
-      return stream instanceof PDFStream ? decodedBytes(doc, stream) : joinedPageContents(doc, stream);
-    } catch (err) {
-      if (err instanceof PdfDecodeLimitError) throw err;
-      throw new GraphicsStateError('A content stream cannot be decoded as pdf.js decodes it');
-    }
-  };
-  const withResources = (bytes: Uint8Array, dict: PDFDict): RunContentStream => {
+  const withResources = (target: ContentTarget, dict: PDFDict): RunContentStream => {
     const resources = dict.lookup(RESOURCES);
-    return isPlainDict(resources) ? { bytes, resources } : { bytes };
+    return isPlainDict(resources) ? { target, resources } : { target };
   };
-  for (const page of doc.getPages()) {
-    const bytes = decoded(page.node);
-    if (bytes !== undefined) yield withResources(bytes, page.node);
-  }
+  for (const page of doc.getPages()) yield withResources(page.node, page.node);
   const { glyphs, softMasks } = glyphAndSoftMaskStreams(doc);
   const streams = new Set<PDFStream>([...softMasks, ...glyphs]);
   for (const [, object] of doc.context.enumerateIndirectObjects()) {
     if (object instanceof PDFStream && (object.dict.lookup(SUBTYPE) === PDFName.of('Form') || isTilingPattern(object))) streams.add(object);
   }
-  for (const stream of streams) yield withResources(decoded(stream)!, stream.dict);
+  for (const stream of streams) yield withResources(stream, stream.dict);
 }
 
 /** The colour space both viewers start a page, a pattern cell and a glyph in. */
@@ -644,7 +731,7 @@ const INITIAL_SPACE: OperandSpace = { components: 1, tint: false };
 const MAX_COLOUR_DEPTH = 256;
 
 /**
- * Throws `GraphicsStateError` when a content stream of `doc` sets a colour
+ * Throws `ResourceDrawError` when a content stream of `doc` sets a colour
  * space, or gives a colour operands, that pdf.js and PDFium read
  * differently (content-lexer.ts, `colourOperandFault`): `cs` naming a space
  * its resources do not hold as one both build, `sc` or `scn` with another
@@ -664,27 +751,14 @@ const MAX_COLOUR_DEPTH = 256;
  * runs against resources this check does not know: the spaces it names
  * are then unknown and their operands unchecked).
  *
- * A stream is read once however often it is run, and followed once for
- * each pair of colour spaces it is run in. Decodes every stream it
- * follows: bound it with `withPdfDecodeBudget`. A stream that cannot be
- * decoded or read to its end is skipped: `assertGraphicsStateBalanced`
- * refuses it.
+ * A stream is read once however often it is run (and not at all when an
+ * earlier check left its facts in `content`), and followed once for each
+ * pair of colour spaces it is run in. Decodes every stream it reads: bound
+ * it with `withPdfDecodeBudget`. A stream that cannot be decoded or read to
+ * its end is skipped: `assertGraphicsStateBalanced` refuses it.
  */
-export function assertColourOperandsAgree(doc: PDFDocument): void {
+export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent = new CopyContent(doc)): void {
   const maxObjects = getPdfSealLimits().maxSealObjects;
-  const programs = new Map<PDFStream | PDFDict, ColourProgram | undefined>();
-  const programOf = (target: PDFStream | PDFDict): ColourProgram | undefined => {
-    if (programs.has(target)) return programs.get(target);
-    let bytes: Uint8Array | undefined;
-    try {
-      bytes = target instanceof PDFStream ? decodedBytes(doc, target) : joinedPageContents(doc, target);
-    } catch (err) {
-      if (err instanceof PdfDecodeLimitError) throw err;
-    }
-    const program = bytes && colourProgram(bytes);
-    programs.set(target, program);
-    return program;
-  };
   const ids = new Map<unknown, number>();
   const id = (value: unknown): number => {
     let n = ids.get(value);
@@ -703,7 +777,7 @@ export function assertColourOperandsAgree(doc: PDFDocument): void {
     if (followed.has(key) || depth > MAX_COLOUR_DEPTH) return;
     followed.add(key);
     if (++visits > maxObjects) throw new PdfComplexityError('seal_objects', `PDF pages run forms in more than ${maxObjects} colour states`);
-    const program = programOf(target);
+    const program = content.factsOf(target)?.colour;
     if (!program) return;
     const entry = (category: string, name: string): PDFObject | undefined => {
       const dict = resources?.lookup(PDFName.of(category));
@@ -736,8 +810,8 @@ export function assertColourOperandsAgree(doc: PDFDocument): void {
         follow(group, own(group), INITIAL_SPACE, INITIAL_SPACE, 'soft mask', depth + 1);
       },
     });
-    if (fault === 'colour_space_unresolved') throw new GraphicsStateError(`A ${what} sets a colour space its resources do not hold as one viewers build alike`);
-    if (fault === 'colour_operands') throw new GraphicsStateError(`A ${what} gives a colour operands its colour space does not take`);
+    if (fault === 'colour_space_unresolved') throw new ResourceDrawError(`A ${what} sets a colour space its resources do not hold as one viewers build alike`);
+    if (fault === 'colour_operands') throw new ResourceDrawError(`A ${what} gives a colour operands its colour space does not take`);
   };
 
   for (const page of doc.getPages()) {

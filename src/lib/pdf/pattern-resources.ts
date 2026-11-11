@@ -20,20 +20,16 @@
  * without /Resources of its own that the pattern's /XObject lists, and the
  * glyphs of a Type3 font without /Resources that its /Font lists.
  *
- * Worker-side: pdf-lib, content-lexer.ts and decode-limits.ts only. No
+ * Worker-side: pdf-lib, content-lexer.ts and pdf-values.ts only. No
  * prisma, env, crypto, audit or logger imports, and no file reads.
  */
 
-import {
-  PDFContentStream, PDFDict, PDFName, PDFRawStream, PDFRef, PDFStream, decodePDFRawStream, type PDFDocument, type PDFObject,
-} from 'pdf-lib';
+import { PDFDict, PDFName, PDFRef, PDFStream, type PDFDocument, type PDFObject } from 'pdf-lib';
 import { resourceCategoriesUsed, type ResourceCategory } from './content-lexer';
-import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
+import { decodedAsPdfjs, isPlainDict } from './pdf-values';
 
 const N = (name: string) => PDFName.of(name);
 const RESOURCES = N('Resources');
-
-const isPlainDict = (value: unknown): value is PDFDict => value instanceof PDFDict && !(value instanceof PDFStream);
 
 /** The categories each content stream names, once it has been read: undefined for one that cannot be. */
 export type CategoryCache = Map<PDFStream, Set<ResourceCategory> | undefined>;
@@ -41,16 +37,8 @@ export type CategoryCache = Map<PDFStream, Set<ResourceCategory> | undefined>;
 /** The categories `stream`'s content names, or undefined when it cannot be decoded or read as pdf.js does. */
 function categoriesOf(doc: PDFDocument, stream: PDFStream, cache: CategoryCache): Set<ResourceCategory> | undefined {
   if (cache.has(stream)) return cache.get(stream);
-  let categories: Set<ResourceCategory> | undefined;
-  try {
-    if (stream instanceof PDFRawStream) {
-      if (!usesPredictor(doc, stream)) categories = resourceCategoriesUsed(decodePDFRawStream(stream).decode());
-    } else if (stream instanceof PDFContentStream) {
-      categories = resourceCategoriesUsed(stream.getUnencodedContents());
-    }
-  } catch (err) {
-    if (err instanceof PdfDecodeLimitError) throw err;
-  }
+  const bytes = decodedAsPdfjs(doc, stream);
+  const categories = bytes && resourceCategoriesUsed(bytes);
   cache.set(stream, categories);
   return categories;
 }

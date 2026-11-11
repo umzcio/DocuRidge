@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { extGStatesSetInText, graphicsStateBalance, resourceCategoriesUsed, runsOperator } from './content-lexer';
+import {
+  contentFacts, extGStatesSetInText, graphicsStateBalance, readContent, resourceCategoriesUsed, runsOperator, runsXObject,
+} from './content-lexer';
 
 const balance = (content: string | Uint8Array) =>
   graphicsStateBalance(typeof content === 'string' ? Buffer.from(content, 'latin1') : content);
@@ -555,5 +557,35 @@ describe('resourceCategoriesUsed', () => {
 
   it('is undefined for a stream that cannot be read', () => {
     expect(used('/Fx Do 1 zz g')).toBeUndefined();
+  });
+});
+
+describe('contentFacts and readContent: one reading of a stream for every check', () => {
+  const bytes = (content: string) => Buffer.from(content, 'latin1');
+  const content = 'q /CS0 cs 0.5 scn BT /F1 9 Tf (a) Tj /GS0 gs ET /GS1 gs /X0 Do BI /W 1 /H 1 /CS /G /BPC 8 ID x EI Q';
+
+  it('gathers what each single-purpose reading gives', () => {
+    const facts = contentFacts(bytes(content))!;
+    expect([...facts.statesSetInText]).toEqual(['GS0']);
+    expect([...facts.statesSet]).toEqual(['GS0', 'GS1']);
+    expect([...facts.categories].sort()).toEqual(['ColorSpace', 'ExtGState', 'Font', 'XObject']);
+    expect(facts.operators.has('Do') && facts.operators.has('EI') && !facts.operators.has('sh')).toBe(true);
+    expect(facts.inlineImages).toMatchObject([{ width: 1, height: 1, bits: 8, components: 1, length: 1 }]);
+    expect(facts.colour.names).toEqual(['CS0', 'GS0', 'GS1', 'X0']);
+    expect(runsXObject(bytes(content))).toBe(true);
+  });
+
+  it('has no facts for a stream that cannot be read to its end', () => {
+    expect(contentFacts(bytes('0 g 1 zz g'))).toBeUndefined();
+  });
+
+  it('gives the same facts with the balance, and none for a stream with a fault', () => {
+    const read = readContent(bytes(content));
+    expect(read.balance).toBe('balanced');
+    expect(read.facts).toEqual(contentFacts(bytes(content)));
+    expect(readContent(bytes('Q 0 g'))).toEqual({ balance: 'restores_below_start' });
+    expect(readContent(bytes('0 g 1 zz g'))).toEqual({ balance: 'unreadable' });
+    // A glyph's facts are those of its operators, whatever kind of stream it is read as.
+    expect(readContent(bytes('0 0 d0 /GS0 gs'), { glyph: true }).facts?.statesSet).toEqual(new Set(['GS0']));
   });
 });
