@@ -329,7 +329,8 @@ export class CffProgram {
           break;
         case 0x107: // FontMatrix
           need(6);
-          dict.matrix = plainFontMatrix(operands.slice(0, 6).map((at) => this.number(bytes, at)));
+          // One of two matrices in a CID-keyed font: held in full once multiplied (`glyphMatrix`).
+          dict.matrix = plainFontMatrix(operands.slice(0, 6).map((at) => this.number(bytes, at)), true);
           break;
         case 5: need(4); break; // FontBBox
         case 0x118: case 0x11a: return unreadable('a multiple master font');
@@ -501,14 +502,18 @@ export class CffProgram {
 
   /**
    * The matrix FreeType takes glyph `gid`'s outline to one em by
-   * (`cff_face_init`, `cff_slot_load`).
+   * (`cff_face_init`, `cff_slot_load`): the Top DICT's, multiplied by the
+   * glyph's Font DICT's in a CID-keyed font, as pdf.js multiplies them too.
+   * FreeType rounds the units per em of the Top DICT's matrix to a whole
+   * number, then those of the product, so each must be a matrix it keeps
+   * (`plainFontMatrix`), whatever the Font DICT's own is.
    */
   glyphMatrix(gid: number): Matrix {
-    let matrix = this.top.matrix;
+    let matrix = this.top.matrix && plainFontMatrix(this.top.matrix);
     if (this.fontDicts.length > 0) {
       // A glyph FDSelect sends past the last dictionary takes the last one's matrix.
       const sub = this.fontDicts[Math.min(this.fontDictIndex(gid), this.fontDicts.length - 1)]!.matrix;
-      if (sub) matrix = matrix ? multiply(matrix, sub) : sub;
+      if (sub) matrix = plainFontMatrix(matrix ? multiply(matrix, sub) : sub);
     }
     const upm = this.sfntUnitsPerEm;
     if (upm === undefined) return matrix ?? [0.001, 0, 0, 0.001, 0, 0];

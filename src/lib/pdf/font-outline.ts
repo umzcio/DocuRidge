@@ -137,17 +137,31 @@ export function unionBox(a: GlyphBox | null, b: GlyphBox | null): GlyphBox | nul
   return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
 }
 
+/** The most the fourth term of one of two dictionaries' matrices may be, when a glyph's matrix is their product. */
+const PART_MATRIX_MAX = 1000;
+
 /**
  * A CFF or Type 1 /FontMatrix this reader takes as written, or
  * `FontProgramError`. FreeType stores a matrix as 16.16 numbers scaled to
- * its largest term, and the font's units per em in 16 bits; it replaces a
- * matrix it finds degenerate with a default, and keeps an offset in whole
- * units. So only a matrix it keeps to well within what a comparison needs
- * is read: no offset, a fourth term between 1/10,000 and 1, no term above
- * 1 or a hundred times the fourth, and a determinant twice clear of
- * FreeType's own test (`FT_Matrix_Check`).
+ * its largest term, and the font's units per em as a whole number of 16
+ * bits; it replaces a matrix it finds degenerate, or whose terms are too far
+ * apart in size, with a default, and keeps an offset in whole units. pdf.js
+ * multiplies by the numbers as they are written. So only a matrix FreeType
+ * keeps to well within what a comparison needs is read: no offset, a fourth
+ * term between 1/10,000 and 1 whose inverse (the units per em) is a whole
+ * number to within a five-hundredth of itself, no term above 1 or a hundred
+ * times the fourth, none but zero below a millionth of the largest, and a
+ * determinant twice clear of FreeType's own test (`FT_Matrix_Check`).
+ *
+ * With `part`, the matrix is one of the two a CID-keyed CFF font's glyph
+ * takes (the Top DICT's and its Font DICT's), which both FreeType and
+ * pdf.js multiply: its fourth term may then be up to PART_MATRIX_MAX, and
+ * the product is what must pass in full (`glyphMatrix`, font-cff.ts).
+ * Ghostscript writes a CFF font of other than 1000 units per em so:
+ * thousandths in the Top DICT, and in the Font DICT the factor from there
+ * to the font's own units, 15.625 for 64 units per em.
  */
-export function plainFontMatrix(values: readonly number[]): Matrix {
+export function plainFontMatrix(values: readonly number[], part = false): Matrix {
   const reject = (what: string): never => {
     throw new FontProgramError(`a font program with a /FontMatrix this reader does not follow: ${what}`);
   };
@@ -155,10 +169,17 @@ export function plainFontMatrix(values: readonly number[]): Matrix {
   const [a, b, c, d, e, f] = values as [number, number, number, number, number, number];
   if (e !== 0 || f !== 0) reject('an offset');
   const unit = Math.abs(d);
-  if (unit < 1e-4 || unit > 1) reject('a fourth term outside 0.0001 to 1');
+  const most = part ? PART_MATRIX_MAX : 1;
+  if (unit < 1e-4 || unit > most) reject(`a fourth term outside 0.0001 to ${most}`);
   const largest = Math.max(Math.abs(a), Math.abs(b), Math.abs(c));
-  if (largest > 1 || largest > 100 * unit) reject('a term far larger than the fourth');
+  if (largest > most || largest > 100 * unit) reject('a term far larger than the fourth');
+  const floor = Math.max(largest, unit) * 1e-6;
+  if ([a, b, c].some((term) => term !== 0 && Math.abs(term) < floor)) reject('a term far smaller than the others');
   if (16 * Math.abs(a * d - b * c) <= a * a + b * b + c * c + d * d) reject('close to degenerate');
+  if (!part) {
+    const unitsPerEm = 1 / unit;
+    if (Math.abs(unitsPerEm - Math.round(unitsPerEm)) > unitsPerEm / 500) reject('units per em that are not a whole number');
+  }
   return [a, b, c, d, 0, 0];
 }
 

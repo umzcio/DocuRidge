@@ -198,6 +198,48 @@ export function cffFont(glyphs: Charstring[], subrs: Charstring[] = [], options:
   return bytes(header, names, index([topDict]), strings, globalSubrs, charset, charStrings, privateDict, localSubrs);
 }
 
+/** A real number as a CFF dictionary operand: its decimal digits in nibbles. */
+function real(text: string): number[] {
+  const nibbles = [...text].map((c) => (c === '.' ? 10 : c === '-' ? 14 : Number(c)));
+  nibbles.push(15);
+  if (nibbles.length % 2) nibbles.push(15);
+  const out = [30];
+  for (let i = 0; i < nibbles.length; i += 2) out.push((nibbles[i]! << 4) | nibbles[i + 1]!);
+  return out;
+}
+
+/** A /FontMatrix entry of a CFF dictionary: `[scale 0 0 scale 0 0]`, the scale written as `text`. */
+export const cffMatrix = (text: string): number[] => [...real(text), 139, 139, ...real(text), 139, 139, 12, 7];
+
+/**
+ * A bare CID-keyed CFF font program, as Ghostscript writes a
+ * /CIDFontType0C: `glyphs` are Type 2 charstrings, CIDs 1, 2, ... after an
+ * empty CID 0, all in one Font DICT. `top` and `fd` are extra bytes for the
+ * Top DICT and that Font DICT (a `cffMatrix`, say).
+ */
+export function cidCffFont(glyphs: Charstring[], options: { top?: number[]; fd?: number[] } = {}): Uint8Array {
+  const charStrings = index([[139, 14], ...glyphs.map((glyph) => charstring(glyph, TYPE2_OPS, false))]);
+  const charset = [0, ...glyphs.flatMap((_, i) => u16(i + 1))];
+  const fdSelect = [0, ...new Array<number>(glyphs.length + 1).fill(0)];
+  const fdArray = index([options.fd ?? []]);
+  const header = [1, 0, 4, 4];
+  const names = index([ascii('Fix')]);
+  // The registry and ordering, string identifiers 391 and 392.
+  const strings = index([ascii('Adobe'), ascii('Identity')]);
+  const globalSubrs = index([]);
+  const ros = [...int5(391), ...int5(392), 139, 12, 30];
+  const topSize = ros.length + 4 * 5 + 1 + 1 + 2 + 2 + (options.top?.length ?? 0);
+  const start = header.length + names.length + (2 + 1 + 4 + topSize) + strings.length + globalSubrs.length;
+  const charsetAt = start;
+  const fdSelectAt = charsetAt + charset.length;
+  const charStringsAt = fdSelectAt + fdSelect.length;
+  const fdArrayAt = charStringsAt + charStrings.length;
+  const topDict = [
+    ...ros, ...int5(charsetAt), 15, ...int5(charStringsAt), 17, ...int5(fdArrayAt), 12, 36, ...int5(fdSelectAt), 12, 37, ...(options.top ?? []),
+  ];
+  return bytes(header, names, index([topDict]), strings, globalSubrs, charset, fdSelect, charStrings, fdArray);
+}
+
 // ----- Type 1 -----
 
 function encrypt(plain: number[], key: number): number[] {

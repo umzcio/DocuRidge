@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import { CffProgram } from './font-cff';
 import { FontProgramError, pathBox, plainFontMatrix } from './font-outline';
-import { BOX_EM, cffFont, type2Box, type Charstring } from './__fixtures__/font-programs';
+import { BOX_EM, cffFont, cffMatrix, cidCffFont, type2Box, type Charstring } from './__fixtures__/font-programs';
 
 const A: Charstring = [...type2Box(), 'endchar'];
 const B: Charstring = [...type2Box([300, 300, 400, 400]), 'endchar'];
@@ -55,6 +55,38 @@ describe('a CFF program FreeType does not open, or opens by rules this reader do
   });
 });
 
+describe('a CID-keyed font\'s glyph takes the Top DICT\'s matrix times its Font DICT\'s', () => {
+  const box = (program: CffProgram) => pathBox(program.glyphPath(1), program.glyphMatrix(1))!.map((v) => Math.round(v * 1000) / 1000);
+  // A box of 6 by 45 units in an em of 64.
+  const SMALL: Charstring = [...type2Box([6, 0, 58, 45]), 'endchar'];
+
+  it('reads the two as Ghostscript writes a font of 64 units per em: thousandths, times 15.625', () => {
+    const program = new CffProgram(cidCffFont([SMALL], { top: cffMatrix('0.001'), fd: cffMatrix('15.625') }));
+    expect(program.cidKeyed).toBe(true);
+    expect(box(program)).toEqual([0.094, 0, 0.906, 0.703]);
+  });
+
+  it('reads either alone', () => {
+    expect(box(new CffProgram(cidCffFont([SMALL], { fd: cffMatrix('0.015625') })))).toEqual([0.094, 0, 0.906, 0.703]);
+    expect(box(new CffProgram(cidCffFont([SMALL], { top: cffMatrix('0.015625') })))).toEqual([0.094, 0, 0.906, 0.703]);
+    expect(box(new CffProgram(cidCffFont([A])))).toEqual([...BOX_EM]);
+  });
+
+  it.each<[string, { top?: number[]; fd?: number[] }]>([
+    ['a Font DICT matrix above 1 with no Top DICT matrix to bring it back', { fd: cffMatrix('15.625') }],
+    ['a product above 1', { top: cffMatrix('0.5'), fd: cffMatrix('15.625') }],
+    ['a product whose units per em are not a whole number', { top: cffMatrix('0.001'), fd: cffMatrix('300') }],
+    ['a Top DICT matrix whose own units per em are not', { top: cffMatrix('0.3'), fd: cffMatrix('0.01') }],
+  ])('does not follow %s', (_name, options) => {
+    const program = new CffProgram(cidCffFont([SMALL], options));
+    expect(() => program.glyphMatrix(1)).toThrow(/FontMatrix this reader does not follow/);
+  });
+
+  it('does not read a Font DICT matrix past any FreeType keeps', () => {
+    expect(() => new CffProgram(cidCffFont([SMALL], { top: cffMatrix('0.001'), fd: cffMatrix('5000') }))).toThrow(FontProgramError);
+  });
+});
+
 describe('a FontMatrix is taken as written only when FreeType keeps it so', () => {
   it('takes the usual matrices', () => {
     expect(plainFontMatrix([0.001, 0, 0, 0.001, 0, 0])).toEqual([0.001, 0, 0, 0.001, 0, 0]);
@@ -67,6 +99,11 @@ describe('a FontMatrix is taken as written only when FreeType keeps it so', () =
     ['a fourth term of zero', [0.001, 0, 0, 0, 0, 0]],
     ['a fourth term too small for 16 bits of units per em', [0.00001, 0, 0, 0.00001, 0, 0]],
     ['a term above 1', [2, 0, 0, 1, 0, 0]],
+    ['a fourth term above 1', [15.625, 0, 0, 15.625, 0, 0]],
+    // FreeType rounds the units per em to a whole number (3 here), pdf.js scales by the number written.
+    ['units per em that are not a whole number', [0.3, 0, 0, 0.3, 0, 0]],
+    // Terms too far apart for FreeType's fixed-point reading: it takes a default matrix instead.
+    ['a term a million times smaller than the others', [0.001, 0, 1e-13, 0.001, 0, 0]],
     ['a term a thousand times the fourth', [1, 0, 0, 0.001, 0, 0]],
     ['a matrix close to degenerate', [0.001, 0.001, 0.001, 0.001, 0, 0]],
     ['a number that is not finite', [0.001, 0, 0, Number.NaN, 0, 0]],
