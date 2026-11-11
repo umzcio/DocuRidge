@@ -26,6 +26,12 @@
  *   - `dup exch pop`, and `index copy roll` whose counts are integers
  *     written in the program;
  *   - `cvr`, which changes nothing in either;
+ *   - `sqrt` of a value that cannot be negative in either viewer, and `exp`
+ *     of such a value to a positive power written in the program
+ *     (`1 exch sub 2.2 exp`, a gamma, as PostScript tint transforms that
+ *     Ghostscript copies into a Type 4 function have them): both are
+ *     continuous there, so values a rounding apart stay close, though near
+ *     zero a root spreads them, which the bound counts;
  *   - the clamp `dup c gt {pop c} if` (and `ge`, `lt`, `le`): the smaller,
  *     or larger, of the value and `c`, in which a comparison the two decide
  *     differently changes the result by no more than they already differ.
@@ -34,8 +40,8 @@
  * `dup c mul exch` chains of Scribus, QuarkXPress and CorelDRAW, and the
  * `1.0 cvr exch sub ... N -1 roll` mixing of Adobe's DeviceN. Anything else
  * (`if` and `ifelse` in general, comparisons, booleans, bitwise operators,
- * `round truncate floor ceiling cvi idiv mod`, `sqrt exp ln log sin cos
- * atan`) is refused. Chrome writes such programs, but only as the function
+ * `round truncate floor ceiling cvi idiv mod`, which jump, a root or power
+ * of a value that may be negative, `ln log sin cos atan`) is refused. Chrome writes such programs, but only as the function
  * of a function-based shading (/ShadingType 1), which pdf.js never
  * evaluates; colour-check.ts leaves those alone.
  *
@@ -54,6 +60,13 @@ interface Value {
   hi: number;
   /** How far PDFium's float can be from pdf.js's double. */
   err: number;
+  /**
+   * Bounds that hold for the value each viewer computes, in its own
+   * arithmetic: what tells that `1 exch sub` of a tint is not negative in
+   * either, which `lo` less `err` cannot (it is a hair below zero).
+   */
+  min: number;
+  max: number;
   /** Set when it is an integer written in the program, which both hold exactly. */
   int?: number;
 }
@@ -79,6 +92,15 @@ const COMPARISONS = new Set(['gt', 'ge', 'lt', 'le']);
 const magnitude = (v: Value) => Math.max(Math.abs(v.lo), Math.abs(v.hi));
 /** A bound on the rounding of one float operation whose result is at most `m` in size (one unit in the last place). */
 const rounding = (m: number) => m * 2 ** -23 + 1e-37;
+/**
+ * A bound on what both viewers compute, from a bound `v` on the exact
+ * result: rounding never crosses a number a float holds exactly (0, 1, one
+ * half), so such a bound stands; any other is moved outward by a rounding.
+ */
+const sureLow = (v: number) => (Math.fround(v) === v ? v : v - rounding(Math.abs(v)));
+const sureHigh = (v: number) => (Math.fround(v) === v ? v : v + rounding(Math.abs(v)));
+/** The most a power written in a program may be: far past any gamma. */
+const MAX_POWER = 16;
 
 function tokens(program: Uint8Array): string[] | undefined {
   const out: string[] = [];
@@ -114,11 +136,14 @@ function literal(token: string | undefined): Value | undefined {
   // one more unit for how it converts.
   const err = Math.abs(Math.fround(value) - value) + rounding(Math.abs(value));
   const exact = PLAIN_INTEGER.test(token) && Math.abs(value) <= 2 ** 24;
-  return exact ? { lo: value, hi: value, err: 0, int: value } : { lo: value, hi: value, err };
+  const [min, max] = [sureLow(value), sureHigh(value)];
+  return exact ? { lo: value, hi: value, err: 0, int: value, min, max } : { lo: value, hi: value, err, min, max };
 }
 
-/** `value` with a new range and error, no longer a written integer. */
-const computed = (lo: number, hi: number, err: number): Value => ({ lo, hi, err: err + rounding(Math.max(Math.abs(lo), Math.abs(hi)) + err) });
+/** A new value: its range and error in pdf.js's terms, and the bounds `min` and `max` on the exact result. */
+const computed = (lo: number, hi: number, err: number, min: number, max: number): Value => ({
+  lo, hi, err: err + rounding(Math.max(Math.abs(lo), Math.abs(hi)) + err), min: sureLow(min), max: sureHigh(max),
+});
 
 /**
  * Why pdf.js and PDFium cannot be shown to compute the same values from
@@ -141,14 +166,16 @@ export function postScriptFunctionFault(
   const stack: Value[] = [];
   for (let i = 0; i < domain.length; i += 2) {
     const [lo, hi] = [domain[i]!, domain[i + 1]!];
-    stack.push({ lo, hi, err: 2 * rounding(Math.max(Math.abs(lo), Math.abs(hi))) });
+    // Each viewer holds an input inside the /Domain: PDFium clamps it, and
+    // the function's use gives pdf.js none outside (colour-check.ts).
+    stack.push({ lo, hi, err: 2 * rounding(Math.max(Math.abs(lo), Math.abs(hi))), min: sureLow(lo), max: sureHigh(hi) });
   }
   const outputs = range.length / 2;
   let fault: string | undefined;
   const pop = (): Value => {
     const value = stack.pop();
     if (!value) fault ??= 'a stack that runs dry';
-    return value ?? { lo: 0, hi: 0, err: 0 };
+    return value ?? { lo: 0, hi: 0, err: 0, min: 0, max: 0 };
   };
   const push = (value: Value) => {
     if (!(magnitude(value) <= MAX_MAGNITUDE) || !(value.err <= MAX_MAGNITUDE)) fault ??= 'a value too large to follow';
@@ -174,14 +201,20 @@ export function postScriptFunctionFault(
       case 'sub': {
         const b = pop();
         const a = pop();
-        push(word === 'add' ? computed(a.lo + b.lo, a.hi + b.hi, a.err + b.err) : computed(a.lo - b.hi, a.hi - b.lo, a.err + b.err));
+        push(word === 'add'
+          ? computed(a.lo + b.lo, a.hi + b.hi, a.err + b.err, a.min + b.min, a.max + b.max)
+          : computed(a.lo - b.hi, a.hi - b.lo, a.err + b.err, a.min - b.max, a.max - b.min));
         break;
       }
       case 'mul': {
         const b = pop();
         const a = pop();
         const products = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi];
-        push(computed(Math.min(...products), Math.max(...products), magnitude(a) * b.err + magnitude(b) * a.err + a.err * b.err));
+        const sure = [a.min * b.min, a.min * b.max, a.max * b.min, a.max * b.max];
+        push(computed(
+          Math.min(...products), Math.max(...products), magnitude(a) * b.err + magnitude(b) * a.err + a.err * b.err,
+          Math.min(...sure), Math.max(...sure),
+        ));
         break;
       }
       case 'div': {
@@ -195,17 +228,52 @@ export function postScriptFunctionFault(
         }
         const quotients = [a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi];
         const [lo, hi] = [Math.min(...quotients), Math.max(...quotients)];
-        push(computed(lo, hi, (a.err + Math.max(Math.abs(lo), Math.abs(hi)) * b.err) / least));
+        // Nothing sure is said of a quotient: its range, a rounding wider.
+        const slack = (a.err + Math.max(Math.abs(lo), Math.abs(hi)) * b.err) / least;
+        push(computed(lo, hi, slack, lo - 2 * slack - rounding(Math.abs(lo)), hi + 2 * slack + rounding(Math.abs(hi))));
         break;
       }
       case 'neg': {
         const a = pop();
-        push({ lo: -a.hi, hi: -a.lo, err: a.err });
+        push({ lo: -a.hi, hi: -a.lo, err: a.err, min: -a.max, max: -a.min });
         break;
       }
       case 'abs': {
         const a = pop();
-        push({ lo: a.lo > 0 ? a.lo : a.hi < 0 ? -a.hi : 0, hi: magnitude(a), err: a.err });
+        push({
+          lo: a.lo > 0 ? a.lo : a.hi < 0 ? -a.hi : 0, hi: magnitude(a), err: a.err,
+          min: a.min > 0 ? a.min : a.max < 0 ? -a.max : 0, max: Math.max(Math.abs(a.min), Math.abs(a.max)),
+        });
+        break;
+      }
+      case 'sqrt':
+      case 'exp': {
+        // A root, or a power written in the program, of a value neither
+        // viewer can hold below zero (there one gives no number, and a
+        // rounding decides which).
+        const power = word === 'sqrt' ? { lo: 0.5, err: 0 } : pop();
+        const a = pop();
+        const p = power.lo;
+        if (word === 'exp' && (('hi' in power && power.hi !== p) || !(p > 0) || p > MAX_POWER || literal(words[i - 1]) === undefined)) {
+          fault ??= 'a power that is not a positive number written in the program';
+          break;
+        }
+        if (!(a.min >= 0)) {
+          fault ??= `${word === 'sqrt' ? 'a root' : 'a power'} of a value that may be negative`;
+          break;
+        }
+        const top = Math.max(a.hi, a.max) + a.err;
+        // How far apart two values `a.err` apart can land: by the slope
+        // where the curve is steepest, and for a root (a power below 1) by
+        // no more than the root of their distance, which holds at zero too.
+        const slope = p >= 1 ? p * top ** (p - 1) * a.err : a.min > 0 ? p * a.min ** (p - 1) * a.err : Infinity;
+        const spread = p >= 1 ? slope : Math.min(slope, a.err ** p);
+        // And how far the two readings of the power itself move the result: |x^p ln x| is at most this.
+        const byPower = power.err * Math.max(1 / (Math.E * p), top ** p * Math.abs(Math.log(Math.max(top, 1e-300))));
+        const [lo, hi] = [Math.max(a.lo, 0) ** p, Math.max(a.hi, 0) ** p];
+        // The two libraries' own results, each within a few roundings of exact.
+        const library = 4 * rounding(top ** p);
+        push(computed(lo, hi, spread + byPower + library, a.min === 0 ? 0 : a.min ** p - library, a.max ** p + library));
         break;
       }
       case 'cvr':
@@ -238,6 +306,9 @@ export function postScriptFunctionFault(
             lo: least ? Math.max(a.lo, c) : Math.min(a.lo, c),
             hi: least ? Math.max(a.hi, c) : Math.min(a.hi, c),
             err: Math.max(a.err, limit.err),
+            // Each viewer keeps its own value or its own reading of `c`.
+            min: least ? Math.max(a.min, limit.min) : Math.min(a.min, limit.min),
+            max: least ? Math.max(a.max, limit.max) : Math.min(a.max, limit.max),
           });
           i += 7;
           break;

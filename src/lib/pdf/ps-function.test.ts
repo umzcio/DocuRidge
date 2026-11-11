@@ -22,6 +22,14 @@ describe('postScriptFunctionFault: programs both viewers provably compute alike'
     ['a division by a value that cannot be zero', '{ 1 add 1 exch div }', 1, 1],
     ['more values left than outputs: both take the top ones', '{ dup dup }', 1, 2],
     ['tabs, carriage returns and newlines between tokens', '{\tdup\r\n0.5 mul\nexch pop}', 1, 1],
+    // PostScript tint transforms Ghostscript copies into a Type 4 function.
+    ['a gamma: a power of a value that cannot be negative', '{1 exch sub 2.2 exp}', 1, 1],
+    ['a whole power', '{ 3 exp }', 1, 1],
+    ['a root of the inverted tint', '{ 1 exch sub sqrt }', 1, 1],
+    ['a root of the tint itself, which spreads a rounding at zero by its own root', '{ sqrt }', 1, 1],
+    ['a power below one', '{ 0.5 exp }', 1, 1],
+    ['a root of a value clamped from below', '{ 0.5 sub dup 0 lt { pop 0 } if sqrt }', 1, 1],
+    ['a root of a product of values that cannot be negative', '{ mul sqrt }', 2, 1],
   ])('%s', (_name, program, inputs, outputs) => {
     expect(fault(program, inputs, outputs)).toBeUndefined();
   });
@@ -33,7 +41,16 @@ describe('postScriptFunctionFault: programs the viewers may compute differently'
     ['`bitshift`', '{ pop 2 -1 bitshift }', /the word bitshift/],
     ['`round`: half away from zero in one, towards plus infinity in the other', '{ pop -0.5 round neg }', /the word round/],
     ['`truncate`, `cvi`, `floor`, `ceiling`: steps', '{ 3 mul truncate 3 div }', /the word truncate/],
-    ['`sqrt`', '{ sqrt }', /the word sqrt/],
+    ['a root of a value that may be negative, which is no number in either and a rounding from one in each', '{ 0.5 sub sqrt }', /a root of a value that may be negative/],
+    ['a root of a difference a rounding may take below zero', '{ dup 0.1 add 0.1 sub sub sqrt }', /a root of a value that may be negative/],
+    ['a power of a value that may be negative', '{ 1 sub 2 exp }', /a power of a value that may be negative/],
+    ['a power the program computes', '{ dup exp }', /a power that is not a positive number written/],
+    ['a power the stack happens to hold as a number', '{ 2 exch exp }', /a power that is not a positive number written/],
+    ['a negative power, which has no value at zero', '{ -1 exp }', /a power that is not a positive number written/],
+    ['the power 0', '{ 0 exp }', /a power that is not a positive number written/],
+    ['a power far past any gamma', '{ 64 exp }', /a power that is not a positive number written/],
+    ['a root so deep that a rounding at zero shows', '{ 0.01 exp }', /round too differently/],
+    ['`ln`, `log`, `sin`, `cos`, `atan`', '{ 1 add ln }', /the word ln/],
     ['booleans', '{ pop true }', /the word true/],
     ['a comparison left on the stack', '{ 0.5 gt }', /the word gt/],
     ['`if` on a computed condition', '{ dup 0.5 gt { pop 0 } if }', /conditional other than a clamp/],
