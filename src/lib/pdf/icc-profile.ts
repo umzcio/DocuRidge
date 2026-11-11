@@ -34,13 +34,17 @@
  *     (so two colours a signer tells apart are not made one). Gammas 1.8
  *     to 2.6, the sRGB and L* curves pass; a reversed curve, a threshold,
  *     a curve that climbs steeply near white and a linear one fail.
- *   - The matrix sends each primary mostly to itself and white to white:
- *     in linear sRGB a diagonal of MATRIX_DIAGONAL, the rest within
- *     MATRIX_OFF_DIAGONAL, each row summing to 1 within WHITE_TOLERANCE.
- *     A diagonal that outweighs every other term of its row and column
- *     cannot bring two primaries to one colour. sRGB, Adobe RGB, Display
- *     P3, ProPhoto and Rec. 2020 pass; exchanged, collapsed or pushed
- *     primaries fail.
+ *   - The matrix keeps every colour of the profile inside sRGB
+ *     (MATRIX_REACH): lcms cuts a component that falls outside off at 0
+ *     or 1, and the colours it cuts to one place are one colour in PDFium
+ *     and several in pdf.js. And it sends each primary mostly to itself
+ *     and white to white: in linear sRGB a diagonal of at least
+ *     MATRIX_DIAGONAL_MIN, the rest at most MATRIX_OFF_DIAGONAL_MAX, each
+ *     row summing to 1 less at most WHITE_TOLERANCE. A diagonal that
+ *     outweighs every other term of its row and column cannot bring two
+ *     primaries to one colour. The profiles of sRGB's primaries pass (sRGB
+ *     itself, Rec. 709); Adobe RGB, Display P3, ProPhoto, Wide Gamut RGB
+ *     and Rec. 2020 do not, nor do exchanged, collapsed or pushed primaries.
  *   - A CMYK (/N 4) profile is refused. It is always lookup tables, and
  *     what lcms makes of one depends on more of them than the table a
  *     colour is read through: the black point it compensates for comes
@@ -50,11 +54,9 @@
  *     lcms prefers). The file can be uploaded again: a new copy holds
  *     /DeviceCMYK.
  *
- * What passes can still shift colours (Adobe RGB's greens), as it did
- * before this check, and wide primaries can still take saturated colours
- * out of sRGB's reach, where they lose contrast. Anything this reader
- * cannot parse is refused: it runs only on copies made before the rewrite,
- * never on an upload.
+ * What passes can still shift tones (a gamma of 1.8 against sRGB's), as it
+ * did before this check. Anything this reader cannot parse is refused: it
+ * runs only on copies made before the rewrite, never on an upload.
  *
  * Worker-side and pure: no imports at all.
  */
@@ -76,11 +78,27 @@ const toneBand = (i: number): number => {
   return 3 + 28 * Math.min(1, x / 0.08, (1 - x) / 0.25);
 };
 
-/** In linear sRGB, how much of itself each primary keeps, and how much of another it may take or give. ProPhoto's red is 2.03 with -0.73 of green, Wide Gamut RGB's 1.83 with -0.88. */
-const MATRIX_DIAGONAL = [0.6, 2.2] as const;
-const MATRIX_OFF_DIAGONAL = [-0.9, 0.3] as const;
-/** How far from 1 a matrix profile may take each linear sRGB component of white: 10 steps of 255. */
+/** In linear sRGB, the least of itself each primary keeps, and the most it may give another. */
+const MATRIX_DIAGONAL_MIN = 0.6;
+const MATRIX_OFF_DIAGONAL_MAX = 0.3;
+/** How far below 1 a matrix profile may take each linear sRGB component of white: 10 steps of 255. */
 const WHITE_TOLERANCE = 0.08;
+/**
+ * How far past sRGB a matrix profile's colours may reach, in linear sRGB:
+ * the most any component may fall below 0 or rise above 1 over all the
+ * colours of the profile's cube. lcms cuts such a component off at 0 or 1,
+ * and every colour it cuts to the same place is one colour in PDFium, where
+ * pdf.js, which shows the device values, keeps them apart: under Adobe RGB,
+ * whose green lies 0.40 past sRGB's red, (140, 255, 0) on (0, 255, 0) is a
+ * square the signer sees and Chrome does not. The profiles of sRGB's own
+ * primaries reach 0.0006 at most (the sRGB profiles of HP, Skia, lcms and
+ * Ghostscript, Rec. 709), which is what rounding their primaries to the
+ * profile's fixed-point numbers leaves, and under which the colours cut
+ * together are within 0.2% of each other in light. Every wider space is
+ * past it: SMPTE-C 0.005, Apple RGB 0.08, Display P3 0.22, Adobe RGB 0.40,
+ * ProPhoto 1.03.
+ */
+const MATRIX_REACH = 0.002;
 
 const LOOKUP_TABLE_TAGS = ['A2B0', 'A2B1', 'A2B2', 'D2B0', 'D2B1', 'D2B2', 'D2B3'];
 const SPACE_BY_COMPONENTS: Record<number, string> = { 1: 'GRAY', 3: 'RGB ', 4: 'CMYK' };
@@ -248,16 +266,23 @@ export function iccProfileFault(bytes: Uint8Array, components: number): string |
     if (fault) return fault;
   }
   // The profile's primaries in linear sRGB: row i, column j is how much of
-  // sRGB component i the profile's primary j gives.
+  // sRGB component i the profile's primary j gives. Over the profile's cube
+  // that component runs from the sum of the row's negative terms to the sum
+  // of its positive ones.
+  const rows: number[][] = [];
   for (let i = 0; i < 3; i++) {
-    let sum = 0;
+    rows.push([0, 1, 2].map((j) => XYZ_D50_TO_LINEAR_SRGB[i]!.reduce((acc, m, k) => acc + m * columns[j]![k]!, 0)));
+    if (rows[i]!.some((value) => !Number.isFinite(value))) return malformed;
+    const lowest = rows[i]!.reduce((acc, value) => acc + Math.min(value, 0), 0);
+    const highest = rows[i]!.reduce((acc, value) => acc + Math.max(value, 0), 0);
+    if (lowest < -MATRIX_REACH || highest > 1 + MATRIX_REACH) return 'has primaries past sRGB\'s, where PDFium brings colours pdf.js shows apart to one';
+  }
+  for (let i = 0; i < 3; i++) {
     for (let j = 0; j < 3; j++) {
-      const value = XYZ_D50_TO_LINEAR_SRGB[i]!.reduce((acc, m, k) => acc + m * columns[j]![k]!, 0);
-      sum += value;
-      const [low, high] = i === j ? MATRIX_DIAGONAL : MATRIX_OFF_DIAGONAL;
-      if (!(value >= low && value <= high)) return 'has primaries far from red, green and blue';
+      const value = rows[i]![j]!;
+      if (i === j ? value < MATRIX_DIAGONAL_MIN : value > MATRIX_OFF_DIAGONAL_MAX) return 'has primaries far from red, green and blue';
     }
-    if (!(Math.abs(sum - 1) <= WHITE_TOLERANCE)) return 'does not keep white white';
+    if (!(rows[i]!.reduce((acc, value) => acc + value, 0) >= 1 - WHITE_TOLERANCE)) return 'does not keep white white';
   }
   return undefined;
 }

@@ -26,6 +26,8 @@ function primaries(rows: number[][]): { r: number[]; g: number[]; b: number[] } 
   return { r: column(0), g: column(1), b: column(2) };
 }
 const PROPHOTO = { r: [0.7977, 0.288, 0], g: [0.1352, 0.7119, 0], b: [0.0313, 0.0001, 0.8249] };
+const ADOBE_RGB = { r: [0.6097, 0.3111, 0.0195], g: [0.2053, 0.6257, 0.0609], b: [0.1492, 0.0632, 0.7446] };
+const DISPLAY_P3 = { r: [0.5151, 0.2412, -0.0011], g: [0.292, 0.6922, 0.0419], b: [0.1571, 0.0666, 0.7841] };
 const WHITE = xyzTag(0.9642, 1, 0.8249);
 
 describe('iccProfileFault: profiles that can shift colours but neither show nor hide', () => {
@@ -39,8 +41,8 @@ describe('iccProfileFault: profiles that can shift colours but neither show nor 
     ['RGB, gamma 2.2 and sRGB\'s primaries', rgbProfile(), 3],
     ['RGB, gamma 2.6', rgbProfile(2.6), 3],
     ['RGB, the sRGB curve', rgbProfile(table(srgbCurve)), 3],
-    ['RGB, Adobe RGB\'s primaries', rgbProfile(2.2, { r: [0.6097, 0.3111, 0.0195], g: [0.2053, 0.6257, 0.0609], b: [0.1492, 0.0632, 0.7446] }), 3],
-    ['RGB, ProPhoto\'s primaries and gamma', rgbProfile(1.8, PROPHOTO), 3],
+    ['RGB, primaries a hair off sRGB\'s, as its profiles differ among themselves', rgbProfile(2.2, primaries([[1.0005, -0.0006, 0.0001], [0.0004, 0.9996, 0], [0, -0.0005, 1.0005]])), 3],
+    ['RGB, primaries inside sRGB\'s that mix a little', rgbProfile(2.2, primaries([[0.9, 0.1, 0], [0.05, 0.9, 0.05], [0, 0.1, 0.9]])), 3],
     ['a profile with bytes after the size it declares, which lcms does not read', Uint8Array.from([...grayProfile(), 1, 2, 3, 4]), 1],
   ])('%s', (_name, profile, components) => {
     expect(iccProfileFault(profile, components)).toBeUndefined();
@@ -63,13 +65,21 @@ describe('iccProfileFault: profiles that can', () => {
     ['a curve that shows 12 as 191: black ink the colour of the gray under it', grayProfile(shownAs((i) => (i <= 12 ? i * 15.9 : 191 + ((i - 12) * 64) / 243))), 1, /far from the tones|jumps/],
     ['a curve inside the band that jumps from its lower edge to its upper', grayProfile(shownAs((i) => (i < 128 ? i - 25 : i + 25))), 1, /jumps/],
     ['a curve inside the band that stays level across 50 steps', grayProfile(shownAs((i) => (i < 70 ? i : i < 100 ? i + ((i - 70) * 2) / 3 : i < 150 ? 120 : i < 180 ? 120 + 2 * (i - 150) : i))), 1, /goes flat/],
+    // Primaries past sRGB's: PDFium cuts what falls outside sRGB off at 0 or 255, component by component, so colours
+    // the signer sees apart are one there. In Adobe RGB (140, 255, 0) and (0, 255, 0) are both (0, 255, 0) in PDFium;
+    // in ProPhoto (255, 0, 0) on (176, 0, 0) is red on red.
+    ['Adobe RGB\'s primaries', rgbProfile(2.2, ADOBE_RGB), 3, /primaries past sRGB/],
+    ['ProPhoto\'s primaries and gamma', rgbProfile(1.8, PROPHOTO), 3, /primaries past sRGB/],
+    ['Display P3\'s primaries', rgbProfile(table(srgbCurve), DISPLAY_P3), 3, /primaries past sRGB/],
+    ['primaries a hundredth past sRGB\'s red', rgbProfile(2.2, primaries([[1.01, -0.01, 0], [0, 1, 0], [0, 0, 1]])), 3, /primaries past sRGB/],
+    ['primaries that send white past white', rgbProfile(2.2, primaries([[1, 0.05, 0], [0, 1, 0], [0, 0, 1]])), 3, /primaries past sRGB/],
     ['exchanged primaries', rgbProfile(2.2, SWAPPED_PRIMARIES), 3, /primaries far from/],
     ['primaries collapsed to gray', rgbProfile(2.2, { r: [0.3214, 0.3333, 0.275], g: [0.3214, 0.3333, 0.275], b: [0.3214, 0.3333, 0.275] }), 3, /primaries far from/],
     // Red and green one colour: a red box on a green ground is gone in PDFium.
-    ['red and green primaries that are one colour', rgbProfile(2.2, primaries([[0.55, 0.55, -0.1], [0.55, 0.55, -0.1], [0, 0, 1]])), 3, /primaries far from/],
+    ['red and green primaries that are one colour', rgbProfile(2.2, primaries([[0.5, 0.5, 0], [0.5, 0.5, 0], [0, 0, 1]])), 3, /primaries far from/],
     // (217, 255, 255), a pale cyan to the signer, was (119, 255, 255) in PDFium.
-    ['primaries pushed past any real colour space', rgbProfile(2.2, primaries([[2.6, -0.8, -0.8], [0, 1, 0], [0, 0, 1]])), 3, /primaries far from/],
-    ['primaries that dim white', rgbProfile(2.2, { r: [0.218, 0.111, 0.007], g: [0.193, 0.358, 0.049], b: [0.072, 0.03, 0.357] }), 3, /primaries far from|keep white white/],
+    ['primaries pushed past any real colour space', rgbProfile(2.2, primaries([[2.6, -0.8, -0.8], [0, 1, 0], [0, 0, 1]])), 3, /primaries past sRGB/],
+    ['primaries that dim white', rgbProfile(2.2, { r: [0.218, 0.111, 0.007], g: [0.193, 0.358, 0.049], b: [0.072, 0.03, 0.357] }), 3, /primaries far from|keep white white|primaries past sRGB/],
     ['primaries that tint white', rgbProfile(2.2, primaries([[0.85, 0, 0], [0, 1, 0], [0, 0, 1]])), 3, /keep white white/],
     ['a matrix profile that also has a lookup table, which lcms prefers', renameTag(rgbProfile(), 'wtpt', 'A2B0'), 3, /lookup table/],
     ['a floating-point lookup table, which lcms prefers to any other', renameTag(grayProfile(), 'wtpt', 'D2B0'), 1, /lookup table/],

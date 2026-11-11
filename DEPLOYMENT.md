@@ -193,9 +193,10 @@ Flags:
   of these checks before it is sent or sealed, and refused in the same way;
   it keeps its profiles, each of which must be a gray or RGB profile that
   PDFium converts close to the device colours the signing page shows (a
-  CMYK profile, a lookup-table profile and a linear or otherwise far-off
-  tone curve are refused: such a document is uploaded again, and the new
-  copy holds the device space). Rules that read dictionaries alone run at every seal on
+  CMYK profile, a lookup-table profile, an RGB profile of primaries wider
+  than sRGB's such as Adobe RGB, Display P3 or ProPhoto, and a linear or
+  otherwise far-off tone curve are refused: such a document is uploaded
+  again, and the new copy holds the device space). Rules that read dictionaries alone run at every seal on
   copies of any version: `/F`, `/DP`, `/FFilter` or `/FDecodeParms` on a
   stream, an LZW `/EarlyChange` other than 0 or 1, a `/BitsPerComponent`
   other than 1, 2, 4, 8 or 16, the numbers of patterns, forms, shadings,
