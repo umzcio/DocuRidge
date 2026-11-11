@@ -50,6 +50,18 @@ describe('a glyph FreeType draws is read whole', () => {
   });
 });
 
+describe('a glyph\'s bytes are the ones `loca` gives it', () => {
+  it('gives them as `glyf` holds them, and none for an empty glyph or one past the last', () => {
+    const program = new TrueTypeProgram(trueTypeFont([EMPTY, trueTypeBox(), trueTypeBox(SMALL)]));
+    expect(program.glyphBytes(0)).toHaveLength(0);
+    // Each glyph is 34 bytes, padded to 36 in `glyf`.
+    expect(Array.from(program.glyphBytes(1))).toEqual([...trueTypeBox(), 0, 0]);
+    expect(Array.from(program.glyphBytes(2))).toEqual([...trueTypeBox(SMALL), 0, 0]);
+    expect(program.glyphBytes(3)).toHaveLength(0);
+    expect(program.glyphBytes(-1)).toHaveLength(0);
+  });
+});
+
 describe('a glyph FreeType fails is empty', () => {
   it.each([
     ['a composite that names itself', [EMPTY, trueTypeBox(), trueTypeComposite(2)], 2],

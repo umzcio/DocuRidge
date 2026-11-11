@@ -256,6 +256,18 @@ export class TrueTypeProgram {
     return { offset: pos1, size: pos2 >= pos1 ? pos2 - pos1 : this.glyfLength - pos1 };
   }
 
+  /**
+   * The bytes `glyf` holds for glyph `gid`, as `location` finds them; none
+   * for a glyph past the last. Two programs that hold the same bytes for a
+   * glyph load the same points from them (a composite's components, which
+   * are glyphs of their own, aside).
+   */
+  glyphBytes(gid: number): Uint8Array {
+    if (!Number.isInteger(gid) || gid < 0 || gid >= this.glyphCount) return this.data.subarray(0, 0);
+    const { offset, size } = this.location(gid);
+    return this.data.subarray(this.glyfOffset + offset, Math.min(this.glyfOffset + offset + size, this.data.length));
+  }
+
   /** `tt_face_get_metrics`: glyph `gid`'s left side bearing, 0 where `hmtx` has none for it. */
   private leftSideBearing(gid: number): number {
     const { offset, length } = this.metrics;

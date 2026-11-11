@@ -1036,10 +1036,22 @@ function bounded(box: GlyphBox | null): GlyphBox | null {
   return box;
 }
 
-/** Whether pdf.js's rewriting left empty a glyph FreeType draws from the original. */
+/**
+ * Whether pdf.js's rewriting left empty a glyph FreeType draws from the
+ * original. Every glyph of the program is asked, and a program embedded
+ * whole has tens of thousands, so a glyph is loaded only when it has to
+ * be: pdf.js copies the bytes of a glyph it keeps, and one whose bytes are
+ * the same in both programs is the same in both (a composite whose
+ * component was emptied is found at the component, a glyph of its own).
+ * For the rest the rewritten glyph is loaded first, since it is the rare
+ * one that is empty.
+ */
 function repairEmptiedGlyphs(original: TrueTypeProgram, rewritten: TrueTypeProgram, budget: FontReadBudget): boolean {
   for (let gid = 0; gid < original.glyphCount; gid++) {
-    if (original.glyphOutline(gid, budget).path.length > 0 && rewritten.glyphOutline(gid, budget).path.length === 0) return true;
+    const before = original.glyphBytes(gid);
+    const after = rewritten.glyphBytes(gid);
+    if (before.length === after.length && before.every((byte, i) => byte === after[i])) continue;
+    if (rewritten.glyphOutline(gid, budget).path.length === 0 && original.glyphOutline(gid, budget).path.length > 0) return true;
   }
   return false;
 }

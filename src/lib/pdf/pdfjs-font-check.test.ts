@@ -290,6 +290,12 @@ describe('a TrueType glyph pdf.js\'s repair empties where FreeType draws it is r
     expect(await verdict(show('<0001>'), fonts)).toMatchObject({ kind: 'font_glyph_differs', ...refused });
   });
 
+  it('a composite of such a glyph, whose own bytes pdf.js keeps', async () => {
+    // Glyph 2 is the composite pdf.js empties; glyph 3 is a composite of it, copied as it is and empty for want of its component.
+    const result = await verdict(show('<0003>'), trueType([trueTypeComposite(1, -2), trueTypeComposite(2)]));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+  });
+
   it('accepts a composite whose count is -1, and a font whose ranges do not overlap', async () => {
     expect(await verdict(show('<00010002>'), trueType([trueTypeComposite(1, -1)]))).toMatchObject(accepted);
     expect(await verdict(show('<000100020003>'), trueType([trueTypeBox([300, 300, 400, 400]), trueTypeBox([0, 0, 10, 10])]))).toMatchObject(accepted);
