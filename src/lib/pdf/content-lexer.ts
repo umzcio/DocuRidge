@@ -501,6 +501,23 @@ const INLINE_FILTERS: ReadonlyMap<string, string> = new Map([
 const INLINE_CODECS = new Set(['DCTDecode', 'CCITTFaxDecode']);
 
 /**
+ * Whether a predictor of these parameters is one pdf.js and PDFium undo
+ * alike. A PNG predictor works on bytes, and both pair a byte with the one
+ * `ceil(colors x bits / 8)` before it. A TIFF predictor works on samples:
+ * pdf.js adds each to the same component of the pixel before it at any
+ * size, PDFium only at 8 and 16 bits, and at 1 bit takes every bit with the
+ * bit before it, to the last sample of the row, where pdf.js goes on to the
+ * end of the byte; at 2 and 4 bits it adds whole bytes (a white image in
+ * one viewer is black in the other). So TIFF only at 8 or 16 bits, or at 1
+ * bit with one colour and rows that end on a byte. For every stream's
+ * /DecodeParms (resource-check.ts, `stagePredictor`) and an inline image's.
+ */
+export function predictorUndoneAlike(png: boolean, colors: number, bits: number, columns: number): boolean {
+  if (!INLINE_IMAGE_BITS.has(bits)) return false;
+  return png || bits === 8 || bits === 16 || (bits === 1 && colors === 1 && columns % 8 === 0);
+}
+
+/**
  * An inline image as pdf.js reads it, for the checks that need more than
  * this module has (its data decoded, its colour space looked up):
  * stream-data-check.ts.
@@ -516,6 +533,8 @@ export interface InlineImageRead {
   filters: string[];
   /** The /EarlyChange of each filter (1 for any but LZW). */
   early: Array<0 | 1>;
+  /** The predictor of its last filter, when it has one: PNG or TIFF, and the bytes in one of its rows (before a PNG row's tag). */
+  predictor?: { png: boolean; row: number };
   /** /Width, /Height and the bits per component (1 for an image mask). */
   width: number;
   height: number;
@@ -778,10 +797,15 @@ class Parser {
    *     for an array, each entry a dictionary or null;
    *   - an LZW /EarlyChange only 0 or 1 (pdf.js takes any value as it finds
    *     it, PDFium reads all but 0 as 1);
-   *   - no /Predictor above 1: pdf-lib applies none, so the data could not be
-   *     checked as pdf.js decodes it (stream-data-check.ts).
+   *   - a /Predictor only as an Image XObject may have one
+   *     (resource-check.ts, `stagePredictor`): a whole number, at most 1
+   *     (none), 2 or 10 to 15, on the last filter, without /BPC, its
+   *     /Colors, /BitsPerComponent and /Columns absent or positive integers,
+   *     and one both undo alike (`predictorUndoneAlike`). Ghostscript writes
+   *     every small image inline, under Flate with a PNG predictor. The
+   *     data under it is checked by stream-data-check.ts.
    */
-  private static inlineStages(dict: Map<string, Value>): { filters: string[]; early: Array<0 | 1> } {
+  private static inlineStages(dict: Map<string, Value>): { filters: string[]; early: Array<0 | 1>; predictor?: { png: boolean; row: number } } {
     function bad(what: string): never {
       throw new Stop(`An inline image has ${what} viewers read differently`);
     }
@@ -792,6 +816,7 @@ class Parser {
     if (params !== undefined && params !== null && (Array.isArray(filter) ? !Array.isArray(params) : !(params instanceof Map))) bad('a /DecodeParms');
     const filters: string[] = [];
     const early: Array<0 | 1> = [];
+    let predictor: { png: boolean; row: number } | undefined;
     for (const [i, entry] of names.entries()) {
       const full = entry instanceof Name ? INLINE_FILTERS.get(entry.name) : undefined;
       if (full === undefined || (INLINE_CODECS.has(full) && i !== names.length - 1)) bad('a /Filter');
@@ -799,8 +824,19 @@ class Parser {
       let change: 0 | 1 = 1;
       if (param !== undefined && param !== null) {
         if (!(param instanceof Map)) bad('a /DecodeParms');
-        const predicted = full === 'LZWDecode' || full === 'FlateDecode';
-        if (predicted && param.has('Predictor') && param.get('Predictor') !== 1) bad('a /Predictor');
+        if (full === 'LZWDecode' || full === 'FlateDecode') {
+          const p = param.has('Predictor') ? param.get('Predictor') : 1;
+          if (typeof p !== 'number' || !Number.isInteger(p) || (p > 2 && (p < 10 || p > 15))) bad('a /Predictor');
+          if (p > 1) {
+            const size = (key: string, fallback: number): number => {
+              const value = param.has(key) ? param.get(key) : fallback;
+              return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : bad('a /Predictor');
+            };
+            const [colors, bits, columns] = [size('Colors', 1), size('BitsPerComponent', 8), size('Columns', 1)];
+            if (i !== names.length - 1 || param.has('BPC') || !predictorUndoneAlike(p >= 10, colors, bits, columns)) bad('a /Predictor');
+            predictor = { png: p >= 10, row: Math.ceil((columns * colors * bits) / 8) };
+          }
+        }
         if (full === 'LZWDecode' && param.has('EarlyChange')) {
           const value = param.get('EarlyChange');
           if (value !== 0 && value !== 1) bad('an /EarlyChange');
@@ -810,7 +846,7 @@ class Parser {
       filters.push(full);
       early.push(change);
     }
-    return { filters, early };
+    return { filters, early, ...(predictor ? { predictor } : {}) };
   }
 
   makeInlineImage(depth: number): InlineImage {
@@ -826,7 +862,7 @@ class Parser {
       dict.set(key, this.getObj(depth + 1) as Value);
     }
     checkInlineImageDictionary(dict);
-    const { filters, early } = Parser.inlineStages(dict);
+    const { filters, early, predictor } = Parser.inlineStages(dict);
     // The data starts one byte after `ID`: pdf.js leaves that byte out
     // whatever it is, PDFium only when it is white space.
     const start = stream.pos;
@@ -849,7 +885,8 @@ class Parser {
         length = this.findDefaultInlineStreamEnd(stream);
     }
     Parser.checkInlineFilter(dict);
-    this.inlineImages.push(this.inlineImageRead(dict, filters, early, start, length));
+    const read = this.inlineImageRead(dict, filters, early, start, length);
+    this.inlineImages.push(predictor ? { ...read, predictor } : read);
     this.buf2 = Cmd.get('EI');
     this.shift();
     return new InlineImage(dict.has('CS') ? dict.get('CS') : dict.get('ColorSpace'));

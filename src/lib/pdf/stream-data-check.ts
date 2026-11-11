@@ -40,7 +40,9 @@ import { PdfDecodeLimitError, chargePdfDecode, getPdfDecodeLimits, withPdfDecode
 import { CopyContent, contentStreamsOf } from './page-content';
 import { imagesUsedOnlyAsImages } from './pdfjs-content-check';
 import { ResourceDrawError, isPdfWhiteSpace } from './pdf-values';
-import { componentCount, decodableStages, decodeStage, stageReadsAlike, type DecodableStage } from './resource-check';
+import {
+  componentCount, decodableStages, decodeStage, hasUnknownPngTag, predictedLength, stageReadsAlike, type DecodableStage,
+} from './resource-check';
 import { inflateToEnd } from './strict-decode';
 
 const N = (name: string) => PDFName.of(name);
@@ -209,7 +211,8 @@ function encodedEnd(filter: string, data: Uint8Array): number | undefined {
  *     would read a broken one on into the content after the image;
  *   - each stage decodes as pdf.js decodes it, in full, a Flate or LZW
  *     stage to the same bytes as PDFium reads, and the last gives at least
- *     the bytes the dictionary sizes. An image filter in the last place is
+ *     the bytes the dictionary sizes (through a predictor, the rows they
+ *     are undone from, as for an Image XObject). An image filter in the last place is
  *     left to the viewers' decoders, the stages before it decoded in full.
  */
 async function checkInlineImage(doc: PDFDocument, bytes: Uint8Array, image: InlineImageRead, resources: PDFDict | undefined): Promise<void> {
@@ -245,6 +248,14 @@ async function checkInlineImage(doc: PDFDocument, bytes: Uint8Array, image: Inli
     }
     current = decoded;
   }
+  if (codec) return;
+  // The last stage's output is the image's bytes, or with a predictor the
+  // rows those are undone from, each PNG row under a tag pdf.js knows.
   const size = Math.ceil((image.width * components * image.bits) / 8) * image.height;
-  if (!codec && current.length < size) throw new ResourceDrawError('An inline image has less data than its dictionary sizes');
+  const row = image.predictor?.png ? image.predictor.row : undefined;
+  const need = row === undefined ? size : predictedLength(size, row);
+  if (current.length < need) throw new ResourceDrawError('An inline image has less data than its dictionary sizes');
+  if (row !== undefined && hasUnknownPngTag(current.subarray(0, need), row)) {
+    throw new ResourceDrawError('An inline image\'s PNG predictor row has an unknown tag');
+  }
 }

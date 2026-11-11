@@ -90,6 +90,7 @@ import {
   decodePDFRawStream, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
 import { assertColourResourcesDrawAlike } from './colour-check';
+import { predictorUndoneAlike } from './content-lexer';
 import { PdfDecodeLimitError, withPdfDecodeBudgetUsage } from './decode-limits';
 import { geometryFault } from './geometry-check';
 import { tilingCellResourceFault, type CategoryCache } from './pattern-resources';
@@ -523,9 +524,8 @@ function checkImageBits(dict: PDFDict, mask: boolean, first: PDFObject | undefin
 const DECODABLE_FILTERS = new Set(['FlateDecode', 'LZWDecode', 'ASCIIHexDecode', 'ASCII85Decode', 'RunLengthDecode']);
 /** Filters only images use, which pdf-lib does not decode: such an image is left to the viewers' own decoders. */
 const IMAGE_FILTERS = new Set(['DCTDecode', 'DCT', 'JPXDecode', 'JBIG2Decode', 'CCITTFaxDecode', 'CCF']);
-/** Filters whose /DecodeParms may carry a /Predictor. */
-const PREDICTED_FILTERS = new Set(['FlateDecode', 'LZWDecode']);
-const PREDICTOR_BITS = new Set([1, 2, 4, 8, 16]);
+/** Filters whose /DecodeParms may carry a /Predictor, under either name pdf.js knows them by. */
+const PREDICTED_FILTERS = new Set(['FlateDecode', 'Fl', 'LZWDecode', 'LZW']);
 
 /**
  * The most one image's data may decode to in `assertImagesDecodeAlike`. One
@@ -617,6 +617,55 @@ export function lzwEarlyChange(param: PDFObject | undefined): 0 | 1 | undefined 
   return value === 0 || value === 1 ? value : undefined;
 }
 
+/** A predictor both viewers undo alike: PNG (/Predictor 10 to 15) or TIFF (2), and the bytes in one of its rows, before a PNG row's tag. */
+export interface StagePredictor {
+  png: boolean;
+  row: number;
+}
+
+/**
+ * The predictor the parameters `param` of a Flate or LZW stage name: `null`
+ * for none, or undefined when the viewers would not undo the same one.
+ * pdf.js reads /Predictor as it finds it and throws on any value above 1
+ * but 2 and 10 to 15; PDFium reads an integer, takes 2 as TIFF, 10 and up as
+ * PNG and anything else as none. pdf.js reads the sample size under /BPC
+ * ahead of /BitsPerComponent, PDFium only the latter, and each falls back
+ * from a /Colors, /Columns or /BitsPerComponent it cannot use in its own
+ * way. So: /Predictor a whole number, at most 1 (none), 2 or 10 to 15; no
+ * /BPC; the three sizes absent or positive integers; and a predictor both
+ * undo alike (`predictorUndoneAlike`).
+ */
+export function stagePredictor(doc: PDFDocument, param: PDFObject | undefined): StagePredictor | null | undefined {
+  if (!isPlainDict(param)) return null;
+  const predictor = param.lookup(N('Predictor'));
+  const p = predictor === undefined ? 1 : predictor instanceof PDFNumber ? predictor.asNumber() : NaN;
+  if (!Number.isInteger(p) || (p > 2 && (p < 10 || p > 15))) return undefined;
+  if (p <= 1) return null;
+  if (param.get(N('BPC'), true) !== undefined) return undefined;
+  const read = (key: string, fallback: number) => (param.get(N(key)) === undefined ? fallback : positiveInteger(doc, param, key));
+  const colors = read('Colors', 1);
+  const bits = read('BitsPerComponent', 8);
+  const columns = read('Columns', 1);
+  if (colors === undefined || bits === undefined || columns === undefined) return undefined;
+  if (!predictorUndoneAlike(p >= 10, colors, bits, columns)) return undefined;
+  return { png: p >= 10, row: Math.ceil((columns * colors * bits) / 8) };
+}
+
+/**
+ * The bytes of a PNG-predicted stage's output that `length` bytes of the
+ * data it stands for take: each whole row with its tag, and of a row only
+ * begun, its tag and the bytes used. Both viewers read a predictor's output
+ * as one run of bytes, whatever the rows of the image drawn from it, so the
+ * last row need not be whole: Ghostscript gives its predictor the image's
+ * /Columns at 8 bits whatever the image's own sample size, and at 1, 2 or 4
+ * bits its rows are wider than the image's and the last is cut where the
+ * image ends.
+ */
+export function predictedLength(length: number, row: number): number {
+  const rest = length % row;
+  return Math.floor(length / row) * (row + 1) + (rest > 0 ? rest + 1 : 0);
+}
+
 /**
  * Every stream's dictionary must name its filters as all viewers read
  * them, whatever the stream is for (an image, a form, a font program, an
@@ -627,7 +676,10 @@ export function lzwEarlyChange(param: PDFObject | undefined): 0 | 1 | undefined 
  *     /DecodeParms, on any stream; PDFium and pdf-lib never do. A lookup
  *     table with `/F /AHx` is one palette to the signer and another in
  *     Chrome;
- *   - an LZW stage's parameters only as `lzwEarlyChange` allows.
+ *   - an LZW stage's parameters only as `lzwEarlyChange` allows;
+ *   - a Flate or LZW stage's /Predictor only one both undo alike
+ *     (`stagePredictor`): a lookup table under a TIFF predictor of 4 bits
+ *     is one palette in pdf.js and another in PDFium.
  */
 function checkStreamFilters(doc: PDFDocument, dict: PDFDict): void {
   for (const key of ABBREVIATED_FILTER_KEYS) {
@@ -636,6 +688,9 @@ function checkStreamFilters(doc: PDFDocument, dict: PDFDict): void {
   for (const stage of filterStages(doc, dict) ?? []) {
     if (stage.name !== undefined && LZW_FILTERS.has(stage.name) && lzwEarlyChange(stage.param) === undefined) {
       throw new ResourceDrawError('An LZW filter has parameters viewers read differently');
+    }
+    if (stage.name !== undefined && PREDICTED_FILTERS.has(stage.name) && stagePredictor(doc, stage.param) === undefined) {
+      throw new ResourceDrawError('A stream has a /Predictor viewers undo differently');
     }
   }
 }
@@ -708,6 +763,12 @@ interface ImageRead {
   pngRow?: number;
 }
 
+/** A PNG predictor's row tags over `raw`, its rows of `row` bytes: pdf.js throws on one above 4 and drops the image, PDFium copies the row. */
+export function hasUnknownPngTag(raw: Uint8Array, row: number): boolean {
+  for (let offset = 0; offset + 1 < raw.length; offset += row + 1) if (raw[offset]! > 4) return true;
+  return false;
+}
+
 /**
  * How pdf.js reads `stream`'s data. Throws `ResourceDrawError` when pdf-lib
  * cannot decode it as pdf.js does: a filter that is neither one of
@@ -715,12 +776,10 @@ interface ImageRead {
  * (PDFium decodes nothing of a chain with an image filter anywhere else,
  * and draws from the stored bytes), a /DecodeParms not shaped like the
  * /Filter (a dictionary for a name, an array for an array), LZW parameters
- * the viewers read differently (`lzwEarlyChange`), a /Predictor pdf.js
- * refuses (only 2 and 10 to 15 are predictors) or one on any but the last
- * filter (pdf-lib applies none, so what it passes on would not be what
- * pdf.js decodes), or predictor parameters pdf.js reads otherwise (/BPC, or
- * a /Colors, /Columns or /BitsPerComponent that is not a usable positive
- * integer).
+ * the viewers read differently (`lzwEarlyChange`), a /Predictor the two do
+ * not undo alike (`stagePredictor`), or one on any but the last filter
+ * (pdf-lib applies none, so what it passes on would not be what pdf.js
+ * decodes).
  */
 function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead {
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
@@ -744,17 +803,11 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead {
     if (param === undefined) continue;
     if (!isPlainDict(param)) return bad();
     if (!PREDICTED_FILTERS.has(name)) continue;
-    const predictor = resolve(param.get(N('Predictor')));
-    const p = predictor === undefined ? 1 : predictor instanceof PDFNumber ? predictor.asNumber() : NaN;
-    if (!Number.isInteger(p) || (p > 2 && (p < 10 || p > 15))) bad();
-    if (p <= 1) continue;
-    if (i !== filters.length - 1 || param.get(N('BPC'), true) !== undefined) bad();
-    const read = (key: string, fallback: number) => (param.get(N(key)) === undefined ? fallback : positiveInteger(doc, param, key) ?? bad());
-    const colors = read('Colors', 1);
-    const bits = read('BitsPerComponent', 8);
-    const columns = read('Columns', 1);
-    if (!PREDICTOR_BITS.has(bits)) bad();
-    if (p >= 10) pngRow = Math.ceil((columns * colors * bits) / 8);
+    const predictor = stagePredictor(doc, param);
+    if (predictor === undefined) return bad();
+    if (!predictor) continue;
+    if (i !== filters.length - 1) bad();
+    if (predictor.png) pngRow = predictor.row;
   }
   if (codec) return { stages, codec };
   // The bytes pdf.js asks the decoded stream for (PDFImage), when the
@@ -789,7 +842,8 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead {
  *     and in PDFium black after Flate but white after RunLength, in CMYK or
  *     under `/Decode [1 0]`; the browser build of pdf.js drops a short
  *     unfiltered RGB image altogether. So an image, filtered or not, must
- *     hold at least the bytes pdf.js reads, a PNG predictor's rows whole.
+ *     hold at least the bytes pdf.js reads, through a PNG predictor those
+ *     of every row it reads from (`predictedLength`).
  *   - Flate or LZW data the two decode differently. pdf.js's decoders read
  *     on through data zlib and PDFium's LZW reader stop at, so each such
  *     stage is read both ways and the readings must agree
@@ -887,17 +941,12 @@ async function decodeImage(
           continue;
         }
         const row = read.pngRow;
-        const rows = row === undefined || read.length === undefined ? undefined : Math.ceil(read.length / row);
-        const want = row === undefined ? read.length : rows === undefined ? undefined : rows * (row + 1);
+        const want = row === undefined || read.length === undefined ? read.length : predictedLength(read.length, row);
         const raw = decodeStage(doc, stage, data, want ?? 0); // 0: all of it
         if (want !== undefined && raw.length < want) throw shortImage();
         // pdf.js reads each row's tag, then its bytes; it stops at a row
         // with no bytes, and throws on a tag other than 0 to 4.
-        if (row !== undefined) {
-          for (let offset = 0; offset + 1 < raw.length; offset += row + 1) {
-            if (raw[offset]! > 4) throw new ResourceDrawError('An image\'s PNG predictor row has an unknown tag');
-          }
-        }
+        if (row !== undefined && hasUnknownPngTag(raw, row)) throw new ResourceDrawError('An image\'s PNG predictor row has an unknown tag');
         again += await agreed(stage, data, raw, want === undefined);
         taken = raw.length;
       }

@@ -322,6 +322,71 @@ describe('image data that ends early (find_01W3jQAwKgGbLehCegvgeZak)', () => {
   });
 });
 
+describe('predictors, which both viewers undo (Ghostscript writes its Flate images with one)', () => {
+  const inPage = (content: Uint8Array): Pdf => () => contentPdf(content);
+  const PNG_INLINE = '/W 10 /H 10 /CS /G /BPC 8 /F /Fl';
+  /** `rows` PNG rows of `row` zero bytes, each under `tag`, and `rest` bytes of one more. */
+  const pngRows = (rows: number, row: number, rest = 0, tag = 2) => {
+    const out = new Uint8Array(rows * (row + 1) + (rest > 0 ? rest + 1 : 0));
+    for (let at = 0; at < out.length; at += row + 1) out[at] = tag;
+    return out;
+  };
+  // Ghostscript gives the predictor the image's /Columns and no
+  // /BitsPerComponent, so below 8 bits its rows are wider than the image's
+  // and the last one is only begun: 200 x 121 at 2 bits is 6050 bytes, 30
+  // rows of 200 and 50 of the next. Both viewers read the predictor's
+  // output as one run of bytes (measured alike, row for row).
+  const TWO_BIT = { Width: 200, Height: 121, BitsPerComponent: 2, ColorSpace: 'DeviceGray', Filter: 'FlateDecode', DecodeParms: { Predictor: 15, Columns: 200 } };
+  const tiff = (bits: number, extra: Record<string, unknown> = {}) => ({
+    Width: 8, Height: 8, BitsPerComponent: bits, ColorSpace: 'DeviceGray', Filter: 'FlateDecode',
+    DecodeParms: { Predictor: 2, Columns: 8, BitsPerComponent: bits, ...extra },
+  });
+
+  acceptsEach([
+    ['an inline image with a PNG /Predictor', inPage(inlineImage(`${PNG_INLINE} /DP << /Predictor 15 /Columns 10 >>`, flate(pngRows(10, 10)))), 1],
+    ['an inline RGB image with one, as Ghostscript writes it', inPage(inlineImage(
+      '/W 4 /H 4 /CS /RGB /BPC 8 /F /Fl /DP << /Predictor 15 /Columns 4 /Colors 3 >>', flate(pngRows(4, 12)),
+    )), 1],
+    ['an inline image with a TIFF /Predictor at 8 bits', inPage(inlineImage(`${PNG_INLINE} /DP << /Predictor 2 /Columns 10 >>`, flate(filled(100, 0)))), 1],
+    ['a 2-bit image whose last predictor row is only begun', () => imagePdf(flate(pngRows(30, 200, 50)), TWO_BIT), 1],
+    ['an inline 2-bit image like it', inPage(inlineImage(
+      '/W 20 /H 13 /CS /G /BPC 2 /F /Fl /DP << /Predictor 15 /Columns 20 >>', flate(pngRows(3, 20, 5)),
+    )), 1],
+    ['an image with a TIFF predictor at 8 bits', () => imagePdf(flate(filled(64, 0)), tiff(8)), 1],
+    ['a 1-bit image with a TIFF predictor over whole bytes', () => imagePdf(flate(filled(800, 0)), { ...tiff(1, { Columns: 80 }), Width: 80, Height: 80 }), 1],
+  ]);
+
+  refusesEach([
+    ['a 2-bit image one byte short of the row it begins', () => imagePdf(flate(pngRows(30, 200, 49)), TWO_BIT)],
+    ['an inline image with a PNG /Predictor one byte short', inPage(inlineImage(`${PNG_INLINE} /DP << /Predictor 15 /Columns 10 >>`, flate(pngRows(9, 10, 9))))],
+    // pdf.js drops an image at a row tagged above 4, PDFium copies the row.
+    ['an inline image whose PNG row has an unknown tag', inPage(inlineImage(`${PNG_INLINE} /DP << /Predictor 15 /Columns 10 >>`, flate(pngRows(10, 10, 0, 5))))],
+    ['an inline image with /Predictor 3', inPage(inlineImage(`${PNG_INLINE} /DP << /Predictor 3 >>`, flate(filled(100, 0))))],
+    ['an inline image with a fractional /Predictor', inPage(inlineImage(`${PNG_INLINE} /DP << /Predictor 2.5 >>`, flate(filled(100, 0))))],
+    ['an inline image whose predictor has /BPC, which pdf.js alone reads', inPage(inlineImage(`${PNG_INLINE} /DP << /Predictor 15 /Columns 10 /BPC 8 >>`, flate(pngRows(10, 10))))],
+    ['an inline image whose predictor has /Columns 0', inPage(inlineImage(`${PNG_INLINE} /DP << /Predictor 15 /Columns 0 >>`, flate(pngRows(10, 10))))],
+    ['an inline image with a predictor before its last filter', inPage(inlineImage(
+      '/W 10 /H 10 /CS /G /BPC 8 /F [/Fl /AHx] /DP [<< /Predictor 15 /Columns 10 >> null]', flate(asciiHex(pngRows(10, 10))),
+    ))],
+    // A TIFF predictor below 8 bits: pdf.js adds sample to sample, PDFium
+    // byte to byte (0.00 against 0.98 measured at 2 and 4 bits).
+    ['an image with a TIFF predictor at 4 bits', () => imagePdf(flate(filled(32, 0x11)), tiff(4))],
+    ['an image with a TIFF predictor at 2 bits', () => imagePdf(flate(filled(16, 0x55)), tiff(2))],
+    ['a 1-bit image with a TIFF predictor of three colours', () => imagePdf(flate(filled(24, 0)), { ...tiff(1, { Colors: 3 }), ColorSpace: 'DeviceRGB' })],
+    ['a 1-bit image with a TIFF predictor whose rows end inside a byte', () => imagePdf(flate(filled(8, 0)), tiff(1, { Columns: 5 }))],
+    ['an inline image with a TIFF predictor at 4 bits', inPage(inlineImage(
+      '/W 8 /H 8 /CS /G /BPC 4 /F /Fl /DP << /Predictor 2 /Columns 8 /BitsPerComponent 4 >>', flate(filled(32, 0x11)),
+    ))],
+    ['an /Indexed lookup table with a TIFF predictor at 4 bits', lookupPdf((doc) => streamOf(doc, flate(PALETTE), {
+      Filter: 'FlateDecode', DecodeParms: { Predictor: 2, Columns: 6, BitsPerComponent: 4 },
+    }))],
+  ]);
+
+  it('refuses the TIFF ones at seal time, in any copy', async () => {
+    await sealRefuses(() => imagePdf(flate(filled(32, 0x11)), tiff(4)), RESOURCES_MESSAGE, true);
+  });
+});
+
 describe('/BitsPerComponent PDFium does not draw (find_019jiPqsWkjQLWikdZEG7FED)', () => {
   const white = (bits: unknown, extra: Record<string, unknown> = {}, data = flate(filled(64, 0xff))): Pdf => () => imagePdf(data, {
     Width: 8, Height: 8, ColorSpace: 'DeviceGray', Filter: 'FlateDecode', ...(bits === undefined ? {} : { BitsPerComponent: bits }), ...extra,
@@ -405,7 +470,6 @@ describe('inline image data (find_01Xac5K2b47BbVx1RjVdfsZe, find_01BjBE4oWgqkA4H
     ['an inline Flate image whose data opens with a match before any output', inPage(inlineImage(`/W 80 /H 80 ${GRAY_INLINE} /F /Fl`, flateWithEarlyMatch(filled(6397, 0xff))))],
     ['an inline LZW image whose data starts with a table code', inPage(inlineImage(`/W 20 /H 20 ${GRAY_INLINE} /F /LZW`, lzwStartingInTable(filled(399, 0))))],
     ['an inline Flate image with a wrong checksum, which PDFium would read on past', inPage(inlineImage(`/W 10 /H 10 ${GRAY_INLINE} /F /Fl`, withWrongChecksum(flate(filled(100, 0)))))],
-    ['an inline image with a /Predictor', inPage(inlineImage(`/W 10 /H 10 ${GRAY_INLINE} /F /Fl /DP << /Predictor 12 /Columns 10 >>`, flate(filled(110, 0))))],
     // Filters PDFium cannot size inline data by, or does not know there.
     ['an inline image under /JBIG2Decode', inPage(inlineImage(`/W 10 /H 10 ${GRAY_INLINE} /F /JBIG2Decode`, filled(100, 0)))],
     ['an inline image under an unknown filter', inPage(inlineImage(`/W 10 /H 10 ${GRAY_INLINE} /F /Nope`, filled(100, 0)))],
