@@ -21,8 +21,8 @@ import { appendUprightPages } from './upright-page';
 import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 import { pageInk } from './__fixtures__/raster';
 import {
-  BLACK_SQUARE, GRAPHICS_SQUARE_REGION, WHITE_SQUARE, axialShading, exponential, formOf, numberRef, objectRef, patternFill, scenePdf,
-  shadingFill, streamOf, tilingOf, type3Font, type Scene,
+  BLACK_SQUARE, GRAPHICS_SQUARE_REGION, WHITE_SQUARE, axialShading, exponential, formOf, helvetica, numberRef, objectRef, patternFill,
+  scenePdf, shadingFill, streamOf, tilingOf, type3Font, type Scene,
 } from './__fixtures__/graphics-pdf';
 
 const REFUSED = { ok: false, key: 'unreadable_pdf' };
@@ -264,5 +264,50 @@ describe('shading, function and Type3 font numbers pdf.js and PDFium read differ
     }
     const { bytes } = ok(await upload(glyphSquare({})));
     expect(await squareInk(bytes)).toBeGreaterThan(0.99);
+  });
+});
+
+describe('operands pdf.js and PDFium pair with operators differently are refused (content-lexer.ts)', () => {
+  const page = (content: string, font = false) => scenePdf((doc) => ({ content, resources: font ? { Font: { F1: helvetica(doc) } } : {} }));
+
+  it.each<[string, string, 'hidden' | 'drawn']>([
+    // pdf.js reads `1 zz g` as `1 g` and hides the square; PDFium drops the 1 with `zz` and paints it black.
+    ['a stray word between an operand and its operator', `0 g 1 zz g 100 100 200 200 re f`, 'hidden'],
+    // pdf.js skips the bare `g`; PDFium runs it as `0 g`.
+    ['an operator with no operand', `1 g g 100 100 200 200 re f`, 'hidden'],
+    // pdf.js keeps the 1 of `1 0 g` and gives it to the bare `g`, with no warning; PDFium runs that `g` as `0 g`.
+    ['a surplus operand a later operator takes', `1 0 g 0 0 1 1 re f g 100 100 200 200 re f`, 'hidden'],
+    // pdf.js reads `1 0 0 1 0 0 cm`; PDFium reads `0 0 cm` as a singular matrix and draws nothing.
+    ['a stray word inside a matrix', `1 0 0 1 zz 0 0 cm ${BLACK_SQUARE}`, 'drawn'],
+    // pdf.js drops the null; PDFium counts it, and reads the colour as 0.
+    ['a null after an operand', `0 g 1 null g 100 100 200 200 re f`, 'hidden'],
+    // pdf.js reads the string as the number 1; PDFium reads 0.
+    ['a string for a number', `0 g (1) g 100 100 200 200 re f`, 'hidden'],
+  ])('refuses %s', async (_name, content, pdfjs) => {
+    const attack = await page(content);
+    expect(await squareInk(attack)).toBe(pdfjs === 'hidden' ? 0 : 1);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    // A copy an earlier canonicalizer stored of it is refused when it is sealed.
+    expect(await sealRefuses(await storedCopy(attack))).toBe(true);
+  });
+
+  it('refuses a stray word between a font and its size, 150 points to pdf.js and none to PDFium', async () => {
+    const attack = await page('0 g BT /F1 150 zz Tf 110 130 Td (H) Tj ET', true);
+    expect(await squareInk(attack)).toBeGreaterThan(0.05);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+  });
+
+  it.each([
+    ['an operator short of operands that draws nothing in either', `${BLACK_SQUARE} 1 g 100 100 200 re f`],
+    ['a surplus operand nothing takes', `1 0 g ${BLACK_SQUARE}`],
+    ['a string where a name is due, which PDFium alone takes', `${BLACK_SQUARE} (GS0) gs`],
+  ])('refuses %s, as no producer writes it', async (_name, content) => {
+    expect(await canonicalizeUploadedPdf(await page(content))).toEqual(REFUSED);
+  });
+
+  it('accepts a word neither knows with no operand before it, which both skip', async () => {
+    const { bytes } = ok(await canonicalizeUploadedPdf(await page(`0 g xyz 100 100 200 200 re f`)));
+    expect(await squareInk(bytes)).toBe(1);
+    expect(await sealRefuses(await storedCopy(await page(`0 g xyz 100 100 200 200 re f`)))).toBe(false);
   });
 });

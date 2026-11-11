@@ -58,7 +58,7 @@ describe('hasInlineOcTag', () => {
     const g = doc.context.register(doc.context.obj({ Type: 'OCG', Name: 'Layer' }));
     doc.catalog.set(PDFName.of('OCProperties'), doc.context.obj({ D: { ON: [g] }, OCGs: [g] } as never));
     page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.flateStream(
-      `0 0 0 rg 100 100 200 200 re f\n/OC %${' '.repeat(1_000_000)}x\n`,
+      `0 0 0 rg 100 100 200 200 re f\n/OC %${' '.repeat(1_000_000)}x\nBMC EMC\n`,
     )));
     const started = performance.now();
     const result = await canonicalizeUploadedPdf(await doc.save({ useObjectStreams: false }));

@@ -13,8 +13,11 @@
  * operators to pdf.js, a `Q` inside an inline image or a string is none), it
  * either refuses a good file or misses a bad one, so the lexing here follows
  * pdf.js step for step, including its quirks: the greedy split of known
- * operators, the inline-image end search, the one-token lookahead and the
- * argument bookkeeping that can end the stream.
+ * operators, the inline-image end search and the one-token lookahead. Where
+ * pdf.js itself reads on but pairs operands with operators otherwise than
+ * PDFium (a keyword it does not know after operands, an operator with too
+ * few or too many, an operand of the wrong kind: `Preprocessor`), the stream
+ * counts as one it cannot read.
  *
  * Only what decides the operator sequence is kept: values are reduced to
  * what pdf.js later branches on (a string's emptiness, a name, an integer),
@@ -1058,12 +1061,60 @@ interface Operation {
   operands: Value[];
 }
 
-/** EvaluatorPreprocessor.read: the next operator pdf.js runs, or undefined at the end. */
+/**
+ * What a fixed-arity operator's operands are, where they are not all
+ * numbers: `n` a number, `N` a name, `s` a string, `a` an array (a dash
+ * pattern, or the strings and numbers of `TJ`: what an array holds both
+ * viewers read entry by entry, skipping what does not belong), `p` a name or
+ * a dictionary (marked-content properties), `i` an inline image.
+ */
+const OPERAND_KINDS: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
+  d: 'an', ri: 'N', gs: 'N', Tf: 'Nn', Tj: 's', TJ: 'a', "'": 's', '"': 'nns', CS: 'N', cs: 'N', sh: 'N', Do: 'N',
+  MP: 'N', DP: 'Np', BMC: 'N', BDC: 'Np', EI: 'i',
+});
+
+/** Whether `value` is an operand of `kind` (see OPERAND_KINDS). */
+function isOperandKind(value: Value | undefined, kind: string): boolean {
+  switch (kind) {
+    case 'n': return typeof value === 'number';
+    case 'N': return value instanceof Name;
+    case 's': return typeof value === 'string';
+    case 'a': return Array.isArray(value);
+    case 'p': return value instanceof Name || value instanceof Map;
+    default: return value instanceof InlineImage;
+  }
+}
+
+/**
+ * EvaluatorPreprocessor.read: the next operator pdf.js runs, or undefined at
+ * the end. It stops (`Stop`) wherever pdf.js pairs operands with an operator
+ * otherwise than PDFium, which starts every keyword with the operands since
+ * the keyword before, reads a missing one as 0, and takes a name for a
+ * string and a string for a name:
+ *
+ *   - a keyword outside pdf.js's operator map that has operands before it.
+ *     pdf.js skips the keyword and keeps the operands for the next operator
+ *     (`1 zz g` is `1 g`); PDFium drops them with the keyword (`g` alone,
+ *     which it runs as `0 g`). A keyword with no operand before it is
+ *     skipped by both, and is read on past: real files hold some;
+ *   - a fixed-arity operator with fewer operands than it takes, or more.
+ *     pdf.js skips one with too few, where PDFium runs it with zeros, and
+ *     keeps the surplus of one with too many for a later operator that is
+ *     short (`1 0 g ... g` runs the second `g` with the 1), where PDFium
+ *     never does;
+ *   - an operand of another kind than its operator takes (OPERAND_KINDS).
+ *     pdf.js coerces a string to a number (`/F1 (12) Tf` sets 12 points,
+ *     `(1) g` white) and wants a name where PDFium also takes a string
+ *     (`(GS0) gs`, `(Fx) Do`) and a string where PDFium also takes a name
+ *     (`/H Tj`);
+ *   - a `null` among the operands, which pdf.js drops and PDFium counts
+ *     (`1 null g` is `1 g` to pdf.js, and `g` of a null, 0, to PDFium).
+ *
+ * The colour operators that take a varying number of operands (`sc`, `scn`
+ * and their stroking forms) are returned with whatever they were given.
+ */
 class Preprocessor {
   private readonly parser: Parser;
-  private nonProcessedArgs: Value[] = [];
-  private isPathOp = false;
-  private numInvalidPathOps = 0;
   constructor(bytes: Uint8Array) {
     this.parser = new Parser(new Lexer(new ByteStream(bytes)));
   }
@@ -1079,36 +1130,25 @@ class Preprocessor {
       const obj = this.parser.getObj();
       if (obj instanceof Cmd) {
         const spec = OP_MAP[obj.cmd];
-        if (!spec) continue;
-        let argsLength = args !== null ? args.length : 0;
-        if (!this.isPathOp) this.numInvalidPathOps = 0;
-        this.isPathOp = spec.path;
+        if (!spec) {
+          if (args !== null && args.length > 0) throw new Stop('Operands before a keyword pdf.js does not know');
+          continue;
+        }
+        const operands = args ?? [];
         if (!spec.variableArgs) {
-          if (argsLength !== spec.numArgs) {
-            while (argsLength > spec.numArgs) {
-              this.nonProcessedArgs.push(args!.shift()!);
-              argsLength--;
-            }
-            while (argsLength < spec.numArgs && this.nonProcessedArgs.length !== 0) {
-              if (args === null) args = [];
-              args.unshift(this.nonProcessedArgs.pop()!);
-              argsLength++;
-            }
-          }
-          if (argsLength < spec.numArgs) {
-            if (this.isPathOp && ++this.numInvalidPathOps > 10) throw new Stop('Invalid path operator arguments');
-            if (args !== null) args.length = 0;
-            continue;
+          if (operands.length !== spec.numArgs) throw new Stop('An operator with fewer operands than it takes, or more');
+          const kinds = OPERAND_KINDS[obj.cmd];
+          if (!operands.every((operand, i) => isOperandKind(operand, kinds === undefined ? 'n' : kinds[i]!))) {
+            throw new Stop('An operand of another kind than its operator takes');
           }
         }
-        return { operator: obj.cmd, operands: args ?? [] };
+        return { operator: obj.cmd, operands };
       }
       if (obj === EOF) return undefined;
-      if (obj !== null) {
-        if (args === null) args = [];
-        args.push(obj);
-        if (args.length > 33) throw new Stop('Too many arguments');
-      }
+      if (obj === null) throw new Stop('A null operand');
+      if (args === null) args = [];
+      args.push(obj);
+      if (args.length > 33) throw new Stop('Too many arguments');
     }
   }
 }
@@ -1334,8 +1374,8 @@ export function runsXObject(bytes: Uint8Array): boolean {
  *     disappears in pdf.js alone. So while a path is open, any other
  *     operator in pdf.js's operator map is refused, `MP`, `DP`, `BX` and
  *     `EX` included: pdf.js's evaluator then drops those four, but ISO
- *     32000 allows none of them inside a path either. An operator outside
- *     that map, or one pdf.js drops for want of operands, counts as nothing;
+ *     32000 allows none of them inside a path either. A keyword outside
+ *     that map, with no operand before it, counts as nothing;
  *   - `'path_in_text_object'`: a path operator comes between `BT` and `ET`,
  *     which ISO 32000 does not allow. pdf.js (buildPath, while
  *     `parsingText`) runs each such operator between a save and a restore
@@ -1373,8 +1413,14 @@ export function runsXObject(bytes: Uint8Array): boolean {
  *     bounded here;
  *   - `'unreadable'`: pdf.js stops reading the stream before its end (it
  *     cannot tokenize something), or this port does (nesting deeper than it
- *     follows, an inline image whose filter is an indirect reference). What
- *     pdf.js runs up to that point had no such `Q`;
+ *     follows, an inline image whose filter is an indirect reference), or
+ *     pdf.js reads on where PDFium reads otherwise: tokens run together, a
+ *     number spelled leniently (`Lexer`), an inline image dictionary the
+ *     two read differently, or operands they pair with operators
+ *     differently (`Preprocessor`: a keyword pdf.js does not know after
+ *     operands, a fixed-arity operator with too few or too many, an operand
+ *     of another kind than the operator takes, a `null`). What pdf.js runs
+ *     up to that point had no such `Q`;
  *   - `'balanced'` otherwise. Unclosed `q`s are fine: pdf.js closes them at
  *     the end of the stream.
  *

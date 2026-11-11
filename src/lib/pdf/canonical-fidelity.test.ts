@@ -320,9 +320,12 @@ describe('inline /OC shapes the upload scan does not catch: signers see the cano
   // shows every /OC span in it whatever its membership dictionary says: the
   // signer's view and the seal match even for an inline OCMD that the scan
   // (optional-content-scan.ts) misses. Each shape below hides its span in the
-  // original, where pdf.js reads the inline /AllOff OCMD; all four are
-  // accepted today. Refusing them would be fine too; accepting one whose copy
-  // still hid the span would not: the signer would not see what is sealed.
+  // original, where pdf.js reads the inline /AllOff OCMD. The two that split
+  // the tag across /Contents parts are accepted; the two that put a keyword
+  // or an operator between /OC and its dictionary are refused as unreadable,
+  // since pdf.js and PDFium pair such operands differently (content-lexer.ts).
+  // Refusing is fine; accepting one whose copy still hid the span would not
+  // be: the signer would not see what is sealed.
   const HIDDEN_TEXT = 'HIDDEN TERMS';
   /** Where `HIDDEN_TEXT` is drawn (36pt at 100,50), in page pixels from the top-left. */
   const TEXT_REGION = { x: 100, y: 712, width: 260, height: 40 };
@@ -359,6 +362,13 @@ describe('inline /OC shapes the upload scan does not catch: signers see the cano
   it.each<[string, (inline: string) => string[]]>([
     ['an unknown command between /OC and the dictionary', (inline) => [`/OC xyzzy ${inline} BDC ${SPAN}`]],
     ['a carried-over operand (/OC 0 g << ... >> BDC)', (inline) => [`/OC 0 g ${inline} BDC ${SPAN}`]],
+  ])('%s: refused, as operands pdf.js alone carries past a keyword', async (_name, parts) => {
+    const original = await shape(parts(ocmd('AllOff')));
+    expect(await pageInk(original, SQUARE)).toBe(0);
+    expect(await canonicalizeUploadedPdf(original)).toEqual({ ok: false, key: 'unreadable_pdf' });
+  });
+
+  it.each<[string, (inline: string) => string[]]>([
     ['/OC ending one /Contents part, the dictionary starting the next', (inline) => ['q Q /OC', `${inline} BDC ${SPAN}`]],
     ['the /OC name split across two /Contents parts', (inline) => ['q Q /O', `C ${inline} BDC ${SPAN}`]],
   ])('%s: the canonical copy shows the span the original hides', async (_name, parts) => {

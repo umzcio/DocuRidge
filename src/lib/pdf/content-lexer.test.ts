@@ -137,8 +137,8 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
       expect(balance(`0 0 1 1 re ${paint}`)).toBe('balanced');
     }
     expect(balance('0 0 1 1 re n /F1 Do')).toBe('balanced');
-    // A path operator pdf.js drops for want of operands builds nothing.
-    expect(balance('0 0 1 re')).toBe('balanced');
+    // A path operator short of operands, which pdf.js drops and PDFium runs with zeros, is unreadable.
+    expect(balance('0 0 1 re')).toBe('unreadable');
   });
 
   it('flags a path still open at the end of the stream', () => {
@@ -199,9 +199,10 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('0 0 1 1 re W n BT (a) Tj ET')).toBe('balanced');
     expect(balance('BT (a) Tj ET 0 0 1 1 re f')).toBe('balanced');
     expect(balance('0.5 0 0 0.5 0 0 cm /GS1 gs q 0 g 2 w 0 0 1 1 re W n /F1 Do Q')).toBe('balanced');
-    // Operators pdf.js does not know, or drops for want of operands, run nothing.
+    // A keyword pdf.js does not know, with no operand before it, runs nothing.
     expect(balance('0 0 1 1 re xyz f')).toBe('balanced');
-    expect(balance('0 0 1 1 re 0.5 cm f')).toBe('balanced');
+    // An operator short of operands, which pdf.js drops, is unreadable instead.
+    expect(balance('0 0 1 1 re 0.5 cm f')).toBe('unreadable');
   });
 
   it('reads an open path past operands and comments, but not past an inline image', () => {
@@ -209,13 +210,18 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(balance('0 0 1 1 re BI /W 1 /H 1 /CS /G /BPC 8 ID x EI f')).toBe('path_left_open');
     expect(balance('0 0 1 1 re n BI /W 1 /H 1 /CS /G /BPC 8 ID x EI')).toBe('balanced');
     // Operator names inside a string, an array, a dictionary or a comment
-    // are no operators: they neither end the path nor trip the check.
-    for (const operand of ['(f)', '(BT)', '(Q)', '[(f) (ET)]', '[/n]', '<< /a (cm) /b [(Do)] >>', '% f ET Q\n']) {
-      expect(balance(`0 0 1 1 re ${operand} n`)).toBe('balanced');
+    // are no operators: they neither end the path nor trip the check. As an
+    // operand of `n`, which takes none, each makes the stream unreadable.
+    for (const operand of ['(f)', '(BT)', '(Q)', '[(f) (ET)]', '[/n]', '<< /a (cm) /b [(Do)] >>']) {
+      expect(balance(`0 0 1 1 re ${operand} n`)).toBe('unreadable');
       expect(balance(`0 0 1 1 re ${operand}`)).toBe('path_left_open');
+      expect(balance(`0 0 1 1 re n /P ${operand.startsWith('<<') ? operand : `<< /a ${operand} >>`} BDC EMC`)).toBe('balanced');
     }
+    expect(balance('0 0 1 1 re % f ET Q\n n')).toBe('balanced');
+    expect(balance('0 0 1 1 re % f ET Q\n')).toBe('path_left_open');
     // An escaped `)` keeps the string open past the `f` after it.
-    expect(balance('0 0 1 1 re (\\) f) n')).toBe('balanced');
+    expect(balance('0 0 1 1 re (\\) f)')).toBe('path_left_open');
+    expect(balance('0 0 1 1 re n BT (\\) f) Tj ET')).toBe('balanced');
   });
 
   it('flags path construction inside a text object', () => {
@@ -306,8 +312,8 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     expect(glyph('0 g 1000 0 d0')).toBe('glyph_metrics_misplaced');
     expect(glyph('1000 0 d0 0 0 1 1 0 0 d1 0 0 1000 1000 re f')).toBe('glyph_metrics_misplaced');
     expect(glyph('1000 0 0 0 1000 1000 d1 1000 0 0 0 1 1 d1')).toBe('glyph_metrics_misplaced');
-    // An operator pdf.js drops for want of operands runs nothing, so is not first.
-    expect(glyph('0 cm 1000 0 d0')).toBe('balanced');
+    // An operator short of operands, which pdf.js drops (so `d0` would still be first), is unreadable.
+    expect(glyph('0 cm 1000 0 d0')).toBe('unreadable');
     // Inside a path, `d1` is refused as any other operator is.
     expect(balance('0 0 1 1 re 1 0 0 0 1 1 d1 f')).toBe('path_left_open');
   });
@@ -403,10 +409,11 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     });
 
     it('flags operands that are not finite numbers', () => {
-      expect(glyph('1000 0 0 0 /a 1000 d1')).toBe('glyph_marks_outside_box');
-      expect(glyph('1000 0 0 0 1000 1000 d1 /a 0 m 1 1 l f')).toBe('glyph_marks_outside_box');
       expect(glyph(`1000 0 0 0 1000 1000 d1 1${'0'.repeat(400)} 0 0 1 0 0 cm`)).toBe('glyph_marks_outside_box');
-      expect(glyph('1000 0 0 0 1000 1000 d1 (a) w')).toBe('glyph_marks_outside_box');
+      // One that is no number at all is unreadable in any stream.
+      expect(glyph('1000 0 0 0 /a 1000 d1')).toBe('unreadable');
+      expect(glyph('1000 0 0 0 1000 1000 d1 /a 0 m 1 1 l f')).toBe('unreadable');
+      expect(glyph('1000 0 0 0 1000 1000 d1 (a) w')).toBe('unreadable');
     });
 
     it('accepts glyphs as matplotlib and Ghostscript write them', () => {
@@ -425,5 +432,76 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
         + 'BI\n/IM true\n/W 8\n/H 8\n/BPC 1\n/D[1\n0]\nID B$\x18\x18$B\x00\x81\nEI Q\n',
       )).toBe('balanced');
     });
+  });
+});
+
+describe('operands pdf.js and PDFium pair with operators differently are unreadable', () => {
+  it('refuses a keyword pdf.js does not know with operands before it, which pdf.js alone keeps', () => {
+    // `1 zz g` is `1 g` to pdf.js; PDFium drops the 1 with `zz` and runs `g` as `0 g`.
+    for (const content of ['0 g 1 zz g 0 0 1 1 re f', '1 0 0 1 zz 0 0 cm', 'BT /F1 150 zz Tf ET', 'BX 1 zz g EX', '(a) zz', '0 g 1 BM g']) {
+      expect(balance(content)).toBe('unreadable');
+    }
+  });
+
+  it('reads on past a keyword pdf.js does not know that has no operand before it, as both skip it', () => {
+    for (const content of ['0 g xyz 0 0 1 1 re f', 'xyz', 'BX xyz EX', '0 g BM 1 g', 'q zz Q zz']) {
+      expect(balance(content)).toBe('balanced');
+    }
+  });
+
+  it('refuses an operator with fewer operands than it takes, which pdf.js skips and PDFium runs with zeros', () => {
+    for (const content of ['1 g g 0 0 1 1 re f', 'g', 'q 1 0 0 1 cm Q', 'BT /F1 Tf ET', 'BT Tj ET', '0 0 1 re f', '1 l S', 'gs', 'Do']) {
+      expect(balance(content)).toBe('unreadable');
+    }
+  });
+
+  it('refuses an operator with more operands than it takes, whose surplus pdf.js keeps for a later one', () => {
+    // `1 0 g ... g`: pdf.js runs the second `g` with the 1 left over, and gives no warning.
+    for (const content of ['1 0 g 0 0 1 1 re f g', '1 0 g', '1 q Q', '0 0 1 1 re 5 f', 'BT 1 /F1 12 Tf ET', '/a /b gs', '0 0 0 0 1 1 re n']) {
+      expect(balance(content)).toBe('unreadable');
+    }
+  });
+
+  it('refuses an operand of another kind than its operator takes', () => {
+    for (const content of [
+      // pdf.js coerces a string or a boolean to a number; PDFium reads 0.
+      '(1) g', 'true g', '[1] g', '/x g', '0 0 (1) 1 re f', 'BT /F1 (12) Tf ET', 'BT (0) 0 (a) " ET', '[3] (0) d',
+      // PDFium takes a string for a name, pdf.js does not.
+      '(GS0) gs', '(Fx) Do', '(Sh0) sh', '(DeviceRGB) cs', 'BT (F1) 12 Tf ET', '(P) BMC EMC', '(Perceptual) ri',
+      // PDFium takes a name for a string, pdf.js does not; pdf.js walks a string given for an array.
+      'BT /H Tj ET', 'BT 72 Tj ET', 'BT (H) TJ ET', 'BT 0 TJ ET', "BT /H ' ET", '3 0 d', '/P 5 BDC EMC',
+      // An indirect reference is one operand to pdf.js and two numbers and an unknown keyword to PDFium.
+      '1 0 R g',
+    ]) {
+      expect(balance(content)).toBe('unreadable');
+    }
+  });
+
+  it('refuses a null among the operands, which pdf.js drops and PDFium counts', () => {
+    // `1 null g` is `1 g` to pdf.js and `g` of a null, 0, to PDFium.
+    expect(balance('0 g 1 null g')).toBe('unreadable');
+    expect(balance('null')).toBe('unreadable');
+    // Inside an array or a dictionary it is a value like any other.
+    expect(balance('/P << /a null /b [null] >> BDC EMC')).toBe('balanced');
+  });
+
+  it('accepts every operator with the operands it takes', () => {
+    expect(balance(
+      'q 1 0 0 1 0 0 cm 2 w 1 J 1 j 4 M [3 2] 0 d [] 0 d /Perceptual ri 1 i /GS0 gs '
+      + '0 0 m 1 1 l 1 1 2 2 3 3 c 1 1 2 2 v 1 1 2 2 y h S 0 0 1 1 re W* n '
+      + 'BT 1 Tc 1 Tw 100 Tz 12 TL /F1 12 Tf 0 Tr 1 Ts 1 1 Td 1 1 TD 1 0 0 1 0 0 Tm T* (a) Tj <62> Tj [(a) -20 <62>] TJ (a) \' 1 1 (a) " ET '
+      + '/DeviceRGB CS /DeviceRGB cs 0.5 G 0.5 g 1 0 0 RG 1 0 0 rg 0 0 0 1 K 0 0 0 1 k /Sh0 sh /Fx Do '
+      + '/Tag MP /Tag /Props DP /Tag << /MCID 0 >> DP /Tag BMC EMC /Tag /Props BDC EMC /Tag << /MCID 0 >> BDC EMC BX EX '
+      + 'q 8 0 0 8 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID x EI Q Q',
+    )).toBe('balanced');
+    expect(glyph('1000 0 d0 0 0 1 1 re f')).toBe('balanced');
+  });
+
+  it('leaves the colour operators that take a varying number of operands as they are', () => {
+    expect(balance('/Cs0 cs 1 0 0 sc 1 0 0 scn /P0 scn 0.5 /P0 scn 1 0 0 SC 1 0 0 SCN sc')).toBe('balanced');
+  });
+
+  it('accepts operands left at the end of the stream, which no operator takes', () => {
+    expect(balance('0 g 1 2 3')).toBe('balanced');
   });
 });
