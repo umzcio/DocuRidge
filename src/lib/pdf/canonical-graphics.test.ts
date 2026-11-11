@@ -21,8 +21,8 @@ import { appendUprightPages } from './upright-page';
 import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 import { pageInk } from './__fixtures__/raster';
 import {
-  BLACK_SQUARE, GRAPHICS_SQUARE_REGION, WHITE_SQUARE, axialShading, exponential, formOf, helvetica, numberRef, objectRef, patternFill,
-  scenePdf, shadingFill, streamOf, tilingOf, type3Font, type Scene,
+  BLACK_SQUARE, GRAPHICS_SQUARE_REGION, MASK_ALL, WHITE_SQUARE, axialShading, exponential, formOf, helvetica, numberRef, objectRef,
+  patternFill, scenePdf, shadingFill, softMaskState, streamOf, tilingOf, type3Font, type Scene,
 } from './__fixtures__/graphics-pdf';
 
 const REFUSED = { ok: false, key: 'unreadable_pdf' };
@@ -363,5 +363,115 @@ describe('a tiling pattern cell that names the page\'s resources is refused (pat
     const original = await scenePdf((doc) => cell('/W Do', { XObject: { Z: formOf(doc, '') } }, { XObject: { W: whiteForm(doc) } })(doc));
     const { bytes } = ok(await canonicalizeUploadedPdf(original));
     expect(await squareInk(bytes)).toBeGreaterThan(0.99);
+  });
+});
+
+describe('a soft mask set inside a text object may not run a text object of its own (page-content.ts)', () => {
+  // pdf.js runs a soft mask's /G in line at the `gs` that sets it, on the
+  // caller's canvas state: a `BT ... ET` in it applies, and uses up, the
+  // clip held for the caller's text. PDFium draws /G apart, so the caller's
+  // own `ET` still clips there. With the clip gone the square is all ink.
+  const clipped = (ink: number) => ink > 0.04 && ink < 0.2;
+  const textAndMask = (inText: string, state: (doc: PDFDocument) => unknown, outside = '') => (doc: PDFDocument): Scene => ({
+    content: `q ${outside} BT 7 Tr /F1 150 Tf 110 130 Td (H) Tj ${inText} ET ${BLACK_SQUARE} Q`,
+    resources: { Font: { F1: helvetica(doc) }, ExtGState: { GS0: state(doc) } },
+  });
+  const textObject = `${MASK_ALL} BT ET`;
+
+  it('refuses a mask whose /G runs `BT ET`, set between the text and its `ET`', async () => {
+    const attack = await scenePdf(textAndMask('/GS0 gs', (doc) => softMaskState(doc, textObject)));
+    expect(await squareInk(attack)).toBeGreaterThan(0.99);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    // A copy an earlier canonicalizer stored of it is refused when it is sealed.
+    expect(await sealRefuses(await storedCopy(attack))).toBe(true);
+
+    // Without the mask, the square is clipped to the letter.
+    const { bytes } = ok(await upload(textAndMask('', () => ({ Type: 'ExtGState' }))));
+    expect(clipped(await squareInk(bytes))).toBe(true);
+  });
+
+  it.each<[string, (doc: PDFDocument) => Scene]>([
+    ['a /G that runs a form holding `BT ET`', textAndMask('/GS0 gs', (doc) => softMaskState(doc, `${MASK_ALL} /I Do`, {
+      Resources: { XObject: { I: formOf(doc, 'BT ET') } },
+    }))],
+    ['a /G that sets a second mask whose /G runs `BT ET`', textAndMask('/GS0 gs', (doc) => softMaskState(doc, `${MASK_ALL} q /GS1 gs Q`, {
+      Resources: { ExtGState: { GS1: softMaskState(doc, textObject) } },
+    }))],
+    ['a /G that shows text of its own, which joins the caller\'s clip', textAndMask('/GS0 gs', (doc) => softMaskState(doc, `${MASK_ALL} BT /F1 10 Tf (H) Tj ET`, {
+      Resources: { Font: { F1: helvetica(doc) } },
+    }))],
+    ['a /G with no /Resources that runs `Do`, against whatever set it', (doc) => ({
+      content: `q BT 7 Tr /F1 150 Tf 110 130 Td (H) Tj /GS0 gs ET ${BLACK_SQUARE} Q`,
+      resources: {
+        Font: { F1: helvetica(doc) }, XObject: { I: formOf(doc, 'BT ET') },
+        ExtGState: { GS0: softMaskState(doc, `${MASK_ALL} /I Do`, { Resources: undefined }) },
+      },
+    })],
+    ['a mask set after text shown with no `BT`', (doc) => ({
+      content: `q 7 Tr /F1 150 Tf (H) Tj /GS0 gs BT ET ${BLACK_SQUARE} Q`,
+      resources: { Font: { F1: helvetica(doc) }, ExtGState: { GS0: softMaskState(doc, textObject) } },
+    })],
+    ['a form with no /Resources that sets it, by a name the page\'s resources hold', (doc) => ({
+      content: '/Fx Do',
+      resources: {
+        Font: { F1: helvetica(doc) }, ExtGState: { GS0: softMaskState(doc, textObject) },
+        XObject: { Fx: formOf(doc, `q BT 7 Tr /F1 150 Tf 110 130 Td (H) Tj /GS0 gs ET ${BLACK_SQUARE} Q`, { Resources: undefined }) },
+      },
+    })],
+    ['a Type3 glyph that sets it', (doc) => ({
+      content: `q BT 7 Tr /F1 150 Tf 110 130 Td (H) Tj /F3 10 Tf (a) Tj ET ${BLACK_SQUARE} Q`,
+      resources: {
+        Font: { F1: helvetica(doc), F3: type3Font(doc, '0 0 d0 /GS0 gs', { Resources: { ExtGState: { GS0: softMaskState(doc, textObject) } } }) },
+      },
+    })],
+    ['a Type3 glyph whose font has no /Resources, by a name the page\'s resources hold', (doc) => ({
+      content: `q BT 7 Tr /F1 150 Tf 110 130 Td (H) Tj /F3 10 Tf (a) Tj ET ${BLACK_SQUARE} Q`,
+      resources: {
+        Font: { F1: helvetica(doc), F3: type3Font(doc, '0 0 d0 /GS0 gs', { Resources: undefined }) },
+        ExtGState: { GS0: softMaskState(doc, textObject) },
+      },
+    })],
+    ['a form a Type3 glyph runs that sets it', (doc) => ({
+      content: `q BT 7 Tr /F1 150 Tf 110 130 Td (H) Tj /F3 10 Tf (a) Tj ET ${BLACK_SQUARE} Q`,
+      resources: {
+        Font: {
+          F1: helvetica(doc),
+          F3: type3Font(doc, '0 0 d0 /X Do', {
+            Resources: { XObject: { X: formOf(doc, '/GS0 gs', { Resources: { ExtGState: { GS0: softMaskState(doc, textObject) } } }) } },
+          }),
+        },
+      },
+    })],
+  ])('refuses %s', async (_name, build) => {
+    const attack = await scenePdf(build);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await storedCopy(attack))).toBe(true);
+  });
+
+  it('accepts a mask set inside a text object whose /G runs no text object', async () => {
+    const { bytes } = ok(await upload(textAndMask('/GS0 gs', (doc) => softMaskState(doc, MASK_ALL))));
+    expect(clipped(await squareInk(bytes))).toBe(true);
+  });
+
+  it('accepts a mask whose /G holds text when it is set outside any text object, as Chrome writes gradient text', async () => {
+    const { bytes } = ok(await upload(textAndMask('', (doc) => softMaskState(doc, `${MASK_ALL} BT /F1 10 Tf (H) Tj ET`, {
+      Resources: { Font: { F1: helvetica(doc) } },
+    }), '/GS0 gs')));
+    expect(clipped(await squareInk(bytes))).toBe(true);
+    expect(await sealRefuses(await storedCopy(await scenePdf(textAndMask('', (doc) => softMaskState(doc, textObject), '/GS0 gs'))))).toBe(false);
+  });
+
+  it('accepts an ExtGState with no mask set inside a text object, beside a mask that holds text set outside one', async () => {
+    // As producers write `BT /GS0 gs ...`: the name is looked up where the
+    // stream that sets it looks, so the form's /GS0 is not the page's.
+    const original = await scenePdf((doc) => ({
+      content: `q BT /GS0 gs 7 Tr /F1 150 Tf 110 130 Td (H) Tj ET ${BLACK_SQUARE} Q /Fx Do`,
+      resources: {
+        Font: { F1: helvetica(doc) }, ExtGState: { GS0: { Type: 'ExtGState', ca: 1, SMask: 'None' } },
+        XObject: { Fx: formOf(doc, 'q /GS0 gs Q', { Resources: { ExtGState: { GS0: softMaskState(doc, textObject) } } }) },
+      },
+    }));
+    const { bytes } = ok(await canonicalizeUploadedPdf(original));
+    expect(clipped(await squareInk(bytes))).toBe(true);
   });
 });

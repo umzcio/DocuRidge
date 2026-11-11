@@ -1400,10 +1400,11 @@ export function runsXObject(bytes: Uint8Array): boolean {
  *   - `'text_end_without_begin'`: an `ET` comes with no `BT` of the same
  *     stream open. pdf.js applies the clip held for text at any `ET`, so
  *     the stream would end its caller's text object;
- *   - `'text_object_in_glyph'`: a Type3 glyph (`glyph`), or a form a glyph
- *     can run (`runByGlyph`), runs `BT` or `ET`. pdf.js runs the glyph, and
- *     the forms it runs, inside the caller's text object, so their `ET`
- *     would apply the clip held for the caller's text;
+ *   - `'text_object_in_glyph'`: a Type3 glyph (`glyph`), or a stream pdf.js
+ *     can run inside its caller's text object (`runByGlyph`: a form a glyph
+ *     can run, a soft mask's /G set by a `gs` between `BT` and `ET`, and
+ *     what those run), runs `BT` or `ET`. pdf.js runs each in line, so
+ *     their `ET` would apply the clip held for the caller's text;
  *   - `'glyph_metrics_misplaced'`: `d0` or `d1` comes anywhere but as the
  *     first operator of a Type3 glyph. pdf.js runs `d1` as a clip to the box
  *     it declares in any stream, where other viewers read it as glyph
@@ -1582,4 +1583,54 @@ export function resourceCategoriesUsed(bytes: Uint8Array): Set<ResourceCategory>
     throw err;
   }
   return used;
+}
+
+/**
+ * Whether pdf.js runs one of `operators` in the stream, before any point
+ * where it stops reading it (a stream it cannot read is refused on its own).
+ */
+export function runsOperator(bytes: Uint8Array, operators: ReadonlySet<string>): boolean {
+  try {
+    const preprocessor = new Preprocessor(bytes);
+    for (let operation = preprocessor.read(); operation !== undefined; operation = preprocessor.read()) {
+      if (operators.has(operation.operator)) return true;
+    }
+  } catch (err) {
+    if (err instanceof Stop || err instanceof RangeError) return false;
+    throw err;
+  }
+  return false;
+}
+
+/**
+ * The names of the ExtGStates a content stream sets (`gs`) while text is
+ * open, as `graphicsStateBalance` follows it: from `BT`, or from text shown
+ * outside a text object, to the next `ET`. With `always`, every one it sets:
+ * for a stream pdf.js runs inside its caller's text object (a Type3 glyph).
+ * pdf.js runs the /G of a soft mask such a state carries in line, at the
+ * `gs`, so an `ET` in it would apply the clip held for the text shown so
+ * far (page-content.ts follows the names). Undefined when the stream is one
+ * pdf.js cannot be shown to read as other viewers do.
+ */
+export function extGStatesSetInText(bytes: Uint8Array, options: { always?: boolean } = {}): Set<string> | undefined {
+  const names = new Set<string>();
+  let textOpen = options.always === true;
+  try {
+    const preprocessor = new Preprocessor(bytes);
+    for (let operation = preprocessor.read(); operation !== undefined; operation = preprocessor.read()) {
+      const { operator, operands } = operation;
+      if (operator === 'BT' || TEXT_SHOW.has(operator)) {
+        textOpen = true;
+      } else if (operator === 'ET') {
+        textOpen = options.always === true;
+      } else if (operator === 'gs' && textOpen) {
+        const name = operands[0];
+        if (name instanceof Name) names.add(name.name);
+      }
+    }
+  } catch (err) {
+    if (err instanceof Stop || err instanceof RangeError) return undefined;
+    throw err;
+  }
+  return names;
 }

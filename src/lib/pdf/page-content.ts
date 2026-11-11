@@ -40,7 +40,7 @@ import {
   PDFArray, PDFContentStream, PDFDict, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, decodePDFRawStream,
   drawObject, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
-import { graphicsStateBalance, runsXObject, type GraphicsStateBalance } from './content-lexer';
+import { extGStatesSetInText, graphicsStateBalance, runsOperator, runsXObject, type GraphicsStateBalance } from './content-lexer';
 import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { inheritedPageValues } from './source-policy';
@@ -48,6 +48,7 @@ import { inheritedPageValues } from './source-policy';
 const CONTENTS = PDFName.of('Contents');
 const RESOURCES = PDFName.of('Resources');
 const SUBTYPE = PDFName.of('Subtype');
+const EXT_G_STATE = PDFName.of('ExtGState');
 
 /**
  * A content stream pdf.js would run so that it pops a graphics state saved
@@ -300,8 +301,9 @@ export function isolatePageContents(doc: PDFDocument, leaves: readonly PDFDict[]
  * /Resources) from the Type0 dictionary itself.
  *
  * Also returns the /Resources of every font with /CharProcs, which pdf.js
- * runs those glyphs against, and the glyphs of a font with none, which
- * pdf.js runs against the resources of the content that shows them.
+ * runs those glyphs against, the glyphs of a font with none, which
+ * pdf.js runs against the resources of the content that shows them, and
+ * every /ExtGState resource dictionary of the file.
  *
  * Throws `GraphicsStateError` for a Type0 font with a Type3 descendant,
  * which ISO 32000 does not allow: pdf.js runs glyph procedures for it that
@@ -312,12 +314,14 @@ function glyphAndSoftMaskStreams(doc: PDFDocument): {
   softMasks: PDFStream[];
   glyphResources: PDFDict[];
   glyphsWithoutResources: PDFStream[];
+  extGStates: PDFDict[];
 } {
   const maxObjects = getPdfSealLimits().maxSealObjects;
   const glyphs: PDFStream[] = [];
   const softMasks: PDFStream[] = [];
   const glyphResources: PDFDict[] = [];
   const glyphsWithoutResources: PDFStream[] = [];
+  const extGStates: PDFDict[] = [];
   const seen = new Set<PDFObject>();
   const pending: PDFObject[] = doc.context.enumerateIndirectObjects().map(([, object]) => object);
   let visits = 0;
@@ -354,9 +358,11 @@ function glyphAndSoftMaskStreams(doc: PDFDocument): {
       const group = softMask.lookup(PDFName.of('G'));
       if (group instanceof PDFStream) softMasks.push(group);
     }
+    const states = dict?.lookup(EXT_G_STATE);
+    if (isPlainDict(states)) extGStates.push(states);
     for (const child of children) if (child instanceof PDFDict || child instanceof PDFArray) pending.push(child);
   }
-  return { glyphs, softMasks, glyphResources, glyphsWithoutResources };
+  return { glyphs, softMasks, glyphResources, glyphsWithoutResources, extGStates };
 }
 
 /** What `assertGraphicsStateBalanced` says a stream does, after "A <kind of stream>". */
@@ -374,32 +380,72 @@ const GRAPHICS_STATE_FAULTS: Record<Exclude<GraphicsStateBalance, 'balanced'>, s
   glyph_marks_outside_box: 'may mark outside the box its d1 declares',
 };
 
+/** The /G of the soft mask the ExtGState `state` carries, if it carries one. */
+function softMaskGroup(doc: PDFDocument, state: PDFObject | undefined): PDFStream | undefined {
+  const dict = doc.context.lookup(state);
+  const mask = isPlainDict(dict) ? dict.lookup(PDFName.of('SMask')) : undefined;
+  const group = isPlainDict(mask) ? mask.lookup(PDFName.of('G')) : undefined;
+  return group instanceof PDFStream ? group : undefined;
+}
+
 /**
- * Every Form XObject listed in `resources`' /XObject, and in turn in those
- * forms' own /Resources: the forms a glyph run against `resources` can
- * reach with `Do` (a form without /Resources runs against its caller's,
- * which are already followed).
+ * Every stream pdf.js can run in line from content run against `resources`,
+ * or from the soft-mask /G streams `masks`: the Form XObjects listed in an
+ * /XObject (`Do`), the /G of every soft mask an /ExtGState listed there
+ * carries (`gs`: pdf.js runs /G where the state is set), and in turn what
+ * the /Resources of each of those reach. A form or /G without /Resources
+ * runs against its caller's, which are already followed; for a /G in
+ * `masks`, whose caller's are not known here, see the caller.
  */
-function formsReachableFrom(doc: PDFDocument, resources: readonly PDFDict[]): Set<PDFStream> {
-  const forms = new Set<PDFStream>();
+function streamsRunInLine(
+  doc: PDFDocument, resources: readonly PDFDict[], masks: Iterable<PDFStream> = [],
+): Map<PDFStream, 'form' | 'mask'> {
+  const streams = new Map<PDFStream, 'form' | 'mask'>();
   const seen = new Set<PDFDict>();
   const pending = [...resources];
+  const add = (stream: PDFStream, kind: 'form' | 'mask') => {
+    if (streams.has(stream)) return;
+    streams.set(stream, kind);
+    const own = stream.dict.lookup(RESOURCES);
+    if (isPlainDict(own)) pending.push(own);
+  };
+  for (const mask of masks) add(mask, 'mask');
   while (pending.length) {
     const dict = pending.pop()!;
     if (seen.has(dict)) continue;
     seen.add(dict);
     const xobjects = dict.lookup(PDFName.of('XObject'));
-    if (!isPlainDict(xobjects)) continue;
-    for (const value of xobjects.values()) {
+    for (const value of isPlainDict(xobjects) ? xobjects.values() : []) {
       const form = doc.context.lookup(value);
-      if (!(form instanceof PDFStream) || form.dict.lookup(SUBTYPE) !== PDFName.of('Form') || forms.has(form)) continue;
-      forms.add(form);
-      const own = form.dict.lookup(RESOURCES);
-      if (isPlainDict(own)) pending.push(own);
+      if (form instanceof PDFStream && form.dict.lookup(SUBTYPE) === PDFName.of('Form')) add(form, 'form');
+    }
+    const states = dict.lookup(EXT_G_STATE);
+    for (const value of isPlainDict(states) ? states.values() : []) {
+      const group = softMaskGroup(doc, value);
+      if (group) add(group, 'mask');
     }
   }
-  return forms;
+  return streams;
 }
+
+/**
+ * The /ExtGState dictionary a page's content looks a `gs` name up in, as
+ * pdf.js merges /Resources from the page tree: that of the nearest
+ * dictionary that has the category. Undefined when there is none.
+ */
+function pageExtGStates(doc: PDFDocument, leaf: PDFDict): PDFDict | undefined {
+  const dicts = inheritedPageValues(leaf, RESOURCES).map((raw) => doc.context.lookup(raw));
+  if (!isPlainDict(dicts[0])) return undefined;
+  for (const dict of dicts) {
+    if (!isPlainDict(dict) || !dict.has(EXT_G_STATE)) continue;
+    const states = dict.lookup(EXT_G_STATE);
+    return isPlainDict(states) ? states : undefined;
+  }
+  return undefined;
+}
+
+/** Operators that run another stream in line: a form, or a soft mask's /G. */
+const RUNS_ANOTHER_STREAM: ReadonlySet<string> = new Set(['Do', 'gs']);
 
 /** A stream with /PatternType 1: a tiling pattern, whose content is its cell. */
 function isTilingPattern(stream: PDFStream): boolean {
@@ -425,7 +471,26 @@ function isTilingPattern(stream: PDFStream): boolean {
  * own (`TilingPattern.createPatternCanvas`), so the cell cannot pop the
  * page's stack or hand it a path, but it runs the cell's operators as it
  * runs a page's, handling a path at `ET`, `cm` and the rest as it does on a
- * page. Left out, as nothing they run reaches a canvas:
+ * page.
+ *
+ * A soft mask's /G is run in line too, where the `gs` that sets its
+ * ExtGState runs, on the caller's canvas state. Set between a `BT` and its
+ * `ET` (or after text shown outside a text object), a /G that runs `BT` or
+ * `ET` itself applies, and uses up, the clip held for the caller's text
+ * (text shown in a clipping mode), which the caller's own `ET` then no
+ * longer applies; PDFium draws /G apart and clips at the caller's `ET`. So
+ * each `gs` run while text is open is followed: the name is looked up where
+ * the stream looks (a page's merged /Resources, a form's or /G's own; in
+ * every /ExtGState dictionary of the file for a stream that runs against
+ * its caller's, or a pattern cell whose own lack the category), and the /G
+ * of a soft mask found there, with every form and soft mask its /Resources
+ * reach, may run no `BT` or `ET`, as for what a Type3 glyph runs. Such a /G
+ * without /Resources of its own may run no `Do` or `gs`, which would name
+ * things in resources that cannot be followed here. A soft mask whose /G
+ * holds text but is set outside any text object, as producers write masked
+ * and gradient-filled text, is left alone: no clip is held then.
+ *
+ * Left out, as nothing they run reaches a canvas:
  *
  *   - annotation appearances: a canonical or sealed page has no
  *     annotations (canonicalization flattens or refuses them, and sealing
@@ -447,40 +512,84 @@ export function assertGraphicsStateBalanced(doc: PDFDocument): void {
   };
   const check = (stream: PDFStream | PDFDict, what: string, options: { glyph?: boolean; runByGlyph?: boolean } = {}) => {
     const bytes = bytesOf(stream, what);
-    if (bytes === undefined) return;
+    if (bytes === undefined) return undefined;
     const balance = graphicsStateBalance(bytes, options);
     if (balance !== 'balanced') throw new GraphicsStateError(`A ${what} ${GRAPHICS_STATE_FAULTS[balance]}`);
+    return bytes;
   };
-  for (const page of doc.getPages()) check(page.node, 'page content stream');
+  // The ExtGStates each stream sets while text is open, with the dictionary
+  // their names are looked up in: 'any' for a stream whose resources are
+  // its caller's, which are not known here.
+  const setInText: Array<{ names: Set<string>; states: PDFDict | 'any' | undefined }> = [];
+  const note = (bytes: Uint8Array | undefined, states: PDFDict | 'any' | undefined, always = false) => {
+    const names = bytes && extGStatesSetInText(bytes, { always });
+    if (names && names.size > 0) setInText.push({ names, states });
+  };
+  const statesOf = (stream: PDFStream): PDFDict | 'any' | undefined => {
+    const own = stream.dict.lookup(RESOURCES);
+    if (!isPlainDict(own)) return 'any';
+    const states = own.lookup(EXT_G_STATE);
+    if (isPlainDict(states)) return states;
+    // pdf.js fills a category a pattern's own /Resources lack from its caller's.
+    return isTilingPattern(stream) ? 'any' : undefined;
+  };
+  for (const page of doc.getPages()) note(check(page.node, 'page content stream'), pageExtGStates(doc, page.node));
   const scanned = new Set<PDFStream>();
   for (const [, object] of doc.context.enumerateIndirectObjects()) {
     if (!(object instanceof PDFStream)) continue;
     if (object.dict.lookup(SUBTYPE) === PDFName.of('Form')) {
       scanned.add(object);
-      check(object, 'Form XObject');
+      note(check(object, 'Form XObject'), statesOf(object));
     } else if (isTilingPattern(object)) {
       scanned.add(object);
-      check(object, 'tiling pattern');
+      note(check(object, 'tiling pattern'), statesOf(object));
     }
   }
-  const { glyphs, softMasks, glyphResources, glyphsWithoutResources } = glyphAndSoftMaskStreams(doc);
+  const { glyphs, softMasks, glyphResources, glyphsWithoutResources, extGStates } = glyphAndSoftMaskStreams(doc);
   for (const stream of softMasks) {
     if (scanned.has(stream)) continue;
     scanned.add(stream);
-    check(stream, 'soft mask');
+    note(check(stream, 'soft mask'), statesOf(stream));
   }
   // A glyph is checked as a glyph even when it is also checked as another
   // kind of stream: a glyph has rules of its own (`d1` first, no `BT`/`ET`).
   for (const stream of new Set(glyphs)) check(stream, 'Type3 glyph', { glyph: true });
-  // pdf.js runs a glyph, and any form the glyph runs, inside the caller's
-  // text object: a `BT` or `ET` there would apply the clip held for the
-  // caller's text. The forms are checked for that on top of the check above.
-  for (const form of formsReachableFrom(doc, glyphResources)) check(form, 'Form XObject a Type3 glyph can run', { runByGlyph: true });
+  // pdf.js runs a glyph, any form the glyph runs and the /G of any soft
+  // mask either sets inside the caller's text object: a `BT` or `ET` there
+  // would apply the clip held for the caller's text. They are checked for
+  // that on top of the check above.
+  for (const [stream, kind] of streamsRunInLine(doc, glyphResources)) {
+    check(stream, kind === 'form' ? 'Form XObject a Type3 glyph can run' : 'soft mask a Type3 glyph can set', { runByGlyph: true });
+  }
   // A font without /Resources runs its glyphs against the resources of
-  // whatever content shows them, whose forms cannot all be followed here.
+  // whatever content shows them, whose forms cannot all be followed here;
+  // an ExtGState such a glyph sets is looked up by its name anywhere.
   for (const glyph of new Set(glyphsWithoutResources)) {
     const bytes = bytesOf(glyph, 'Type3 glyph');
     if (bytes && runsXObject(bytes)) throw new GraphicsStateError('A Type3 glyph runs Do but its font has no /Resources of its own');
+    note(bytes, 'any', true);
+  }
+  // The soft masks set while text is open (see above), by the names as
+  // pdf.js reads them.
+  const masks = new Set<PDFStream>();
+  for (const { names, states } of setInText) {
+    for (const dict of states === 'any' ? extGStates : states ? [states] : []) {
+      for (const [key, value] of dict.entries()) {
+        const group = names.has(key.decodeText()) ? softMaskGroup(doc, value) : undefined;
+        if (group) masks.add(group);
+      }
+    }
+  }
+  for (const mask of masks) {
+    if (isPlainDict(mask.dict.lookup(RESOURCES))) continue;
+    const bytes = bytesOf(mask, 'soft mask');
+    if (bytes && runsOperator(bytes, RUNS_ANOTHER_STREAM)) {
+      throw new GraphicsStateError('A soft mask set inside a text object runs Do or gs but has no /Resources of its own');
+    }
+  }
+  for (const [stream, kind] of streamsRunInLine(doc, [], masks)) {
+    const what = kind === 'form' ? 'Form XObject a soft mask set inside a text object can run' : 'soft mask set inside a text object';
+    check(stream, what, { runByGlyph: true });
   }
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { graphicsStateBalance } from './content-lexer';
+import { extGStatesSetInText, graphicsStateBalance, resourceCategoriesUsed, runsOperator } from './content-lexer';
 
 const balance = (content: string | Uint8Array) =>
   graphicsStateBalance(typeof content === 'string' ? Buffer.from(content, 'latin1') : content);
@@ -503,5 +503,57 @@ describe('operands pdf.js and PDFium pair with operators differently are unreada
 
   it('accepts operands left at the end of the stream, which no operator takes', () => {
     expect(balance('0 g 1 2 3')).toBe('balanced');
+  });
+});
+
+describe('extGStatesSetInText', () => {
+  const named = (content: string, always = false) => {
+    const names = extGStatesSetInText(Buffer.from(content, 'latin1'), { always });
+    return names && [...names].sort();
+  };
+
+  it('names the ExtGStates set between `BT` and `ET`, or after text shown outside a text object', () => {
+    expect(named('/A gs BT /B gs (x) Tj /C gs ET /D gs')).toEqual(['B', 'C']);
+    expect(named('/A gs (x) Tj /B gs BT ET /C gs')).toEqual(['B']);
+    expect(named('q /A gs Q BT ET')).toEqual([]);
+    expect(named('BT /A#20B gs ET')).toEqual(['A B']);
+  });
+
+  it('names every one for a stream run inside its caller\'s text object', () => {
+    expect(named('0 0 d0 /A gs', true)).toEqual(['A']);
+  });
+
+  it('is undefined for a stream that cannot be read', () => {
+    expect(named('BT /A gs 1 zz g ET')).toBeUndefined();
+  });
+});
+
+describe('runsOperator', () => {
+  const runs = (content: string, ...operators: string[]) => runsOperator(Buffer.from(content, 'latin1'), new Set(operators));
+
+  it('tells whether pdf.js runs one of the operators, not whether its name appears', () => {
+    expect(runs('q /GS0 gs Q', 'gs', 'Do')).toBe(true);
+    expect(runs('q /Fx Do Q', 'gs', 'Do')).toBe(true);
+    expect(runs('BT (gs Do) Tj ET % gs\n/gs /Do BDC EMC', 'gs', 'Do')).toBe(false);
+  });
+});
+
+describe('resourceCategoriesUsed', () => {
+  const used = (content: string) => {
+    const categories = resourceCategoriesUsed(Buffer.from(content, 'latin1'));
+    return categories && [...categories].sort();
+  };
+
+  it('lists the /Resources categories the operators name things in', () => {
+    expect(used('/Fx Do /GS0 gs /Sh0 sh BT /F1 1 Tf ET /Cs1 cs /P1 scn /OC /MC0 BDC EMC'))
+      .toEqual(['ColorSpace', 'ExtGState', 'Font', 'Pattern', 'Properties', 'Shading', 'XObject']);
+    expect(used('0 g /DeviceRGB cs 1 0 0 sc 1 0 0 scn /Span << /MCID 0 >> BDC EMC BI /W 1 /H 1 /BPC 8 /CS /RGB ID xxx EI')).toEqual([]);
+    expect(used('BI /W 1 /H 1 /BPC 8 /CS /Cs1 ID x EI')).toEqual(['ColorSpace']);
+    expect(used('BI /W 1 /H 1 /BPC 8 /ColorSpace [/Indexed /Cs1 0 <00>] ID x EI')).toEqual(['ColorSpace']);
+    expect(used('(x) Tj ET')).toEqual(['Font']);
+  });
+
+  it('is undefined for a stream that cannot be read', () => {
+    expect(used('/Fx Do 1 zz g')).toBeUndefined();
   });
 });
