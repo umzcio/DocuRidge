@@ -25,6 +25,22 @@ export const filled = (length: number, value: number) => new Uint8Array(length).
 export const flate = (bytes: Uint8Array) => new Uint8Array(deflateSync(bytes));
 /** `bytes` as ASCIIHex, with its end mark. */
 export const asciiHex = (bytes: Uint8Array) => latin1(`${Buffer.from(bytes).toString('hex').toUpperCase()}>`);
+/** `bytes` as ASCII85, with its end mark unless `end` is false. */
+export function ascii85(bytes: Uint8Array, end = true): Uint8Array {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 4) {
+    const group = bytes.subarray(i, i + 4);
+    let value = 0;
+    for (let k = 0; k < 4; k++) value = value * 256 + (group[k] ?? 0);
+    let digits = '';
+    for (let k = 0; k < 5; k++) {
+      digits = String.fromCharCode(33 + (value % 85)) + digits;
+      value = Math.floor(value / 85);
+    }
+    out += group.length === 4 && digits === '!!!!!' ? 'z' : digits.slice(0, group.length + 1);
+  }
+  return latin1(end ? `${out}~>` : out);
+}
 /** `bytes` as RunLength literal runs, with the end-of-data byte. */
 export function runLength(bytes: Uint8Array): Uint8Array {
   const out: number[] = [];

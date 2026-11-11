@@ -97,7 +97,9 @@ import { tilingCellResourceFault, type CategoryCache } from './pattern-resources
 import { ResourceDrawError, decodedAsPdfjs, dictionaryOf, everyDictionary, isPdfWhiteSpace, isPlainDict } from './pdf-values';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { SourcePolicyError } from './source-policy';
-import { flateReadsAlike, lzwReadsAlike, type LzwReading } from './strict-decode';
+import {
+  ascii85ReadsAlike, asciiHexReadsAlike, flateReadsAlike, lzwReadsAlike, runLengthReadsAlike, type LzwReading,
+} from './strict-decode';
 
 export { ResourceDrawError };
 
@@ -738,17 +740,21 @@ export function decodeStage(doc: PDFDocument, stage: DecodableStage, data: Uint8
 }
 
 /**
- * Whether PDFium reads a Flate or LZW stage's `data` as the bytes `decoded`
- * that pdf.js (pdf-lib) decoded from it: all of them with `whole`, else
- * those bytes and maybe more after them (strict-decode.ts). The other
- * filters are not read twice. Also gives the bytes the second reading put
- * out, for the caller's budget, and for LZW where its end-of-data code
- * came.
+ * Whether PDFium reads a stage's `data` as the bytes `decoded` that pdf.js
+ * (pdf-lib) decoded from it (strict-decode.ts). A Flate or LZW stage is
+ * read a second time: all of it with `whole`, else those bytes and maybe
+ * more after them. An ASCIIHex, ASCII85 or RunLength stage is not read
+ * twice: its data must be in the form the two decode alike, all of it,
+ * whatever part of the output is used. Also gives the bytes a second
+ * reading put out, for the caller's budget, and for LZW where its
+ * end-of-data code came.
  */
 export async function stageReadsAlike(stage: DecodableStage, data: Uint8Array, decoded: Uint8Array, whole: boolean): Promise<LzwReading> {
   if (stage.name === 'FlateDecode') return flateReadsAlike(data, decoded, whole);
   if (stage.name === 'LZWDecode') return lzwReadsAlike(data, stage.early, decoded, whole);
-  return { alike: true, bytes: 0 };
+  const alike = stage.name === 'ASCIIHexDecode' ? asciiHexReadsAlike(data)
+    : stage.name === 'ASCII85Decode' ? ascii85ReadsAlike(data) : runLengthReadsAlike(data);
+  return { alike, bytes: 0 };
 }
 
 /** How an image's data is read: the stages pdf-lib decodes, the bytes pdf.js asks for, and the PNG predictor rows over them. */
@@ -857,10 +863,11 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead {
  * decode IMAGE_DECODE_TOTAL_BYTES in all, so a scan of many large pages is
  * accepted while a small file of many images that inflate without bound
  * is not. Past either bound is `PdfDecodeLimitError`. The second reading of
- * a Flate or LZW stage puts out no more than the first and is not counted
- * against that total, so what a document may hold is unchanged; a budget
- * shared across documents (`shared`, the seal's) is a bound on time, and
- * is charged for both readings. A /Mask or /SMask stream is decoded as an
+ * a Flate or LZW stage is not counted against that total, so what a
+ * document may hold is unchanged: it puts out no more than the first, save
+ * for data zlib reports an error in, which is read once or twice more
+ * (`flateReadsAlike`). A budget shared across documents (`shared`, the
+ * seal's) is a bound on time, and is charged for every reading. A /Mask or /SMask stream is decoded as an
  * image whatever its /Subtype. pdf-lib's Flate decoder throws where pdf.js
  * ends the stream quietly in one place (a block header cut off at the
  * end), which can only refuse more.

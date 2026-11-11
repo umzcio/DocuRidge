@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { deflateSync } from 'node:zlib';
+import { constants, deflateSync } from 'node:zlib';
 import { PDFDocument, decodePDFRawStream, type PDFRawStream } from 'pdf-lib';
 import { PdfDecodeLimitError, chargePdfDecode, withPdfDecodeBudgetUsage } from './decode-limits';
-import { flateReadsAlike, inflateToEnd, lzwReadsAlike } from './strict-decode';
+import {
+  ascii85ReadsAlike, asciiHexReadsAlike, flateReadsAlike, inflateToEnd, lzwReadsAlike, runLengthReadsAlike,
+} from './strict-decode';
 import {
   LzwCodes, filled, flate, flateThenBadBlocks, flateWithBadEmptyEnd, flateWithEarlyMatch, lzwEncoded, lzwEndThenStored,
   lzwLiterals, lzwStartingInTable, withWrongChecksum,
@@ -92,6 +94,66 @@ describe('flateReadsAlike: zlib\'s reading against pdf.js\'s', () => {
     const cut = await flateReadsAlike(data.subarray(0, data.length >> 1), raw, false);
     expect(cut.alike).toBe(false);
     expect(cut.bytes).toBeGreaterThan(raw.length / 4);
+  });
+});
+
+describe('flateReadsAlike: what a reading costs', () => {
+  // Data flushed but not ended, then a block of a reserved type that starts
+  // `back` bytes from the end: zlib puts out all of `raw`, then stops.
+  const badTail = (raw: Uint8Array, back: number) => Uint8Array.from([
+    ...deflateSync(raw, { level: 1, finishFlush: constants.Z_SYNC_FLUSH }), 0x06, ...filled(back - 1, 7),
+  ]);
+
+  it.each([1, 3, 8])('finds an error %i bytes from the end without inflating the data again for each byte before it', async (back) => {
+    for (const raw of [noise(100_000), noise(6 * 1024 * 1024)]) {
+      const data = badTail(raw, back);
+      const image = await flateReadsAlike(data, raw.subarray(0, raw.length - 500), false);
+      expect(image.alike).toBe(true);
+      expect(image.bytes).toBeLessThanOrEqual(2 * raw.length);
+      // A reading that must be whole pays for the first attempt and the one in steps.
+      const whole = await flateReadsAlike(data, raw, true);
+      expect(whole.alike).toBe(true);
+      expect(whole.bytes).toBeLessThanOrEqual(2 * raw.length);
+      expect((await flateReadsAlike(data, raw.subarray(0, raw.length - 1), true)).alike).toBe(false);
+    }
+  });
+
+  it('refuses an error further from the end than a writer\'s bad last block', async () => {
+    const raw = noise(100_000);
+    expect((await flateReadsAlike(badTail(raw, 9), raw, true)).alike).toBe(false);
+    expect((await flateReadsAlike(badTail(noise(6 * 1024 * 1024), 9), noise(6 * 1024 * 1024), true)).alike).toBe(false);
+  });
+
+  it('reads past a wrong checksum that bytes follow, at three readings at most', async () => {
+    for (const raw of [noise(100_000), noise(6 * 1024 * 1024)]) {
+      const data = Uint8Array.from([...withWrongChecksum(new Uint8Array(deflateSync(raw, { level: 1 }))), ...filled(20, 9)]);
+      const reading = await flateReadsAlike(data, raw, true);
+      expect(reading.alike).toBe(true);
+      expect(reading.bytes).toBeLessThanOrEqual(3 * raw.length);
+    }
+  });
+});
+
+describe('the filters read once: data both viewers end and skip alike', () => {
+  const bytes = (value: string) => new TextEncoder().encode(value);
+
+  it('ASCIIHex: anything but an odd digit left with no end mark', () => {
+    for (const data of ['', '00ff', '00 FF\n', '0g0!ff', '00f>', '00f>junk f', 'f>']) expect(asciiHexReadsAlike(bytes(data))).toBe(true);
+    for (const data of ['00f', 'f', '00 f\n', '0x0x0']) expect(asciiHexReadsAlike(bytes(data))).toBe(false);
+  });
+
+  it('ASCII85: digits, white space and `z` between groups, to the `~` or the end', () => {
+    for (const data of ['', '87cUR~>', '87cUR', '87c', '87cURz!!!!!z~>', '87 cU\r\n\tR~>', '87cUR~}{ after the end']) {
+      expect(ascii85ReadsAlike(bytes(data))).toBe(true);
+    }
+    for (const data of ['87cU}R~>', '87z', '87cUR\f87cUR', '87cUR\u0000~>', '87cURv~>', 'y']) expect(ascii85ReadsAlike(bytes(data))).toBe(false);
+  });
+
+  it('RunLength: whole runs, to the end-of-data byte or the end', () => {
+    for (const data of [[], [128], [0, 7], [2, 1, 2, 3, 255, 9, 128], [2, 1, 2, 3, 128, 99], [254, 9]]) {
+      expect(runLengthReadsAlike(Uint8Array.from(data))).toBe(true);
+    }
+    for (const data of [[0], [2, 1, 2], [254], [0, 7, 127]]) expect(runLengthReadsAlike(Uint8Array.from(data))).toBe(false);
   });
 });
 

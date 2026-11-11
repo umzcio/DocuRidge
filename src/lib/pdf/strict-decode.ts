@@ -17,6 +17,12 @@
  * in full, or, for an image's last stage, in the bytes the image is drawn
  * from. Nothing is rewritten: a stream is refused or kept as it is.
  *
+ * The other filters pdf-lib decodes (ASCIIHex, ASCII85, RunLength) part in
+ * fewer places, all of them a matter of which bytes end the data or are
+ * skipped, so their data is not decoded twice but held to the form both
+ * read alike (`asciiHexReadsAlike`, `ascii85ReadsAlike`,
+ * `runLengthReadsAlike`).
+ *
  * zlib here is Node's, the same library PDFium is built with, called the
  * same way (zlib-wrapped, a 32 KiB window, a sync flush at the end of the
  * input, so data that merely stops yields what it holds). Node hands over
@@ -28,7 +34,7 @@
  * to its decode budget (decode-limits.ts).
  */
 
-import { constants, createInflate, createInflateRaw, inflateRawSync, inflateSync, type Inflate, type InflateRaw } from 'node:zlib';
+import { constants, createInflate, createInflateRaw, inflateSync, type Inflate, type InflateRaw } from 'node:zlib';
 
 /** What a strict reading found, and the bytes it put out (for the caller's decode budget). */
 export interface StrictReading {
@@ -72,59 +78,51 @@ const messageOf = (err: unknown): string => (err instanceof Error && err.message
  *   - an error in the stream's last TAIL_BYTES bytes that comes after all
  *     the output: the empty stored block with a bad length that some writers
  *     end a stream with, which pdf.js reads as its end. It is found by
- *     inflating the data without those bytes. If zlib then reports nothing
- *     and puts out `expected`, it put out as much before the error, and no
+ *     giving zlib the data without those bytes, then each of them in turn
+ *     (`inflateStepped`). If zlib has put out `expected` by the last byte it
+ *     took without complaint, it put out as much before the error, and no
  *     more: pdf.js decodes at least what zlib does of the same data.
+ *
+ * The data is inflated once when zlib reports nothing, and at most twice
+ * more when it does (in steps, then raw for a wrong checksum that is not at
+ * the very end), so `bytes` is never more than three times what one reading
+ * puts out.
  */
 export async function flateReadsAlike(data: Uint8Array, expected: Uint8Array, whole: boolean): Promise<StrictReading> {
-  let bytes = 0;
-  for (let cut = 0; cut <= TAIL_BYTES && cut < data.length; cut++) {
-    const reading = await inflated(cut === 0 ? data : data.subarray(0, data.length - cut), expected, whole);
-    bytes += reading.bytes;
-    if (reading.error === undefined) return { alike: reading.alike, bytes };
-    // The error came with too little out for the call that failed to have
-    // held the rest of `expected`: it is no error at the stream's end.
-    if (reading.bytes + INFLATE_CHUNK_BYTES < expected.length) break;
-  }
-  return { alike: false, bytes };
-}
-
-/** One reading of `data`: at once when it is small, else in chunks; a wrong checksum is read past. */
-async function inflated(data: Uint8Array, expected: Uint8Array, whole: boolean): Promise<Inflated> {
-  const atOnce = inflateAtOnce(data, expected, whole, false);
-  if (atOnce) return atOnce;
-  const first = await inflateCompared(() => createInflate(streamOptions(expected)), data, expected, whole);
-  if (first.error !== INCORRECT_DATA_CHECK) return first;
-  const raw = await inflateCompared(() => createInflateRaw(streamOptions(expected)), data.subarray(2), expected, whole);
-  return { ...raw, bytes: first.bytes + raw.bytes };
+  const atOnce = inflateAtOnce(data, expected, whole);
+  if (atOnce && atOnce.error === undefined) return { alike: atOnce.alike, bytes: atOnce.bytes };
+  const stepped = await inflateStepped(() => createInflate(streamOptions(expected)), data, expected, whole);
+  let bytes = (atOnce?.bytes ?? 0) + stepped.bytes;
+  if (stepped.error !== INCORRECT_DATA_CHECK) return { alike: stepped.alike, bytes };
+  const raw = await inflateStepped(() => createInflateRaw(streamOptions(expected)), data.subarray(2), expected, whole);
+  bytes += raw.bytes;
+  return { alike: raw.alike, bytes };
 }
 
 const streamOptions = (expected: Uint8Array) => ({
+  // Every write is flushed, so what a write put out has been compared before the next is read.
+  flush: constants.Z_SYNC_FLUSH,
   finishFlush: constants.Z_SYNC_FLUSH,
   chunkSize: Math.min(INFLATE_CHUNK_BYTES, Math.max(1024, expected.length + 1)),
 });
 
 /**
- * `inflated` in one synchronous call, for data that cannot inflate past
- * SYNC_INFLATE_BYTES (most streams: a call into zlib's thread pool costs
- * more than inflating them). Undefined when the data could.
+ * One reading in a single synchronous call, for data that cannot inflate
+ * past SYNC_INFLATE_BYTES (most streams: a call into zlib's thread pool
+ * costs more than inflating them). Undefined when the data could. Any error
+ * is left to the reading in steps, which can tell where it came.
  */
-function inflateAtOnce(data: Uint8Array, expected: Uint8Array, whole: boolean, raw: boolean): Inflated | undefined {
+function inflateAtOnce(data: Uint8Array, expected: Uint8Array, whole: boolean): Inflated | undefined {
   // With `whole`, one byte past `expected` is enough to tell that zlib puts out more.
   const most = whole ? expected.length + 1 : data.length * MAX_INFLATE_RATIO;
   if (most > SYNC_INFLATE_BYTES) return undefined;
   try {
-    const options = { finishFlush: constants.Z_SYNC_FLUSH, maxOutputLength: most };
-    const out = raw ? inflateRawSync(data.subarray(2), options) : inflateSync(data, options);
+    const out = inflateSync(data, { finishFlush: constants.Z_SYNC_FLUSH, maxOutputLength: most });
     const alike = whole ? sameBytes(out, expected) : out.length >= expected.length && sameBytes(out.subarray(0, expected.length), expected);
     return { alike, bytes: out.length };
   } catch (err) {
     // More output than pdf.js decodes.
     if ((err as { code?: string }).code === 'ERR_BUFFER_TOO_LARGE') return { alike: false, bytes: most };
-    if (!raw && messageOf(err) === INCORRECT_DATA_CHECK) {
-      const again = inflateAtOnce(data, expected, whole, true);
-      return again && { ...again, bytes: expected.length + again.bytes };
-    }
     return { alike: false, bytes: expected.length, error: messageOf(err) };
   }
 }
@@ -132,10 +130,15 @@ function inflateAtOnce(data: Uint8Array, expected: Uint8Array, whole: boolean, r
 /**
  * Inflate `data` in chunks, comparing each with `expected` as it comes and
  * stopping at the first difference, or, unless `whole`, once all of
- * `expected` has been matched. `error` can come with less matched than zlib
- * put out: the output of the call that failed is lost.
+ * `expected` has been matched. zlib is given all but the last TAIL_BYTES
+ * bytes first, then those one at a time: an error it reports for one of
+ * them comes after everything the bytes before it put out, which has been
+ * compared by then, so it settles the reading as the end of the data would
+ * (no `error`). An error before them is reported as `error`, and can come
+ * with less matched than zlib put out: the output of the call that failed
+ * is lost.
  */
-function inflateCompared(
+function inflateStepped(
   make: () => Inflate | InflateRaw, data: Uint8Array, expected: Uint8Array, whole: boolean,
 ): Promise<Inflated> {
   return new Promise((resolve) => {
@@ -153,6 +156,9 @@ function inflateCompared(
       settle(true);
       return;
     }
+    const head = Math.max(0, data.length - TAIL_BYTES);
+    // Whether zlib has taken everything before the last bytes without complaint.
+    let headRead = head === 0;
     inflate.on('data', (chunk: Buffer) => {
       if (settled) return;
       bytes += chunk.length;
@@ -161,9 +167,15 @@ function inflateCompared(
       matched += take;
       if (whole ? take < chunk.length : matched === expected.length) settle(!whole);
     });
-    inflate.on('error', (err) => settle(false, messageOf(err)));
+    inflate.on('error', (err) => (headRead ? settle(matched === expected.length) : settle(false, messageOf(err))));
     inflate.on('end', () => settle(matched === expected.length));
-    inflate.end(data);
+    if (head > 0) {
+      inflate.write(data.subarray(0, head), (err) => {
+        if (!err) headRead = true;
+      });
+    }
+    for (let i = head; i < data.length; i++) inflate.write(data.subarray(i, i + 1));
+    inflate.end();
   });
 }
 
@@ -191,6 +203,64 @@ export function inflateToEnd(data: Uint8Array, maxOutput: number): FlateEnd | un
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Whether ASCIIHex `data` is data pdf.js and PDFium decode to the same
+ * bytes. Both skip whatever is not a hex digit and stop at the first `>`;
+ * they part only over an odd digit left when the data runs out with no `>`,
+ * which PDFium makes a byte of and pdf.js drops.
+ */
+export function asciiHexReadsAlike(data: Uint8Array): boolean {
+  let digits = 0;
+  for (const c of data) {
+    if (c === 0x3e) return true;
+    if ((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)) digits++;
+  }
+  return digits % 2 === 0;
+}
+
+/**
+ * Whether ASCII85 `data` is data pdf.js and PDFium decode to the same bytes.
+ * pdf.js stops only at a `~` or the end of the data and takes every other
+ * byte for a digit, `z` included once a group has begun; PDFium stops at
+ * the first byte that is neither a digit (`!` to `u`), a `z` nor white
+ * space, and at a `z` drops the group it was in. So up to the `~` or the
+ * end the data may hold only digits, white space both skip (space, tab,
+ * carriage return, line feed) and `z` between groups. A last group cut
+ * short is filled out the same way by both.
+ */
+export function ascii85ReadsAlike(data: Uint8Array): boolean {
+  let inGroup = 0;
+  for (const c of data) {
+    if (c === 0x7e) return true;
+    if (c === 0x20 || c === 0x09 || c === 0x0d || c === 0x0a) continue;
+    if (c === 0x7a) {
+      if (inGroup !== 0) return false;
+    } else if (c >= 0x21 && c <= 0x75) {
+      inGroup = (inGroup + 1) % 5;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether RunLength `data` is data pdf.js and PDFium decode to the same
+ * bytes: runs that are each whole, up to an end-of-data byte or the end of
+ * the data. Of a run cut off, PDFium puts out the full length, filled with
+ * zero bytes, where pdf.js ends the data at a length byte with nothing
+ * after it.
+ */
+export function runLengthReadsAlike(data: Uint8Array): boolean {
+  for (let i = 0; i < data.length;) {
+    const run = data[i]!;
+    if (run === 128) return true;
+    i += run < 128 ? run + 2 : 2;
+    if (i > data.length) return false;
+  }
+  return true;
 }
 
 /** What `lzwReadsAlike` made of LZW data. */

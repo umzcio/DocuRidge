@@ -14,8 +14,10 @@
  * reads on, and leaves a filter it does not know, or an image filter, to an
  * image decoder that is never run. So a stream that is not used only as an
  * image (`imagesUsedOnlyAsImages`) may name only the filters pdf-lib decodes
- * as pdf.js does, by their full names, and each of its Flate and LZW stages
- * must read alike in both, in full (strict-decode.ts).
+ * as pdf.js does, by their full names, and each of its stages must read
+ * alike in both, in full: a Flate or LZW stage read twice, an ASCIIHex,
+ * ASCII85 or RunLength stage in the form both end and skip alike
+ * (strict-decode.ts).
  *
  * Inline images. Content is copied byte for byte, an inline image's data
  * with it, so that data is held to what an Image XObject's is: it decodes
@@ -48,8 +50,6 @@ import { inflateToEnd } from './strict-decode';
 const N = (name: string) => PDFName.of(name);
 const IMAGE = N('Image');
 const SUBTYPE = N('Subtype');
-/** Filters whose data is read twice. */
-const STRICT_FILTERS = new Set(['FlateDecode', 'LZWDecode']);
 /** Image filters an inline image may end with (content-lexer.ts lets no other through). */
 const INLINE_CODECS = new Set(['DCTDecode', 'CCITTFaxDecode']);
 
@@ -113,8 +113,8 @@ export function assertStreamsReadAlike(doc: PDFDocument): Promise<void> {
       if (!(object instanceof PDFRawStream) || images.has(object)) continue;
       const stages = decodableStages(doc, object.dict);
       if (!stages) throw new ResourceDrawError('A stream that is not an image names a filter viewers do not all decode alike');
-      // No data is no data to every viewer, and no stage to read twice is nothing to compare.
-      if (object.contents.length === 0 || !stages.some((stage) => STRICT_FILTERS.has(stage.name))) continue;
+      // No data is no data to every viewer, and stored bytes are read alike.
+      if (object.contents.length === 0 || stages.length === 0) continue;
       let data = object.contents;
       for (const stage of stages) {
         const decoded = decodedStage(doc, stage, data, 'A stream\'s data');

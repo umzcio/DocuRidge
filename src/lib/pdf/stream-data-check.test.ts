@@ -19,7 +19,7 @@ import { assertStreamDataReadsAlike } from './stream-data-check';
 import { SQUARE_REGION } from './__fixtures__/divergence-pdf';
 import { pageInk } from './__fixtures__/raster';
 import {
-  BLACK_JPEG, BLACK_SQUARE, DRAW_IMAGE, LzwCodes, asciiHex, contentPdf, filled, flate, flateThenBadBlocks, flateWithBadEmptyEnd,
+  BLACK_JPEG, BLACK_SQUARE, DRAW_IMAGE, LzwCodes, ascii85, asciiHex, contentPdf, filled, flate, flateThenBadBlocks, flateWithBadEmptyEnd,
   flateWithEarlyMatch, formPdf, imagePdf, inlineImage, lzwEncoded, lzwEndThenStored, lzwForEarlyChange2, lzwLiterals,
   lzwStartingInTable, pagePdf, runLength, streamOf, withWrongChecksum,
 } from './__fixtures__/stream-data-pdf';
@@ -384,6 +384,47 @@ describe('predictors, which both viewers undo (Ghostscript writes its Flate imag
 
   it('refuses the TIFF ones at seal time, in any copy', async () => {
     await sealRefuses(() => imagePdf(flate(filled(32, 0x11)), tiff(4)), RESOURCES_MESSAGE, true);
+  });
+});
+
+describe('ASCII85, ASCIIHex and RunLength data the viewers end or read differently', () => {
+  const A85 = { Filter: 'ASCII85Decode' };
+  const G = { Width: 40, Height: 40, BitsPerComponent: 8, ColorSpace: 'DeviceGray' };
+  const WHITE_COVER = '1 g 0 0 600 800 re f ';
+  /** The square, then bytes pdf.js reads on through and PDFium stops at, then a white cover only pdf.js reaches. */
+  const stopsAt = (bytes: string) => Buffer.concat([ascii85(square, false), latin1(bytes), ascii85(latin1(WHITE_COVER))]);
+  const cases: Array<[string, Pdf]> = [
+    // pdf.js 0.00 (it takes any byte for a digit and reads the cover), PDFium 1.00 (it stops at a byte above `u`).
+    ['a form whose ASCII85 data holds a byte above `u`', () => formPdf(stopsAt('}'), A85)],
+    ['a form whose ASCII85 data holds a control byte', () => formPdf(stopsAt('\0'), A85)],
+    ['a form whose ASCII85 data has `z` inside a group', () => formPdf(Buffer.concat([latin1('!!z!!'), ascii85(square)]), A85)],
+    ['an image whose ASCII85 data holds a byte above `u`', () => imagePdf(
+      Buffer.concat([ascii85(filled(800, 0), false), latin1('{'), ascii85(filled(800, 0xff))]), { ...G, ...A85 },
+    )],
+    ['an ASCII85 stage under Flate with such a byte', () => formPdf(
+      Buffer.concat([ascii85(flate(square), false), latin1('|!!')]), { Filter: ['ASCII85Decode', 'FlateDecode'] },
+    )],
+    // An odd digit with no end mark: pdf.js drops it, PDFium makes a byte of it (0.00 against 1.00 for a lookup table).
+    ['an /Indexed lookup table of ASCIIHex data that ends on an odd digit', lookupPdf((doc) => streamOf(doc, latin1('000000FFFFF'), { Filter: 'ASCIIHexDecode' }))],
+    // A run cut off: PDFium fills it with zero bytes, pdf.js ends the data.
+    ['an image whose RunLength data ends on a run\'s length byte', () => imagePdf(Uint8Array.from([...runLength(filled(1500, 0)).subarray(0, -1), 99]), { ...G, Filter: 'RunLengthDecode' })],
+    ['an image whose RunLength data ends on a repeat with no byte to repeat', () => imagePdf(Uint8Array.from([...runLength(filled(1500, 0)).subarray(0, -1), 157]), { ...G, Filter: 'RunLengthDecode' })],
+  ];
+  refusesEach(cases);
+
+  acceptsEach([
+    ['a form of sound ASCII85 data', () => formPdf(ascii85(square), A85), 1],
+    ['a form of ASCII85 data with no end mark', () => formPdf(ascii85(square, false), A85), 1],
+    ['a form of ASCII85 data broken into lines', () => formPdf(latin1(Buffer.from(ascii85(square)).toString('latin1').replace(/(.{10})/g, '$1\r\n \t')), A85), 1],
+    ['an image of ASCII85 data with `z` groups', () => imagePdf(ascii85(filled(1600, 0)), { ...G, ...A85 }), 1],
+    ['an /Indexed lookup table of ASCIIHex data with an odd digit before its end mark', lookupPdf((doc) => streamOf(doc, latin1('000000FFFFF>'), { Filter: 'ASCIIHexDecode' })), 1],
+    ['an /Indexed lookup table of ASCIIHex data with no end mark', lookupPdf((doc) => streamOf(doc, latin1('000000 FFFFFF'), { Filter: 'ASCIIHexDecode' })), 1],
+    ['an image of RunLength data with no end-of-data byte', () => imagePdf(runLength(filled(1600, 0)).subarray(0, -1), { ...G, Filter: 'RunLengthDecode' }), 1],
+  ]);
+
+  it('refuses them at seal time in a copy an earlier canonicalizer wrote', async () => {
+    await sealRefuses(cases[0]![1]);
+    await sealRefuses(cases[5]![1]);
   });
 });
 
