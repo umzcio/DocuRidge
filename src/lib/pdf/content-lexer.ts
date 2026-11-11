@@ -509,13 +509,25 @@ const INLINE_CODECS = new Set(['DCTDecode', 'CCITTFaxDecode']);
  * bit before it, to the last sample of the row, where pdf.js goes on to the
  * end of the byte; at 2 and 4 bits it adds whole bytes (a white image in
  * one viewer is black in the other). So TIFF only at 8 or 16 bits, or at 1
- * bit with one colour and rows that end on a byte. For every stream's
- * /DecodeParms (resource-check.ts, `stagePredictor`) and an inline image's.
+ * bit with one colour and rows that end on a byte.
+ *
+ * And either only over a row of fewer than 2^31 bits. pdf.js works out a
+ * row's bytes in 32 bits (`columns * colors * bits + 7 >> 3`), so a row of
+ * 2^32 + 800 bits is 100 bytes to it; PDFium refuses parameters whose
+ * product, with those 7, does not fit a signed integer
+ * (`CheckFlateDecodeParams`) and decodes nothing: an image the signer sees
+ * is blank in Chrome. For every stream's /DecodeParms (resource-check.ts,
+ * `stagePredictor`) and an inline image's.
  */
 export function predictorUndoneAlike(png: boolean, colors: number, bits: number, columns: number): boolean {
   if (!INLINE_IMAGE_BITS.has(bits)) return false;
+  // Each factor first, so that no product is past what a double holds exactly.
+  if (colors > PREDICTOR_ROW_BITS || columns > PREDICTOR_ROW_BITS || colors * bits * columns > PREDICTOR_ROW_BITS) return false;
   return png || bits === 8 || bits === 16 || (bits === 1 && colors === 1 && columns % 8 === 0);
 }
+
+/** The most bits a predictor's row may hold: PDFium's `INT_MAX - 7`. */
+const PREDICTOR_ROW_BITS = 0x7fffffff - 7;
 
 /**
  * An inline image as pdf.js reads it, for the checks that need more than

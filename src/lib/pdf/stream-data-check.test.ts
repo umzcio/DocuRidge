@@ -382,8 +382,34 @@ describe('predictors, which both viewers undo (Ghostscript writes its Flate imag
     }))],
   ]);
 
+  // A row of 2^31 bits or more. pdf.js works a row's bytes out in 32 bits,
+  // so /Columns 2^29 + 40 at 8 bits is a row of 40 bytes to it; PDFium
+  // refuses parameters whose product does not fit an integer and draws
+  // nothing. Measured on a black square: pdf.js 1.00, PDFium 0.00.
+  const WRAP = 2 ** 29;
+  const wide = (parms: Record<string, unknown>, data: Uint8Array): Pdf => () => imagePdf(flate(data), {
+    Width: 40, Height: 40, BitsPerComponent: 8, ColorSpace: 'DeviceGray', Filter: 'FlateDecode', DecodeParms: parms,
+  });
+  refusesEach([
+    ['an image whose PNG predictor row passes 2^31 bits in /Columns', wide({ Predictor: 15, Columns: WRAP + 40 }, pngRows(40, 40))],
+    ['one whose TIFF predictor row does', wide({ Predictor: 2, Columns: WRAP + 40 }, filled(1600, 0))],
+    ['one whose row passes it in /Colors', wide({ Predictor: 15, Columns: 40, Colors: WRAP / 40 + 1 }, pngRows(40, 40))],
+    ['one whose row passes it only as a product', wide({ Predictor: 15, Columns: 2 ** 16, Colors: 2 ** 13, BitsPerComponent: 4 }, pngRows(40, 40))],
+    ['one whose row is seven bits short of it, past what PDFium takes', wide({ Predictor: 15, Columns: 2 ** 31 - 7, BitsPerComponent: 1 }, pngRows(40, 40))],
+    ['an inline image whose PNG predictor row passes 2^31 bits', inPage(inlineImage(
+      `${PNG_INLINE} /DP << /Predictor 15 /Columns ${WRAP + 10} >>`, flate(pngRows(10, 10)),
+    ))],
+    ['an /Indexed lookup table under such a predictor', lookupPdf((doc) => streamOf(doc, flate(Uint8Array.of(0, ...PALETTE)), {
+      Filter: 'FlateDecode', DecodeParms: { Predictor: 12, Columns: WRAP + PALETTE.length },
+    }))],
+  ]);
+
   it('refuses the TIFF ones at seal time, in any copy', async () => {
     await sealRefuses(() => imagePdf(flate(filled(32, 0x11)), tiff(4)), RESOURCES_MESSAGE, true);
+  });
+
+  it('and a row past 2^31 bits likewise', async () => {
+    await sealRefuses(wide({ Predictor: 2, Columns: WRAP + 40 }, filled(1600, 0)), RESOURCES_MESSAGE, true);
   });
 });
 

@@ -635,7 +635,7 @@ export interface StagePredictor {
  * from a /Colors, /Columns or /BitsPerComponent it cannot use in its own
  * way. So: /Predictor a whole number, at most 1 (none), 2 or 10 to 15; no
  * /BPC; the three sizes absent or positive integers; and a predictor both
- * undo alike (`predictorUndoneAlike`).
+ * undo alike, over a row both size alike (`predictorUndoneAlike`).
  */
 export function stagePredictor(doc: PDFDocument, param: PDFObject | undefined): StagePredictor | null | undefined {
   if (!isPlainDict(param)) return null;
