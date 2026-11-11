@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { FontProgramError, pathBox } from './font-outline';
 import { Type1Program } from './font-type1';
 import {
-  BOX_EM, TYPE1_CLEAR_TEXT, TYPE1_PRIVATE_END, TYPE1_PRIVATE_START, type1Box, type1CharStrings, type1Font, type1Program,
+  BOX_EM, TYPE1_CLEAR_TEXT, TYPE1_PRIVATE_END, TYPE1_PRIVATE_START, type1Box, type1CharStrings, type1Font, type1Hex, type1Program,
   type Charstring,
 } from './__fixtures__/font-programs';
 
@@ -104,10 +104,49 @@ describe('a Type 1 program FreeType does not open, or opens by rules this reader
     expect(() => new Type1Program(program())).toThrow(FontProgramError);
   });
 
-  it('an encrypted part FreeType would read as hexadecimal', () => {
+  it('a binary encrypted part that starts with four hexadecimal digits, which FreeType reads as hexadecimal', () => {
     const program = Uint8Array.from(withPrivate(body));
-    // FreeType takes four hexadecimal digits after `eexec` for a hexadecimal part.
     program.set([0x41, 0x42, 0x43, 0x44], TYPE1_CLEAR_TEXT.length);
-    expect(() => new Type1Program(program)).toThrow(/hexadecimal/);
+    expect(() => new Type1Program(program)).toThrow(FontProgramError);
+  });
+
+  it('a hexadecimal part cut by a byte that is no digit before its /CharStrings', () => {
+    // FreeType stops at the byte; pdf.js steps over it and reads on.
+    const cut = type1Hex(type1Font({ '.notdef': NOTDEF, A }), { mark: (hex) => `${hex.slice(0, 200)}x${hex.slice(200)}` });
+    expect(() => new Type1Program(cut.program)).toThrow(FontProgramError);
+  });
+});
+
+describe('an encrypted part written in hexadecimal is read as FreeType reads it', () => {
+  const font = type1Font({ '.notdef': NOTDEF, A, B });
+  const boxes = (program: Type1Program) => [round(box(program, 'A')), round(box(program, 'B')), program.glyphCount];
+  const binary = boxes(new Type1Program(font.program));
+
+  it.each([
+    ['as Ghostscript writes it in a PDF 1.1 file', {}],
+    ['in lower case', { lower: true }],
+    ['on lines of any length, an odd one included', { wrap: 7 }],
+    ['with spaces, tabs, carriage returns, form feeds and nulls between digits', {
+      mark: (hex: string) => hex.replace(/(.{10})/g, '$1 \t\r\f\0'),
+    }],
+  ] as Array<[string, Parameters<typeof type1Hex>[1]]>)('%s', (_name, options) => {
+    expect(boxes(new Type1Program(type1Hex(font, options).program))).toEqual(binary);
+  });
+
+  it('up to the first byte that is neither a digit nor white space', () => {
+    // The zeros and `cleartomark` after the part are digits up to the `l`; what follows is never read.
+    const hex = type1Hex(font);
+    const tail = new TextEncoder().encode(`\n${'41'.repeat(64)}`);
+    const longer = new Uint8Array(hex.program.length + tail.length);
+    longer.set(hex.program);
+    longer.set(tail, hex.program.length);
+    expect(boxes(new Type1Program(longer))).toEqual(binary);
+  });
+
+  it('with a digit left without its pair counted as a byte', () => {
+    // One of the zeros that follow the part: an odd digit in all.
+    const hex = type1Hex(font);
+    const program = hex.program.subarray(0, hex.lengths.Length1 + hex.lengths.Length2 + 2);
+    expect(boxes(new Type1Program(program))).toEqual(binary);
   });
 });

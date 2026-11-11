@@ -322,6 +322,24 @@ export function type1Font(glyphs: Record<string, Charstring>, subrs: Charstring[
   ]);
 }
 
+/**
+ * `font` with its encrypted part written in hexadecimal, as Ghostscript
+ * embeds a Type 1 program in a PDF 1.1 file: `wrap` digits to a line.
+ * `mark` rewrites the digits (to plant a byte that is not one, say).
+ */
+export function type1Hex(font: Type1Font, options: { wrap?: number; lower?: boolean; mark?: (hex: string) => string } = {}): Type1Font {
+  const { Length1, Length2, Length3 } = font.lengths;
+  let digits = Array.from(font.program.subarray(Length1, Length1 + Length2), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  if (!options.lower) digits = digits.toUpperCase();
+  digits = (options.mark ?? ((hex) => hex))(digits);
+  const lines = digits.match(new RegExp(`.{1,${options.wrap ?? 64}}`, 'gs')) ?? [];
+  const hex = ascii(lines.join('\n'));
+  return {
+    program: bytes(Array.from(font.program.subarray(0, Length1)), hex, Array.from(font.program.subarray(Length1 + Length2))),
+    lengths: { Length1, Length2: hex.length, Length3 },
+  };
+}
+
 // ----- PDF font dictionaries -----
 
 type Doc = PDFDocument;

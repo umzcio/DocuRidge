@@ -12,7 +12,10 @@
  *
  * - the encrypted part starts after the first `eexec` token, wherever
  *   /Length1 says the clear text ends, and is read as hexadecimal when its
- *   first four bytes are hexadecimal digits (pdf.js asks for eight);
+ *   first four bytes are hexadecimal digits (pdf.js asks for eight): the
+ *   digits up to the first byte that is neither one nor white space (pdf.js
+ *   steps over any such byte and reads on). Ghostscript embeds a program so
+ *   in a PDF 1.1 file, which has no Type 1C to write it as;
  * - `/Subrs` and `/CharStrings` count only after `/Private`, and of two
  *   the first is kept; a name's value is skipped as one token, so a name
  *   inside a string, a procedure or another name's value is never a key;
@@ -698,6 +701,32 @@ function split(data: Uint8Array): { clear: Parser; encrypted: Uint8Array[] | nul
   return { clear: new Parser(data.subarray(6, 6 + size)), encrypted };
 }
 
+/**
+ * `PS_Conv_ASCIIHexDecode`, as `T1_Get_Private_Dict` calls it: the bytes
+ * written as pairs of hexadecimal digits from `at`, white space between
+ * digits stepped over, up to the first byte that is neither. A digit left
+ * without its pair is the high half of one more byte.
+ */
+function hexBytes(data: Uint8Array, at: number, limit: number): Uint8Array {
+  const out = new Uint8Array((limit - at + 1) >> 1);
+  let length = 0;
+  let high = -1;
+  for (; at < limit; at++) {
+    const c = data[at]!;
+    if (isSpace(c)) continue;
+    if (!isHexDigit(c)) break;
+    const value = c <= 0x39 ? c - 0x30 : (c | 0x20) - 0x57;
+    if (high < 0) {
+      high = value;
+    } else {
+      out[length++] = (high << 4) | value;
+      high = -1;
+    }
+  }
+  if (high >= 0) out[length++] = high << 4;
+  return out.subarray(0, length);
+}
+
 /** `T1_Get_Private_Dict`: the decrypted private dictionary. */
 function privateDict(clear: Parser, pfbSegments: Uint8Array[] | null): Uint8Array {
   let cipher: Uint8Array;
@@ -733,11 +762,10 @@ function privateDict(clear: Parser, pfbSegments: Uint8Array[] | null): Uint8Arra
     while (cur < limit && (data[cur] === 0x20 || data[cur] === 0x09 || data[cur] === 0x0a || (testCr && data[cur] === 0x0d))) cur++;
     if (cur >= limit) unreadable('nothing after eexec');
     if (cur + 3 < limit && isHexDigit(data[cur]!) && isHexDigit(data[cur + 1]!) && isHexDigit(data[cur + 2]!) && isHexDigit(data[cur + 3]!)) {
-      // FreeType would read the encrypted part as hexadecimal. A PDF holds
-      // it in binary, and pdf.js takes it so unless eight digits lead it.
-      unreadable('an encrypted part FreeType reads as hexadecimal');
+      cipher = hexBytes(data, cur, limit);
+    } else {
+      cipher = data.subarray(cur, limit);
     }
-    cipher = data.subarray(cur, limit);
   }
   if (cipher.length < 4) unreadable('an encrypted part shorter than its random bytes');
   const plain = decrypt(cipher, EEXEC_KEY);

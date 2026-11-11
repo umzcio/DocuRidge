@@ -15,7 +15,7 @@ import { PDFJS_CHARSTRING_OPERANDS_SHORT, PdfjsContentError, assertPdfjsDrawsAll
 import { pdfjsPathBox } from './pdfjs-font-check';
 import {
   boxTextFont, cffFont, cidTrueTypeFont, fontPagePdf, fontPageStream, helveticaFont, trueTypeBox, trueTypeComposite, trueTypeFont,
-  type1Box, type1CFont, type1Font, type1FontDict, type2Box, type Charstring,
+  type1Box, type1CFont, type1Font, type1FontDict, type1Hex, type2Box, type Charstring,
 } from './__fixtures__/font-programs';
 import { olderCopy, sealOne } from './__fixtures__/stored-copy';
 
@@ -75,6 +75,37 @@ describe('a CFF or Type 1 glyph pdf.js empties where FreeType draws it is refuse
 
   it('accepts a font with such a glyph that no page shows', async () => {
     expect(await verdict(show('(A)'), cff([-107, 'callsubr', 'endchar'], chain(11, 107, type2Box())))).toMatchObject(accepted);
+  });
+});
+
+describe('a Type 1 program whose encrypted part is in hexadecimal is compared like any other', () => {
+  // Ghostscript embeds a Type 1 font so in a PDF 1.1 file.
+  const hex = (glyph: Charstring, options?: Parameters<typeof type1Hex>[1]): Fonts => (doc) => ({
+    Font: {
+      F1: type1FontDict(doc, type1Hex(type1Font({ '.notdef': [0, 500, 'hsbw', 'endchar'], A: [...type1Box(), 'endchar'], B: glyph }), options)),
+    },
+  });
+  const small: Charstring = [...type1Box([300, 300, 400, 400]), 'endchar'];
+
+  it('accepts one both viewers read alike', async () => {
+    expect(await verdict(show('(AB)'), hex(small))).toMatchObject(accepted);
+    expect(await verdict(show('(AB)'), hex(small, { lower: true, wrap: 77 }))).toMatchObject(accepted);
+  });
+
+  it('refuses a glyph pdf.js empties where FreeType draws it', async () => {
+    const result = await verdict(show('(B)'), hex([0, 1000, 'hsbw', 'hlineto', ...type1Box().slice(3), 'endchar']));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+  });
+
+  it('refuses a part FreeType stops reading where pdf.js reads on', async () => {
+    const result = await verdict(show('(A)'), hex(small, { mark: (digits) => `${digits.slice(0, 200)}x${digits.slice(200)}` }));
+    expect(result).toMatchObject({ kind: 'font_glyph_unreadable', ...refused });
+  });
+
+  it('refuses a part FreeType reads as hexadecimal and pdf.js as binary', async () => {
+    // Four digits to a line: FreeType asks for four at the start, pdf.js for eight.
+    const result = await verdict(show('(A)'), hex(small, { wrap: 4 }));
+    expect(result).toMatchObject(refused);
   });
 });
 
