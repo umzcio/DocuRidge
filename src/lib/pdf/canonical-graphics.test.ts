@@ -1,0 +1,252 @@
+/**
+ * Patterns, forms, soft masks and operators that pdf.js (the signer's view)
+ * and PDFium (Chrome, Edge) draw differently when malformed: each upload is
+ * refused, a copy an earlier canonicalizer stored of it is refused at seal
+ * time, and the well-formed shape beside it is accepted and drawn.
+ *
+ * Every attack below was rendered with pdf.js 4.10.38 and with PDFium
+ * (pypdfium2), which showed two different pages. Only the pdf.js side can be
+ * rendered here; the refusal is what is pinned.
+ */
+import { describe, expect, it } from 'vitest';
+import { PDFDocument } from 'pdf-lib';
+import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
+import { isolatePageContents } from './page-content';
+import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
+import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
+import { appendUprightPages } from './upright-page';
+import { solidPng } from '../verify/__fixtures__/sealed-pdf';
+import { pageInk } from './__fixtures__/raster';
+import {
+  BLACK_SQUARE, GRAPHICS_SQUARE_REGION, WHITE_SQUARE, axialShading, exponential, formOf, numberRef, objectRef, patternFill, scenePdf,
+  shadingFill, streamOf, tilingOf, type3Font, type Scene,
+} from './__fixtures__/graphics-pdf';
+
+const REFUSED = { ok: false, key: 'unreadable_pdf' };
+
+function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true }> {
+  if (!result.ok) throw new Error(`expected a canonical file, got the refusal ${result.key}`);
+  return result;
+}
+
+const upload = async (build: (doc: PDFDocument) => Scene) => canonicalizeUploadedPdf(await scenePdf(build));
+const squareInk = (bytes: Uint8Array) => pageInk(bytes, GRAPHICS_SQUARE_REGION);
+
+/**
+ * A canonical copy of `original` as an earlier canonicalizer wrote one:
+ * each page's content in a form of its own, drawn upright, with none of the
+ * checks a copy is held to now.
+ */
+async function storedCopy(original: Uint8Array): Promise<Uint8Array> {
+  const source = await PDFDocument.load(original);
+  isolatePageContents(source, pageTreeLeaves(source, { mode: 'source', maxPages: 10 }));
+  const drawn = await PDFDocument.create({ updateMetadata: false });
+  await appendUprightPages(drawn, source.getPages());
+  const out = await PDFDocument.create({ updateMetadata: false });
+  for (const page of await out.copyPages(drawn, drawn.getPageIndices())) out.addPage(page);
+  return out.save({ useObjectStreams: false });
+}
+
+/**
+ * Whether the seal refuses the stored copy `bytes`. With `contentChecked`,
+ * as a copy of the current version is sealed: only the checks every seal
+ * runs. Without, as a copy of an earlier version is.
+ */
+async function sealRefuses(bytes: Uint8Array, contentChecked = false): Promise<boolean> {
+  const input: SealRenderInput = {
+    fieldFont: 'sans',
+    items: [{
+      bytes, ...(contentChecked ? { contentChecked } : {}),
+      fields: [{ type: 'SIGNATURE', page: 1, x: 0.6, y: 0.1, w: 0.3, h: 0.1, value: null, recipientId: 'r1' }],
+    }],
+    recipients: [{
+      id: 'r1', name: 'Alice', email: 'alice@example.com',
+      signatures: [{ imagePngBase64: solidPng(0, 0, 0, 8).toString('base64'), typedSignature: null, fieldId: 'f1' }],
+    }],
+    fieldsById: { f1: { type: 'SIGNATURE' } },
+    auditPage: {
+      id: 'e1', title: 'T', createdBy: null, org: null,
+      items: [{ title: 'd.pdf', documentFile: { sha256: '0'.repeat(64) }, canonicalSha256: '1'.repeat(64) }],
+      recipients: [], fields: [], auditEvents: [],
+    },
+  };
+  const result = await renderSealedEnvelope(input, async () => new TextEncoder().encode('{}')).catch((err: unknown) => err);
+  if (result instanceof Uint8Array) return false;
+  if (result instanceof SealedContentStructureError) return true;
+  throw result;
+}
+
+/** A coloured tiling pattern painting its cell white over the black square, or black over the white one. */
+const whiteTile = (doc: PDFDocument, over: Record<string, unknown>) => patternFill(tilingOf(doc, '1 g 0 0 200 200 re f', over));
+const blackTile = (doc: PDFDocument, over: Record<string, unknown>) => patternFill(tilingOf(doc, '0 g 0 0 200 200 re f', over), WHITE_SQUARE);
+
+describe('a pattern\'s numbers pdf.js and PDFium read differently are refused (geometry-check.ts)', () => {
+  it('refuses a tiling pattern whose /Matrix holds a name, the identity to pdf.js and a singular matrix to PDFium', async () => {
+    // A white cell the size of the page over the black square: pdf.js
+    // tiles it at the origin and hides the square, PDFium paints nothing.
+    const attack = await scenePdf((doc) => patternFill(tilingOf(doc, '1 g 0 0 600 800 re f', {
+      BBox: [0, 0, 600, 800], XStep: 600, YStep: 800, Matrix: ['x', 0, 0, 1, 0, 0],
+    })));
+    expect(await squareInk(attack)).toBe(0);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+
+    const { bytes } = ok(await upload((doc) => whiteTile(doc, {})));
+    expect(await squareInk(bytes)).toBe(0);
+    expect(await sealRefuses(bytes, true)).toBe(false);
+  });
+
+  it.each<[string, (doc: PDFDocument) => Scene]>([
+    ['a tiling pattern\'s /Matrix with a name for a number', (doc) => whiteTile(doc, { Matrix: ['x', 0, 0, 1, 100, 100] })],
+    ['a tiling pattern\'s /Matrix of five numbers', (doc) => whiteTile(doc, { Matrix: [1, 0, 0, 1, 100] })],
+    ['a tiling pattern\'s /Matrix with a number by reference', (doc) => whiteTile(doc, { Matrix: [numberRef(doc, 1), 0, 0, 1, 100, 100] })],
+    ['a shading pattern\'s /Matrix with a name for a number', (doc) => patternFill(objectRef(doc, {
+      Type: 'Pattern', PatternType: 2, Matrix: [1, 0, 0, 1, 0, 'x'], Shading: axialShading(),
+    }))],
+    ['a tiling pattern\'s /XStep that is a name, which makes pdf.js drop the pattern', (doc) => blackTile(doc, { XStep: 'a' })],
+    ['a tiling pattern\'s /YStep of 0', (doc) => blackTile(doc, { YStep: 0 })],
+    ['a tiling pattern\'s /BBox with a name for a number', (doc) => blackTile(doc, { BBox: [0, 0, 'x', 200] })],
+    ['a tiling pattern\'s /BBox of no area', (doc) => blackTile(doc, { BBox: [0, 0, 0, 200] })],
+    ['a tiling pattern\'s /BBox with its corners reversed, which PDFium tiles otherwise', (doc) => blackTile(doc, { BBox: [200, 200, 0, 0] })],
+    ['a tiling pattern with no /TilingType', (doc) => blackTile(doc, { TilingType: undefined })],
+  ])('refuses %s, at upload and at any seal', async (_name, build) => {
+    const attack = await scenePdf(build);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+  });
+
+  it('refuses a tiling pattern whose /TilingType is a name, which pdf.js drops and PDFium paints', async () => {
+    // A black cell over the white square: pdf.js keeps the white, PDFium tiles black.
+    const attack = await scenePdf((doc) => blackTile(doc, { TilingType: 'a' }));
+    expect(await squareInk(attack)).toBe(0);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+
+    const { bytes } = ok(await upload((doc) => blackTile(doc, {})));
+    expect(await squareInk(bytes)).toBeGreaterThan(0.99);
+  });
+
+  it('accepts a shading pattern with six numbers for its /Matrix, and a tiling pattern with none', async () => {
+    ok(await upload((doc) => patternFill(objectRef(doc, { Type: 'Pattern', PatternType: 2, Matrix: [1, 0, 0, 1, 0, 0], Shading: axialShading() }))));
+    ok(await upload((doc) => whiteTile(doc, { Matrix: undefined })));
+  });
+});
+
+/** The page's one form, painting the square, with `extra` in its dictionary. */
+const squareForm = (extra: Record<string, unknown>) => (doc: PDFDocument): Scene =>
+  ({ content: '/Fx Do', resources: { XObject: { Fx: formOf(doc, BLACK_SQUARE, extra) } } });
+
+describe('a form\'s /BBox and /Matrix pdf.js and PDFium read differently are refused (geometry-check.ts)', () => {
+  it.each<[string, Record<string, unknown>]>([
+    ['a /BBox of five numbers', { BBox: [0, 0, 600, 800, 0] }],
+    ['a /BBox with a name for a number', { BBox: [0, 0, 600, 'x'] }],
+    ['a /BBox with a boolean for a number', { BBox: [0, 0, 600, true] }],
+  ])('refuses a form with %s, which pdf.js draws unclipped and PDFium clips away', async (_name, extra) => {
+    const attack = await scenePdf(squareForm(extra));
+    expect(await squareInk(attack)).toBeGreaterThan(0.99);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['a /Matrix with a name for a number, the identity to pdf.js and a singular matrix to PDFium', { Matrix: [1, 0, 0, 'y', 0, 0] }],
+    ['a /Matrix of five numbers', { Matrix: [1, 0, 0, 1, 0] }],
+    ['a /BBox with a number by reference', { BBox: [0, 0, 600, 0] }],
+  ])('refuses a form with %s', async (name, extra) => {
+    const attack = await scenePdf((doc) => squareForm(name.includes('reference') ? { BBox: [0, 0, 600, numberRef(doc, 800)] } : extra)(doc));
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+  });
+
+  it('refuses a form with a /Group and no /BBox, which stops the signing page\'s render', async () => {
+    // pdf.js's canvas throws "Bounding box is required." and draws nothing
+    // of the page; PDFium draws the square.
+    const attack = await scenePdf(squareForm({ BBox: undefined, Group: { S: 'Transparency' } }));
+    await expect(squareInk(attack)).rejects.toThrow('Bounding box is required.');
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await canonicalizeUploadedPdf(await scenePdf(squareForm({ BBox: [0, 0, 600, 'x'], Group: { S: 'Transparency' } })))).toEqual(REFUSED);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['four numbers for /BBox', {}],
+    ['no /BBox, as some producers write', { BBox: undefined }],
+    ['a /BBox with its corners reversed, which both reorder', { BBox: [600, 800, 0, 0] }],
+    ['a /BBox by reference', {}],
+    ['a /Group and a /BBox', { Group: { S: 'Transparency' } }],
+    ['six numbers for /Matrix', { Matrix: [1, 0, 0, 1, 0, 0] }],
+  ])('accepts a form with %s, and draws it', async (name, extra) => {
+    const original = await scenePdf((doc) => squareForm(name.includes('reference') ? { BBox: objectRef(doc, [0, 0, 600, 800]) } : extra)(doc));
+    const { bytes } = ok(await canonicalizeUploadedPdf(original));
+    expect(await squareInk(bytes)).toBeGreaterThan(0.99);
+    expect(await sealRefuses(bytes, true)).toBe(false);
+  });
+});
+
+describe('shading, function and Type3 font numbers pdf.js and PDFium read differently are refused (geometry-check.ts)', () => {
+  // The strip left of the square, which only an extended shading inks.
+  const STRIP = { x: 20, y: 500, width: 60, height: 200 };
+
+  it('refuses a shading whose /BBox is not four numbers, which pdf.js does not clip to', async () => {
+    const boxed = (box: unknown) => scenePdf(() => shadingFill(axialShading({ BBox: box, Function: exponential({ C1: [0] }) })));
+    const attack = await boxed([100, 100, 300, 'x']);
+    expect(await pageInk(attack, STRIP)).toBeGreaterThan(0.99);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(await boxed([100, 100, 300, 300])));
+    expect(await pageInk(bytes, STRIP)).toBe(0);
+    expect(await squareInk(bytes)).toBeGreaterThan(0.99);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['whose /Coords holds a name, for which pdf.js paints a placeholder', { Coords: [100, 0, 300, 'x'] }],
+    ['whose /Coords is five numbers', { Coords: [100, 0, 300, 0, 0] }],
+    ['whose /Domain runs a Type 2 function past its own /Domain, where PDFium alone clamps', { Domain: [0, 2] }],
+    ['whose function has a name in /C0, a NaN to pdf.js and 0 to PDFium', { Function: exponential({ C0: ['x'] }) }],
+    ['whose function has two numbers in /C0 for one colour component', { Function: exponential({ C0: [0, 0] }) }],
+    ['whose function has no /Domain, no function to PDFium', { Function: exponential({ Domain: undefined }) }],
+    ['whose function has a /Domain of 0 to 0.2, which pdf.js does not clamp to', { Function: exponential({ Domain: [0, 0.2] }) }],
+    ['whose function has a /Range of 0 to 0.2, which pdf.js does not clamp to', { Function: exponential({ Range: [0, 0.2] }) }],
+    ['whose function has no /N', { Function: exponential({ N: undefined }) }],
+  ])('refuses an axial shading %s', async (_name, over) => {
+    const attack = await scenePdf(() => shadingFill(axialShading(over)));
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+  });
+
+  it('refuses a sampled function with fewer samples than its /Size says, which pdf.js reads as 0', async () => {
+    const sampled = (size: number) => scenePdf((doc) => shadingFill(axialShading({
+      Function: streamOf(doc, new Uint8Array([0, 255]), { FunctionType: 0, Domain: [0, 1], Range: [0, 1], Size: [size], BitsPerSample: 8 }),
+    })));
+    expect(await canonicalizeUploadedPdf(await sampled(3))).toEqual(REFUSED);
+    const { bytes } = ok(await canonicalizeUploadedPdf(await sampled(2)));
+    expect(await pageInk(bytes, STRIP)).toBeGreaterThan(0.99);
+  });
+
+  it('accepts an axial shading over a stitching function, as producers write gradients', async () => {
+    const stitched = {
+      FunctionType: 3, Domain: [0, 1], Bounds: [0.5], Encode: [0, 1, 0, 1],
+      Functions: [exponential({ C1: [0] }), exponential({ C0: [1] })],
+    };
+    const { bytes } = ok(await upload(() => shadingFill(axialShading({ Function: stitched }))));
+    // Black up to the middle of the square, white after it.
+    expect(await pageInk(bytes, { x: 100, y: 500, width: 95, height: 200 })).toBeGreaterThan(0.99);
+    expect(await pageInk(bytes, { x: 205, y: 500, width: 95, height: 200 })).toBe(0);
+  });
+
+  /** The square as a Type3 glyph, shown at 200 points. */
+  const glyphSquare = (over: Record<string, unknown>) => (doc: PDFDocument): Scene => ({
+    content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
+    resources: { Font: { F3: type3Font(doc, '1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f', { Widths: [1000], ...over }) } },
+  });
+
+  it('refuses a Type3 font whose /FontMatrix is not six numbers, thousandths to pdf.js alone', async () => {
+    for (const matrix of [undefined, [0.001, 0, 0, 0.001, 0], ['x', 0, 0, 0.001, 0, 0]]) {
+      const attack = await scenePdf(glyphSquare({ FontMatrix: matrix }));
+      expect(await squareInk(attack)).toBeGreaterThan(0.99);
+      expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+      expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+    }
+    const { bytes } = ok(await upload(glyphSquare({})));
+    expect(await squareInk(bytes)).toBeGreaterThan(0.99);
+  });
+});

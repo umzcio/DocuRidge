@@ -55,12 +55,18 @@
  *     (`assertImagesDecodeAlike`);
  *   - any stream's filters only under /Filter and /DecodeParms, never /F or
  *     /DP, and an LZW stage's /EarlyChange only as 0 or 1
- *     (`checkStreamFilters`).
+ *     (`checkStreamFilters`);
+ *   - the numbers and number arrays of patterns, forms, shadings, functions
+ *     and Type3 fonts only as numbers, as many as each takes
+ *     (`geometryFault`, geometry-check.ts): pdf.js takes such an array all
+ *     or nothing and falls back to the identity, no clip or a default where
+ *     PDFium reads entry by entry, zeros for what is not a number.
  *
  * Every indirect object, and the dictionaries and arrays nested in it, is
  * visited, so resources of forms, patterns, Type3 fonts and soft masks are
  * checked as well as a page's. `assertResourcesDrawAlike` decodes only
- * uncoloured pattern cells, which are small (run it under a decode budget);
+ * uncoloured pattern cells and sampled functions, which are small (run it
+ * under a decode budget);
  * `assertImagesDecodeAlike` decodes images, and runs where that is paid for.
  *
  * Worker-side: pdf-lib, decode-limits.ts and strict-decode.ts (node:zlib)
@@ -72,6 +78,7 @@ import {
   decodePDFRawStream, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
 import { PdfDecodeLimitError, usesPredictor, withPdfDecodeBudget, withPdfDecodeBudgetUsage } from './decode-limits';
+import { geometryFault } from './geometry-check';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { SourcePolicyError } from './source-policy';
 import { flateReadsAlike, lzwReadsAlike, type LzwReading } from './strict-decode';
@@ -964,7 +971,7 @@ async function agreed(stage: DecodableStage, data: Uint8Array, decoded: Uint8Arr
  * when optional content would hide something with every group on
  * (`assertOptionalContentAlike`). Run on every canonical copy, when it is
  * written and when it is sealed, under a decode budget (it decodes
- * uncoloured pattern cells).
+ * uncoloured pattern cells and sampled functions).
  */
 export function assertResourcesDrawAlike(doc: PDFDocument): void {
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
@@ -1014,6 +1021,10 @@ export function assertResourcesDrawAlike(doc: PDFDocument): void {
   };
 
   for (const { dict, stream } of everyDictionary(doc)) {
+    // The numbers and number arrays of patterns, forms, shadings, functions
+    // and Type3 fonts, which the two fall back from differently (geometry-check.ts).
+    const geometry = geometryFault(doc, dict, stream);
+    if (geometry) throw new ResourceDrawError(geometry);
     if (stream) {
       checkStreamFilters(doc, dict);
       const patternType = resolve(dict.get(N('PatternType')));

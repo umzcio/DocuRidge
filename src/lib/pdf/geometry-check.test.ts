@@ -1,0 +1,395 @@
+import { describe, expect, it } from 'vitest';
+import { PDFBool, PDFDocument, PDFName, PDFNull, PDFString } from 'pdf-lib';
+import { ResourceDrawError, assertResourcesDrawAlike } from './resource-check';
+import { axialShading, exponential, formOf, numberRef, objectRef, streamOf, tilingOf, type3Font } from './__fixtures__/graphics-pdf';
+
+type Build = (doc: PDFDocument) => Record<string, unknown>;
+
+/** What `assertResourcesDrawAlike` says of a page whose resources are `build`'s: 'ok', or the refusal's message. */
+async function verdict(build: Build): Promise<string> {
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([600, 800]);
+  page.node.set(PDFName.of('Resources'), doc.context.obj(build(doc) as never));
+  try {
+    assertResourcesDrawAlike(doc);
+  } catch (err) {
+    if (err instanceof ResourceDrawError) return err.message;
+    throw err;
+  }
+  return 'ok';
+}
+
+/** Malformed spellings of an array of numbers, `good` first. */
+function spellings(doc: PDFDocument, good: number[]): Record<string, unknown> {
+  const last = good.length - 1;
+  const withLast = (value: unknown) => good.map((n, i) => (i === last ? value : n));
+  return {
+    good,
+    'one short': good.slice(0, -1),
+    'one long': [...good, 0],
+    'a name first': good.map((n, i) => (i === 0 ? 'x' : n)),
+    'a name last': withLast('x'),
+    'a boolean': withLast(PDFBool.True),
+    'a string': withLast(PDFString.of('1')),
+    'a null': withLast(PDFNull),
+    'an array inside': withLast([good[last]]),
+    'an entry by reference': withLast(numberRef(doc, good[last]!)),
+    'the array by reference': objectRef(doc, good),
+    'a number, not an array': 1,
+    'a name, not an array': 'x',
+    empty: [],
+  };
+}
+const SPELLINGS = [
+  'good', 'one short', 'one long', 'a name first', 'a name last', 'a boolean', 'a string', 'a null', 'an array inside',
+  'an entry by reference', 'the array by reference', 'a number, not an array', 'a name, not an array', 'empty',
+];
+/** The spellings both viewers read as the numbers meant. */
+const READ_ALIKE = new Set(['good', 'the array by reference']);
+const spelled = (doc: PDFDocument, good: number[], spelling: string) => spellings(doc, good)[spelling];
+
+describe('geometry arrays: patterns', () => {
+  // pdf.js takes the identity for any /Matrix that is not six numbers;
+  // PDFium reads each entry, a non-number as 0.
+  it.each(SPELLINGS)('a tiling pattern\'s /Matrix: %s', async (spelling) => {
+    const result = await verdict((doc) => ({ Pattern: { P1: tilingOf(doc, '', { Matrix: spelled(doc, [1, 0, 0, 1, 100, 100], spelling) }) } }));
+    expect(result).toBe(READ_ALIKE.has(spelling) ? 'ok' : 'A pattern\'s /Matrix is not six numbers');
+  });
+
+  it.each(SPELLINGS)('a shading pattern\'s /Matrix: %s', async (spelling) => {
+    const result = await verdict((doc) => ({
+      Pattern: { P1: objectRef(doc, { Type: 'Pattern', PatternType: 2, Matrix: spelled(doc, [1, 0, 0, 1, 100, 0], spelling), Shading: axialShading() }) },
+    }));
+    expect(result).toBe(READ_ALIKE.has(spelling) ? 'ok' : 'A pattern\'s /Matrix is not six numbers');
+  });
+
+  it('accepts a pattern with no /Matrix, which both read as the identity', async () => {
+    expect(await verdict((doc) => ({ Pattern: { P1: tilingOf(doc, '', { Matrix: undefined }) } }))).toBe('ok');
+  });
+
+  // pdf.js drops a tiling pattern whose /BBox is not four numbers with some
+  // area, and paints with the colour set before; PDFium tiles what it reads.
+  it.each(SPELLINGS)('a tiling pattern\'s /BBox: %s', async (spelling) => {
+    const result = await verdict((doc) => ({ Pattern: { P1: tilingOf(doc, '', { BBox: spelled(doc, [0, 0, 200, 200], spelling) }) } }));
+    expect(result).toBe(READ_ALIKE.has(spelling) ? 'ok' : 'A tiling pattern\'s /BBox is not four numbers, the lower-left corner first, with some area');
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['of no width', [0, 0, 0, 200]],
+    ['of no height', [0, 50, 200, 50]],
+    ['with its corners reversed, which PDFium tiles otherwise', [200, 200, 0, 0]],
+  ])('refuses a tiling pattern\'s /BBox %s', async (_name, box) => {
+    expect(await verdict((doc) => ({ Pattern: { P1: tilingOf(doc, '', { BBox: box }) } }))).toMatch(/^A tiling pattern's \/BBox/);
+  });
+
+  it.each<[string, (doc: PDFDocument) => unknown, boolean]>([
+    ['a number', () => 400, true],
+    ['a negative number', () => -400, true],
+    ['a fraction', () => 400.5, true],
+    ['a name', () => 'a', false],
+    ['a boolean', () => PDFBool.True, false],
+    ['a string', () => PDFString.of('400'), false],
+    ['an array', () => [400], false],
+    ['0, where pdf.js cannot paint', () => 0, false],
+    ['a number by reference', (doc) => numberRef(doc, 400), false],
+    ['missing', () => undefined, false],
+  ])('a tiling pattern\'s /XStep and /YStep: %s', async (_name, value, accepted) => {
+    for (const key of ['XStep', 'YStep']) {
+      const result = await verdict((doc) => ({ Pattern: { P1: tilingOf(doc, '', { [key]: value(doc) }) } }));
+      expect(result).toBe(accepted ? 'ok' : `A tiling pattern's /${key} is not a direct number other than 0`);
+    }
+  });
+
+  // pdf.js drops a pattern whose /TilingType is not an integer; PDFium never reads it.
+  it.each<[string, (doc: PDFDocument) => unknown, boolean]>([
+    ['1', () => 1, true],
+    ['3', () => 3, true],
+    ['0, which both draw', () => 0, true],
+    ['a name', () => 'a', false],
+    ['1.5', () => 1.5, false],
+    ['a string', () => PDFString.of('1'), false],
+    ['an integer by reference', (doc) => numberRef(doc, 1), false],
+    ['missing', () => undefined, false],
+  ])('a tiling pattern\'s /TilingType: %s', async (_name, value, accepted) => {
+    const result = await verdict((doc) => ({ Pattern: { P1: tilingOf(doc, '', { TilingType: value(doc) }) } }));
+    expect(result).toBe(accepted ? 'ok' : 'A tiling pattern\'s /TilingType is not a direct integer');
+  });
+
+  it('finds a pattern in a form\'s own resources', async () => {
+    const result = await verdict((doc) => ({
+      XObject: { F1: formOf(doc, '', { Resources: { Pattern: { P1: tilingOf(doc, '', { Matrix: ['x', 0, 0, 1, 0, 0] }) } } }) },
+    }));
+    expect(result).toBe('A pattern\'s /Matrix is not six numbers');
+  });
+});
+
+describe('geometry arrays: Form XObjects', () => {
+  // pdf.js clips to no box at all unless /BBox is four numbers; PDFium
+  // clips to the box it reads, zeros for what is missing.
+  it.each(SPELLINGS)('a form\'s /BBox: %s', async (spelling) => {
+    const result = await verdict((doc) => ({ XObject: { F1: formOf(doc, '', { BBox: spelled(doc, [0, 0, 600, 800], spelling) }) } }));
+    expect(result).toBe(READ_ALIKE.has(spelling) ? 'ok' : 'A Form XObject\'s /BBox is not four numbers');
+  });
+
+  it.each(SPELLINGS)('a form\'s /Matrix: %s', async (spelling) => {
+    const result = await verdict((doc) => ({ XObject: { F1: formOf(doc, '', { Matrix: spelled(doc, [1, 0, 0, 1, 0, 0], spelling) }) } }));
+    expect(result).toBe(READ_ALIKE.has(spelling) ? 'ok' : 'A Form XObject\'s /Matrix is not six numbers');
+  });
+
+  it.each([
+    ['no /BBox, as some producers write (both then clip nothing)', { BBox: undefined }],
+    ['a /BBox with its corners reversed, which both reorder', { BBox: [600, 800, 0, 0] }],
+    ['a /BBox of no area, which both clip everything to', { BBox: [0, 0, 0, 800] }],
+    ['a /Group and a /BBox', { Group: { S: 'Transparency' } }],
+  ])('accepts a form with %s', async (_name, extra) => {
+    expect(await verdict((doc) => ({ XObject: { F1: formOf(doc, '', extra) } }))).toBe('ok');
+  });
+
+  it('refuses a form with a /Group and no /BBox, which pdf.js\'s canvas throws on', async () => {
+    const result = await verdict((doc) => ({ XObject: { F1: formOf(doc, '', { BBox: undefined, Group: { S: 'Transparency' } }) } }));
+    expect(result).toBe('A Form XObject with a /Group has no /BBox');
+  });
+
+  it('holds a soft mask\'s /G, and a form only another form lists, to the same', async () => {
+    const mask = (extra: Record<string, unknown>): Build => (doc) => ({
+      ExtGState: { GS0: { Type: 'ExtGState', SMask: { Type: 'Mask', S: 'Luminosity', G: formOf(doc, '', { Group: { S: 'Transparency' }, ...extra }) } } },
+    });
+    expect(await verdict(mask({}))).toBe('ok');
+    expect(await verdict(mask({ BBox: [0, 0, 600, 'x'] }))).toBe('A Form XObject\'s /BBox is not four numbers');
+    expect(await verdict(mask({ BBox: undefined }))).toBe('A Form XObject with a /Group has no /BBox');
+    const nested: Build = (doc) => ({
+      XObject: { F1: formOf(doc, '', { Resources: { XObject: { F2: formOf(doc, '', { Matrix: [1, 0, 0, 'y', 0, 0] }) } } }) },
+    });
+    expect(await verdict(nested)).toBe('A Form XObject\'s /Matrix is not six numbers');
+  });
+});
+
+describe('geometry arrays: shadings', () => {
+  it.each(SPELLINGS)('a shading\'s /BBox: %s', async (spelling) => {
+    const result = await verdict((doc) => ({ Shading: { Sh0: axialShading({ BBox: spelled(doc, [100, 100, 300, 300], spelling) }) } }));
+    expect(result).toBe(READ_ALIKE.has(spelling) ? 'ok' : 'A shading\'s /BBox is not four numbers');
+  });
+
+  // pdf.js paints a placeholder for an axial or radial shading whose
+  // /Coords is not its four or six numbers; PDFium paints what it reads.
+  it.each(SPELLINGS)('an axial shading\'s /Coords: %s', async (spelling) => {
+    const result = await verdict((doc) => ({ Shading: { Sh0: axialShading({ Coords: spelled(doc, [100, 0, 300, 0], spelling) }) } }));
+    expect(result).toBe(READ_ALIKE.has(spelling) ? 'ok' : 'A shading\'s /Coords is not the four numbers an axial shading takes, or the six a radial one does');
+  });
+
+  it.each(SPELLINGS)('a radial shading\'s /Coords: %s', async (spelling) => {
+    const result = await verdict((doc) => ({
+      Shading: { Sh0: axialShading({ ShadingType: 3, Coords: spelled(doc, [200, 200, 0, 200, 200, 100], spelling) }) },
+    }));
+    expect(result).toBe(READ_ALIKE.has(spelling) ? 'ok' : 'A shading\'s /Coords is not the four numbers an axial shading takes, or the six a radial one does');
+  });
+
+  it('refuses an axial shading with no /Coords, and one given a radial shading\'s six', async () => {
+    expect(await verdict(() => ({ Shading: { Sh0: axialShading({ Coords: undefined }) } }))).toMatch(/\/Coords/);
+    expect(await verdict(() => ({ Shading: { Sh0: axialShading({ Coords: [200, 200, 0, 200, 200, 100] }) } }))).toMatch(/\/Coords/);
+  });
+
+  it('leaves the /Coords of a mesh shading, which has none, alone', async () => {
+    const mesh: Build = (doc) => ({
+      Shading: { Sh0: streamOf(doc, '', { ShadingType: 4, ColorSpace: 'DeviceGray', BitsPerCoordinate: 8, BitsPerComponent: 8, BitsPerFlag: 8, Decode: [0, 1, 0, 1, 0, 1] }) },
+    });
+    expect(await verdict(mesh)).toBe('ok');
+  });
+
+  // pdf.js never clamps a Type 2 function's input to its /Domain; PDFium does.
+  it.each<[string, Record<string, unknown>, boolean]>([
+    ['the default over a function of 0 to 1', {}, true],
+    ['0 to 2 over a function of 0 to 2', { Domain: [0, 2], Function: exponential({ Domain: [0, 2] }) }, true],
+    ['0 to 2 over a function of 0 to 1', { Domain: [0, 2] }, false],
+    ['-1 to 1 over a function of 0 to 1', { Domain: [-1, 1] }, false],
+    ['0 to 2 over an array of functions, one of 0 to 1', { Domain: [0, 2], Function: [exponential({ Domain: [0, 2] }), exponential()] }, false],
+  ])('a shading\'s /Domain: %s', async (_name, over, accepted) => {
+    const result = await verdict(() => ({ Shading: { Sh0: axialShading(over) } }));
+    expect(result).toBe(accepted ? 'ok' : 'A shading\'s /Domain reaches outside the /Domain of a function it runs');
+  });
+});
+
+describe('geometry arrays: functions', () => {
+  /** A function as a colour space's tint transform, where only the function's own rules apply. */
+  const tinting = (fn: (doc: PDFDocument) => unknown): Build => (doc) => ({ ColorSpace: { CS0: ['Separation', 'Spot', 'DeviceGray', fn(doc)] } });
+
+  // PDFium needs a Type 2 function's /Domain and clamps the input to it; pdf.js never reads it.
+  it.each<[string, unknown, boolean]>([
+    ['0 to 1', [0, 1], true],
+    ['-1 to 2', [-1, 2], true],
+    ['missing', undefined, false],
+    ['0 to 0.2, which PDFium clamps to', [0, 0.2], false],
+    ['reversed', [1, 0], false],
+    ['one number', [0], false],
+    ['four numbers', [0, 1, 0, 1], false],
+    ['a name for a number', [0, 'x'], false],
+    ['not an array', 1, false],
+  ])('a Type 2 function\'s /Domain: %s', async (_name, domain, accepted) => {
+    const result = await verdict(tinting(() => exponential({ Domain: domain })));
+    expect(result).toBe(accepted ? 'ok' : 'A Type 2 function\'s /Domain is not two numbers that take in 0 to 1');
+  });
+
+  it.each<[string, (doc: PDFDocument) => unknown, boolean]>([
+    ['1', () => 1, true],
+    ['0', () => 0, true],
+    ['2.2', () => 2.2, true],
+    ['missing, where PDFium has no function and pdf.js draws', () => undefined, false],
+    ['a name', () => 'a', false],
+    ['negative', () => -1, false],
+    ['by reference, which PDFium does not follow', (doc) => numberRef(doc, 1), false],
+  ])('a Type 2 function\'s /N: %s', async (_name, exponent, accepted) => {
+    const result = await verdict(tinting((doc) => exponential({ N: exponent(doc) })));
+    expect(result).toBe(accepted ? 'ok' : 'A Type 2 function\'s /N is not a direct number of 0 or more');
+  });
+
+  // pdf.js coerces each entry and counts none; PDFium counts /C0 for the number of results.
+  it.each<[string, Record<string, unknown>, boolean]>([
+    ['one number each', { C0: [0], C1: [1] }, true],
+    ['three numbers each', { C0: [0, 0, 0], C1: [1, 1, 1] }, true],
+    ['neither, the defaults', { C0: undefined, C1: undefined }, true],
+    ['/C0 alone, one number', { C1: undefined }, true],
+    ['/C0 alone, two numbers', { C0: [0, 0], C1: undefined }, false],
+    ['/C0 of two numbers, /C1 of one', { C0: [0, 0] }, false],
+    ['/C0 of one number, /C1 of two', { C1: [1, 1] }, false],
+    ['an empty /C0', { C0: [] }, false],
+    ['a name in /C0', { C0: ['x'] }, false],
+    ['a string in /C1', { C1: [PDFString.of('1')] }, false],
+    ['/C0 a number, not an array', { C0: 0 }, false],
+  ])('a Type 2 function\'s /C0 and /C1: %s', async (_name, over, accepted) => {
+    const result = await verdict(tinting(() => exponential(over)));
+    expect(result).toBe(accepted ? 'ok' : 'A Type 2 function\'s /C0 and /C1 are not numbers, as many in each');
+  });
+
+  // PDFium clamps a Type 2 function's results to /Range, and counts them by it; pdf.js never reads it.
+  it.each<[string, Record<string, unknown>, boolean]>([
+    ['0 to 1 around 0 and 1', { Range: [0, 1] }, true],
+    ['-1 to 2', { Range: [-1, 2] }, true],
+    ['a pair for each of three results', { C0: [0, 0, 0], C1: [1, 0.5, 0], Range: [0, 1, 0, 1, 0, 1] }, true],
+    ['0 to 0.2, which PDFium clamps to', { Range: [0, 0.2] }, false],
+    ['reversed', { Range: [1, 0] }, false],
+    ['two pairs for one result', { Range: [0, 1, 0, 1] }, false],
+    ['a name for a number', { Range: [0, 'x'] }, false],
+    ['empty', { Range: [] }, false],
+  ])('a Type 2 function\'s /Range: %s', async (_name, over, accepted) => {
+    const result = await verdict(tinting(() => exponential(over)));
+    expect(result).toBe(accepted ? 'ok' : 'A Type 2 function\'s /Range is not a pair of numbers around each of its /C0 and /C1');
+  });
+
+  const stitching = (over: Record<string, unknown> = {}) => {
+    const dict: Record<string, unknown> = {
+      FunctionType: 3, Domain: [0, 1], Functions: [exponential({ C1: [0] }), exponential({ C0: [1] })], Bounds: [0.5], Encode: [0, 1, 0, 1], ...over,
+    };
+    for (const key of Object.keys(dict)) if (dict[key] === undefined) delete dict[key];
+    return dict;
+  };
+
+  it.each<[string, Record<string, unknown>, string]>([
+    ['two functions, one bound, two pairs', {}, 'ok'],
+    ['one function, no bound, one pair', { Functions: [exponential()], Bounds: [], Encode: [0, 1] }, 'ok'],
+    ['a pair run backwards', { Encode: [1, 0, 0, 1] }, 'ok'],
+    ['bounds outside the domain, which both read alike', { Bounds: [1.5] }, 'ok'],
+    ['no /Bounds', { Bounds: undefined }, 'fit'],
+    ['a bound too many, for which pdf.js has no function', { Bounds: [0.3, 0.6] }, 'fit'],
+    ['no bound for two functions', { Bounds: [] }, 'fit'],
+    ['a name for a bound', { Bounds: ['x'] }, 'fit'],
+    ['no /Encode', { Encode: undefined }, 'fit'],
+    ['a pair short', { Encode: [0, 1, 0] }, 'fit'],
+    ['a pair too many', { Encode: [0, 1, 0, 1, 0, 1] }, 'fit'],
+    ['a name in /Encode', { Encode: [0, 1, 0, 'x'] }, 'fit'],
+    ['no /Functions', { Functions: [] }, 'fit'],
+    ['a /Domain of four numbers', { Domain: [0, 1, 0, 1] }, 'domain'],
+    ['a /Domain reversed', { Domain: [1, 0] }, 'domain'],
+    ['no /Domain', { Domain: undefined }, 'domain'],
+    ['an /Encode that runs a Type 2 function past its /Domain, where PDFium alone clamps', { Encode: [0, 9, 0, 1] }, 'encode'],
+  ])('a Type 3 function with %s', async (_name, over, expected) => {
+    const messages: Record<string, string> = {
+      ok: 'ok',
+      fit: 'A Type 3 function\'s /Bounds and /Encode do not fit its /Functions',
+      domain: 'A Type 3 function\'s /Domain is not two numbers in order',
+      encode: 'A Type 3 function\'s /Encode reaches outside the /Domain of a function it runs',
+    };
+    expect(await verdict(tinting(() => stitching(over)))).toBe(messages[expected]);
+  });
+
+  /** A sampled function of two 8-bit samples, black then white. */
+  const sampled = (doc: PDFDocument, over: Record<string, unknown> = {}, data = new Uint8Array([0, 255])) => {
+    const dict: Record<string, unknown> = { FunctionType: 0, Domain: [0, 1], Range: [0, 1], Size: [2], BitsPerSample: 8, ...over };
+    for (const key of Object.keys(dict)) if (dict[key] === undefined) delete dict[key];
+    return streamOf(doc, data, dict);
+  };
+
+  it.each<[string, Record<string, unknown>, string]>([
+    ['two samples of 8 bits', {}, 'ok'],
+    ['/Encode and /Decode of a pair each', { Encode: [0, 1], Decode: [1, 0] }, 'ok'],
+    ['16 samples of 1 bit', { Size: [16], BitsPerSample: 1 }, 'ok'],
+    ['no /Domain', { Domain: undefined }, 'pairs'],
+    ['no /Range', { Range: undefined }, 'pairs'],
+    ['a /Domain of one number', { Domain: [0] }, 'pairs'],
+    ['a /Domain reversed, which the two clamp to opposite ends', { Domain: [1, 0] }, 'pairs'],
+    ['a /Range reversed', { Range: [1, 0] }, 'pairs'],
+    ['a name in /Range', { Range: [0, 'x'] }, 'pairs'],
+    ['an empty /Domain', { Domain: [] }, 'pairs'],
+    ['no /Size', { Size: undefined }, 'size'],
+    ['a /Size of 2.5, which PDFium reads as 2', { Size: [2.5] }, 'size'],
+    ['a /Size of 0', { Size: [0] }, 'size'],
+    ['two sizes for one input', { Size: [2, 1] }, 'size'],
+    ['a string in /Size', { Size: [PDFString.of('2')] }, 'size'],
+    ['an empty /Encode', { Encode: [] }, 'coding'],
+    ['a name in /Decode', { Decode: ['x', 1] }, 'coding'],
+    ['a /Decode of two pairs for one result', { Decode: [0, 1, 0, 1] }, 'coding'],
+    ['no /BitsPerSample', { BitsPerSample: undefined }, 'bits'],
+    ['3 bits a sample, which PDFium refuses', { BitsPerSample: 3 }, 'bits'],
+    ['more samples than its data holds, which pdf.js reads as 0', { Size: [3] }, 'short'],
+    ['16 bits a sample over two bytes', { BitsPerSample: 16 }, 'short'],
+  ])('a sampled function with %s', async (_name, over, expected) => {
+    const messages: Record<string, string> = {
+      ok: 'ok',
+      pairs: 'A sampled function\'s /Domain or /Range is not pairs of numbers, each in order',
+      size: 'A sampled function\'s /Size is not one positive integer for each input',
+      coding: 'A sampled function\'s /Encode or /Decode is not two numbers for each input or output',
+      bits: 'A sampled function\'s /BitsPerSample is not one viewers read alike',
+      short: 'A sampled function has fewer samples than its /Size says',
+    };
+    expect(await verdict(tinting((doc) => sampled(doc, over)))).toBe(messages[expected]);
+  });
+
+  it('refuses a sampled function whose data pdf-lib cannot decode as pdf.js does', async () => {
+    const result = await verdict(tinting((doc) => sampled(doc, { Filter: 'FlateDecode' }, new Uint8Array([1, 2, 3]))));
+    expect(result).toBe('A sampled function\'s data cannot be decoded as pdf.js decodes it');
+  });
+
+  it('finds a function wherever it is: a shading\'s, and one a stitching function runs', async () => {
+    const shading: Build = () => ({ Shading: { Sh0: axialShading({ Function: exponential({ N: 'a' }) }) } });
+    expect(await verdict(shading)).toBe('A Type 2 function\'s /N is not a direct number of 0 or more');
+    expect(await verdict(tinting(() => stitching({ Functions: [exponential(), exponential({ C0: ['x'] })] }))))
+      .toBe('A Type 2 function\'s /C0 and /C1 are not numbers, as many in each');
+  });
+
+  it('leaves a Type 4 function, which has rules of its own, alone', async () => {
+    const calculator: Build = (doc) => ({
+      ColorSpace: { CS0: ['Separation', 'Spot', 'DeviceGray', streamOf(doc, '{ }', { FunctionType: 4, Domain: [1, 0], Range: [0] })] },
+    });
+    expect(await verdict(calculator)).toBe('ok');
+  });
+});
+
+describe('geometry arrays: Type3 fonts', () => {
+  // pdf.js falls back to thousandths unless /FontMatrix is six numbers;
+  // PDFium uses the entries it reads.
+  it.each(SPELLINGS)('a Type3 font\'s /FontMatrix: %s', async (spelling) => {
+    const result = await verdict((doc) => ({ Font: { F3: type3Font(doc, '', { FontMatrix: spelled(doc, [0.001, 0, 0, 0.001, 0, 0], spelling) }) } }));
+    expect(result).toBe(READ_ALIKE.has(spelling) ? 'ok' : 'A Type3 font\'s /FontMatrix is not six numbers');
+  });
+
+  it('refuses a Type3 font with no /FontMatrix, and any dictionary with /CharProcs and none', async () => {
+    expect(await verdict((doc) => ({ Font: { F3: type3Font(doc, '', { FontMatrix: undefined }) } }))).toBe('A Type3 font\'s /FontMatrix is not six numbers');
+    expect(await verdict((doc) => ({ Font: { F3: type3Font(doc, '', { Subtype: 'Type1', FontMatrix: undefined }) } })))
+      .toBe('A Type3 font\'s /FontMatrix is not six numbers');
+  });
+
+  it('leaves another font\'s /FontMatrix, which neither viewer draws by, alone', async () => {
+    const font: Build = (doc) => ({ Font: { F1: objectRef(doc, { Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', FontMatrix: ['x'] }) } });
+    expect(await verdict(font)).toBe('ok');
+  });
+});
