@@ -7,6 +7,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { CffProgram } from './font-cff';
+import { charstringPath, type CharstringFont } from './font-charstring';
 import { FontProgramError, pathBox, type GlyphBox } from './font-outline';
 import { Type1Program } from './font-type1';
 import { BOX_EM, cffFont, type1Box, type1Font, type2Box, type Charstring } from './__fixtures__/font-programs';
@@ -96,6 +97,23 @@ describe('charstrings whose result FreeType does not fix are not read', () => {
   it('nor a font that spends the step budget', () => {
     const program = new CffProgram(cffFont([[...type2Box(), 'endchar']]));
     expect(() => program.glyphPath(1, { steps: 5 })).toThrow(FontProgramError);
+  });
+
+  it('nor a Type 1 glyph that spends it on operators the first pass steps over', () => {
+    // FreeType reads a Type 1 charstring twice, the first time for its hints,
+    // stepping over the path operators. A subroutine of 100,000 of them,
+    // called a hundred times, is ten million bytes read: charged by the
+    // call, it cost 300 steps, and a font of 17 KB ran for 45 seconds.
+    const leaf = new Uint8Array(100_001).fill(5);
+    leaf[100_000] = 11;
+    const caller = Uint8Array.from([...Array.from({ length: 100 }, () => [139, 10]).flat(), 11]);
+    const font: CharstringFont = { type1: true, globalSubrs: [], localSubrs: [leaf, caller], globalBias: 0, localBias: 0, seacComponent: () => undefined };
+    // The glyph ends its first pass in a failure (a `return` outside any
+    // subroutine), so nothing of it is read a second time, charged.
+    expect(() => charstringPath(Uint8Array.from([140, 10, 11]), font, { steps: 1_000_000 })).toThrow(FontProgramError);
+    // A real glyph's worth of them is read.
+    const small: CharstringFont = { ...font, localSubrs: [leaf.subarray(99_000), caller] };
+    expect(charstringPath(Uint8Array.from([140, 10, 14]), small, { steps: 1_000_000 })).toEqual([]);
   });
 });
 

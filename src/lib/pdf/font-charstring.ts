@@ -488,6 +488,13 @@ class Interpreter {
       if (buffer.at >= buffer.data.length) op = depth > 0 ? 11 : 14;
       else op = buffer.data[buffer.at++]!;
 
+      // Every byte read is charged, the ones the first pass of a Type 1
+      // charstring steps over included: a subroutine of path operators
+      // called over and over would otherwise cost its calls and nothing for
+      // its length, and a few kilobytes of font run for minutes.
+      if (load.error !== null) return;
+      spendSteps(load.budget, 1);
+
       if (type1) {
         if (!initialMapReady && !(op === 1 || op === 3 || op === 13 || op === 10 || op === 11 || op === 12 || op === 14 || op >= 32)) {
           // The first pass reads hints only; path operators wait for the second.
@@ -497,9 +504,6 @@ class Interpreter {
         if (resultCount > 0 && !(op === 10 || op === 11 || op === 12 || op >= 32)) resultCount = 0;
         if (largeInt && !(op >= 32 || op === 12)) largeInt = false;
       }
-
-      if (load.error !== null) return;
-      spendSteps(load.budget, 1);
 
       switch (op) {
         case 0: case 2: case 9: case 13: case 15: case 16: case 17:
