@@ -416,6 +416,17 @@ describe('job error serialization', () => {
     expect(err.message).toBe('bad tree');
   });
 
+  it('carries the kind of fault a copy check found, when it is one it knows', () => {
+    const err = reviveError(serializeError(new SealedContentStructureError('child text', 'draws_differently')));
+    expect(err).toBeInstanceOf(SealedContentStructureError);
+    expect((err as SealedContentStructureError).copyFault).toBe('draws_differently');
+    for (const fault of ['made up', '__proto__', 7]) {
+      const other = reviveError({ name: 'SealedContentStructureError', message: 'x', copyFault: fault });
+      expect((other as SealedContentStructureError).copyFault).toBeUndefined();
+    }
+    expect((reviveError(serializeError(new SealedContentStructureError('bad tree'))) as SealedContentStructureError).copyFault).toBeUndefined();
+  });
+
   it('turns a PdfComplexityError with an unknown limit into a plain Error', () => {
     for (const limit of ['bogus', '__proto__', 'constructor', 42]) {
       const err = reviveError({ name: 'PdfComplexityError', message: 'x', limit });

@@ -370,7 +370,7 @@ import { mintSigningToken } from '../signing/token';
 import { buildSealedEnvelope, persistSealedEnvelope, type SealedBuild } from '../pdf/seal';
 import { PdfComplexityError } from '../pdf/seal-limits';
 import { SealedContentStructureError } from '../pdf/page-tree';
-import { CanonicalSealSourceError } from '../pdf/seal-errors';
+import { CanonicalCopyFaultSealError, CanonicalSealSourceError } from '../pdf/seal-errors';
 import { PdfDecodeLimitError, getPdfDecodeLimits } from '../pdf/decode-limits';
 import { PdfWorkerError } from '../pdf-worker/errors';
 import { VOID_REASON_MAX } from './void-reason';
@@ -1445,6 +1445,44 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
       "The final document could not be sealed: A document's page structure is malformed in a way DocuRidge cannot seal. Void the envelope, replace the document with a re-saved or printed-to-PDF copy, and send it again.",
     );
     expect((err as Error).message).not.toMatch(/try again|child text/i);
+  });
+
+  it('records a stored copy the copy checks refuse by its kind of fault, and tells the sender to upload the document again', async () => {
+    // What buildSealedEnvelope throws for a copy an earlier version wrote
+    // that this version's checks refuse (seal-canonical.test.ts).
+    vi.mocked(buildSealedEnvelope).mockRejectedValue(new CanonicalCopyFaultSealError('Contract.pdf', 'draws_differently'));
+    await completeRecipientSigning(submit());
+
+    const told = '"Contract.pdf" was prepared by an earlier version of DocuRidge, and its stored copy holds content that the signing page and other PDF viewers would draw differently. Upload the document again and use the new upload.';
+    expect(db.state.audit.find((e) => e.type === 'envelope.seal_failed')?.data).toEqual({
+      stage: 'build', reason: 'copy_check', fault: 'draws_differently', message: told,
+    });
+    const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
+    expect((err as Error).message).toBe(
+      `The final document could not be sealed: ${told} Void the envelope and send it again with the document uploaded anew.`,
+    );
+    // Not the advice for a malformed file: re-saving it is not what helps.
+    expect((err as Error).message).not.toMatch(/page structure|re-saved|try again/i);
+  });
+
+  it('names the kind of fault the worker found in a copy, in its own words, never the worker\'s', async () => {
+    vi.mocked(buildSealedEnvelope).mockRejectedValue(new SealedContentStructureError('child text', 'image_budget'));
+    await completeRecipientSigning(submit());
+
+    expect(db.state.audit.find((e) => e.type === 'envelope.seal_failed')?.data).toEqual({
+      stage: 'build', reason: 'copy_check', fault: 'image_budget', message: "A document's stored copy holds more image data than one seal may check",
+    });
+    const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
+    expect((err as Error).message).toBe(
+      "The final document could not be sealed: A document's stored copy holds more image data than one seal may check. Void the envelope and send it again with the document uploaded anew.",
+    );
+    expect((err as Error).message).not.toMatch(/child text/);
+  });
+
+  it('takes a fault it does not know for no fault at all', async () => {
+    vi.mocked(buildSealedEnvelope).mockRejectedValue(new SealedContentStructureError('child text', 'something else'));
+    await completeRecipientSigning(submit());
+    expect(db.state.audit.find((e) => e.type === 'envelope.seal_failed')?.data).toMatchObject({ reason: 'structure' });
   });
 
   it('records a document the seal cannot take from its canonical copy as structure, naming it, keeping the signature', async () => {

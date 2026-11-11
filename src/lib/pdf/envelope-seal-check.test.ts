@@ -44,6 +44,9 @@ vi.mock('../pdf-worker/runner', async (orig) => {
 const { EnvelopeNotSealableError, assertEnvelopeItemsSealable } = await import('./envelope-seal-check');
 const { PdfWorkerError, runPdfJob } = await import('../pdf-worker/runner');
 const { QpdfMissingError } = await import('./decrypt');
+const { CURRENT_CANONICAL_VERSION } = await import('./canonical-result');
+const { olderCopy } = await import('./__fixtures__/stored-copy');
+const { colourPdf, exponential, stateCase } = await import('./__fixtures__/colour-pdf');
 
 const realRun = vi.mocked(runPdfJob).getMockImplementation()!;
 const ORG = 'orgs';
@@ -106,6 +109,84 @@ describe('assertEnvelopeItemsSealable', () => {
     expect(costs.map((c) => c.pages)).toEqual([1]);
     expect(jobKinds()).toEqual(['canonicalize']);
     expect(db.rows.get('a')!.canonicalSha256).toEqual(expect.any(String));
+  });
+
+  describe('a document whose stored copy an earlier canonicalizer wrote', () => {
+    /** A row whose copy is `copy`, recorded as written by `version`: a template's row after an upgrade. */
+    async function olderRow(id: string, copy: Uint8Array, version: number | null): Promise<Row> {
+      const row = legacyRow(id, await pagesPdf(1));
+      const sha256 = createHash('sha256').update(copy).digest('hex');
+      mkdirSync(join(uploadsDir, ORG, 'canonical'), { recursive: true });
+      writeFileSync(join(uploadsDir, ORG, 'canonical', `${sha256}.pdf`), copy);
+      Object.assign(row, {
+        canonicalStoragePath: `${ORG}/canonical/${sha256}.pdf`, canonicalSha256: sha256, canonicalVersion: version,
+        canonicalPageCount: 1, canonicalSealCost: { pages: 1, objects: 10, bytes: 100 },
+      });
+      return row;
+    }
+    // Ghostscript's output for PostScript that calls `settransfer`: version
+    // 5 kept the /TR, the version 6 seal refuses a copy that holds one.
+    const withTransfer = () => colourPdf(stateCase(() => ({ GS0: { TR: exponential([0.1], [0.9]) } }), '/GS0 gs 0 g 100 100 200 200 re f'));
+
+    it('is run through the copy checks at send, once, and recorded as checked', async () => {
+      const row = await olderRow('a', await olderCopy(await pagesPdf(1)), CURRENT_CANONICAL_VERSION - 1);
+
+      await assertEnvelopeItemsSealable([item('A', 'a')]);
+
+      expect(jobKinds()).toEqual(['checkCopy']);
+      expect(row.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
+      // The copy itself is what it was: signers of envelopes already sent saw these bytes.
+      expect(row.canonicalSha256).toBe(createHash('sha256').update(await olderCopy(await pagesPdf(1))).digest('hex'));
+      vi.mocked(runPdfJob).mockClear();
+      await assertEnvelopeItemsSealable([item('A', 'a')]);
+      expect(jobKinds()).toEqual([]);
+    });
+
+    it('is refused at send, before anyone signs, when the seal would refuse it', async () => {
+      const row = await olderRow('tr', await olderCopy(await withTransfer()), 5);
+
+      const err = await assertEnvelopeItemsSealable([item('Terms.pdf', 'tr')]).catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(EnvelopeNotSealableError);
+      expect((err as InstanceType<typeof EnvelopeNotSealableError>).retryable).toBe(false);
+      expect((err as Error).message).toBe(
+        'This envelope can\'t be sent: "Terms.pdf" was prepared by an earlier version of DocuRidge, and its stored copy holds content that the signing page and other PDF viewers would draw differently. Upload the document again and use the new upload.',
+      );
+      // Nothing is stored: the row serves the envelopes that already hold it as it did.
+      expect(row.canonicalVersion).toBe(5);
+      expect(row.canonicalRefusal).toBeNull();
+    });
+
+    it('is checked when its row records no version at all', async () => {
+      await olderRow('tr', await olderCopy(await withTransfer()), null);
+      await expect(assertEnvelopeItemsSealable([item('Terms.pdf', 'tr')])).rejects.toThrow(/prepared by an earlier version/);
+    });
+
+    it('is not recorded as checked by a worker built with another version of the checks', async () => {
+      const row = await olderRow('a', await olderCopy(await pagesPdf(1)), 5);
+      vi.mocked(runPdfJob).mockResolvedValue({ ok: true, version: CURRENT_CANONICAL_VERSION - 1 } as never);
+
+      const err = await assertEnvelopeItemsSealable([item('A', 'a')]).catch((e: unknown) => e);
+
+      expect((err as InstanceType<typeof EnvelopeNotSealableError>).retryable).toBe(true);
+      expect(row.canonicalVersion).toBe(5);
+    });
+
+    it.each([{ ok: 'yes' }, { ok: false, fault: 'made up' }, null, 'ok'])('takes no verdict but a well-formed one from the worker (%j)', async (output) => {
+      const row = await olderRow('a', await olderCopy(await pagesPdf(1)), 5);
+      vi.mocked(runPdfJob).mockResolvedValue((output && typeof output === 'object' ? { ...output, version: CURRENT_CANONICAL_VERSION } : output) as never);
+
+      await expect(assertEnvelopeItemsSealable([item('A', 'a')])).rejects.toBeInstanceOf(EnvelopeNotSealableError);
+      expect(row.canonicalVersion).toBe(5);
+    });
+
+    it('leaves the row alone when the check could not finish', async () => {
+      const row = await olderRow('a', await olderCopy(await pagesPdf(1)), 5);
+      vi.mocked(runPdfJob).mockRejectedValue(new PdfWorkerError('timeout'));
+
+      await expect(assertEnvelopeItemsSealable([item('A', 'a')])).rejects.toThrow(/could not be read/);
+      expect(row.canonicalVersion).toBe(5);
+    });
   });
 
   it('a refused item names the document and the reason', async () => {

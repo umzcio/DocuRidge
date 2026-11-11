@@ -72,7 +72,7 @@ vi.mock('./pdfjs-content-check', async (orig) => {
 
 const { buildSealedEnvelope } = await import('./seal');
 const { SealedContentStructureError } = await import('./page-tree');
-const { CanonicalSealSourceError } = await import('./seal-errors');
+const { CanonicalCopyFaultSealError, CanonicalSealSourceError } = await import('./seal-errors');
 const { runPdfJob, PdfWorkerError } = await import('../pdf-worker/runner');
 const { signHex } = await import('../crypto/org-key');
 const { decryptPdf, QpdfMissingError } = await import('./decrypt');
@@ -85,7 +85,7 @@ const { opaqueSquareOverText } = await import('./__fixtures__/policy-pdfs');
 const { surplusRestorePdf, evaluatorStopPdf, EVALUATOR_STOP } = await import('./__fixtures__/divergence-pdf');
 const { appendUprightPages } = await import('./upright-page');
 const { assertGraphicsStateBalanced, isolatePageContents } = await import('./page-content');
-const { assertPdfjsDrawsAllContent, PDFJS_CONTENT_SEAL_MESSAGE } = await import('./pdfjs-content-check');
+const { assertPdfjsDrawsAllContent } = await import('./pdfjs-content-check');
 const { pageTreeLeaves } = await import('./page-tree');
 const { CURRENT_CANONICAL_VERSION } = await import('./canonical-source');
 const { olderCopy } = await import('./__fixtures__/stored-copy');
@@ -363,6 +363,8 @@ describe('the seal-time content re-check', () => {
     const call = vi.mocked(runPdfJob).mock.calls.find((c) => c[0] === 'seal');
     return (call![1] as { items: Array<{ contentChecked?: boolean }> }).items.map((item) => item.contentChecked);
   };
+  /** The kinds of the jobs run, in order. */
+  const jobKinds = () => vi.mocked(runPdfJob).mock.calls.map((c) => c[0]);
 
   /**
    * A canonical copy as canonicalization wrote it before it checked graphics
@@ -411,12 +413,17 @@ describe('the seal-time content re-check', () => {
 
     const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
 
-    expect(sealItemFlags()).toEqual([true, undefined]);
+    // The older copy is checked in a job of its own, before any seal job runs.
+    expect(jobKinds()).toEqual(['checkCopy']);
     expect(assertGraphicsStateBalanced).toHaveBeenCalledOnce();
+    expect(err).toBeInstanceOf(CanonicalCopyFaultSealError);
     expect(err).toBeInstanceOf(SealedContentStructureError);
-    expect((err as Error).message).toBe(
-      "A document's canonical copy has content that would hide or move the signatures and field values drawn on it, so it cannot be sealed.",
+    expect((err as InstanceType<typeof CanonicalCopyFaultSealError>).fault).toBe('graphics_state');
+    expect((err as Error).message).toMatch(
+      /^".+" was prepared by an earlier version of DocuRidge, and its stored copy holds content that would hide or move the signatures and field values drawn on it\. Upload the document again and use the new upload\.$/,
     );
+    // Nothing is recorded for a copy that fails: it is checked again next time.
+    expect(older.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION - 1);
     expect(signHex).not.toHaveBeenCalled();
   });
 
@@ -442,10 +449,10 @@ describe('the seal-time content re-check', () => {
 
     const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
 
-    expect(sealItemFlags()).toEqual([true, undefined]);
+    expect(jobKinds()).toEqual(['checkCopy']);
     expect(assertPdfjsDrawsAllContent).toHaveBeenCalledOnce();
-    expect(err).toBeInstanceOf(SealedContentStructureError);
-    expect((err as Error).message).toBe(PDFJS_CONTENT_SEAL_MESSAGE);
+    expect(err).toBeInstanceOf(CanonicalCopyFaultSealError);
+    expect((err as InstanceType<typeof CanonicalCopyFaultSealError>).fault).toBe('stops_drawing');
     expect(signHex).not.toHaveBeenCalled();
   });
 
@@ -457,8 +464,8 @@ describe('the seal-time content re-check', () => {
   // Each was accepted by the version 5 canonicalizer, and pdf.js and PDFium
   // (pypdfium2) draw two different pages from it.
   describe('a copy recorded as version 5, which the version 6 rules never met', () => {
-    const GRAPHICS = "A document's canonical copy has content that would hide or move the signatures and field values drawn on it, so it cannot be sealed.";
-    const DIFFERS = "A document's canonical copy has content that viewers would draw differently, so it cannot be sealed.";
+    const GRAPHICS = 'graphics_state';
+    const DIFFERS = 'draws_differently';
     const SQUARE = '100 100 200 200 re f';
     const attacks: Array<[string, () => Promise<Uint8Array>, string]> = [
       // Stream data: a form whose Flate data opens with a match before any
@@ -494,15 +501,15 @@ describe('the seal-time content re-check', () => {
       expect(CURRENT_CANONICAL_VERSION).toBe(6);
     });
 
-    it.each(attacks)('is refused when it holds %s', async (_name, build, message) => {
+    it.each(attacks)('is refused when it holds %s', async (_name, build, fault) => {
       const copy = await olderCopy(await build());
       await envelopeWithCopy(copy, 5);
 
       const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
 
-      expect(sealItemFlags()).toEqual([undefined]);
-      expect(err).toBeInstanceOf(SealedContentStructureError);
-      expect((err as Error).message).toBe(message);
+      expect(jobKinds()).toEqual(['checkCopy']);
+      expect(err).toBeInstanceOf(CanonicalCopyFaultSealError);
+      expect((err as InstanceType<typeof CanonicalCopyFaultSealError>).fault).toBe(fault);
       expect(signHex).not.toHaveBeenCalled();
     });
 
@@ -528,9 +535,47 @@ describe('the seal-time content re-check', () => {
 
       const build = await buildSealedEnvelope({ envelopeId: 'env1' });
 
-      expect(sealItemFlags()).toEqual([undefined]);
+      // Checked once, in its own job; the seal job then takes it as checked.
+      expect(jobKinds()).toEqual(['checkCopy', 'seal']);
+      expect(sealItemFlags()).toEqual([true]);
       expect(assertGraphicsStateBalanced).toHaveBeenCalledOnce();
       expect(assertPdfjsDrawsAllContent).toHaveBeenCalledOnce();
+      expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
+
+      // And it is recorded: the same bytes are not checked a second time.
+      expect(state.rows.get('df1')!.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
+      vi.mocked(runPdfJob).mockClear();
+      state.envelope = envelopeOver(['df1'], [{ id: 'sig', type: 'SIGNATURE', page: 1, x: 0.1, y: 0.8, w: 0.2, h: 0.1 }]);
+      await buildSealedEnvelope({ envelopeId: 'env1' });
+      expect(jobKinds()).toEqual(['seal']);
+      expect(assertGraphicsStateBalanced).toHaveBeenCalledOnce();
+    });
+
+    it('checks each of several older copies apart, so a seal of them does not run every check in one job', async () => {
+      const original = await fontPagePdf(`0.2 g ${SQUARE} BT /F1 40 Tf 100 400 Td (Terms) Tj ET`, (doc) => ({ Font: { F1: boxTextFont(doc) } }));
+      const { row: sound } = await seedCanonicalDocument(state.rows, uploadsDir, 'sound', await textPdf(1, 'SOUND'));
+      for (const id of ['a', 'b', 'c']) {
+        const row = seedLegacyDocument(state.rows, uploadsDir, id, await textPdf(1, id));
+        await recordCopy(row, await olderCopy(original), 5);
+        Object.assign(row, { canonicalPageCount: 1, canonicalSealCost: sound.canonicalSealCost });
+      }
+      state.envelope = envelopeOver(['a', 'b', 'c']);
+      // The first attempt is cut short after two copies: a worker that ran out of time on the third.
+      let checks = 0;
+      vi.mocked(runPdfJob).mockImplementation(((kind: string, ...rest: unknown[]) => {
+        if (kind === 'checkCopy' && ++checks === 3) return Promise.reject(new PdfWorkerError('timeout'));
+        return (realRun as (...a: unknown[]) => Promise<unknown>)(kind, ...rest);
+      }) as never);
+
+      await expect(buildSealedEnvelope({ envelopeId: 'env1' })).rejects.toBeInstanceOf(PdfWorkerError);
+      expect(jobKinds()).toEqual(['checkCopy', 'checkCopy', 'checkCopy']);
+
+      // The retry takes up where it stopped: one copy left to check, then the seal.
+      vi.mocked(runPdfJob).mockReset().mockImplementation(realRun);
+      state.envelope = envelopeOver(['a', 'b', 'c']);
+      const build = await buildSealedEnvelope({ envelopeId: 'env1' });
+      expect(jobKinds()).toEqual(['checkCopy', 'seal']);
+      expect(sealItemFlags()).toEqual([true, true, true]);
       expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
     });
   });
@@ -544,8 +589,11 @@ describe('the seal-time content re-check', () => {
 
     await buildSealedEnvelope({ envelopeId: 'env1' });
 
-    expect(sealItemFlags()).toEqual([undefined, undefined]);
-    // Once when the legacy copy was made, then once per document in the seal.
+    // The copy with no version is checked in its own job, like an older one;
+    // the one made while sealing is checked again inside the seal.
+    expect(jobKinds()).toEqual(['checkCopy', 'canonicalize', 'seal']);
+    expect(sealItemFlags()).toEqual([true, undefined]);
+    // Once for each of those jobs.
     expect(assertGraphicsStateBalanced).toHaveBeenCalledTimes(3);
   });
 

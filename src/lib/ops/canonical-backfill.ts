@@ -1,10 +1,13 @@
 /**
  * The canonical-documents backfill: `node canonical-backfill.cjs [--dry-run]
- * [--retry-refused] [--recanonicalize]`, or `[--dry-run] --verify [--repair]`,
- * run from the app directory so the PDF worker bundle is found. It
- * canonicalizes every source document that an envelope item references, one
- * at a time (or, with `--verify`, checks every stored canonical copy), and
- * prints one JSON line per document and a summary line. The report holds ids,
+ * [--retry-refused] [--recanonicalize] [--recheck]`, or `[--dry-run] --verify
+ * [--repair]`, run from the app directory so the PDF worker bundle is found.
+ * It canonicalizes every source document that an envelope item references,
+ * one at a time (or, with `--verify`, checks every stored canonical copy),
+ * and prints one JSON line per document and a summary line. With
+ * `--recheck` it also runs the current copy checks on every copy an earlier
+ * canonicalizer wrote and keeps: the ones a seal would refuse are listed,
+ * with the envelopes that hold them, before anyone signs. The report holds ids,
  * titles and fixed words only: never PDF content, an original's sha256, a
  * storage path or an exception's message.
  */
@@ -14,8 +17,10 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
 import {
   CURRENT_CANONICAL_VERSION,
+  CanonicalCopyFaultError,
   CanonicalRefusedError,
   canonicalizeStored,
+  ensureCanonicalChecked,
   ensureCanonicalDocument,
 } from '../pdf/canonical-source';
 import {
@@ -28,7 +33,7 @@ import {
 import { PdfWorkerError } from '../pdf-worker/runner';
 import { QpdfMissingError } from '../pdf/decrypt';
 
-type Status = 'ok' | 'already' | 'refused' | 'busy' | 'error' | 'skipped_in_use';
+type Status = 'ok' | 'already' | 'refused' | 'busy' | 'error' | 'skipped_in_use' | 'rechecked' | 'copy_refused';
 type VerifyStatus =
   | 'verified' | 'missing' | 'mismatch' | 'repaired' | 'would_repair' | 'repair_mismatch' | 'not_reproducible' | 'busy' | 'error';
 type ErrorCategory =
@@ -44,6 +49,7 @@ interface Options {
   dryRun: boolean;
   retryRefused: boolean;
   recanonicalize: boolean;
+  recheck: boolean;
   verify: boolean;
   repair: boolean;
 }
@@ -54,22 +60,23 @@ export interface BackfillIo {
 }
 
 const USAGE =
-  'Usage: canonical-backfill [--dry-run] [--retry-refused] [--recanonicalize]\n' +
+  'Usage: canonical-backfill [--dry-run] [--retry-refused] [--recanonicalize] [--recheck]\n' +
   '       canonical-backfill [--dry-run] --verify [--repair]\n';
 
 function parseArgs(argv: string[]): Options | null {
-  const options: Options = { dryRun: false, retryRefused: false, recanonicalize: false, verify: false, repair: false };
+  const options: Options = { dryRun: false, retryRefused: false, recanonicalize: false, recheck: false, verify: false, repair: false };
   for (const arg of argv) {
     if (arg === '--dry-run') options.dryRun = true;
     else if (arg === '--retry-refused') options.retryRefused = true;
     else if (arg === '--recanonicalize') options.recanonicalize = true;
+    else if (arg === '--recheck') options.recheck = true;
     else if (arg === '--verify') options.verify = true;
     else if (arg === '--repair') options.repair = true;
     else return null;
   }
   // --repair only mends what --verify finds; --verify never clears a row.
   if (options.repair && !options.verify) return null;
-  if (options.verify && (options.retryRefused || options.recanonicalize)) return null;
+  if (options.verify && (options.retryRefused || options.recanonicalize || options.recheck)) return null;
   return options;
 }
 
@@ -129,6 +136,8 @@ interface Outcome {
   pageCount?: number;
   /** The envelopes that kept a row from being cleared. */
   inUse?: Array<{ envelopeId: string; type: string; status: string }>;
+  /** `copy_refused`: the kind of fault the copy checks found (copy-fault.ts). */
+  fault?: string;
 }
 
 const ROW_SELECT = {
@@ -160,6 +169,23 @@ async function realOutcome(id: string, hadCopy: boolean): Promise<Outcome> {
   return { status: hadCopy ? 'already' : 'ok', pageCount: doc.pageCount };
 }
 
+/**
+ * `--recheck`: the current copy checks on a copy an earlier canonicalizer
+ * wrote (`ensureCanonicalChecked`), which is what sending an envelope with
+ * it, or sealing one, would run. A copy that passes is recorded as checked
+ * (not in a dry run) and reported `rechecked`; one that fails is reported
+ * `copy_refused` with the kind of fault, and its row is left as it is.
+ */
+async function recheckOutcome(id: string, dryRun: boolean): Promise<Outcome> {
+  try {
+    const { document } = await ensureCanonicalChecked(id, { record: !dryRun });
+    return { status: 'rechecked', pageCount: document.pageCount };
+  } catch (err) {
+    if (err instanceof CanonicalCopyFaultError) return { status: 'copy_refused', fault: err.fault };
+    throw err;
+  }
+}
+
 /** The row's outcome, clearing it first when a flag asks and no envelope forbids it. */
 async function backfillRow(id: string, items: ItemRow[], options: Options): Promise<Outcome> {
   let row = await prisma.documentFile.findUnique({ where: { id }, select: ROW_SELECT });
@@ -170,15 +196,20 @@ async function backfillRow(id: string, items: ItemRow[], options: Options): Prom
     row.canonicalVersion < CURRENT_CANONICAL_VERSION;
   const retry = row.canonicalRefusal !== null && options.retryRefused;
   const clear = (options.recanonicalize && redo) || retry;
+  // A copy an earlier canonicalizer wrote, or one whose row records no
+  // version: what a seal checks before it takes it.
+  const older = row.canonicalSha256 !== null && row.canonicalVersion !== CURRENT_CANONICAL_VERSION;
   if (clear) {
     const mode = retry ? 'retry' : 'redo';
     const inUse = items.filter((item) => blocksClearing(item.envelope, mode));
     if (inUse.length > 0) {
-      return {
-        status: 'skipped_in_use',
-        inUse: inUse.map((item) => ({ envelopeId: item.envelopeId, type: item.envelope.type, status: item.envelope.status })),
-      };
+      const held = inUse.map((item) => ({ envelopeId: item.envelopeId, type: item.envelope.type, status: item.envelope.status }));
+      // The copy stays, so with --recheck it is told whether it will seal.
+      if (options.recheck && older) return { ...(await recheckOutcome(id, options.dryRun)), inUse: held };
+      return { status: 'skipped_in_use', inUse: held };
     }
+  } else if (options.recheck && older) {
+    return recheckOutcome(id, options.dryRun);
   }
   if (clear && !options.dryRun) {
     // The same conditional write the canonicalizer uses: only a row that
@@ -222,7 +253,7 @@ async function backfillRow(id: string, items: ItemRow[], options: Options): Prom
 }
 
 async function runBackfill(targets: Array<{ id: string }>, options: Options, stdout: (line: string) => void): Promise<number> {
-  const tally = { ok: 0, already: 0, refused: 0, busy: 0, error: 0, skipped_in_use: 0 };
+  const tally = { ok: 0, already: 0, refused: 0, busy: 0, error: 0, skipped_in_use: 0, rechecked: 0, copy_refused: 0 };
   let itemsFixed = 0;
   let itemsDiffering = 0;
   let fieldsOutOfRange = 0;
@@ -244,10 +275,11 @@ async function runBackfill(targets: Array<{ id: string }>, options: Options, std
     if (outcome.key) line.key = outcome.key;
     if (outcome.error) line.error = outcome.error;
     if (outcome.inUse) line.inUse = outcome.inUse;
+    if (outcome.fault) line.fault = outcome.fault;
     if (items) line.items = items.map((i) => ({ envelopeId: i.envelopeId, status: i.envelope.status, title: i.title }));
     try {
       const count = outcome.pageCount;
-      if (items && count !== undefined && (outcome.status === 'ok' || outcome.status === 'already')) {
+      if (items && count !== undefined && (outcome.status === 'ok' || outcome.status === 'already' || outcome.status === 'rechecked')) {
         const fixed: Array<{ envelopeId: string; itemId: string; from: number; to: number }> = [];
         const differs: Array<{ envelopeId: string; itemId: string; status: string; from: number; to: number }> = [];
         const beyond: Array<{ envelopeId: string; itemId: string; fieldId: string; page: number }> = [];
@@ -299,7 +331,8 @@ async function runBackfill(targets: Array<{ id: string }>, options: Options, std
       fieldsOutOfRange,
     }),
   );
-  return tally.busy > 0 || tally.error > 0 ? 1 : 0;
+  // A copy no seal will take is unfinished business too: an envelope that holds it cannot complete.
+  return tally.busy > 0 || tally.error > 0 || tally.copy_refused > 0 ? 1 : 0;
 }
 
 interface VerifyRow {
@@ -400,7 +433,7 @@ async function runVerify(targets: Array<{ id: string }>, options: Options, stdou
   return unresolved > 0 ? 1 : 0;
 }
 
-/** Run the backfill. Returns the exit code: 0, 1 when any row ended busy or error (or, verifying, unresolved), 2 for bad arguments. */
+/** Run the backfill. Returns the exit code: 0, 1 when any row ended busy, error or with a copy no seal will take (or, verifying, unresolved), 2 for bad arguments. */
 export async function main(argv: string[], io: BackfillIo = {}): Promise<number> {
   const stdout = io.stdout ?? ((line: string) => process.stdout.write(`${line}\n`));
   const stderr = io.stderr ?? ((line: string) => process.stderr.write(line));

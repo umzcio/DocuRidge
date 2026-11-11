@@ -53,10 +53,11 @@ async function pagesPdf(count: number): Promise<Buffer> {
 beforeEach(async () => {
   vi.unstubAllEnvs();
   vi.clearAllMocks();
+  const { CURRENT_CANONICAL_VERSION } = await import('../pdf/canonical-result');
   // The existing document already has its canonical copy: three pages.
   mocks.existingFile = {
     id: 'df-three', orgId: 'org1', storagePath: 'org1/three.pdf',
-    canonicalStoragePath: `org1/canonical/${'d'.repeat(64)}.pdf`, canonicalSha256: 'd'.repeat(64), canonicalVersion: 1,
+    canonicalStoragePath: `org1/canonical/${'d'.repeat(64)}.pdf`, canonicalSha256: 'd'.repeat(64), canonicalVersion: CURRENT_CANONICAL_VERSION,
     canonicalPageCount: 3, canonicalSealCost: { pages: 3, objects: 60, bytes: 200 }, canonicalRefusal: null,
   };
   mocks.existing = [{ id: 'i1', order: 1, title: 'Three.pdf', documentFileId: 'df-three' }];

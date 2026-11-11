@@ -10,11 +10,13 @@ import { getEnv } from '../env';
 import { prisma } from '../prisma';
 import {
   CanonicalUnavailableError,
+  readCanonicalPdf,
   readPdfFromStorage,
   runCanonicalizeJob,
   writeCanonicalPdf,
 } from '../storage';
-import { PdfWorkerError } from '../pdf-worker/runner';
+import { PdfWorkerError, runPdfJob } from '../pdf-worker/runner';
+import { isCopyFault, type CopyFault } from './copy-fault';
 import { CANONICAL_REFUSAL_MESSAGES, type CanonicalRefusalKey, type CanonicalizeResult } from './canonical-result';
 import type { PdfSealCost } from './seal-limits';
 
@@ -46,6 +48,7 @@ const ROW_SELECT = {
   storagePath: true,
   canonicalStoragePath: true,
   canonicalSha256: true,
+  canonicalVersion: true,
   canonicalPageCount: true,
   canonicalSealCost: true,
   canonicalRefusal: true,
@@ -215,6 +218,84 @@ export async function ensureCanonicalDocument(documentFileId: string): Promise<C
   // Both writes are conditional on an unset row, and nothing clears one.
   if (!stored) throw new CanonicalUnavailableError();
   return stored;
+}
+
+/**
+ * A stored copy that an earlier canonicalizer wrote and the current copy
+ * checks refuse (copy-checks.ts), by the kind of fault. Nothing is stored:
+ * the copy and its row stay as they are, for the envelopes that already
+ * showed it to a signer.
+ */
+export class CanonicalCopyFaultError extends Error {
+  constructor(readonly fault: CopyFault) {
+    super(`The stored canonical copy does not pass the current checks (${fault})`);
+    this.name = 'CanonicalCopyFaultError';
+  }
+}
+
+/**
+ * Run the copy checks on a stored copy, in the worker, and validate the
+ * answer here: the child parses the untrusted file, so nothing it sends is
+ * taken on trust, and an answer from a worker built with another version of
+ * the checks is no answer.
+ */
+async function copyFaultOf(bytes: Uint8Array): Promise<CopyFault | null> {
+  const output: unknown = await runPdfJob('checkCopy', { bytes: new Uint8Array(bytes) });
+  const answer = (typeof output === 'object' && output !== null ? output : {}) as Record<string, unknown>;
+  if (answer.version !== CURRENT_CANONICAL_VERSION) {
+    throw new PdfWorkerError(
+      'unavailable',
+      `The PDF worker runs canonicalizer version ${String(answer.version)}, not ${CURRENT_CANONICAL_VERSION}; rebuild and restart it`,
+    );
+  }
+  if (answer.ok === true) return null;
+  if (answer.ok === false && isCopyFault(answer.fault)) return answer.fault;
+  throw new Error('The PDF worker gave no verdict on a canonical copy');
+}
+
+/**
+ * The canonical copy of one stored document, made now if the row has none
+ * (`ensureCanonicalDocument`), and known to pass the current copy checks.
+ *
+ * A copy the current canonicalizer wrote passed them when it was written.
+ * A copy an earlier one wrote is held to them at the seal, which comes
+ * after the last signer has signed: too late to find out that it fails, and
+ * a seal of several such copies ran every check on every one of them inside
+ * one job's time. So such a copy is checked here, once, in a job of its
+ * own: when an envelope that holds it is sent, and before one that was
+ * already sent is sealed. One that passes has its row's `canonicalVersion`
+ * set to the current version, which now says "these bytes passed this
+ * version's checks", whether that version wrote them or read them: the seal
+ * then takes the copy as checked, as it takes a new one, and no later send
+ * or seal runs the job again. The copy itself is never changed (its sha256
+ * is what was shown to signers). One that fails throws
+ * `CanonicalCopyFaultError`, and nothing is stored.
+ *
+ * `rechecked` says the checks were run now. Throws what
+ * `ensureCanonicalDocument` throws, `CanonicalIntegrityError` when the copy
+ * is not the bytes its row names, and `PdfWorkerError` when the check job
+ * could not run or ran out of time (nothing is stored then either).
+ */
+export async function ensureCanonicalChecked(
+  documentFileId: string,
+  options: { record?: boolean } = {},
+): Promise<{ document: CanonicalDocument; rechecked: boolean }> {
+  const row = await loadRow(documentFileId);
+  const existing = settled(row);
+  // No copy yet: the one made now is this version's own.
+  if (!existing) return { document: await ensureCanonicalDocument(documentFileId), rechecked: false };
+  if (row.canonicalVersion === CURRENT_CANONICAL_VERSION) return { document: existing, rechecked: false };
+  const fault = await copyFaultOf(await readCanonicalPdf(existing));
+  if (fault) throw new CanonicalCopyFaultError(fault);
+  // Only the row that was read, holding the copy that was checked. A dry
+  // run of the backfill asks for the verdict alone (`record: false`).
+  if (options.record !== false) {
+    await prisma.documentFile.updateMany({
+      where: { id: row.id, canonicalSha256: existing.sha256, canonicalVersion: row.canonicalVersion },
+      data: { canonicalVersion: CURRENT_CANONICAL_VERSION },
+    });
+  }
+  return { document: existing, rechecked: true };
 }
 
 /** `ensureCanonicalDocument` for each envelope item, one at a time, in item order. */

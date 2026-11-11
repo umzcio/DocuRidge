@@ -187,9 +187,14 @@ export async function renderSealedEnvelope(
   // pdf.js carries across a form's end. Each copy is checked for that before it is
   // copied (copy-checks.ts), including copies made before
   // canonicalization refused such content. A copy the current canonicalizer
-  // made (`contentChecked`) passed that same check when it was written; it
-  // is not run again, so one seal job never decodes and lexes every
-  // document's content in turn (a sent envelope must still seal in time).
+  // made (`contentChecked`) passed that same check when it was written, and
+  // a copy an earlier one made is run through it in a job of its own before
+  // this one (canonical-source.ts, `ensureCanonicalChecked`) and marked the
+  // same. It is not run again here, so one seal job never decodes and lexes
+  // every document's content in turn (a sent envelope must still seal in
+  // time): seven dense documents that seal in 4 s took more than the job's
+  // 60 s when each was checked inside it. Only a copy made, or changed,
+  // while this seal was being prepared comes here unchecked.
   // Envelope-wide caps (seal-limits.ts): the documents' summed seal cost is
   // bounded as at upload and send, checked before each document is copied.
   assertEnvelopeItemCount(input.items.length);
@@ -351,7 +356,7 @@ function copyStep(checks: () => Promise<void>): Promise<void> {
     try {
       await checks();
     } catch (err) {
-      if (err instanceof CopyCheckError) throw new SealedContentStructureError(COPY_FAULT_MESSAGES[err.fault]);
+      if (err instanceof CopyCheckError) throw new SealedContentStructureError(COPY_FAULT_MESSAGES[err.fault], err.fault);
       throw err;
     }
   }, CANONICAL_RESOURCES_MESSAGE);

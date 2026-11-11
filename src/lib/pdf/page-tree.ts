@@ -5,7 +5,13 @@ import { PdfComplexityError, getEnvelopeSealLimits } from './seal-limits';
 /** The page tree is not one that every reader enumerates the same way. */
 export class SealedContentStructureError extends Error {
   readonly code = 'sealed_content_page_tree';
-  constructor(message: string) {
+  /**
+   * `copyFault`: when the seal refused a canonical copy for what the copy
+   * checks found, the kind of fault (copy-checks.ts `CopyFault`), so that
+   * the sender can be told what to do about it. It crosses from the worker
+   * as a word; the message a sender reads is always the parent's own.
+   */
+  constructor(message: string, readonly copyFault?: string) {
     super(message);
     this.name = 'SealedContentStructureError';
   }

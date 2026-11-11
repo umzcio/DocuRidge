@@ -10,16 +10,23 @@
  * must be refused when the envelope is sent, before anyone signs, not
  * discovered at completion.
  *
+ * So must a document whose stored copy an earlier canonicalizer wrote and
+ * the current copy checks would refuse at the seal: a template made before
+ * an upgrade keeps its row, and every envelope made from it would otherwise
+ * collect its signatures and then fail to seal. Such a copy is run through
+ * the checks here (`ensureCanonicalChecked`), once.
+ *
  * The cost is read from the row (canonical-source.ts), which canonicalizes a
- * legacy row once and stores the result; sending the same template again
- * runs no job.
+ * legacy row once, checks an older copy once, and stores the result of
+ * either; sending the same template again runs no job.
  */
 
 import { childLogger } from '../logger';
 import { CanonicalUnavailableError } from '../storage';
 import { PdfWorkerError } from '../pdf-worker/runner';
-import { CanonicalRefusedError, ensureCanonicalDocument, type CanonicalDocument } from './canonical-source';
+import { CanonicalCopyFaultError, CanonicalRefusedError, ensureCanonicalChecked, type CanonicalDocument } from './canonical-source';
 import { QpdfMissingError } from './decrypt';
+import { canonicalCopyFaultMessage } from './seal-errors';
 import {
   PdfComplexityError,
   assertEnvelopeItemCount,
@@ -57,10 +64,15 @@ async function itemCanonical(item: SealCheckItem): Promise<CanonicalDocument> {
   const unreadable = () =>
     new EnvelopeNotSealableError(`"${item.title}" could not be read, so it could not be sealed. Replace it before sending.`);
   try {
-    return await ensureCanonicalDocument(item.documentFileId);
+    return (await ensureCanonicalChecked(item.documentFileId)).document;
   } catch (err) {
     if (err instanceof CanonicalRefusedError) {
       throw new EnvelopeNotSealableError(`"${item.title}" can't be sent: ${err.message}`);
+    }
+    // A copy an earlier version made that this version would refuse at the
+    // seal: said now, and with what to do about it.
+    if (err instanceof CanonicalCopyFaultError) {
+      throw new EnvelopeNotSealableError(`This envelope can't be sent: ${canonicalCopyFaultMessage(item.title, err.fault)}`);
     }
     if (err instanceof PdfWorkerError) {
       if (err.reason === 'busy' || err.reason === 'unavailable') {

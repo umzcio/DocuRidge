@@ -1,4 +1,5 @@
 import type { CanonicalizeResult } from '../pdf/canonicalize';
+import type { CopyCheckResult } from '../pdf/copy-fault';
 import type { SealJobOutput, SealRenderInput } from '../pdf/seal-render';
 
 /**
@@ -22,7 +23,7 @@ import type { SealJobOutput, SealRenderInput } from '../pdf/seal-render';
 /** The one file a sandboxed child may write: its own OOM-kill priority. */
 export const OOM_SCORE_ADJ_PATH = '/proc/self/oom_score_adj';
 
-export type PdfJobKind = 'canonicalize' | 'seal' | 'ping' | 'diagnostic';
+export type PdfJobKind = 'canonicalize' | 'checkCopy' | 'seal' | 'ping' | 'diagnostic';
 
 /** The `'ping'` job's only answer: proof that a child started and ran a job. */
 export const PING_REPLY = 'pong';
@@ -60,6 +61,8 @@ export interface DiagnosticOutput {
  */
 export interface PdfJobInputMap {
   canonicalize: { bytes: Uint8Array; ignoreEncryption?: boolean };
+  /** A stored canonical copy, to run the copy checks on (copy-checks.ts). */
+  checkCopy: { bytes: Uint8Array };
   seal: SealRenderInput;
   /** Smoke test (readyz): no input; reads nothing, so it runs under the sandbox. */
   ping: Record<string, never>;
@@ -69,6 +72,8 @@ export interface PdfJobInputMap {
 /** Job output by kind; see PdfJobInputMap. */
 export interface PdfJobOutputMap {
   canonicalize: CanonicalizeResult & { version: number };
+  /** With the version of the checks this worker was built with, as `canonicalize` reports its own. */
+  checkCopy: CopyCheckResult & { version: number };
   seal: SealJobOutput;
   ping: typeof PING_REPLY;
   diagnostic: DiagnosticOutput;
@@ -102,6 +107,8 @@ export interface SerializedError {
   limitBytes?: number;
   /** PdfComplexityError / PdfDecodeLimitError / SealedContentStructureError */
   code?: string;
+  /** SealedContentStructureError: the kind of fault a copy check found (copy-checks.ts). */
+  copyFault?: string;
 }
 
 export type ParentMessage =
@@ -117,7 +124,8 @@ export type ChildMessage =
 export function serializeError(err: unknown): SerializedError {
   if (!(err instanceof Error)) return { name: 'Error', message: String(err) };
   const out: SerializedError = { name: err.name, message: err.message };
-  const extra = err as Error & { limit?: unknown; limitBytes?: unknown; code?: unknown };
+  const extra = err as Error & { limit?: unknown; limitBytes?: unknown; code?: unknown; copyFault?: unknown };
+  if (typeof extra.copyFault === 'string') out.copyFault = extra.copyFault;
   if (typeof extra.limit === 'string') out.limit = extra.limit;
   if (typeof extra.limitBytes === 'number') out.limitBytes = extra.limitBytes;
   if (typeof extra.code === 'string') out.code = extra.code;

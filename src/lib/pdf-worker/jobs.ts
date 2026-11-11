@@ -5,6 +5,7 @@
 
 import { readFileSync } from 'node:fs';
 import { CANONICALIZER_VERSION, canonicalizeUploadedPdf } from '../pdf/canonicalize';
+import { checkStoredCopy } from '../pdf/copy-checks';
 import { runSealJob } from '../pdf/seal-render';
 import { PING_REPLY, type DiagnosticInput, type DiagnosticOutput, type PdfJobContext, type PdfJobHandler, type PdfJobKind } from './protocol';
 
@@ -18,6 +19,9 @@ const HANDLERS: HandlerTable = {
     ...(await canonicalizeUploadedPdf(input.bytes, { ignoreEncryption: input.ignoreEncryption === true })),
     version: CANONICALIZER_VERSION,
   }),
+  // The checks are the canonicalizer's own, so they carry its version: the
+  // parent records a copy as checked only by the version it expects.
+  checkCopy: async (input) => ({ ...(await checkStoredCopy(input.bytes)), version: CANONICALIZER_VERSION }),
   seal: (input, ctx) => runSealJob(input, ctx),
   // Registered in production too: /readyz uses it as a smoke test.
   ping: async () => PING_REPLY,

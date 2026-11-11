@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { PDFContext } from 'pdf-lib';
 import { prisma } from '../prisma';
 import { CanonicalIntegrityError, CanonicalUnavailableError, readCanonicalPdf, stageSealedPdf } from '../storage';
-import { CanonicalSealSourceError } from './seal-errors';
+import { CanonicalCopyFaultSealError, CanonicalSealSourceError } from './seal-errors';
 import {
   canonicalJson,
   commitWithEnvelopeEvents,
@@ -17,8 +17,9 @@ import { getOrCreateOrgKey, signHex } from '../crypto/org-key';
 import { PdfWorkerError, runPdfJob } from '../pdf-worker/runner';
 import {
   CURRENT_CANONICAL_VERSION,
+  CanonicalCopyFaultError,
   CanonicalRefusedError,
-  ensureCanonicalDocument,
+  ensureCanonicalChecked,
   type CanonicalDocument,
 } from './canonical-source';
 import { CURRENT_SEALED_CONTENT_DIGEST_VERSION, type SealedContentDigest } from './content-digest';
@@ -232,9 +233,14 @@ interface SealSource {
 }
 
 /**
- * One item's canonical copy, made now if its row has none
- * (`ensureCanonicalDocument`), and the copy's bytes, read from storage and
- * checked against the row.
+ * One item's canonical copy, made now if its row has none, checked now in a
+ * job of its own if an earlier canonicalizer wrote it
+ * (`ensureCanonicalChecked`), and the copy's bytes, read from storage and
+ * checked against the row. Checking each older copy apart, and recording
+ * the ones that pass, is what keeps a sent envelope of several such
+ * documents sealable: inside the one seal job their checks ran past its
+ * time limit together, on every retry; apart, each has a limit of its own
+ * and a retry takes up where the last attempt stopped.
  *
  * A document the canonicalizer refuses, or whose copy is missing or is not
  * the bytes its row names, fails the seal as a document to replace:
@@ -246,11 +252,16 @@ interface SealSource {
  * (a legacy encrypted upload), as `unavailable`: the deployment's fault, not
  * the document's.
  */
-async function canonicalSealSource(item: SealSource['items'][number]): Promise<{ document: CanonicalDocument; bytes: Buffer }> {
+async function canonicalSealSource(
+  item: SealSource['items'][number],
+): Promise<{ document: CanonicalDocument; bytes: Buffer; rechecked: boolean }> {
   try {
-    const document = await ensureCanonicalDocument(item.documentFileId);
-    return { document, bytes: await readCanonicalPdf(document) };
+    const { document, rechecked } = await ensureCanonicalChecked(item.documentFileId);
+    return { document, bytes: await readCanonicalPdf(document), rechecked };
   } catch (err) {
+    // A copy an earlier version wrote that this version's checks refuse:
+    // permanent, and the sender is told which document and what to do.
+    if (err instanceof CanonicalCopyFaultError) throw new CanonicalCopyFaultSealError(item.title, err.fault);
     if (err instanceof CanonicalIntegrityError) {
       log.error({ documentFileId: item.documentFileId }, 'canonical copy does not match its record');
     }
@@ -273,12 +284,13 @@ async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInpu
   const documents: CanonicalDocument[] = [];
   const items: SealRenderInput['items'] = [];
   for (const item of env.items) {
-    const { document, bytes } = await canonicalSealSource(item);
+    const { document, bytes, rechecked } = await canonicalSealSource(item);
     documents.push(document);
     items.push({
       bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
       fields: env.fields.filter((f) => f.envelopeItemId === item.id).map(renderField),
-      ...(checkedWhenCanonicalized(item.documentFile, document) ? { contentChecked: true } : {}),
+      // Checked when it was written, or just now in a job of its own: these same bytes either way.
+      ...(rechecked || checkedWhenCanonicalized(item.documentFile, document) ? { contentChecked: true } : {}),
     });
   }
   const fieldsById: Record<string, { type: string }> = {};
@@ -330,10 +342,10 @@ async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInpu
  * `contentChecked`): its row, as this process read it from the database,
  * records the current canonical version, and the copy `canonicalSealSource`
  * read is the one that row names. Its bytes were checked against that same
- * sha256 when read (`readCanonicalPdf`), so the current canonicalizer wrote
- * these exact bytes and ran the same check on them. A copy of an older
- * version, a row with no version, or one canonicalized during this seal is
- * checked again.
+ * sha256 when read (`readCanonicalPdf`), so the current checks were run on
+ * these exact bytes: when the current canonicalizer wrote them, or when
+ * `ensureCanonicalChecked` read a copy an earlier one wrote. A row with no
+ * version, or one canonicalized during this seal, is checked again.
  */
 function checkedWhenCanonicalized(
   row: SealSource['items'][number]['documentFile'],

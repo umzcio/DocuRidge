@@ -1,3 +1,4 @@
+import { isCopyFault } from '../pdf/copy-fault';
 import { PdfDecodeLimitError } from '../pdf/decode-limits';
 import { SealedContentStructureError } from '../pdf/page-tree';
 import { SourcePolicyError, isSourcePolicyReason } from '../pdf/source-policy';
@@ -65,7 +66,7 @@ export function reviveError(value: unknown): Error {
     const limitBytes = typeof s.limitBytes === 'number' && Number.isFinite(s.limitBytes) ? s.limitBytes : 0;
     err = new PdfDecodeLimitError(s.limit, limitBytes);
   } else if (s.name === 'SealedContentStructureError') {
-    err = new SealedContentStructureError(s.message);
+    err = new SealedContentStructureError(s.message, isCopyFault(s.copyFault) ? s.copyFault : undefined);
   } else if (s.name === 'SourcePolicyError' && isSourcePolicyReason(s.code)) {
     err = new SourcePolicyError(s.code);
   } else {

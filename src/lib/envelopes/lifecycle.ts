@@ -32,7 +32,8 @@ import {
 import { PdfDecodeLimitError, getPdfDecodeLimits } from '../pdf/decode-limits';
 import { getParseObjectCeiling } from '../pdf/object-ceiling';
 import { SealedContentStructureError } from '../pdf/page-tree';
-import { CanonicalSealSourceError, canonicalSealSourceMessage } from '../pdf/seal-errors';
+import { COPY_FAULT_WORDS, CanonicalCopyFaultSealError, CanonicalSealSourceError, canonicalSealSourceMessage } from '../pdf/seal-errors';
+import { isCopyFault, type CopyFault } from '../pdf/copy-fault';
 import {
   assertSealImageBudget,
   assertSealImageBytes,
@@ -1862,6 +1863,11 @@ function sealLimitMessage(err: PdfComplexityError | PdfDecodeLimitError): string
 /** Fixed text for a source document whose page tree sealing cannot read. */
 const SEAL_STRUCTURE_MESSAGE = "A document's page structure is malformed in a way DocuRidge cannot seal";
 
+/** Fixed text for a document whose stored copy the seal's copy checks refuse, when the worker found it and no title is known. */
+const copyFaultMessage = (fault: CopyFault): string => `A document's stored copy ${COPY_FAULT_WORDS[fault]}`;
+/** What a sender does about such a document: the same file, uploaded again, gets a copy the current version makes. */
+const COPY_FAULT_REMEDY = 'Void the envelope and send it again with the document uploaded anew.';
+
 /**
  * Audit data for a failed seal attempt. A cap the document exceeded is named,
  * with fixed text for it (see sealLimitMessage); a page tree sealing cannot
@@ -1878,6 +1884,14 @@ function sealFailureData(stage: 'build' | 'claim' | 'persist', err: unknown): Re
   // its title comes from the database, not from the worker.
   if (err instanceof CanonicalSealSourceError) {
     return { stage, reason: 'structure', message: canonicalSealSourceMessage(err.title) };
+  }
+  // A stored copy the copy checks refuse: the kind of fault is recorded, in
+  // this process's own words for it, with the title when the parent found it.
+  if (err instanceof CanonicalCopyFaultSealError) {
+    return { stage, reason: 'copy_check', fault: err.fault, message: err.message };
+  }
+  if (err instanceof SealedContentStructureError && isCopyFault(err.copyFault)) {
+    return { stage, reason: 'copy_check', fault: err.copyFault, message: copyFaultMessage(err.copyFault) };
   }
   // Any other structure error may have been revived from the worker, with
   // the child's text: fixed text only.
@@ -1923,6 +1937,15 @@ async function recordSealFailure(
 function sealFailureMessage(err: unknown): string {
   if (err instanceof CanonicalSealSourceError) {
     return `The final document could not be sealed: "${err.title}" could not be prepared for sealing. Void the envelope, replace the document, and send it again.`;
+  }
+  // Permanent, like every structure error: the stored copy never changes,
+  // so retrying cannot help. But the document itself may be fine: the copy
+  // was made by an earlier version, and a new upload gets a new copy.
+  if (err instanceof CanonicalCopyFaultSealError) {
+    return `The final document could not be sealed: ${err.message} ${COPY_FAULT_REMEDY}`;
+  }
+  if (err instanceof SealedContentStructureError && isCopyFault(err.copyFault)) {
+    return `The final document could not be sealed: ${copyFaultMessage(err.copyFault)}. ${COPY_FAULT_REMEDY}`;
   }
   if (err instanceof SealedContentStructureError) {
     // Permanent: the stored source never changes, so retrying cannot help.

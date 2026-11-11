@@ -68,7 +68,10 @@ function positiveInt(name: string, fallback: number): number {
 }
 
 function defaultTimeoutMs(kind: PdfJobKind): number {
-  return kind === 'seal'
+  // A stored copy is checked with the time a seal has: it was within the
+  // upload limit when an earlier version made it, and this version's checks
+  // of the same file cost more.
+  return kind === 'seal' || kind === 'checkCopy'
     ? positiveInt('PDF_JOB_TIMEOUT_SEAL_MS', DEFAULT_PDF_JOB_TIMEOUT_SEAL_MS)
     : positiveInt('PDF_JOB_TIMEOUT_UPLOAD_MS', DEFAULT_PDF_JOB_TIMEOUT_UPLOAD_MS);
 }

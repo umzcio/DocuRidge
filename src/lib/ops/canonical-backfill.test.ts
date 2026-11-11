@@ -1,5 +1,6 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Prisma } from '@prisma/client';
@@ -8,6 +9,8 @@ import { optionalContentPdf } from '../pdf/__fixtures__/policy-pdfs';
 import { encryptedPdf } from '../pdf/__fixtures__/encrypted-pdf';
 import { softMaskRestorePdf } from '../pdf/__fixtures__/divergence-pdf';
 import { seedCanonicalDocument, seedLegacyDocument, type Row } from '../documents/__fixtures__/stored-documents';
+import { olderCopy } from '../pdf/__fixtures__/stored-copy';
+import { colourPdf, exponential, stateCase } from '../pdf/__fixtures__/colour-pdf';
 
 const uploadsDir = mkdtempSync(join(tmpdir(), 'docuridge-backfill-test-'));
 
@@ -229,6 +232,87 @@ describe('canonical backfill', () => {
     expect(status).toEqual({ old: 'ok', new: 'already' });
     expect(db.files.get('old')!.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
     expect(vi.mocked(runPdfJob)).toHaveBeenCalledTimes(1);
+  });
+
+  describe('--recheck', () => {
+    /** Replace `row`'s copy with `copy`, recorded as written by `version`. */
+    function storeCopy(row: Row, copy: Uint8Array, version: number | null): void {
+      const sha256 = createHash('sha256').update(copy).digest('hex');
+      mkdirSync(join(uploadsDir, row.orgId as string, 'canonical'), { recursive: true });
+      writeFileSync(join(uploadsDir, row.orgId as string, 'canonical', `${sha256}.pdf`), copy);
+      Object.assign(row, { canonicalStoragePath: `${row.orgId as string}/canonical/${sha256}.pdf`, canonicalSha256: sha256, canonicalVersion: version });
+    }
+    // What version 5 kept and the version 6 seal refuses: an ExtGState transfer function.
+    const withTransfer = () => colourPdf(stateCase(() => ({ GS0: { TR: exponential([0.1], [0.9]) } }), '/GS0 gs 0 g 100 100 200 200 re f'));
+
+    it('lists the stored copies a seal would refuse, with the envelopes that hold them, and records the ones that pass', async () => {
+      const { row: template } = await seedCanonicalDocument(db.files, uploadsDir, 'template', await pages(1, 'Template'));
+      storeCopy(template, await olderCopy(await withTransfer()), 5);
+      addItem(template, 'i1', 'tpl', 'DRAFT', 1, 'Terms', 'TEMPLATE');
+      addItem(template, 'i2', 'sent', 'SENT', 1, 'Terms');
+      const { row: sound } = await seedCanonicalDocument(db.files, uploadsDir, 'sound', await pages(1, 'Sound'));
+      storeCopy(sound, await olderCopy(await pages(1, 'Sound')), 5);
+      addItem(sound, 'i3', 'sent2', 'SENT', 1);
+      const { row: current } = await seedCanonicalDocument(db.files, uploadsDir, 'current', await pages(1, 'Current'));
+      addItem(current, 'i4', 'sent3', 'SENT', 1);
+
+      // Without the flag nothing says which copy will fail: all three are `already`.
+      expect((await run()).lines.filter((l) => l.status === 'already')).toHaveLength(3);
+      expect(vi.mocked(runPdfJob)).not.toHaveBeenCalled();
+
+      const { code, lines } = await run('--recheck');
+
+      const byId = Object.fromEntries(lines.filter((l) => l.documentFileId).map((l) => [l.documentFileId, l]));
+      expect(byId.template).toMatchObject({ status: 'copy_refused', fault: 'draws_differently' });
+      expect(byId.template!.items.map((i: { envelopeId: string }) => i.envelopeId).sort()).toEqual(['sent', 'tpl']);
+      expect(byId.sound).toMatchObject({ status: 'rechecked' });
+      expect(byId.current).toMatchObject({ status: 'already' });
+      expect(lines.at(-1)).toMatchObject({ summary: true, copy_refused: 1, rechecked: 1, already: 1 });
+      expect(code).toBe(1);
+      // The copy that passed is recorded, the one that failed is left as it was.
+      expect(sound.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
+      expect(template.canonicalVersion).toBe(5);
+      expect(vi.mocked(runPdfJob).mock.calls.map(([kind]) => kind)).toEqual(['checkCopy', 'checkCopy']);
+
+      // A second run checks only what is still unchecked.
+      vi.mocked(runPdfJob).mockClear();
+      const again = await run('--recheck');
+      expect(again.lines.at(-1)).toMatchObject({ copy_refused: 1, rechecked: 0, already: 2 });
+      expect(vi.mocked(runPdfJob)).toHaveBeenCalledTimes(1);
+    });
+
+    it('--dry-run gives the same verdicts and records nothing', async () => {
+      const { row } = await seedCanonicalDocument(db.files, uploadsDir, 'sound', await pages(1, 'Sound'));
+      storeCopy(row, await olderCopy(await pages(1, 'Sound')), null);
+      addItem(row, 'i1', 'e1', 'SENT', 1);
+      db.writes = 0;
+
+      const { code, lines } = await run('--dry-run', '--recheck');
+
+      expect(lines[0]).toMatchObject({ documentFileId: 'sound', status: 'rechecked' });
+      expect(code).toBe(0);
+      expect(db.writes).toBe(0);
+      expect(row.canonicalVersion).toBeNull();
+    });
+
+    it('with --recanonicalize, redoes a draft\'s copy and rechecks the copies it may not redo', async () => {
+      const { row: draft } = await seedCanonicalDocument(db.files, uploadsDir, 'draft', await pages(1, 'Draft'));
+      draft.canonicalVersion = 5;
+      addItem(draft, 'i1', 'e1', 'DRAFT', 1);
+      const { row: template } = await seedCanonicalDocument(db.files, uploadsDir, 'template', await pages(1, 'Template'));
+      storeCopy(template, await olderCopy(await withTransfer()), 5);
+      addItem(template, 'i2', 'tpl', 'DRAFT', 1, 'Terms', 'TEMPLATE');
+
+      const { lines } = await run('--recanonicalize', '--recheck');
+
+      const byId = Object.fromEntries(lines.filter((l) => l.documentFileId).map((l) => [l.documentFileId, l]));
+      expect(byId.draft).toMatchObject({ status: 'ok' });
+      expect(byId.template).toMatchObject({ status: 'copy_refused', fault: 'draws_differently', inUse: [{ envelopeId: 'tpl', type: 'TEMPLATE', status: 'DRAFT' }] });
+    });
+
+    it('is not a flag of --verify', async () => {
+      expect((await run('--verify', '--recheck')).code).toBe(2);
+    });
   });
 
   it('--recanonicalize refuses a draft\'s earlier copy whose original the current canonicalizer refuses', async () => {

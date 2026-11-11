@@ -57,7 +57,11 @@
  */
 
 import type { PDFDocument } from 'pdf-lib';
-import { PdfDecodeLimitError, withPdfDecodeBudget } from './decode-limits';
+import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
+import { type CopyCheckResult, type CopyFault } from './copy-fault';
+import { sealedMaxParseObjects } from './page-tree';
+
+export { isCopyFault, type CopyCheckResult, type CopyFault } from './copy-fault';
 import {
   CopyContent, GraphicsStateError, assertColourOperandsAgree, assertGraphicsStateBalanced, assertShadingBackgroundsAgree,
 } from './page-content';
@@ -68,22 +72,6 @@ import {
 import { PdfComplexityError } from './seal-limits';
 import { SourcePolicyError } from './source-policy';
 import { assertInlineImagesReadAlike, assertStreamsReadAlike } from './stream-data-check';
-
-/**
- * What kind of fault a copy has:
- *
- *   - `'graphics_state'`: content that pops a graphics state it did not
- *     save, leaves a path or a text clip open, or cannot be read to its end
- *     as every viewer reads it: it could hide or move what is drawn after
- *     it, the signatures included;
- *   - `'draws_differently'`: something pdf.js and other viewers draw
- *     differently;
- *   - `'stops_drawing'`: content pdf.js stops drawing partway, or cannot
- *     draw at all;
- *   - `'image_budget'`: the copies of one seal hold more image data than
- *     one job may decode (`imageBudget`).
- */
-export type CopyFault = 'graphics_state' | 'draws_differently' | 'stops_drawing' | 'image_budget';
 
 /** A canonical copy that one of the checks refuses. `reason` is what the check threw: for logs and tests, never shown to users. */
 export class CopyCheckError extends Error {
@@ -158,4 +146,28 @@ export async function assertCopyContentDrawsAlike(
   await step('draws_differently', () => assertStreamsReadAlike(doc));
   await step('draws_differently', () => assertImagesDecodeAlike(doc, options.imageBudget));
   await step('stops_drawing', () => assertPdfjsDrawsAllContent(bytes, doc));
+}
+
+/**
+ * Every check above, on one stored copy: the `'checkCopy'` job. A copy an
+ * earlier canonicalizer wrote is run through it once, apart from any seal
+ * and under a time limit of its own, when an envelope that holds it is sent
+ * and before one is sealed (canonical-source.ts, `ensureCanonicalChecked`):
+ * a copy that passes is recorded as checked and never checked again, and a
+ * copy that fails is found before anyone signs, not after the last signer
+ * has. A fault is an answer; a decode or complexity limit, or a file
+ * pdf-lib cannot load, is thrown.
+ */
+export async function checkStoredCopy(bytes: Uint8Array): Promise<CopyCheckResult> {
+  const doc = await loadPdfWithDecodeLimits(bytes, { pageTreeMode: 'sealed', maxParseObjects: sealedMaxParseObjects() });
+  try {
+    await assertCopyResourcesDrawAlike(doc);
+    await assertCopyContentDrawsAlike(bytes, doc);
+  } catch (err) {
+    if (err instanceof CopyCheckError) return { ok: false, fault: err.fault };
+    // Optional content that would hide something, in a copy stored before that was refused.
+    if (err instanceof SourcePolicyError) return { ok: false, fault: 'draws_differently' };
+    throw err;
+  }
+  return { ok: true };
 }

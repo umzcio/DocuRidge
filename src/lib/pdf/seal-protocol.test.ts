@@ -29,9 +29,13 @@ vi.mock('../storage', () => ({
 vi.mock('./canonical-source', () => ({
   CURRENT_CANONICAL_VERSION: 2,
   CanonicalRefusedError: class CanonicalRefusedError extends Error {},
-  ensureCanonicalDocument: async (documentFileId: string) => ({
-    documentFileId, storagePath: `org/canonical/${'c'.repeat(64)}.pdf`, sha256: 'c'.repeat(64),
-    pageCount: 1, sealCost: { pages: 1, objects: 1, bytes: 1 },
+  CanonicalCopyFaultError: class CanonicalCopyFaultError extends Error {},
+  ensureCanonicalChecked: async (documentFileId: string) => ({
+    document: {
+      documentFileId, storagePath: `org/canonical/${'c'.repeat(64)}.pdf`, sha256: 'c'.repeat(64),
+      pageCount: 1, sealCost: { pages: 1, objects: 1, bytes: 1 },
+    },
+    rechecked: false,
   }),
 }));
 vi.mock('../crypto/org-key', () => ({

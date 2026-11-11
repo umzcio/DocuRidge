@@ -112,9 +112,10 @@ Flags:
   row) or one any non-draft envelope uses (a signer may already have seen the
   old bytes), checked again in the same statement that clears the row, so an
   envelope sent meanwhile keeps its copy: those are reported as
-  `skipped_in_use`, with the envelopes in `inUse`. Nothing else reads the
-  version: a copy an earlier version wrote is served, sent and sealed as it
-  is. (Version 2 runs each page's content as pdf.js runs the original.
+  `skipped_in_use`, with the envelopes in `inUse`. A copy an earlier version
+  wrote is served as it is, and its bytes are never changed; before it is
+  sent or sealed it is run through the current checks once (see `--recheck`),
+  and a row whose copy passed records the current version from then on. (Version 2 runs each page's content as pdf.js runs the original.
   Version 3 reads a `null` page attribute, a widget appearance without
   resources, soft masks and an upload's names as pdf.js does, refuses
   numbers pdf.js reads otherwise and objects pdf.js would read from another
@@ -200,11 +201,29 @@ Flags:
   shading and transfer-function rules. These checks add time to a seal of
   older copies; `--recanonicalize` moves their refusals to send for drafts.
   After an upgrade to version 6 every stored copy is an older copy, so the
-  documents of every envelope already sent meet the version 6 checks when
+  documents of every envelope already sent meet the version 6 checks before
   it seals: one whose copy fails cannot be sealed, and has to be sent again
-  with a document that passes. Upload now costs more for content-heavy
+  with the document uploaded anew. Run `--recheck` after the upgrade to
+  learn which those are before their signers finish. A template's row, and
+  any row an envelope already sent uses, is never redone, so a new envelope
+  made from such a template is checked when it is sent. Upload now costs more for content-heavy
   files as well: a copy whose content decodes to 160 MiB takes about 24 s of
   the upload job's 30 s (`PDF_JOB_TIMEOUT_UPLOAD_MS`), 21 s before.)
+- `--recheck`: also runs the current checks on every stored copy an earlier
+  version wrote and that is kept as it is (every such copy without
+  `--recanonicalize`; with it, the ones it reports `skipped_in_use`). This
+  is the check that sending an envelope with the document, or sealing one,
+  runs first. A copy that passes is reported `rechecked` and recorded as
+  checked (its row's canonical version becomes the current one; its bytes
+  are not touched), so no send or seal checks it again. A copy that fails is
+  reported `copy_refused` with the kind of fault in `fault`
+  (`draws_differently`, `graphics_state`, `stops_drawing`), and `items`
+  lists the envelopes that hold it: none of them can be sealed. The sender
+  has to void each, upload the document again and send it again; a template
+  needs its document replaced. Nothing about a refused copy is stored. Each
+  copy is checked in a worker job of its own, under the seal job's time
+  limit (`PDF_JOB_TIMEOUT_SEAL_MS`). With `--dry-run` the verdicts are the
+  same and nothing is recorded.
 - `--verify`: instead of canonicalizing, reads every stored canonical copy
   and checks it against the sha256 its row records. Rows without a copy are
   counted as `unsettled` and not listed. It never changes a row.
@@ -232,7 +251,9 @@ titles only: never PDF content, a hash of an original or a storage path.
 - `status`: `ok` (copy made now), `already` (had one), `refused` (the
   canonicalizer will not accept the file; `key` says why, for example
   `hidden_layers`), `skipped_in_use` (a flag asked to clear the row, but an
-  envelope listed in `inUse` forbids it), `busy` (the PDF worker was full;
+  envelope listed in `inUse` forbids it), `rechecked` and `copy_refused`
+  (`--recheck`: an earlier version's copy passes, or fails, the current
+  checks; `fault` says how it fails), `busy` (the PDF worker was full;
   run again), `error` (`error` is a fixed category: `worker_crashed`,
   `worker_timeout`, `worker_out_of_memory`, `qpdf_missing`, `unavailable`,
   `unexpected_path` or `internal`; check the app logs).
@@ -250,9 +271,9 @@ With `--verify`, `status` is `verified`, `missing`, `mismatch`, `repaired`,
 `would_repair`, `repair_mismatch`, `not_reproducible`, `busy` or `error`; `found` says what a
 repair started from.
 
-The exit code is non-zero if any row ended `busy` or `error` (with `--verify`,
-also any copy still missing, changed or unrepaired), or 2 for an unknown flag
-or combination.
+The exit code is non-zero if any row ended `busy`, `error` or `copy_refused`
+(with `--verify`, also any copy still missing, changed or unrepaired), or 2
+for an unknown flag or combination.
 
 **Refused rows.** A refused document in a `DRAFT` envelope is harmless: the
 sender sees the reason when they try to send. A refused document in a `SENT`

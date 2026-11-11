@@ -17,7 +17,7 @@ vi.mock('./content-lexer', async (orig) => {
 });
 
 const { contentFacts, graphicsStateBalance, readContent } = await import('./content-lexer');
-const { CopyCheckError, assertCopyContentDrawsAlike, assertCopyResourcesDrawAlike } = await import('./copy-checks');
+const { CopyCheckError, assertCopyContentDrawsAlike, assertCopyResourcesDrawAlike, checkStoredCopy, isCopyFault } = await import('./copy-checks');
 const { PdfDecodeLimitError, withPdfDecodeBudgetUsage } = await import('./decode-limits');
 const {
   CopyContent, GraphicsStateError, assertColourOperandsAgree, assertGraphicsStateBalanced, contentStreamsOf,
@@ -208,5 +208,31 @@ describe('one reading of the content for every check that reads it', () => {
     expect(content.reading(form('1 zz g')).kind).toBe('unreadable');
     expect(content.reading(form('0 g', { F: 'AHx' })).kind).toBe('undecodable');
     expect(content.reading(doc.addPage().node).kind).toBe('none');
+  });
+});
+
+describe('one stored copy, checked in a job of its own (checkStoredCopy)', () => {
+  it('passes a sound copy an earlier canonicalizer wrote', async () => {
+    const { bytes } = await copyOf(await fontPagePdf(`${SQUARE} BT /F1 40 Tf 100 400 Td (Terms) Tj ET`, (doc) => ({ Font: { F1: boxTextFont(doc) } })));
+    expect(await checkStoredCopy(bytes)).toEqual({ ok: true });
+  });
+
+  it.each<[string, () => Promise<Uint8Array>, string]>([
+    ['content that leaves a clip over the stamps', () => scenePdf(() => ({ content: `0 g 1 zz g ${SQUARE}`, resources: {} })), 'graphics_state'],
+    ['stream data the viewers decode differently', () => formPdf(flateWithEarlyMatch(latin1(`${SQUARE} `)), { Filter: 'FlateDecode' }), 'draws_differently'],
+    ['a dictionary rule', () => imagePdf(flate(filled(64, 0)), { Width: 8, Height: 8, BitsPerComponent: 3, ColorSpace: 'DeviceGray', Filter: 'FlateDecode' }), 'draws_differently'],
+    ['content pdf.js stops drawing', () => evaluatorStopPdf(`${EVALUATOR_STOP.attacks['a pattern colour naming no pattern']} ${SQUARE}`), 'stops_drawing'],
+  ])('answers with the kind of fault for %s', async (_name, build, fault) => {
+    const { bytes } = await copyOf(await build());
+    expect(await checkStoredCopy(bytes)).toEqual({ ok: false, fault });
+  });
+
+  it('throws on what is no fault of the copy: a file that does not load, a limit', async () => {
+    await expect(checkStoredCopy(latin1('not a pdf'))).rejects.toThrow();
+  });
+
+  it('knows its own faults from any other word', () => {
+    for (const fault of ['graphics_state', 'draws_differently', 'stops_drawing', 'image_budget']) expect(isCopyFault(fault)).toBe(true);
+    for (const other of ['', 'toString', '__proto__', 3, null, undefined]) expect(isCopyFault(other)).toBe(false);
   });
 });
