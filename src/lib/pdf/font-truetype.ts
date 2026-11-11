@@ -143,9 +143,10 @@ const USE_MY_METRICS = 0x0200;
 const SCALED_COMPONENT_OFFSET = 0x0800;
 
 /**
- * Components one glyph may load, nested ones included. FreeType has no such
- * bound (it only refuses a glyph that names itself), so a font can make it
- * load components without end; past this the glyph is not read.
+ * Components one glyph may load, nested ones included, and the component
+ * records one glyph may hold. FreeType has no such bound (it only refuses a
+ * glyph that names itself), so a font can make it load components without
+ * end; past this the glyph is not read.
  */
 const MAX_COMPONENT_LOADS = 4096;
 /** FreeType after 2.13 fails a composite nested deeper than this; 2.13 does not. */
@@ -400,6 +401,12 @@ export class TrueTypeProgram {
     const components: Component[] = [];
     let flags: number;
     do {
+      // FreeType reads every record before it loads a component, and a
+      // `loca` that runs backwards lets each glyph of a font claim the rest
+      // of `glyf` as its records: megabytes of them, read again for every
+      // glyph. So the records are counted as the loads they stand for.
+      if (components.length >= MAX_COMPONENT_LOADS) throw new FontProgramError('a composite glyph that loads more components than a real one');
+      spendSteps(points.budget, 1);
       if (at + 4 > limit) throw new GlyphLoadFailure('a composite glyph runs past its bytes');
       flags = bytes.u16(at);
       const index = bytes.u16(at + 2);

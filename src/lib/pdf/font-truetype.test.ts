@@ -74,6 +74,44 @@ describe('a glyph FreeType fails is empty', () => {
   });
 });
 
+describe('a composite glyph\'s records are bounded work', () => {
+  // Glyph 2 is a megabyte of component records, each naming the empty
+  // glyph 0 and saying another follows; every later glyph's `loca` entry
+  // runs backwards, so each is read to the end of `glyf`: the same records.
+  const glyphs = 300;
+  const records = new Uint8Array(1 << 20);
+  for (let i = 0; i < records.length; i += 8) records.set([0xff, 0xff, 0x00, 0x21, 0x00, 0x00, 0x00, 0x00], i);
+  const plain = trueTypeBox();
+  const loca = [0, 0];
+  // The records start after glyph 1, which the font pads to four bytes.
+  const first = Math.ceil(plain.length / 4) * 4;
+  for (let gid = 2; gid <= glyphs; gid++) loca.push(first + 8 * (glyphs - gid));
+  const program = new TrueTypeProgram(trueTypeFont([EMPTY, plain, records, ...new Array<Uint8Array>(glyphs - 3).fill(EMPTY)], { loca }));
+
+  it('stops at the records of more components than a real glyph loads', () => {
+    expect(() => program.glyphOutline(2)).toThrow(/more components than a real one/);
+    expect(pathBox(program.glyphPath(1), [1, 0, 0, 1, 0, 0])).toEqual(BOX);
+  });
+
+  it('and charges them, so reading every glyph of such a font ends', () => {
+    const budget = { steps: 1_000_000 };
+    const started = Date.now();
+    let refused = 0;
+    for (let gid = 0; gid < program.glyphCount; gid++) {
+      try {
+        program.glyphOutline(gid, budget);
+      } catch (err) {
+        if (!(err instanceof FontProgramError)) throw err;
+        refused++;
+      }
+    }
+    expect(refused).toBeGreaterThan(200);
+    // 4,096 records at most for each glyph read before the budget ran out.
+    expect(budget.steps).toBeLessThan(0);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+});
+
 describe('a glyph is moved to its left side bearing', () => {
   it('leaves a glyph whose bearing is its xMin where its points are', () => {
     const program = new TrueTypeProgram(trueTypeFont([EMPTY, trueTypeBox()]));
