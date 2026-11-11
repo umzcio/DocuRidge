@@ -830,6 +830,19 @@ function readsFlex1AsPdfjs(drawnEdges: number[], variant: GlyphPath, outline: Gl
   return samePath(inEms, 0, outline, matrix, GLYPH_SLIVER_WIDTH);
 }
 
+// Read once for a font, however many of its codes are asked about.
+const SUBTABLES = new WeakMap<Uint8Array, ReturnType<typeof cmapSubtables>>();
+function subtablesOf(data: Uint8Array): ReturnType<typeof cmapSubtables> {
+  if (!SUBTABLES.has(data)) SUBTABLES.set(data, cmapSubtables(data));
+  return SUBTABLES.get(data);
+}
+const DECODED_MAPS = new WeakMap<PDFRawStream, Uint8Array>();
+function decodedMap(map: PDFRawStream): Uint8Array {
+  let bytes = DECODED_MAPS.get(map);
+  if (!bytes) DECODED_MAPS.set(map, (bytes = decodePDFRawStream(map).decode()));
+  return bytes;
+}
+
 const NO_BREAK_SPACE = 0xa0;
 /** Where Mac OS Roman, the encoding of a Macintosh `cmap` subtable, has the no-break space: its one blank past ASCII. */
 const MAC_NO_BREAK_SPACE = 0xca;
@@ -881,7 +894,7 @@ function unmappedCodeDrawn(
   if (resolve(dict.get(N('Subtype'))) !== N('Type0')) {
     if (original.kind !== 'truetype') return notdef();
     const { program } = original;
-    const subtables = cmapSubtables(program.data);
+    const subtables = subtablesOf(program.data);
     if (!subtables) throw new FontProgramError('a TrueType font program with a cmap this reader does not follow');
     // With no cmap at all PDFium takes the code for the glyph index.
     if (subtables.length === 0) return inked(code) ? 'the glyph whose index is the code' : notdef();
@@ -921,7 +934,7 @@ function unmappedCodeDrawn(
     if (map === undefined || map === N('Identity')) {
       gid = cid;
     } else if (map instanceof PDFRawStream) {
-      const bytes = decodePDFRawStream(map).decode();
+      const bytes = decodedMap(map);
       // Past the end of the map viewers need not agree.
       if (2 * cid + 1 >= bytes.length) throw new FontProgramError('a shown code past the end of the font\'s /CIDToGIDMap');
       gid = (bytes[2 * cid]! << 8) | bytes[2 * cid + 1]!;
