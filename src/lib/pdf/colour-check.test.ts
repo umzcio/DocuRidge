@@ -11,7 +11,7 @@ import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber } from 
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import { assertColourResourcesDrawAlike, colourSpaceShape, removeTransferFunctions, rewriteIccBasedColourSpaces } from './colour-check';
 import { colourOperandFault, colourProgram, type OperandSpace } from './content-lexer';
-import { assertColourOperandsAgree } from './page-content';
+import { assertColourOperandsAgree, assertShadingBackgroundsAgree } from './page-content';
 import { SealedContentStructureError } from './page-tree';
 import { PDFJS_COLOUR_SPACE_REPLACED, PDFJS_EXT_GSTATE_DROPPED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
 import { everyContainer } from './pdf-values';
@@ -23,6 +23,7 @@ import {
   exponential, grayProfile, iccBased, rgbProfile, separation, shadingCase, spaceFill, spaceImage, stateCase, stream,
   type ColourCase,
 } from './__fixtures__/colour-pdf';
+import { type3Font } from './__fixtures__/graphics-pdf';
 import { olderCopy, sealOne } from './__fixtures__/stored-copy';
 
 const REFUSED = { ok: false, key: 'unreadable_pdf' };
@@ -75,6 +76,30 @@ describe('PostScript calculator functions (/FunctionType 4) the two viewers eval
     expect(await drawsAlike(build)).toMatch(/PostScript calculator function/);
   });
 
+  // A stitching function hands each part its input through /Encode, and
+  // pdf.js runs a calculator part on it unclamped: white for the signer
+  // without `eval` (the signing page's policy), black in PDFium.
+  const stitched = (encode: number[], domain = [0, 1], inputs = 1) => (doc: PDFDocument) => separation({
+    FunctionType: 3, Domain: [0, 1], Bounds: [], Encode: encode,
+    Functions: [calculator(doc, inputs === 1 ? '{ 1 exch sub }' : '{ pop 1 exch sub }', 1, inputs, inputs === 1 ? { Domain: domain } : {})],
+  });
+  it.each<[string, ColourCase]>([
+    ['through an /Encode that reaches past its /Domain', spaceFill(stitched([0, 2]), '/CS0 cs 1 scn')],
+    ['through an /Encode that reaches below its /Domain', spaceFill(stitched([-1, 1]), '/CS0 cs 1 scn')],
+    ['with a /Domain narrower than the /Encode', spaceFill(stitched([0, 1], [0, 0.5]), '/CS0 cs 1 scn')],
+    ['of two inputs', spaceFill(stitched([0, 1], [0, 1], 2), '/CS0 cs 1 scn')],
+  ])('refuses a calculator function a stitching function runs %s', async (_name, build) => {
+    expect(await upload(build)).toEqual(REFUSED);
+    expect(await drawsAlike(build)).toMatch(/Type 3 function/);
+    expect(await sealRefused(await colourPdf(build))).toBe(true);
+  });
+
+  it('accepts one a stitching function runs inside its /Domain', async () => {
+    for (const encode of [[0, 1], [1, 0], [0.25, 0.75]]) {
+      expect((await upload(spaceFill(stitched(encode), '/CS0 cs 1 scn'))).ok).toBe(true);
+    }
+  });
+
   it.each<[string, ColourCase]>([
     ['a constant tint transform', spaceFill((doc) => separation(calculator(doc, '{ pop 0 }')), '/CS0 cs 1 scn')],
     ['a spot colour to CMYK, as Scribus, QuarkXPress and CorelDRAW write it', spaceFill((doc) => separation(
@@ -84,6 +109,8 @@ describe('PostScript calculator functions (/FunctionType 4) the two viewers eval
     ['a clamped tint (`dup 1 gt {pop 1} if`)', spaceFill((doc) => separation(calculator(doc, '{ 2 mul dup 1 gt { pop 1 } if }')), '/CS0 cs 1 scn')],
     ['an image through a spot colour', spaceImage((doc) => separation(calculator(doc, '{ 1 exch sub }')), [255])],
     ['an axial shading through a calculator function', shadingCase((doc) => axialShading({ Function: calculator(doc, '{ 0.25 mul }') })(doc))],
+    ['a gamma (`1 exch sub 2.2 exp`), as Ghostscript copies a PostScript tint transform', spaceFill((doc) => separation(calculator(doc, '{1 exch sub 2.2 exp}')), '/CS0 cs 1 scn')],
+    ['a root (`1 exch sub sqrt`)', spaceFill((doc) => separation(calculator(doc, '{ 1 exch sub sqrt }')), '/CS0 cs 1 scn')],
   ])('accepts %s', async (_name, build) => {
     expect((await upload(build)).ok).toBe(true);
   });
@@ -112,9 +139,17 @@ describe('PostScript calculator functions (/FunctionType 4) the two viewers eval
 });
 
 describe('axial and radial shadings whose /Domain or /Background viewers read differently are refused', () => {
-  const radial = (extra: Record<string, unknown>) => (doc: PDFDocument) => doc.context.obj({
-    ShadingType: 3, ColorSpace: 'DeviceGray', Coords: [200, 200, 0, 200, 200, 300], Extend: [PDFBool.True, PDFBool.True], Function: exponential([0], [0]), ...extra,
-  } as never);
+  const radial = (extra: Record<string, unknown>) => (doc: PDFDocument) => {
+    const dict: Record<string, unknown> = {
+      ShadingType: 3, ColorSpace: 'DeviceGray', Coords: [200, 200, 0, 200, 200, 300], Extend: [PDFBool.True, PDFBool.True], Function: exponential([0], [0]), ...extra,
+    };
+    for (const key of Object.keys(dict)) if (dict[key] === undefined) delete dict[key];
+    return doc.context.obj(dict as never);
+  };
+  /** The square filled with a shading pattern of the shading `shading` gives. */
+  const asPattern = (shading: (doc: PDFDocument) => unknown): ColourCase => (doc) => ({
+    content: `/Pattern cs /P0 scn ${FILL_SQUARE}`, resources: { Pattern: { P0: { PatternType: 2, Shading: shading(doc) } } },
+  });
   it.each<[string, ColourCase]>([
     ['an axial /Domain [1 0], which pdf.js paints nothing for', shadingCase(axialShading({ Domain: [1, 0] }))],
     ['an axial /Domain [0 0]', shadingCase(axialShading({ Domain: [0, 0] }))],
@@ -124,8 +159,8 @@ describe('axial and radial shadings whose /Domain or /Background viewers read di
       content: `/Pattern cs /P0 scn ${FILL_SQUARE}`, resources: { Pattern: { P0: { PatternType: 2, Shading: axialShading({ Domain: [1, 0] })(doc) } } },
     })],
     ['a radial /Domain [1 0]', shadingCase(radial({ Domain: [1, 0] }))],
-    ['an axial /Background with an end not extended, which pdf.js paints for `sh`', shadingCase(axialShading({ Coords: [150, 0, 155, 0], Extend: [PDFBool.False, PDFBool.False], Background: [0] }))],
-    ['a radial /Background, which pdf.js ignores when extended', shadingCase(radial({ Background: [0] }))],
+    ['a /Background in a shading pattern between circles that are not nested, which pdf.js leaves bare', asPattern(radial({ Coords: [160, 200, 25, 240, 200, 25], Background: [0] }))],
+    ['one between circles that touch from inside', asPattern(radial({ Coords: [160, 200, 20, 200, 200, 60], Extend: undefined, Background: [0] }))],
     ['a /Domain past its function\'s', shadingCase(axialShading({ Domain: [0, 2], Function: exponential([1], [0.6]) }))],
     ['a /ShadingType that is not an integer', shadingCase(axialShading({ ShadingType: PDFNumber.of(2.5) }))],
     ['the key /CS, which pdf.js reads ahead of /ColorSpace', shadingCase(axialShading({ CS: 'DeviceCMYK' }))],
@@ -134,11 +169,46 @@ describe('axial and radial shadings whose /Domain or /Background viewers read di
     expect(await drawsAlike(build)).toMatch(/shading/);
   });
 
+  // What `sh` makes of a /Background is a rule of the content that runs it.
+  it.each<[string, ColourCase]>([
+    ['an axial /Background with an end not extended, which pdf.js paints for `sh`', shadingCase(axialShading({ Coords: [150, 0, 155, 0], Extend: [PDFBool.False, PDFBool.False], Background: [0] }))],
+    ['a radial /Background painted with `sh`', shadingCase(radial({ Background: [0] }))],
+    ['an unextended /Background in a shading both a pattern and `sh` paint', (doc) => {
+      const shading = doc.context.register(axialShading({ Coords: [150, 0, 155, 0], Extend: undefined, Background: [0] })(doc));
+      return { content: `/Pattern cs /P0 scn ${FILL_SQUARE} q /Sh0 sh Q`, resources: { Pattern: { P0: { PatternType: 2, Shading: shading } }, Shading: { Sh0: shading } } };
+    }],
+    ['one a form paints with `sh` from its caller\'s resources', (doc) => ({
+      content: '/F0 Do',
+      resources: {
+        Shading: { Sh0: axialShading({ Coords: [150, 0, 155, 0], Extend: undefined, Background: [0] })(doc) },
+        XObject: { F0: stream(doc, SHADE_SQUARE, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800] }) },
+      },
+    })],
+  ])('refuses %s', async (_name, build) => {
+    expect(await upload(build)).toEqual(REFUSED);
+    expect(await sealRefused(await colourPdf(build))).toBe(true);
+    const doc = await colourDocument(build);
+    expect(() => assertShadingBackgroundsAgree(doc)).toThrow(/paints with sh a shading whose \/Background/);
+  });
+
+  it('accepts a pattern\'s shading that is also listed for `sh` and never painted by it, as Ghostscript writes one', async () => {
+    const build: ColourCase = (doc) => {
+      const shading = doc.context.register(axialShading({ Coords: [150, 0, 155, 0], Extend: undefined, Background: [0] })(doc));
+      return { content: `/Pattern cs /P0 scn ${FILL_SQUARE}`, resources: { Pattern: { P0: { PatternType: 2, Shading: shading } }, Shading: { Sh0: shading } } };
+    };
+    expect(await ink(ok(await upload(build)).bytes)).toBeGreaterThan(0.99);
+    expect(await sealRefused(await colourPdf(build))).toBe(false);
+  });
+
   it.each<[string, ColourCase]>([
     ['an axial shading with no /Domain', shadingCase(axialShading())],
     ['an axial /Domain [0 1]', shadingCase(axialShading({ Domain: [0, 1] }))],
     ['a radial /Domain [0 1]', shadingCase(radial({ Domain: [0, 1] }))],
     ['an axial /Background extended both ways, which nothing shows', shadingCase(axialShading({ Background: [0] }))],
+    // Ghostscript keeps the /Background of a PostScript shading pattern; both paint it where the gradient ends.
+    ['an unextended axial /Background in a shading pattern', asPattern(axialShading({ Coords: [150, 0, 155, 0], Extend: undefined, Background: [0] }))],
+    ['an unextended radial /Background in a shading pattern, one circle inside the other', asPattern(radial({ Coords: [200, 200, 10, 210, 200, 40], Extend: [PDFBool.False, PDFBool.False], Background: [0] }))],
+    ['a radial /Background in a shading pattern extended one way', asPattern(radial({ Coords: [200, 200, 10, 200, 200, 40], Extend: [PDFBool.True, PDFBool.False], Background: [0] }))],
     ['an axial shading over a stitching function', shadingCase(axialShading({
       Function: { FunctionType: 3, Domain: [0, 1], Functions: [exponential([0], [0]), exponential([0], [0])], Bounds: [0.5], Encode: [0, 1, 0, 1] },
     }))],
@@ -179,6 +249,22 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
     ['a tint of 2 in a /Separation space, which only PDFium clamps', spaceFill(() => separation(exponential([1], [0.5])), '/CS0 cs 2 scn')],
     ['an index past an /Indexed space\'s highest', spaceFill(() => ['Indexed', 'DeviceGray', 1, PDFHexString.of('FF00')], '/CS0 cs 5 sc')],
     ['a fractional index, which pdf.js rounds and PDFium truncates', spaceFill(() => ['Indexed', 'DeviceGray', 1, PDFHexString.of('FF00')], '/CS0 cs 0.6 sc')],
+    // pdf.js (255, 0, 0), PDFium (0, 0, 0): each looks /CS0 up in the page's resources, and only pdf.js reads `1 sc` as red.
+    ['a named space in a Type3 glyph whose font has no /Resources', (doc) => ({
+      content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
+      resources: { ColorSpace: { CS0: ['DeviceRGB'] }, Font: { F3: type3Font(doc, '1000 0 d0 /CS0 cs 1 sc 0 0 1000 1000 re f', { Widths: [1000], Resources: undefined }) } },
+    })],
+    ['one that gives the space its full count of operands', (doc) => ({
+      content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
+      resources: { ColorSpace: { CS0: ['DeviceRGB'] }, Font: { F3: type3Font(doc, '1000 0 d0 /CS0 cs 0 0 0 sc 0 0 1000 1000 re f', { Widths: [1000], Resources: undefined }) } },
+    })],
+    // pdf.js (255, 255, 255), PDFium (0, 0, 0).
+    ['an /Indexed space over an /Indexed base', spaceFill(() => ['Indexed', ['Indexed', 'DeviceGray', 0, PDFHexString.of('FF')], 0, PDFHexString.of('00')], '/CS0 cs 0 sc')],
+    ['an image in such a space', spaceImage(() => ['Indexed', ['Indexed', 'DeviceGray', 0, PDFHexString.of('00')], 0, PDFHexString.of('00')], [0])],
+    // pdf.js black (it reads the missing entry as zeros), PDFium nothing.
+    ['an /Indexed lookup string shorter than its highest index needs', spaceFill(() => ['Indexed', 'DeviceGray', 1, PDFHexString.of('FF')], '/CS0 cs 1 sc')],
+    ['an /Indexed lookup stream with no data', spaceFill((doc) => ['Indexed', 'DeviceRGB', 0, stream(doc, new Uint8Array(0))], '/CS0 cs 0 sc')],
+    ['an /Indexed image whose lookup stream is a byte short', spaceImage((doc) => ['Indexed', 'DeviceRGB', 1, stream(doc, new Uint8Array(5))], [0])],
     ['a short `sc` in a tiling pattern\'s cell', (doc) => ({
       content: `/Pattern cs /P0 scn ${FILL_SQUARE}`,
       resources: { Pattern: { P0: stream(doc, '/DeviceRGB cs 1 sc 0 0 10 10 re f', { PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 10, 10], XStep: 10, YStep: 10, Resources: {} }) } },
@@ -194,6 +280,12 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
     ['a one-element device array, `0 0 0 scn`', spaceFill(() => ['DeviceRGB'], '/CS0 cs 0 0 0 scn')],
     ['a device space under a resource name', () => ({ content: `/CS0 cs 0 0 0 sc ${FILL_SQUARE}`, resources: { ColorSpace: { CS0: 'DeviceRGB' } } })],
     ['an /Indexed colour by its index', spaceFill(() => ['Indexed', ['DeviceRGB'], 1, PDFHexString.of('FFFFFF000000')], '/CS0 cs 1 sc')],
+    ['an /Indexed lookup stream longer than it needs', spaceFill((doc) => ['Indexed', 'DeviceRGB', 1, stream(doc, new Uint8Array(9))], '/CS0 cs 1 sc')],
+    ['an /Indexed space over a spot colour', spaceFill(() => ['Indexed', separation(exponential([1], [0])), 1, PDFHexString.of('00FF')], '/CS0 cs 1 sc')],
+    ['device colours in a Type3 glyph whose font has no /Resources', (doc) => ({
+      content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
+      resources: { Font: { F3: type3Font(doc, '1000 0 d0 /DeviceRGB cs 0 0 0 sc 0 0 1000 1000 re f', { Widths: [1000], Resources: undefined }) } },
+    })],
     ['a /CalRGB colour', spaceFill(() => ['CalRGB', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 0 0 0 sc')],
     ['a spot colour at full tint', spaceFill(() => separation(exponential([1], [0])), '/CS0 cs 1 scn')],
     ['a form that sets its own space, against its own resources', (doc) => ({
@@ -422,7 +514,7 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     expect(shape(['Separation', 'Spot', 'DeviceCMYK', exponential([0], [1])])).toEqual({ components: 1, tint: true });
     expect(shape(['DeviceN', ['A', 'B', 'C'], 'DeviceCMYK', exponential([0], [1])])).toEqual({ components: 3, tint: true });
     expect(shape(['Indexed', 'DeviceRGB', 7, PDFHexString.of('00')])).toEqual({ components: 1, tint: false, high: 7 });
-    for (const unbuildable of ['RGB', 'Nope', ['DeviceRGB', 1], ['Foo'], ['Indexed', 'DeviceRGB', 300, PDFHexString.of('00')], ['Separation', 'Spot', 'DeviceCMYK'], ['DeviceN', [], 'DeviceCMYK', exponential([0], [1])], 5]) {
+    for (const unbuildable of ['RGB', 'Nope', ['DeviceRGB', 1], ['Foo'], ['Indexed', 'DeviceRGB', 300, PDFHexString.of('00')], ['Indexed', ['Indexed', 'DeviceGray', 0, PDFHexString.of('00')], 0, PDFHexString.of('00')], ['Separation', 'Spot', 'DeviceCMYK'], ['DeviceN', [], 'DeviceCMYK', exponential([0], [1])], 5]) {
       expect(shape(unbuildable), JSON.stringify(unbuildable)).toBeUndefined();
     }
   });

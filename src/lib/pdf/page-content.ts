@@ -47,13 +47,13 @@ import {
   PDFArray, PDFContentStream, PDFDict, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, decodePDFRawStream,
   drawObject, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
-import { colourSpaceShape } from './colour-check';
+import { backgroundShownBySh, colourSpaceShape } from './colour-check';
 import {
   colourOperandFault, contentFacts, graphicsStateBalance, readContent,
   type ContentFacts, type GraphicsStateBalance, type OperandSpace,
 } from './content-lexer';
 import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
-import { ResourceDrawError } from './pdf-values';
+import { ResourceDrawError, dictionaryOf, everyDictionary } from './pdf-values';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { inheritedPageValues } from './source-policy';
 
@@ -725,6 +725,34 @@ export function* contentStreamsOf(doc: PDFDocument): Generator<RunContentStream>
   for (const stream of streams) yield withResources(stream, stream.dict);
 }
 
+/**
+ * Throws `ResourceDrawError` when content paints, with `sh`, a shading
+ * whose /Background pdf.js would show and PDFium would not
+ * (colour-check.ts, `backgroundShownBySh`). Which shading a name stands for
+ * depends on the resources a stream runs against, a caller's for a form
+ * with none of its own; so a name any content stream gives `sh` is looked
+ * up in every /Shading dictionary of the file, which can only refuse more.
+ * A shading with a /Background that only patterns paint, or that no `sh`
+ * names (Ghostscript lists a pattern's shading among the page's /Shading
+ * resources and never paints it from there), is not this rule's.
+ */
+export function assertShadingBackgroundsAgree(doc: PDFDocument, content: CopyContent = new CopyContent(doc)): void {
+  const painted = new Set<string>();
+  for (const { target } of contentStreamsOf(doc)) {
+    for (const name of content.factsOf(target)?.shadingsPainted ?? []) painted.add(name);
+  }
+  if (painted.size === 0) return;
+  for (const { dict } of everyDictionary(doc)) {
+    const named = dictionaryOf(dict.lookup(PDFName.of('Shading')));
+    for (const [key, value] of named ? named.entries() : []) {
+      const shading = painted.has(key.decodeText()) ? dictionaryOf(doc.context.lookup(value)) : undefined;
+      if (shading && backgroundShownBySh(doc, shading)) {
+        throw new ResourceDrawError('Content paints with sh a shading whose /Background viewers paint differently');
+      }
+    }
+  }
+}
+
 /** The colour space both viewers start a page, a pattern cell and a glyph in. */
 const INITIAL_SPACE: OperandSpace = { components: 1, tint: false };
 /** Forms nested past this many `Do`s are not followed (`assertSealCost` refuses a copy long before). */
@@ -747,9 +775,13 @@ const MAX_COLOUR_DEPTH = 256;
  * mask's /G is followed from each `gs` that sets it, both in the spaces
  * current there (pdf.js) and in the initial ones (PDFium). Tiling pattern
  * cells and Type3 glyphs start from the initial space in both viewers, and
- * are followed against their own /Resources (a glyph whose font has none
- * runs against resources this check does not know: the spaces it names
- * are then unknown and their operands unchecked).
+ * are followed against their own /Resources. A glyph whose font has none
+ * may name no colour space: each viewer runs it against the resources of
+ * whatever content first showed the font, which this check cannot follow
+ * and which need not hold the space the other viewer finds there
+ * (`/CS0 cs 1 sc`, with /CS0 an RGB space of the page's, is red in pdf.js
+ * and black in PDFium). The same holds for any stream that names a space
+ * with no resources to look it up in.
  *
  * A stream is read once however often it is run (and not at all when an
  * earlier check left its facts in `content`), and followed once for each
@@ -791,7 +823,8 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
       fill,
       stroke,
       space: (name) => {
-        if (!resources) return 'unknown';
+        // No resources of its own to hold it: see the comment above.
+        if (!resources) return undefined;
         const spaces = resources.lookup(PDFName.of('ColorSpace'));
         return isPlainDict(spaces) ? colourSpaceShape(doc, spaces.get(PDFName.of(name))) : undefined;
       },

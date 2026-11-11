@@ -95,11 +95,20 @@ function functionDict(doc: PDFDocument, value: PDFObject | undefined): PDFDict |
   return dictionaryOf(value instanceof PDFRef ? doc.context.lookup(value) : value);
 }
 
-/** The `/Domain` of a Type 2 function, when it has the two numbers one must have; else undefined. */
-function exponentialDomain(doc: PDFDocument, fn: PDFDict | undefined): [number, number] | undefined {
-  if (!fn || kindNumber(doc, fn, 'FunctionType') !== 2) return undefined;
+/**
+ * The `/Domain` of a function pdf.js does not clamp its input to, an
+ * exponential (Type 2) or a calculator (Type 4) one: its two numbers, or
+ * `'unfit'` when a calculator function has any other /Domain than that of
+ * one input (a stitching function gives each part one). Undefined for any
+ * other function, and for a Type 2 one without the two numbers it must
+ * have, which is refused for that.
+ */
+function unclampedDomain(doc: PDFDocument, fn: PDFDict | undefined): [number, number] | 'unfit' | undefined {
+  const type = fn ? kindNumber(doc, fn, 'FunctionType') : undefined;
+  if (!fn || (type !== 2 && type !== 4)) return undefined;
   const domain = numbersOf(doc, fn, 'Domain');
-  return domain !== 'absent' && domain?.length === 2 ? [domain[0]!, domain[1]!] : undefined;
+  if (domain !== 'absent' && domain?.length === 2) return [domain[0]!, domain[1]!];
+  return type === 4 ? 'unfit' : undefined;
 }
 
 /** Bits per sample both viewers read a sampled function at. */
@@ -182,8 +191,11 @@ function exponentialFault(doc: PDFDocument, dict: PDFDict): string | undefined {
  * runs `/Functions[i]` for the i-th interval `/Bounds` cuts and throws when
  * there is none, or reads a missing `/Encode` entry as undefined; PDFium
  * refuses the function unless `/Bounds` is one number short of `/Functions`
- * and `/Encode` has a pair for each. `/Encode` may not send a Type 2
- * function outside its own `/Domain`, to which PDFium alone clamps.
+ * and `/Encode` has a pair for each. `/Encode` may not send a Type 2 or a
+ * Type 4 function outside its own `/Domain`, to which PDFium alone clamps:
+ * pdf.js evaluates either with the input as it comes (a calculator function
+ * run through `/Encode [0 2]` gives the signer one colour and Chrome
+ * another).
  */
 function stitchingFault(doc: PDFDocument, dict: PDFDict): string | undefined {
   const domain = numbersOf(doc, dict, 'Domain');
@@ -199,7 +211,8 @@ function stitchingFault(doc: PDFDocument, dict: PDFDict): string | undefined {
     return 'A Type 3 function\'s /Bounds and /Encode do not fit its /Functions';
   }
   for (let i = 0; i < count; i++) {
-    const inner = exponentialDomain(doc, functionDict(doc, (functions as PDFArray).get(i)));
+    const inner = unclampedDomain(doc, functionDict(doc, (functions as PDFArray).get(i)));
+    if (inner === 'unfit') return 'A Type 3 function runs a calculator function that does not take one input';
     const [low, high] = [Math.min(encode[2 * i]!, encode[2 * i + 1]!), Math.max(encode[2 * i]!, encode[2 * i + 1]!)];
     if (inner && !(inner[0] <= low && high <= inner[1])) {
       return 'A Type 3 function\'s /Encode reaches outside the /Domain of a function it runs';

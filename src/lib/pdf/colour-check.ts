@@ -31,6 +31,11 @@
  *     the map of a Lab image, PDFium applies it);
  *   - no /Separation space for the colorant /None, which PDFium does not
  *     paint and pdf.js paints through the tint transform;
+ *   - an /Indexed space only as both build it (`colourSpaceShape`), with a
+ *     lookup table that holds a colour for every index up to its highest:
+ *     pdf.js reads the entries a short table lacks as zeros (black, or in
+ *     CMYK white), PDFium paints nothing for such an index or black for an
+ *     image's;
  *   - a PostScript calculator function (/FunctionType 4) only when both
  *     viewers provably compute the same values from it (ps-function.ts),
  *     with as many inputs and outputs as its use gives and takes, and a
@@ -43,12 +48,19 @@
  *     (pdf.js paints nothing for a reversed or empty one, PDFium paints the
  *     shading), inside the /Domain of its function (pdf.js evaluates an
  *     exponential function past its domain, PDFium clamps); and a
- *     /Background only on an axial shading extended both ways, where no
- *     viewer shows it (pdf.js paints it past an unextended end even for
- *     `sh`, where other viewers ignore it, and ignores it around an
- *     extended radial shading, where PDFium paints it). A /ShadingType that
- *     is not an integer is refused (PDFium truncates it), as is the key
- *     /CS, which pdf.js alone reads ahead of /ColorSpace;
+ *     /Background only where both paint it alike. A pattern paints the
+ *     background wherever its gradient does not reach, in both, when the
+ *     shading is axial, or radial with one circle wholly inside the other
+ *     (Ghostscript keeps the /Background of a PostScript shading pattern).
+ *     Between circles that are not nested pdf.js leaves the page bare where
+ *     PDFium paints the background: refused. `sh` is another matter:
+ *     PDFium never shows a /Background for it and pdf.js paints it past an
+ *     unextended end, so content may paint a shading that has one with
+ *     `sh` only when it is axial and extended both ways, where nothing
+ *     shows it (`backgroundShownBySh`, held by page-content.ts, which reads
+ *     the content). A /ShadingType that is not an integer is refused
+ *     (PDFium truncates it), as is the key /CS, which pdf.js alone reads
+ *     ahead of /ColorSpace;
  *   - no ExtGState transfer function: /TR2 only /Default or /Identity, and
  *     then no /TR function (PDFium reads /TR2 and ignores /TR beside it,
  *     pdf.js reads only /TR); /TR only /Identity, /Default or an array of
@@ -103,7 +115,8 @@ export type ColourSpaceShape = { components: number; tint: boolean; high?: numbe
  * space from it: a name other than a device space or /Pattern (pdf.js
  * resolves any other against the resources of whatever content is running,
  * PDFium does not), an abbreviation, a device space with parameters, an
- * unknown family, anything malformed.
+ * /Indexed space over another (pdf.js looks a colour up twice, PDFium
+ * paints black), an unknown family, anything malformed.
  */
 export function colourSpaceShape(doc: PDFDocument, value: PDFObject | undefined, depth = 0): ColourSpaceShape | undefined {
   if (depth > MAX_SPACE_DEPTH) return undefined;
@@ -136,7 +149,9 @@ export function colourSpaceShape(doc: PDFDocument, value: PDFObject | undefined,
       return n instanceof PDFNumber && DEVICE_BY_COMPONENTS[n.asNumber()] ? plain(n.asNumber()) : undefined;
     }
     case 'Indexed': {
-      if (space.size() < 4 || !base(1)) return undefined;
+      // An /Indexed base under an /Indexed space: pdf.js builds it, PDFium does not.
+      const under = space.size() < 4 ? undefined : base(1);
+      if (!under || under.high !== undefined) return undefined;
       const high = resolve(space.get(2));
       const lookup = resolve(space.get(3));
       const sized = high instanceof PDFNumber && Number.isInteger(high.asNumber()) && high.asNumber() >= 0 && high.asNumber() <= 255;
@@ -165,6 +180,20 @@ function deviceComponents(doc: PDFDocument, value: PDFObject | undefined): numbe
   const space = value instanceof PDFRef ? doc.context.lookup(value) : value;
   const family = space instanceof PDFArray ? space.lookup(0) : space;
   return family instanceof PDFName && DEVICE_COMPONENTS.has(family.decodeText()) ? shape.components : undefined;
+}
+
+/**
+ * Whether painting the shading `dict` with `sh` shows its /Background in
+ * pdf.js, which PDFium never does for `sh`: it has one, and is not an axial
+ * shading extended both ways (see the module comment).
+ */
+export function backgroundShownBySh(doc: PDFDocument, dict: PDFDict): boolean {
+  if (dict.get(N('Background'), true) === undefined) return false;
+  const resolve = (v: PDFObject | undefined) => (v instanceof PDFRef ? doc.context.lookup(v) : v);
+  const type = resolve(dict.get(N('ShadingType')));
+  const extend = resolve(dict.get(N('Extend')));
+  const both = extend instanceof PDFArray && extend.size() === 2 && extend.asArray().every((value) => value === PDFBool.True);
+  return !(type instanceof PDFNumber && type.asNumber() === 2 && both);
 }
 
 /** The transfer functions that set nothing in any viewer: the two names, not an array of them. */
@@ -288,10 +317,13 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       }
       [t0, t1] = domain as [number, number];
     }
-    if (dict.get(N('Background'), true) !== undefined) {
-      const extend = resolve(dict.get(N('Extend')));
-      const both = extend instanceof PDFArray && extend.size() === 2 && extend.asArray().every((value) => value === PDFBool.True);
-      if (shadingType === 3 || !both) refuse('A shading has a /Background that viewers paint differently');
+    // A /Background a pattern paints with (see the module comment); what
+    // `sh` makes of one is `backgroundShownBySh`'s.
+    if (dict.get(N('Background'), true) !== undefined && shadingType === 3) {
+      const coords = directNumbers(resolve(dict.get(N('Coords'))));
+      const [x0, y0, r0, x1, y1, r1] = coords?.length === 6 ? coords : [0, 0, 0, 0, 0, 0];
+      const nested = r0! >= 0 && r1! >= 0 && Math.hypot(x1! - x0!, y1! - y0!) + Math.min(r0!, r1!) < Math.max(r0!, r1!);
+      if (!nested) refuse('A shading has a /Background that viewers paint differently');
     }
     const raw = resolve(dict.get(N('Function')));
     const functions = raw instanceof PDFArray ? raw.asArray().map(resolve) : [raw];
@@ -304,6 +336,27 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       }
       checkCalculatorUse(fn, 1, outputs, t0, t1);
     }
+  };
+
+  // An /Indexed space (see the module comment). Its lookup table is a
+  // string, or a stream, which is decoded once.
+  const lookupSizes = new Map<PDFStream, number | undefined>();
+  const checkIndexed = (space: PDFArray) => {
+    const shape = colourSpaceShape(doc, space);
+    const base = colourSpaceShape(doc, space.get(1));
+    if (!shape || shape === 'pattern' || shape.high === undefined || !base || base === 'pattern') {
+      return refuse('An /Indexed colour space is not one viewers build alike');
+    }
+    const lookup = resolve(space.get(3));
+    let size: number | undefined;
+    if (lookup instanceof PDFStream) {
+      if (!lookupSizes.has(lookup)) lookupSizes.set(lookup, decodedAsPdfjs(doc, lookup)?.length);
+      size = lookupSizes.get(lookup);
+    } else {
+      size = (lookup as PDFString | PDFHexString).asBytes().length;
+    }
+    if (size === undefined) refuse('An /Indexed colour space has a lookup table that cannot be decoded as pdf.js decodes it');
+    if (size! < (shape.high + 1) * base.components) refuse('An /Indexed colour space has a lookup table shorter than its highest index needs');
   };
 
   // No transfer function, even one both viewers build. pdf.js applies one
@@ -367,6 +420,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       const family = array.size() > 0 ? nameOf(resolve(array.get(0))) : undefined;
       if (family === 'CalGray') refuse('A /CalGray colour space, which viewers convert differently');
       if (family === 'ICCBased') checkIccBased(array);
+      if (family === 'Indexed') checkIndexed(array);
       if (family === 'Separation' && array.size() > 1 && resolve(array.get(1)) === N('None')) {
         refuse('A /Separation colour space for the colorant /None, which only pdf.js paints');
       }

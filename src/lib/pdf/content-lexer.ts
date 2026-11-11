@@ -1717,6 +1717,8 @@ export interface ContentFacts {
   colour: ColourProgram;
   /** `inlineImagesOf`. */
   inlineImages: InlineImageRead[];
+  /** The names the stream gives `sh`: the shadings it paints outright, not through a pattern. */
+  shadingsPainted: Set<string>;
 }
 
 /**
@@ -1746,6 +1748,7 @@ class FactsCollector {
   private readonly statesSet = new Set<string>();
   private readonly statesSetInText = new Set<string>();
   private readonly categories = new Set<ResourceCategory>();
+  private readonly shadingsPainted = new Set<string>();
   private readonly codes: number[] = [];
   private readonly names: string[] = [];
   private readonly nameIndexes = new Map<string, number>();
@@ -1765,6 +1768,7 @@ class FactsCollector {
       categories: this.categories,
       colour: { codes: this.codes, names: this.names },
       inlineImages: this.preprocessor?.inlineImages ?? [],
+      shadingsPainted: this.shadingsPainted,
     };
   }
 
@@ -1819,6 +1823,7 @@ class FactsCollector {
         return;
       case 'sh':
         this.categories.add('Shading');
+        if (first instanceof Name) this.shadingsPainted.add(first.name);
         return;
       case 'cs': case 'CS':
         if (!(last instanceof Name) || !SPACES_WITHOUT_RESOURCES.has(last.name)) this.categories.add('ColorSpace');
