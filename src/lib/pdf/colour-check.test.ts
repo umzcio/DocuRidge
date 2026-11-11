@@ -139,3 +139,45 @@ describe('PostScript calculator functions (/FunctionType 4) the two viewers eval
     expect(await sealRefused(await colourPdf(spaceFill((doc) => separation(calculator(doc, '{ 1 exch sub }')), '/CS0 cs 1 scn')))).toBe(false);
   });
 });
+
+describe('axial and radial shadings whose /Domain or /Background viewers read differently are refused', () => {
+  const radial = (extra: Record<string, unknown>) => (doc: PDFDocument) => doc.context.obj({
+    ShadingType: 3, ColorSpace: 'DeviceGray', Coords: [200, 200, 0, 200, 200, 300], Extend: [PDFBool.True, PDFBool.True], Function: exponential([0], [0]), ...extra,
+  } as never);
+  it.each<[string, ColourCase]>([
+    ['an axial /Domain [1 0], which pdf.js paints nothing for', shadingCase(axialShading({ Domain: [1, 0] }))],
+    ['an axial /Domain [0 0]', shadingCase(axialShading({ Domain: [0, 0] }))],
+    ['an axial /Domain of three numbers', shadingCase(axialShading({ Domain: [1, 0, 1] }))],
+    ['an axial /Domain with a reference in it', shadingCase((doc) => axialShading({ Domain: [0, doc.context.register(PDFNumber.of(1))] })(doc))],
+    ['a reversed /Domain in a shading pattern', (doc) => ({
+      content: `/Pattern cs /P0 scn ${FILL_SQUARE}`, resources: { Pattern: { P0: { PatternType: 2, Shading: axialShading({ Domain: [1, 0] })(doc) } } },
+    })],
+    ['a radial /Domain [1 0]', shadingCase(radial({ Domain: [1, 0] }))],
+    ['an axial /Background with an end not extended, which pdf.js paints for `sh`', shadingCase(axialShading({ Coords: [150, 0, 155, 0], Extend: [PDFBool.False, PDFBool.False], Background: [0] }))],
+    ['a radial /Background, which pdf.js ignores when extended', shadingCase(radial({ Background: [0] }))],
+    ['a /Domain past its function\'s', shadingCase(axialShading({ Domain: [0, 2], Function: exponential([1], [0.6]) }))],
+    ['a /ShadingType that is not an integer', shadingCase(axialShading({ ShadingType: PDFNumber.of(2.5) }))],
+    ['the key /CS, which pdf.js reads ahead of /ColorSpace', shadingCase(axialShading({ CS: 'DeviceCMYK' }))],
+  ])('%s', async (_name, build) => {
+    expect(await upload(build)).toEqual(REFUSED);
+    expect(await drawsAlike(build)).toMatch(/shading/);
+  });
+
+  it.each<[string, ColourCase]>([
+    ['an axial shading with no /Domain', shadingCase(axialShading())],
+    ['an axial /Domain [0 1]', shadingCase(axialShading({ Domain: [0, 1] }))],
+    ['a radial /Domain [0 1]', shadingCase(radial({ Domain: [0, 1] }))],
+    ['an axial /Background extended both ways, which nothing shows', shadingCase(axialShading({ Background: [0] }))],
+    ['an axial shading over a stitching function', shadingCase(axialShading({
+      Function: { FunctionType: 3, Domain: [0, 1], Functions: [exponential([0], [0]), exponential([0], [0])], Bounds: [0.5], Encode: [0, 1, 0, 1] },
+    }))],
+  ])('accepts %s', async (_name, build) => {
+    const { bytes } = ok(await upload(build));
+    expect(await ink(bytes)).toBeGreaterThan(0.99);
+  });
+
+  it('refuses a copy made before the rule at the seal', async () => {
+    expect(await sealRefused(await colourPdf(shadingCase(axialShading({ Domain: [1, 0] }))))).toBe(true);
+    expect(await sealRefused(await colourPdf(shadingCase(axialShading({ Domain: [0, 1] }))))).toBe(false);
+  });
+});

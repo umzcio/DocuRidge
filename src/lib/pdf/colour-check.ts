@@ -1,5 +1,5 @@
 /**
- * Functions that pdf.js
+ * Colour spaces, functions and shadings that pdf.js
  * (the signer's view) and PDFium (Chrome and Edge) turn into different
  * colours: the rules `assertResourcesDrawAlike` (resource-check.ts) holds
  * every canonical copy to, when it is made and again at every seal.
@@ -12,7 +12,18 @@
  *     /Domain holding every input (pdf.js does not clamp to it; PDFium
  *     does). The function of a function-based shading (/ShadingType 1) is
  *     exempt: pdf.js never evaluates one (it paints a placeholder), and
- *     Chrome writes such functions for gradients it cannot write otherwise.
+ *     Chrome writes such functions for gradients it cannot write otherwise;
+ *   - an axial or radial shading (/ShadingType 2, 3) only with a /Domain
+ *     that is absent or two direct numbers, the first below the second
+ *     (pdf.js paints nothing for a reversed or empty one, PDFium paints the
+ *     shading), inside the /Domain of its function (pdf.js evaluates an
+ *     exponential function past its domain, PDFium clamps); and a
+ *     /Background only on an axial shading extended both ways, where no
+ *     viewer shows it (pdf.js paints it past an unextended end even for
+ *     `sh`, where other viewers ignore it, and ignores it around an
+ *     extended radial shading, where PDFium paints it). A /ShadingType that
+ *     is not an integer is refused (PDFium truncates it), as is the key
+ *     /CS, which pdf.js alone reads ahead of /ColorSpace.
  *
  * Every indirect object, and the dictionaries and arrays nested in it, is
  * visited, so a colour space in a form's, a pattern's or a glyph's
@@ -208,6 +219,40 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     }
   };
 
+  const checkShading = (dict: PDFDict) => {
+    const type = resolve(dict.get(N('ShadingType')));
+    if (!(type instanceof PDFNumber) || !Number.isInteger(type.asNumber())) refuse('A shading\'s /ShadingType is not an integer');
+    // pdf.js reads /CS ahead of /ColorSpace in a shading; PDFium reads only /ColorSpace.
+    if (dict.get(N('CS'), true) !== undefined) refuse('A shading has the key /CS, which only pdf.js reads');
+    const shadingType = (type as PDFNumber).asNumber();
+    if (shadingType !== 2 && shadingType !== 3) return;
+    let [t0, t1] = [0, 1];
+    const rawDomain = resolve(dict.get(N('Domain')));
+    if (rawDomain !== undefined) {
+      const domain = directNumbers(rawDomain);
+      if (!domain || domain.length !== 2 || !(domain[0]! < domain[1]!)) {
+        return refuse('A shading\'s /Domain is not two direct numbers, the first below the second');
+      }
+      [t0, t1] = domain as [number, number];
+    }
+    if (dict.get(N('Background'), true) !== undefined) {
+      const extend = resolve(dict.get(N('Extend')));
+      const both = extend instanceof PDFArray && extend.size() === 2 && extend.asArray().every((value) => value === PDFBool.True);
+      if (shadingType === 3 || !both) refuse('A shading has a /Background that viewers paint differently');
+    }
+    const raw = resolve(dict.get(N('Function')));
+    const functions = raw instanceof PDFArray ? raw.asArray().map(resolve) : [raw];
+    const space = colourSpaceShape(doc, dict.get(N('ColorSpace')));
+    const outputs = raw instanceof PDFArray ? 1 : space && space !== 'pattern' ? space.components : undefined;
+    for (const fn of functions) {
+      const domain = directNumbers(resolve(dictionaryOf(fn)?.get(N('Domain'))));
+      if (domain && domain.length >= 2 && !(domain[0]! <= t0 && t1 <= domain[1]!)) {
+        refuse('A shading\'s /Domain runs past its function\'s');
+      }
+      checkCalculatorUse(fn, 1, outputs, t0, t1);
+    }
+  };
+
   // Type 4 functions, and whether each is used anywhere but as the
   // /Function of a function-based shading.
   const evaluated = new Set<PDFStream>();
@@ -237,6 +282,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     const shadingType = resolve(dict.get(N('ShadingType')));
     const functionBased = shadingType instanceof PDFNumber && shadingType.asNumber() === 1;
     for (const [key, value] of dict.entries()) noteUse(value, functionBased && key === N('Function'));
+    if (dict.get(N('ShadingType')) !== undefined) checkShading(dict);
   }
   // A Type 4 function pdf.js evaluates: any that is used other than as a
   // function-based shading's /Function, or that nothing names.
