@@ -83,13 +83,14 @@ function tagData(type: string, body: number[]): Uint8Array {
 }
 const u16 = (value: number) => [(value >> 8) & 0xff, value & 0xff];
 const u32 = (value: number) => [(value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff];
-const xyzTag = (x: number, y: number, z: number) => tagData('XYZ ', [...u32(fixed(x)), ...u32(fixed(y)), ...u32(fixed(z))]);
+export const xyzTag = (x: number, y: number, z: number) => tagData('XYZ ', [...u32(fixed(x)), ...u32(fixed(y)), ...u32(fixed(z))]);
 /** A `curv` tag: a gamma (one number) or a table of values 0..1. */
-const curveTag = (curve: number | number[]) => (typeof curve === 'number'
+export const curveTag = (curve: number | number[]) => (typeof curve === 'number'
   ? tagData('curv', [...u32(1), ...u16(Math.round(curve * 256))])
   : tagData('curv', [...u32(curve.length), ...curve.flatMap((v) => u16(Math.round(v * 65535)))]));
 
-function profile(space: string, connection: string, deviceClass: string, tags: Array<[string, Uint8Array]>): Uint8Array {
+/** An ICC profile of the tags given, in order; tags that are one array share its bytes. */
+export function profile(space: string, connection: string, deviceClass: string, tags: Array<[string, Uint8Array]>): Uint8Array {
   const table = 128 + 4 + 12 * tags.length;
   const offsets = new Map<Uint8Array, number>();
   let size = table;

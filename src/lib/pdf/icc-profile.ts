@@ -8,50 +8,79 @@
  * rewrites each to the device space pdf.js uses (colour-check.ts). Copies
  * stored before that rewrite keep their profiles, and rewriting them at the
  * seal would change the bytes their stored hash names. So such a copy seals
- * only when each profile is one whose conversion can shift colours but not
- * turn ink into paper or paper into ink:
+ * only when what PDFium makes of each profile stays close to what pdf.js
+ * shows, colour by colour. That is worked out, not bounded by the profile's
+ * parameters: PDFium hands lcms 8-bit components, so a tone curve is 256
+ * values, each of which is computed here as lcms computes it and set
+ * against the device value pdf.js shows.
  *
- *   - a gray (/N 1) profile that is a single tone curve (`kTRC`), or an RGB
- *     (/N 3) profile that is three tone curves and a matrix (`rTRC gTRC
- *     bTRC`, `rXYZ gXYZ bXYZ`) to the XYZ connection space. A profile with a
- *     lookup-table tag (`A2B0` to `A2B2`, `D2B0` to `D2B3`), which lcms
- *     prefers and which can map any colour to any other, is refused;
- *   - each tone curve, followed by the sRGB encoding PDFium ends with,
- *     never falls; starts dark and ends light; never jumps (two inputs one
- *     8-bit step apart stay within TONE_MAX_STEP steps of each other, so no
- *     two colours a signer sees as one are told apart); and never goes flat
- *     (inputs TONE_SPAN steps apart stay at least TONE_MIN_RISE steps
- *     apart, so no two colours a signer tells apart become one). A reversed
- *     curve, a threshold and a curve that is black to its midpoint all fail;
- *     the gammas of real profiles (1.0 to 2.6, sRGB, L*) pass;
- *   - the matrix sends each primary mostly to itself and white to white
- *     (in linear sRGB: a diagonal of 0.5 to 2.6, the rest between -1.2 and
- *     0.6, each row summing to 1 within 0.4, which admits old profiles whose
- *     primaries were never adapted from D65). sRGB, Adobe RGB, Display P3
- *     and ProPhoto pass; swapped or collapsed primaries fail;
- *   - a CMYK (/N 4) profile is always a lookup table, so its table is read
- *     (`lut8`/`lut16` only, as press profiles are written): paper must be
- *     light and black dark, adding an ink may neither lighten nor darken
- *     in a jump, and black alone must keep darkening (`cmykTableFault`).
+ *   - The profile is read as lcms reads it. lcms keeps only the bytes the
+ *     header's own size field covers and drops a tag that reaches past
+ *     them, so a tag listed first can be one lcms never sees; and it
+ *     refuses a tag named twice. Either refuses the profile here.
+ *   - A gray (/N 1) profile is a single tone curve (`kTRC`), an RGB (/N 3)
+ *     profile three tone curves and a matrix (`rTRC gTRC bTRC`, `rXYZ gXYZ
+ *     bXYZ`) to the XYZ connection space. A profile with a lookup-table
+ *     tag (`A2B0` to `A2B2`, `D2B0` to `D2B3`), which lcms prefers and
+ *     which can map any colour to any other, is refused.
+ *   - Each tone curve, followed by the sRGB encoding PDFium ends with, is
+ *     within a band of the device value (`toneBand`: 3 steps of 255 at
+ *     black and white, where a signer tells paper from ink, up to 31 in
+ *     the mid tones, where the gammas of real profiles part from sRGB's),
+ *     never falls, rises by no more than TONE_MAX_STEP in one step (so
+ *     two colours a signer sees as one stay within a few steps: the bound
+ *     is per step and the band holds what steps add up to), and above the
+ *     darkest tones rises by at least TONE_MIN_RISE over TONE_SPAN steps
+ *     (so two colours a signer tells apart are not made one). Gammas 1.8
+ *     to 2.6, the sRGB and L* curves pass; a reversed curve, a threshold,
+ *     a curve that climbs steeply near white and a linear one fail.
+ *   - The matrix sends each primary mostly to itself and white to white:
+ *     in linear sRGB a diagonal of MATRIX_DIAGONAL, the rest within
+ *     MATRIX_OFF_DIAGONAL, each row summing to 1 within WHITE_TOLERANCE.
+ *     A diagonal that outweighs every other term of its row and column
+ *     cannot bring two primaries to one colour. sRGB, Adobe RGB, Display
+ *     P3, ProPhoto and Rec. 2020 pass; exchanged, collapsed or pushed
+ *     primaries fail.
+ *   - A CMYK (/N 4) profile is refused. It is always lookup tables, and
+ *     what lcms makes of one depends on more of them than the table a
+ *     colour is read through: the black point it compensates for comes
+ *     from a round trip through `B2A0` and `A2B1`, and any tone below that
+ *     black becomes black. Two rounds of sampling such tables were got
+ *     round (a grid node off the sampled lines, a floating-point `D2B0` tag
+ *     lcms prefers). The file can be uploaded again: a new copy holds
+ *     /DeviceCMYK.
  *
- * What passes can still shift colours (Adobe RGB's greens, a CMYK
- * profile's black), as it did before this check; saturated colours outside
- * sRGB can lose contrast. Anything this reader cannot parse is refused: it
- * runs only on copies made before the rewrite, never on an upload.
+ * What passes can still shift colours (Adobe RGB's greens), as it did
+ * before this check, and wide primaries can still take saturated colours
+ * out of sRGB's reach, where they lose contrast. Anything this reader
+ * cannot parse is refused: it runs only on copies made before the rewrite,
+ * never on an upload.
  *
  * Worker-side and pure: no imports at all.
  */
 
-/** Tone-curve bounds, in 8-bit steps of the sRGB-encoded result. */
-const TONE_MAX_STEP = 16;
-const TONE_SPAN = 32;
-const TONE_MIN_RISE = 8;
-/** A CMYK profile's black, alone and with every ink, is at most this 8-bit gray, and falls at least CMYK_BLACK_MIN_FALL per TONE_SPAN steps. */
-const CMYK_BLACK_MAX = 130;
-const CMYK_BLACK_MIN_FALL = 6;
+/** The most a tone curve's result may rise over one 8-bit step of its input, in 8-bit steps. A gamma of 1.8 rises 1.8 at its steepest. */
+const TONE_MAX_STEP = 3;
+/** Above TONE_TOE, the result rises at least TONE_MIN_RISE over TONE_SPAN steps of input. A gamma of 1.8 rises 6 near white. */
+const TONE_SPAN = 8;
+const TONE_MIN_RISE = 3;
+const TONE_TOE = 40;
+/**
+ * How far, in 8-bit steps, a tone curve's result may be from the device
+ * value `i` that pdf.js shows. The gammas of real profiles agree with
+ * sRGB at black and white and part from it between: 1.8 is 19 steps
+ * lighter at mid gray, 2.6 is 18 darker in the shadows.
+ */
+const toneBand = (i: number): number => {
+  const x = i / 255;
+  return 3 + 28 * Math.min(1, x / 0.08, (1 - x) / 0.25);
+};
 
-/** How far from 1 a matrix profile may take each sRGB component of white (D65 primaries left unadapted give 0.83, 1.02, 1.37). */
-const WHITE_TOLERANCE = 0.4;
+/** In linear sRGB, how much of itself each primary keeps, and how much of another it may take or give. ProPhoto's red is 2.03 with -0.73 of green, Wide Gamut RGB's 1.83 with -0.88. */
+const MATRIX_DIAGONAL = [0.6, 2.2] as const;
+const MATRIX_OFF_DIAGONAL = [-0.9, 0.3] as const;
+/** How far from 1 a matrix profile may take each linear sRGB component of white: 10 steps of 255. */
+const WHITE_TOLERANCE = 0.08;
 
 const LOOKUP_TABLE_TAGS = ['A2B0', 'A2B1', 'A2B2', 'D2B0', 'D2B1', 'D2B2', 'D2B3'];
 const SPACE_BY_COMPONENTS: Record<number, string> = { 1: 'GRAY', 3: 'RGB ', 4: 'CMYK' };
@@ -147,18 +176,21 @@ function toneCurve(r: Reader, tag: Tag | undefined): ((x: number) => number) | u
 /**
  * Why a tone curve, read to an sRGB component through `toLinear` (the
  * curve's own result to linear light), could show or hide something, or
- * undefined.
+ * undefined. PDFium gives lcms each component as 8 bits, so these 256
+ * values are every value the curve takes.
  */
 function toneFault(curve: (x: number) => number, toLinear: (v: number) => number): string | undefined {
   const steps = Array.from({ length: 256 }, (_, i) => 255 * srgbEncode(clamp01(toLinear(clamp01(curve(i / 255))))));
   if (steps.some((v) => !Number.isFinite(v))) return 'has a tone curve that cannot be evaluated';
-  if (steps[0]! > 30 || steps[255]! < 225) return 'has a tone curve that does not run from dark to light';
-  for (let i = 1; i < 256; i++) {
+  for (let i = 0; i < 256; i++) {
+    if (Math.abs(steps[i]! - i) > toneBand(i)) {
+      return i === 0 || i === 255 || steps[0]! > steps[255]!
+        ? 'has a tone curve that does not run from dark to light' : 'has a tone curve far from the tones pdf.js shows';
+    }
+    if (i === 0) continue;
     if (steps[i]! < steps[i - 1]! - 1e-6) return 'has a tone curve that falls';
     if (steps[i]! - steps[i - 1]! > TONE_MAX_STEP) return 'has a tone curve that jumps';
-  }
-  for (let i = TONE_SPAN; i < 256; i++) {
-    if (steps[i]! - steps[i - TONE_SPAN]! < TONE_MIN_RISE) return 'has a tone curve that goes flat';
+    if (i >= TONE_TOE && steps[i]! - steps[i - TONE_SPAN]! < TONE_MIN_RISE) return 'has a tone curve that goes flat';
   }
   return undefined;
 }
@@ -170,91 +202,6 @@ function xyz(r: Reader, tag: Tag | undefined): number[] | undefined {
 }
 
 /**
- * A CMYK profile's `A2B0` table, read at the corners and along the edges
- * of its grid: why it could show or hide something, or undefined. Only the
- * `lut8` and `lut16` encodings (`mft1`, `mft2`) with a Lab or XYZ
- * connection space are read; lightness is taken from the first output
- * channel (L, or for XYZ the Y channel) through its output curve.
- */
-function cmykTableFault(r: Reader, tag: Tag | undefined, pcs: string): string | undefined {
-  const unreadable = 'has a lookup table this check cannot read';
-  if (!tag || tag.size < 52) return unreadable;
-  const at = tag.offset;
-  const type = r.text(at);
-  if (type !== 'mft1' && type !== 'mft2') return unreadable;
-  const wide = type === 'mft2';
-  const [inputs, outputs, grid] = [r.u8(at + 8), r.u8(at + 9), r.u8(at + 10)];
-  if (inputs !== 4 || outputs !== 3 || grid < 2) return unreadable;
-  const inputEntries = wide ? r.u16(at + 48) : 256;
-  const outputEntries = wide ? r.u16(at + 50) : 256;
-  if (inputEntries < 2 || outputEntries < 2) return unreadable;
-  const width = wide ? 2 : 1;
-  const tables = at + (wide ? 52 : 48);
-  const clut = tables + inputs * inputEntries * width;
-  const outputTables = clut + grid ** 4 * outputs * width;
-  if (outputTables + outputs * outputEntries * width > at + tag.size) return unreadable;
-  const sample = (offset: number) => (wide ? r.u16(offset) / 65535 : r.u8(offset) / 255);
-  const table = (start: number, entries: number, x: number) => {
-    const position = clamp01(x) * (entries - 1);
-    const i = Math.min(Math.floor(position), entries - 2);
-    const [low, high] = [sample(start + i * width), sample(start + (i + 1) * width)];
-    return low + (high - low) * (position - i);
-  };
-  // The channel that carries lightness: L of Lab, Y of XYZ.
-  const channel = pcs === 'Lab ' ? 0 : 1;
-  /** Lightness (0 to 100) of the device colour `ink` (each 0..1), with the grid interpolated linearly in all four. */
-  const lightness = (ink: number[]): number => {
-    const position = ink.map((v, k) => table(tables + k * inputEntries * width, inputEntries, v) * (grid - 1));
-    const base = position.map((p) => Math.min(Math.floor(p), grid - 2));
-    let value = 0;
-    for (let corner = 0; corner < 16; corner++) {
-      let weight = 1;
-      let index = 0;
-      for (let k = 0; k < 4; k++) {
-        const up = (corner >> k) & 1;
-        const fraction = position[k]! - base[k]!;
-        weight *= up ? fraction : 1 - fraction;
-        index = index * grid + base[k]! + up;
-      }
-      if (weight > 0) value += weight * sample(clut + (index * outputs + channel) * width);
-    }
-    const out = table(outputTables + channel * outputEntries * width, outputEntries, value);
-    // lut16 Lab holds L as 0..100 over 0..0xFF00; XYZ holds Y as 0..1.99997.
-    if (pcs === 'Lab ') return wide ? Math.min(100, (out * 65535) / 652.8) : out * 100;
-    const y = clamp01(out * (65535 / 32768));
-    return y > 0.008856 ? 116 * Math.cbrt(y) - 16 : 903.3 * y;
-  };
-  /** The 8-bit gray a signer would see for that lightness. */
-  const shown = (ink: number[]) => 255 * srgbEncode(clamp01(luminance(lightness(ink))));
-  const paper = shown([0, 0, 0, 0]);
-  if (!(paper >= 225)) return 'has a lookup table whose paper is not light';
-  if (!(shown([1, 1, 1, 1]) <= CMYK_BLACK_MAX) || !(shown([0, 0, 0, 1]) <= CMYK_BLACK_MAX)) return 'has a lookup table whose black is not dark';
-  // Along each ink, from paper and over a mid tone of the other colours:
-  // adding ink may not lighten, nor darken in a jump. Black alone must also
-  // keep darkening (yellow alone hardly marks paper in any profile).
-  for (const others of [0, 0.5]) {
-    for (let k = 0; k < 4; k++) {
-      const steps = Array.from({ length: 256 }, (_, i) => {
-        const ink = [others, others, others, 0];
-        ink[k] = i / 255;
-        return shown(ink);
-      });
-      if (steps.some((v) => !Number.isFinite(v))) return unreadable;
-      for (let i = 1; i < 256; i++) {
-        if (steps[i]! > steps[i - 1]! + 1) return 'has a lookup table that lightens as ink is added';
-        if (steps[i - 1]! - steps[i]! > TONE_MAX_STEP) return 'has a lookup table that jumps';
-      }
-      if (k === 3 && others === 0) {
-        for (let i = TONE_SPAN; i < 256; i++) {
-          if (steps[i - TONE_SPAN]! - steps[i]! < CMYK_BLACK_MIN_FALL) return 'has a lookup table whose black goes flat';
-        }
-      }
-    }
-  }
-  return undefined;
-}
-
-/**
  * Why the ICC profile `bytes`, used for an /ICCBased space of `components`
  * components, could make PDFium show or hide what pdf.js does not (see the
  * module comment), or undefined when it can only shift colours.
@@ -262,7 +209,10 @@ function cmykTableFault(r: Reader, tag: Tag | undefined, pcs: string): string | 
 export function iccProfileFault(bytes: Uint8Array, components: number): string | undefined {
   const malformed = 'cannot be read';
   if (bytes.length < 132) return malformed;
-  const r = new Reader(bytes);
+  // lcms reads no further than the size the header declares.
+  const declared = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0);
+  if (declared < 132) return malformed;
+  const r = new Reader(declared < bytes.length ? bytes.subarray(0, declared) : bytes);
   if (r.text(36) !== 'acsp') return malformed;
   if (r.text(16) !== SPACE_BY_COMPONENTS[components]) return 'is for another colour space than its /N';
   const deviceClass = r.text(12);
@@ -275,11 +225,13 @@ export function iccProfileFault(bytes: Uint8Array, components: number): string |
   for (let i = 0; i < count; i++) {
     const entry = 132 + 12 * i;
     const [name, offset, size] = [r.text(entry), r.u32(entry + 4), r.u32(entry + 8)];
-    if (offset + size > r.length) return malformed;
-    // lcms takes the first tag of a name.
-    if (!tags.has(name)) tags.set(name, { offset, size });
+    // lcms drops a tag that reaches past the declared size and reads the
+    // profile without it, and refuses a profile that names a tag twice.
+    if (offset + size > r.length) return 'holds a tag outside the size it declares';
+    if (tags.has(name)) return 'names a tag twice';
+    tags.set(name, { offset, size });
   }
-  if (components === 4) return cmykTableFault(r, tags.get('A2B0'), pcs);
+  if (components === 4) return 'is a CMYK profile, whose tables this check does not follow';
   if (LOOKUP_TABLE_TAGS.some((name) => tags.has(name))) return 'converts through a lookup table';
   if (components === 1) {
     const curve = toneCurve(r, tags.get('kTRC'));
@@ -302,9 +254,10 @@ export function iccProfileFault(bytes: Uint8Array, components: number): string |
     for (let j = 0; j < 3; j++) {
       const value = XYZ_D50_TO_LINEAR_SRGB[i]!.reduce((acc, m, k) => acc + m * columns[j]![k]!, 0);
       sum += value;
-      if (i === j ? value < 0.5 || value > 2.6 : value < -1.2 || value > 0.6) return 'has primaries far from red, green and blue';
+      const [low, high] = i === j ? MATRIX_DIAGONAL : MATRIX_OFF_DIAGONAL;
+      if (!(value >= low && value <= high)) return 'has primaries far from red, green and blue';
     }
-    if (Math.abs(sum - 1) > WHITE_TOLERANCE) return 'does not keep white white';
+    if (!(Math.abs(sum - 1) <= WHITE_TOLERANCE)) return 'does not keep white white';
   }
   return undefined;
 }
