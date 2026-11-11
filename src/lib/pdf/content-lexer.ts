@@ -1680,15 +1680,17 @@ export function extGStatesSetInText(bytes: Uint8Array, options: { always?: boole
  * /DeviceN space, where each must lie in 0 to 1) and, for an /Indexed
  * space, its highest index (the operand must be an integer up to it);
  * `'pattern'` (operands are a pattern's, checked elsewhere) or `'unknown'`
- * (not checked). `glyphStart` marks the /DeviceGray a Type3 glyph starts
- * in, for as long as the glyph has not set a space or a device colour
- * itself: there a colour may come with up to GLYPH_START_OPERANDS operands,
- * of which both viewers take the first (`colourOperandFault`).
+ * (not checked). `startSurplus` marks the /DeviceGray a stream starts in
+ * where a colour given more operands than that space takes is no
+ * difference between the viewers (a Type3 glyph's, and in PDFium's reading
+ * an /Alpha soft mask's), for as long as the stream has not set a space or
+ * a device colour itself: there a colour may come with up to
+ * START_SURPLUS_OPERANDS operands (`colourOperandFault`).
  */
-export type OperandSpace = { components: number; tint: boolean; high?: number; glyphStart?: true } | 'pattern' | 'unknown';
+export type OperandSpace = { components: number; tint: boolean; high?: number; startSurplus?: true } | 'pattern' | 'unknown';
 
-/** The most operands a colour in a glyph's starting space may have: as many as a device or ICC colour. */
-const GLYPH_START_OPERANDS = 4;
+/** The most operands a colour in such a starting space may have: as many as a device or ICC colour. */
+const START_SURPLUS_OPERANDS = 4;
 /** PDFium keeps the last 16 operands of an operator (`kParamBufSize`); pdf.js keeps them all. */
 const PDFIUM_OPERANDS_KEPT = 16;
 /** Of the operands of `sc` and `SC` PDFium keeps the last four, as many as a device colour has (`Handle_SetColor_Fill`). */
@@ -1938,14 +1940,16 @@ export type ColourFault = 'colour_space_unresolved' | 'colour_operands';
  *     one), the last four for `sc` and `SC` (so it sets none in a /DeviceN
  *     space of five inks).
  *
- * One surplus is taken: in the /DeviceGray a Type3 glyph starts in
- * (`glyphStart`), `sc` or `scn` with up to four numbers. Ghostscript writes
- * a coloured glyph's colours with no `cs` of their own when it converts a
- * page to an ICC space (`0 0.6 0 scn`, meant for the page's space); both
- * viewers start every glyph in /DeviceGray whatever its caller was in, and
- * both take the first operand for the gray. No more than four: PDFium keeps
- * an operator's last 16 operands and pdf.js all of them, so past that the
- * first is not the same number in both.
+ * One surplus is taken: in a starting /DeviceGray marked `startSurplus`,
+ * `sc` or `scn` with up to four numbers. Ghostscript writes a colour with
+ * no `cs` of its own, meant for the page's ICC space (`0 0.6 0 scn`), where
+ * the space is already current at the point the stream is run from. In a
+ * Type3 glyph both viewers start in /DeviceGray whatever the caller was in,
+ * and both take the first operand for the gray. In the group of an /Alpha
+ * soft mask pdf.js starts in the caller's space and PDFium in /DeviceGray,
+ * and the colour is no part of what the mask does (page-content.ts). No
+ * more than four: PDFium keeps an operator's last 16 operands and pdf.js
+ * all of them, so past that the first is not the same number in both.
  *
  * Operands in an `'unknown'` space (one the caller could not resolve, in a
  * stream whose resources it does not know) are not checked.
@@ -1979,7 +1983,7 @@ export function colourOperandFault(program: ColourProgram, context: ColourContex
       if (current === 'pattern' || current === 'unknown') continue;
       const numbers = (payload & SET_NUMBERS) !== 0;
       const unit = (payload & SET_UNIT) !== 0;
-      const surplus = current.glyphStart === true && count > current.components && count <= GLYPH_START_OPERANDS;
+      const surplus = current.startSurplus === true && count > current.components && count <= START_SURPLUS_OPERANDS;
       if (!numbers || (count !== current.components && !surplus) || (current.tint && !unit)) return 'colour_operands';
       const index = ((payload >> INDEX_SHIFT) & INDEX_MASK) - 1;
       if (current.high !== undefined && (index < 0 || index > current.high)) return 'colour_operands';

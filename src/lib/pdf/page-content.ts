@@ -755,8 +755,13 @@ export function assertShadingBackgroundsAgree(doc: PDFDocument, content: CopyCon
 
 /** The colour space both viewers start a page, a pattern cell and a glyph in. */
 const INITIAL_SPACE: OperandSpace = { components: 1, tint: false };
-/** The same for a Type3 glyph, where a colour given too many operands is one both read alike (content-lexer.ts, `OperandSpace`). */
-const GLYPH_INITIAL_SPACE: OperandSpace = { components: 1, tint: false, glyphStart: true };
+/**
+ * The same where a colour given too many operands is no difference between
+ * the viewers (content-lexer.ts, `OperandSpace`): for a Type3 glyph, of
+ * whose operands both take the first, and for the group of an /Alpha soft
+ * mask as PDFium starts it, whose colours no viewer uses.
+ */
+const SURPLUS_INITIAL_SPACE: OperandSpace = { components: 1, tint: false, startSurplus: true };
 /** Forms nested past this many `Do`s are not followed (`assertSealCost` refuses a copy long before). */
 const MAX_COLOUR_DEPTH = 256;
 
@@ -775,11 +780,18 @@ const MAX_COLOUR_DEPTH = 256;
  * then every form it runs with `Do`, in the spaces current at that `Do`,
  * against its own /Resources or, when it has none, its caller's. A soft
  * mask's /G is followed from each `gs` that sets it, both in the spaces
- * current there (pdf.js) and in the initial ones (PDFium). Tiling pattern
- * cells and Type3 glyphs start from the initial space in both viewers, and
- * are followed against their own /Resources. A glyph may give that space
- * the operands of a wider one, as Ghostscript writes a coloured glyph under
- * an ICC page space: both take the first. A glyph whose font has none
+ * current there (pdf.js) and in the initial ones (PDFium). An /Alpha mask
+ * takes only the shape and opacity of what its group paints, never a
+ * colour, so there the initial space may be given the operands of a wider
+ * one: Ghostscript writes such a group's colours with no `cs` of their own
+ * (`0 0 0 scn`) when the page's ICC space is current at the `gs`, which
+ * fits the space pdf.js starts the group in and not PDFium's /DeviceGray,
+ * and paints the same mask in both. A /Luminosity mask, whose colours are
+ * the mask, is held to both spaces as they are. Tiling pattern cells and
+ * Type3 glyphs start from the initial space in both viewers, and are
+ * followed against their own /Resources. A glyph may give that space the
+ * operands of a wider one, as Ghostscript writes a coloured glyph under an
+ * ICC page space: both take the first. A glyph whose font has none
  * may name no colour space: each viewer runs it against the resources of
  * whatever content first showed the font, which this check cannot follow
  * and which need not hold the space the other viewer finds there
@@ -802,7 +814,7 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
     return n;
   };
   const spaceKey = (space: OperandSpace) =>
-    (typeof space === 'string' ? space : `${space.components}${space.tint ? 't' : ''}${space.glyphStart ? 'g' : ''}${space.high ?? ''}`);
+    (typeof space === 'string' ? space : `${space.components}${space.tint ? 't' : ''}${space.startSurplus ? 'g' : ''}${space.high ?? ''}`);
   const followed = new Set<string>();
   let visits = 0;
 
@@ -844,8 +856,10 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
         const mask = isPlainDict(state) ? state.lookup(PDFName.of('SMask')) : undefined;
         const group = isPlainDict(mask) ? mask.lookup(PDFName.of('G')) : undefined;
         if (!(group instanceof PDFStream)) return;
+        // Whatever is not /Luminosity is an alpha mask to both viewers; only the name itself is taken for one here.
+        const initial = isPlainDict(mask) && mask.lookup(PDFName.of('S')) === PDFName.of('Alpha') ? SURPLUS_INITIAL_SPACE : INITIAL_SPACE;
         follow(group, own(group), currentFill, currentStroke, 'soft mask', depth + 1);
-        follow(group, own(group), INITIAL_SPACE, INITIAL_SPACE, 'soft mask', depth + 1);
+        follow(group, own(group), initial, initial, 'soft mask', depth + 1);
       },
     });
     if (fault === 'colour_space_unresolved') throw new ResourceDrawError(`A ${what} sets a colour space its resources do not hold as one viewers build alike`);
@@ -878,7 +892,7 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
       for (const value of procs.values()) {
         const glyph = doc.context.lookup(value);
         if (glyph instanceof PDFStream) {
-          follow(glyph, isPlainDict(resources) ? resources : undefined, GLYPH_INITIAL_SPACE, GLYPH_INITIAL_SPACE, 'Type3 glyph', 0);
+          follow(glyph, isPlainDict(resources) ? resources : undefined, SURPLUS_INITIAL_SPACE, SURPLUS_INITIAL_SPACE, 'Type3 glyph', 0);
         }
       }
     }

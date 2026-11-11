@@ -458,6 +458,44 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
     await expect(colourDocument(masked('1 1 1 sc 0 0 600 800 re f')).then((doc) => assertColourOperandsAgree(doc))).rejects.toBeInstanceOf(ResourceDrawError);
     assertColourOperandsAgree(await colourDocument(masked('1 g 0 0 600 800 re f')));
   });
+
+  // Ghostscript (-dPDFSETTINGS=/printer, UseDeviceIndependentColor) writes the
+  // group of an /Alpha mask so when the page's ICC space is current at the
+  // `gs`: `0 0 0 scn` and no `cs`. That fits the space pdf.js starts the
+  // group in and not the /DeviceGray PDFium does; an alpha mask takes no
+  // colour from its group, and both draw the page alike.
+  describe('an /Alpha soft mask\'s group may give the space it starts in the operands of the page\'s', () => {
+    const group = (doc: PDFDocument, content: string, extra: Record<string, unknown> = {}) =>
+      stream(doc, content, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Group: { S: 'Transparency', CS: 'DeviceRGB' }, Resources: {}, ...extra });
+    const masked = (kind: string, content: string, extra?: (doc: PDFDocument) => Record<string, unknown>): ColourCase => (doc) => ({
+      content: `/DeviceRGB cs 0 0 0 sc /GS0 gs ${FILL_SQUARE}`,
+      resources: { ExtGState: { GS0: { Type: 'ExtGState', SMask: { Type: 'Mask', S: kind, G: group(doc, content, extra?.(doc)) } } } },
+    });
+    const PAINT = '0 0 0 scn 0 0 600 800 re f';
+
+    it('accepts it, at upload and at the seal of an older copy', async () => {
+      const { bytes } = ok(await upload(masked('Alpha', PAINT)));
+      expect(await ink(bytes)).toBeGreaterThan(0.99);
+      expect(await sealRefused(await colourPdf(masked('Alpha', PAINT)))).toBe(false);
+      expect((await upload(masked('Alpha', 'q 0 0.2 0.4 scn 0 0 600 800 re f Q 1 1 1 scn'))).ok).toBe(true);
+    });
+
+    it.each<[string, ColourCase]>([
+      // pdf.js reads red, PDFium white: the colours are the mask.
+      ['a /Luminosity mask that does the same', masked('Luminosity', '1 0 0 scn 0 0 600 800 re f')],
+      ['a mask of another kind, which is an alpha mask to both', masked('Shape', PAINT)],
+      ['an /Alpha mask whose group gives five operands', masked('Alpha', '0 0 0 0 0 scn 0 0 600 800 re f')],
+      ['one that does so after setting a space of its own', masked('Alpha', '/DeviceGray cs 0 0 0 scn 0 0 600 800 re f')],
+      ['one that gives a name', masked('Alpha', '/P0 scn 0 0 600 800 re f')],
+      ['one whose operands do not fit the page\'s space, where pdf.js starts it', masked('Alpha', '0 0 scn 0 0 600 800 re f')],
+      ['a /Luminosity mask set inside an /Alpha mask\'s group, in the space that group started in', masked('Alpha', `${PAINT} /GS1 gs`, (doc) => ({
+        Resources: { ExtGState: { GS1: { SMask: { S: 'Luminosity', G: group(doc, '1 0 0 scn 0 0 600 800 re f') } } } },
+      }))],
+    ])('refuses %s', async (_name, build) => {
+      expect(await upload(build)).toEqual(REFUSED);
+      await expect(colourDocument(build).then((doc) => assertColourOperandsAgree(doc))).rejects.toBeInstanceOf(ResourceDrawError);
+    });
+  });
 });
 
 describe('colour spaces pdf.js and PDFium convert differently', () => {
