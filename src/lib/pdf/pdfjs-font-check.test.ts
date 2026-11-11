@@ -1,14 +1,14 @@
 /**
  * The font rules of the pdf.js check (pdfjs-font-check.ts): a shown glyph
  * pdf.js draws otherwise than its font program does in the viewers built on
- * FreeType is refused at upload and at seal time; fonts the viewers read
- * alike are not.
+ * FreeType, and text that clips in a font pdf.js has no outlines for, are
+ * refused at upload and at seal time; fonts the viewers read alike are not.
  *
  * What FreeType draws for each program here was checked against PDFium 151
  * (pypdfium2); the reader tests (font-*.test.ts) pin it.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { PDFArray, PDFDict, PDFDocument, PDFName } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFName, type PDFRef } from 'pdf-lib';
 import { canonicalizeUploadedPdf } from './canonicalize';
 import { isolatePageContents } from './page-content';
 import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
@@ -20,7 +20,7 @@ import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
 import { appendUprightPages } from './upright-page';
 import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 import {
-  boxTextFont, cffFont, cidTrueTypeFont, fontPagePdf, fontPageStream, trueTypeBox, trueTypeComposite, trueTypeFont,
+  boxTextFont, cffFont, cidTrueTypeFont, fontPagePdf, fontPageStream, helveticaFont, trueTypeBox, trueTypeComposite, trueTypeFont,
   type1Box, type1CFont, type1Font, type1FontDict, type2Box, type Charstring,
 } from './__fixtures__/font-programs';
 
@@ -154,6 +154,94 @@ describe('a TrueType glyph pdf.js\'s repair empties where FreeType draws it is r
   });
 });
 
+describe('text that clips in a font pdf.js has no outlines for is refused', () => {
+  /** Clip to a large glyph, then fill the page: pdf.js clips everything away, PDFium fills the glyph. */
+  const CLIP = 'q BT 7 Tr /F1 600 Tf 1 0 0 1 20 200 Tm (W) Tj ET 0 g 0 0 600 800 re f Q';
+  const junk = (doc: PDFDocument): PDFRef => doc.context.register(doc.context.obj({
+    Type: 'Font', Subtype: 'TrueType', BaseFont: 'Junk', FirstChar: 87, LastChar: 87, Widths: [944], Encoding: 'WinAnsiEncoding',
+    FontDescriptor: doc.context.register(doc.context.obj({
+      Type: 'FontDescriptor', FontName: 'Junk', Flags: 32, FontBBox: [0, -200, 1000, 800], ItalicAngle: 0, Ascent: 800, Descent: -200,
+      CapHeight: 700, StemV: 80, FontFile2: fontPageStream(doc, 'A'.repeat(400)),
+    } as never)),
+  } as never));
+
+  it.each([
+    ['a font that is not embedded', (doc: PDFDocument) => ({ Font: { F1: helveticaFont(doc) } })],
+    ['an embedded font pdf.js falls back from', (doc: PDFDocument) => ({ Font: { F1: junk(doc) } })],
+  ] as Array<[string, Fonts]>)('%s', async (_name, resources) => {
+    expect(await verdict(CLIP, resources)).toMatchObject({ kind: 'clip_text_without_outlines', ...refused });
+  });
+
+  it.each(['4', '5', '6', '7'])('in mode %s', async (mode) => {
+    const result = await verdict(`BT ${mode} Tr /F1 10 Tf (W) Tj ET`, (doc) => ({ Font: { F1: helveticaFont(doc) } }));
+    expect(result).toMatchObject({ kind: 'clip_text_without_outlines', ...refused });
+  });
+
+  it('with the font set by an ExtGState', async () => {
+    const result = await verdict('q /G1 gs BT 7 Tr 1 0 0 1 20 200 Tm (W) Tj ET Q', (doc) => ({
+      ExtGState: { G1: { Type: 'ExtGState', Font: [helveticaFont(doc), 600] } },
+    }));
+    expect(result).toMatchObject({ kind: 'clip_text_without_outlines', ...refused });
+  });
+
+  it('inside a form, which runs in its caller\'s text state', async () => {
+    const result = await verdict('BT 7 Tr /F1 10 Tf ET /Fm Do', (doc) => ({
+      Font: { F1: helveticaFont(doc) },
+      XObject: {
+        Fm: fontPageStream(doc, 'q BT 1 0 0 1 20 200 Tm (W) Tj ET Q', {
+          Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Resources: {},
+        }),
+      },
+    }));
+    expect(result).toMatchObject({ kind: 'clip_text_without_outlines', ...refused });
+  });
+
+  it('in a Type3 glyph\'s procedure and in a pattern cell, which the check reads apart from the page', async () => {
+    const inGlyph = await fontPagePdf('BT /T3 100 Tf 100 500 Td (a) Tj ET', (doc) => ({
+      Font: {
+        T3: doc.context.obj({
+          Type: 'Font', Subtype: 'Type3', FontBBox: [0, 0, 1000, 1000], FontMatrix: [0.001, 0, 0, 0.001, 0, 0],
+          CharProcs: { a: fontPageStream(doc, '1000 0 d0 q BT 7 Tr /H 100 Tf (W) Tj ET Q') },
+          Encoding: { Type: 'Encoding', Differences: [97, 'a'] }, FirstChar: 97, LastChar: 97, Widths: [1000],
+          Resources: { Font: { H: helveticaFont(doc) } },
+        } as never),
+      },
+    }));
+    expect((await checked(inGlyph))?.kind).toBe('clip_text_without_outlines');
+    const inCell = await fontPagePdf('/Pattern cs /P1 scn 0 0 600 800 re f', (doc) => ({
+      Pattern: {
+        P1: fontPageStream(doc, 'q BT 7 Tr /H 100 Tf (W) Tj ET Q', {
+          Type: 'Pattern', PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 600, 800], XStep: 600, YStep: 800,
+          Resources: { Font: { H: helveticaFont(doc) } },
+        }),
+      },
+    }));
+    expect((await checked(inCell))?.kind).toBe('clip_text_without_outlines');
+  });
+
+  it('a Type3 font\'s own glyphs, which pdf.js and PDFium paint without clipping and Ghostscript clips everything by', async () => {
+    const result = await verdict('q BT 7 Tr /T3 100 Tf 100 500 Td (a) Tj ET 0 g 0 0 600 800 re f Q', (doc) => ({
+      Font: {
+        T3: doc.context.obj({
+          Type: 'Font', Subtype: 'Type3', FontBBox: [0, 0, 1000, 1000], FontMatrix: [0.001, 0, 0, 0.001, 0, 0],
+          CharProcs: { a: fontPageStream(doc, '1000 0 d0 0 0 500 500 re f') },
+          Encoding: { Type: 'Encoding', Differences: [97, 'a'] }, FirstChar: 97, LastChar: 97, Widths: [1000], Resources: {},
+        } as never),
+      },
+    }));
+    expect(result).toMatchObject({ kind: 'clip_text_without_outlines', ...refused });
+  });
+
+  it('accepts text that clips in an embedded font pdf.js loads', async () => {
+    expect(await verdict(CLIP, (doc) => ({ Font: { F1: boxTextFont(doc) } }))).toMatchObject(accepted);
+  });
+
+  it('accepts text that does not clip in a font without outlines: filled, invisible, or one pdf.js fell back from', async () => {
+    expect(await verdict('BT /F1 10 Tf 100 500 Td (W) Tj 3 Tr (W) Tj ET', (doc) => ({ Font: { F1: helveticaFont(doc) } }))).toMatchObject(accepted);
+    expect(await verdict('BT /F1 10 Tf 100 500 Td (W) Tj ET', (doc) => ({ Font: { F1: junk(doc) } }))).toMatchObject(accepted);
+  });
+});
+
 describe('a TrueType glyph is compared where each viewer puts it', () => {
   // The glyph starts at x 100 and its bearing says 400: FreeType, and the
   // browser, draw it 300 units to the right of its points.
@@ -266,6 +354,8 @@ describe('a stored copy with such a font is refused at seal time', () => {
   it.each([
     ['a CFF glyph pdf.js empties', show('(B)'), cff([-107, 'callsubr', 'endchar'], chain(11, 107, type2Box()))],
     ['a TrueType glyph its repair empties', show('<0002>'), trueType([trueTypeComposite(1, -2)])],
+    ['text that clips in a font that is not embedded', 'q BT 7 Tr /F1 600 Tf 1 0 0 1 20 200 Tm (W) Tj ET 0 g 0 0 600 800 re f Q',
+      (doc: PDFDocument) => ({ Font: { F1: helveticaFont(doc) } })],
   ] as Array<[string, string, Fonts]>)('%s', async (_name, content, resources) => {
     const stored = await olderCopy(await fontPagePdf(content, resources));
     const err = await seal(stored).catch((e: unknown) => e);

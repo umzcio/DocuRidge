@@ -6,6 +6,7 @@
  * page pixels) unless it says otherwise.
  */
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNull, PDFString, type PDFRef } from 'pdf-lib';
+import { boxTextFont } from './font-programs';
 
 /** The square `100 100 200 200 re` on a 600x800 page, in page pixels from the top-left. */
 export const SQUARE_REGION = { x: 100, y: 500, width: 200, height: 200 };
@@ -461,9 +462,10 @@ export async function sharedContentPagesPdf(pages: number, contentBytes: number,
 
 /**
  * One page that runs `pageContent` against a Form XObject /F1 holding
- * `formContent` (/BBox the whole page, Helvetica as /Helv for both). Built
- * for content that leaves a path or a text clip open where pdf.js carries it
- * into what runs next:
+ * `formContent` (/BBox the whole page; /Helv for both is an embedded font
+ * whose every letter is one rectangle, since text that clips must be in a
+ * font pdf.js has outlines for). Built for content that leaves a path or a
+ * text clip open where pdf.js carries it into what runs next:
  *
  *   - LEFTOVER_PATH_FORM: /F1 ends in an unpainted clockwise square; the page
  *     then clips to the same square (counter-clockwise) and fills it, which
@@ -479,7 +481,7 @@ export async function sharedContentPagesPdf(pages: number, contentBytes: number,
  */
 export async function formCallPdf([pageContent, formContent]: readonly [string, string]): Promise<Uint8Array> {
   const doc = await PDFDocument.create();
-  const font = doc.context.register(doc.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', Encoding: 'WinAnsiEncoding' } as never));
+  const font = boxTextFont(doc);
   const form = stream(doc, formContent, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Resources: { Font: { Helv: font } } });
   page(doc, stream(doc, pageContent), { XObject: { F1: form }, Font: { Helv: font } });
   return save(doc);
@@ -495,7 +497,8 @@ export const TEXT_CLIP_LEFT_OPEN = {
 
 /**
  * One page that runs `pageContent` with /T3 a Type3 font whose one glyph,
- * `a`, is drawn by `glyph` (and /Helv, Helvetica). pdf.js runs a glyph's
+ * `a`, is drawn by `glyph` (and /Helv, an embedded font whose every letter
+ * is one rectangle). pdf.js runs a glyph's
  * procedure on the page's canvas without starting a new path, so a path
  * the page leaves open at a text-show operator is the one the glyph's own
  * `f` fills.
@@ -507,8 +510,7 @@ export async function type3GlyphPdf(pageContent: string, glyph: string): Promise
     CharProcs: { a: stream(doc, glyph) }, Encoding: { Type: 'Encoding', Differences: [97, 'a'] },
     FirstChar: 97, LastChar: 97, Widths: [1000], Resources: {},
   } as never));
-  const helvetica = doc.context.register(doc.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', Encoding: 'WinAnsiEncoding' } as never));
-  page(doc, stream(doc, pageContent), { Font: { T3: font, Helv: helvetica } });
+  page(doc, stream(doc, pageContent), { Font: { T3: font, Helv: boxTextFont(doc) } });
   return save(doc);
 }
 
@@ -597,7 +599,10 @@ export const RUN_IN_TEXT_OBJECT = {
 } as const;
 
 /**
- * One page that shows a large `M` in clipping mode (`7 Tr`), then `a` from
+ * One page that shows a large `M` in clipping mode (`7 Tr`; /Helv is an
+ * embedded font whose `M` is a rectangle over about a third of the square),
+ * then, filling again (`0 Tr`: a Type3 glyph shown in a clipping mode is
+ * refused, since viewers do not agree on what it clips), `a` from
  * /T3, a Type3 font whose glyph runs /Fm from the font's own /Resources,
  * and after the `ET` fills the square, which the `M` clips in every viewer.
  * /Fm is drawn by `form`: with `BT ET` there, pdf.js applies the held clip
@@ -612,8 +617,8 @@ export async function type3GlyphFormPdf(form: string): Promise<Uint8Array> {
     CharProcs: { a: stream(doc, '0 0 d0 /Fm Do') }, Encoding: { Type: 'Encoding', Differences: [97, 'a'] },
     FirstChar: 97, LastChar: 97, Widths: [1000], Resources: { XObject: { Fm: fm } },
   } as never));
-  const helvetica = doc.context.register(doc.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', Encoding: 'WinAnsiEncoding' } as never));
-  page(doc, stream(doc, 'BT /Helv 300 Tf 7 Tr 100 110 Td (M) Tj /T3 10 Tf (a) Tj ET 0 g 100 100 200 200 re f'), { Font: { T3: font, Helv: helvetica } });
+  const helvetica = boxTextFont(doc, [100, 0, 500, 400]);
+  page(doc, stream(doc, 'BT /Helv 300 Tf 7 Tr 100 110 Td (M) Tj 0 Tr /T3 10 Tf (a) Tj ET 0 g 100 100 200 200 re f'), { Font: { T3: font, Helv: helvetica } });
   return save(doc);
 }
 

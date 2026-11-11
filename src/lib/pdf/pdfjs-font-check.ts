@@ -2,7 +2,7 @@
  * The font rules of the pdf.js check (pdfjs-content-check.ts runs them
  * while it has each page's operator lists): what pdf.js draws for a glyph
  * must be what the embedded font program draws in the viewers built on
- * FreeType.
+ * FreeType, and text that clips must have outlines to clip to.
  *
  * pdf.js never draws from an embedded font program as it is. It parses the
  * program, repairs it by its own rules and writes a new one, which the
@@ -58,6 +58,18 @@
  * it treats as one). The page is read after every real page, so it changes
  * nothing pdf.js does for them.
  *
+ * Rule B, text that clips. Text shown in a clipping mode (`Tr` 4 to 7)
+ * clips what follows to its glyphs' outlines. pdf.js has outlines only for
+ * a font whose embedded program it loaded. For one that is not embedded,
+ * or that it fell back from, the signing page clips to nothing, where
+ * PDFium, poppler and Ghostscript clip to a substitute font's glyphs: what
+ * follows, up to the next `Q`, shows in one viewer only. For a Type3 font
+ * the viewers part among themselves (pdf.js, PDFium and poppler paint the
+ * glyphs and do not clip; Ghostscript clips everything away). Such text
+ * refuses the copy (`clip_text_without_outlines`), wherever it is shown:
+ * page content, forms, Type3 glyphs, pattern cells, with the font set by
+ * `Tf` or by an ExtGState.
+ *
  * Not covered: hinting. FreeType runs a TrueType font's instructions when
  * it hints, and PDFium hints small text, so a glyph program can still move
  * points there that pdf.js, which runs none, leaves in place. Nor a font
@@ -85,7 +97,7 @@ export const GLYPH_BOX_TOLERANCE = 0.02;
 
 /** What a font rule found. */
 export interface FontFinding {
-  kind: 'font_glyph_differs' | 'font_glyph_unreadable';
+  kind: 'font_glyph_differs' | 'font_glyph_unreadable' | 'clip_text_without_outlines';
   /** For logs and tests; never shown to users. */
   detail: string;
 }
@@ -407,7 +419,8 @@ export class PdfjsFontCheck {
   /**
    * Read one page's operator lists, the page's own first and then those of
    * the Type3 glyphs it depends on, once pdf.js has sent everything they
-   * need: note every glyph shown in a font with a program.
+   * need: note every glyph shown in a font with a program, and refuse text
+   * that clips in a font without outlines.
    */
   readPage(page: PdfjsPage, lists: OperatorListIR[]): void {
     // A glyph's procedure runs in the state of the text that shows it, which
@@ -467,6 +480,10 @@ export class PdfjsFontCheck {
     // Any mode but fill, stroke, both or neither adds the text to the clip in pdf.js.
     const { mode } = state;
     const clips = !(mode === 0 || mode === 1 || mode === 2 || mode === 3);
+    if (clips && !hasOutlines) {
+      this.find('clip_text_without_outlines', `text shown in clipping mode ${String(mode)} in a font pdf.js has no outlines for`);
+      return;
+    }
     if (!hasOutlines || name === null) return;
     const asPath = clips || state.patternFill || state.patternStroke;
     let use = this.used.get(name);

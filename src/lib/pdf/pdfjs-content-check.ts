@@ -39,9 +39,9 @@
  * repairs change none, and the ones that empty a glyph FreeType draws are
  * silent. So the check compares each glyph a page shows, as pdf.js outlines
  * it, with the same glyph of the original program as FreeType reads it, and
- * refuses a copy where they differ (pdfjs-font-check.ts, which also says
- * how each pdf.js font is traced to its program). The one font warning
- * refused is
+ * refuses a copy where they differ, as it refuses text that clips in a font
+ * pdf.js has no outlines for (pdfjs-font-check.ts, which also says how each
+ * pdf.js font is traced to its program). The one font warning refused is
  * `PDFJS_CHARSTRING_OPERANDS_SHORT`, for a change the comparison of control
  * boxes can miss.
  *
@@ -183,6 +183,7 @@ const PDFJS_CONTENT_ERRORS: Record<PdfjsContentError['kind'], string> = {
   font_operands_short: 'pdf.js cuts short or empties a glyph whose charstring other viewers draw',
   font_glyph_differs: 'pdf.js draws a glyph otherwise than its font program does in other viewers',
   font_glyph_unreadable: 'a glyph pdf.js draws cannot be compared with its font program',
+  clip_text_without_outlines: 'pdf.js clips to text in a font it has no outlines for',
 };
 
 /** What `assertPdfjsDrawsAllContent` reports for an uncoloured pattern painted with no colour. */
@@ -211,7 +212,8 @@ export const PDFJS_UNCOLOURED_PATTERN_WITHOUT_COLOUR = 'an uncoloured (/PaintTyp
  * It throws as well for a font pdf.js and the viewers built on FreeType
  * draw from differently (pdfjs-font-check.ts): a shown glyph whose outline
  * in pdf.js is not the embedded program's, or cannot be compared with it;
- * a CFF charstring pdf.js cuts short for want of operands.
+ * a CFF charstring pdf.js cuts short for want of operands; text shown in a
+ * clipping mode in a font pdf.js has no outlines for.
  */
 export async function assertPdfjsDrawsAllContent(bytes: Uint8Array, doc: PDFDocument): Promise<void> {
   const { warnings, uncolouredWithoutColour, sizedImages, fontFinding } = await runPdfjs(bytes, doc);
