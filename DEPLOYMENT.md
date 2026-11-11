@@ -159,18 +159,52 @@ Flags:
   is sealed, and refused in the same way. That decoding is bounded, every
   stage of a filter chain counted: a copy whose images decode past 2 GiB is
   refused at upload, and so is a version 1
-  to 4 copy when it is sealed; and the version 1 to 4 copies of one envelope
-  may decode 8 GiB of images in all in one seal (about 15 s of the seal job's
-  60 s), past which the seal is refused at once rather than timing out on
-  every retry. Version 5 also runs pdf.js's
+  to 4 copy when it is sealed; and the older copies of one envelope
+  may decode 8 GiB of images in all in one seal, both readings of version 6
+  counted (so about 4 GiB of Flate or LZW image data, and up to about 40 s
+  of the seal job's 60 s for scans that deflate poorly), past which the seal
+  is refused at once rather than timing out on every retry. Version 5 also runs pdf.js's
   evaluator over every page of the copy and refuses one where pdf.js drops
   the rest of a content stream at an operator it throws on (a pattern colour
   naming no pattern, `TJ` with a number, `EI` without an inline image),
   draws a Type3 glyph empty, which other viewers draw, or sets an uncoloured
   tiling pattern with no colour (`/Pattern cs /P0 scn`), which its canvas
   cannot paint; a version 1 to 4 copy is run through the same check when it
-  is sealed, and refused in the same way. These checks add time to a seal of
-  older copies; `--recanonicalize` moves their refusals to send for drafts.)
+  is sealed, and refused in the same way. Version 6 refuses more that pdf.js
+  and PDFium (Chrome, Edge) read differently; SECURITY.md section 3.5 gives
+  each rule and why. In content: operands the two pair with operators
+  differently (a keyword pdf.js does not know after operands, an operator
+  with too few or too many, an operand of the wrong kind, a `null`), a soft
+  mask set inside a text object that runs a text object of its own, a colour
+  operator whose colour space or operands the two read differently, and an
+  inline image whose dictionary, data or end they do. In data: a Flate or
+  LZW stage the two decode differently, in any stream, image or inline
+  image; a stream that is not an image under a filter not all viewers
+  decode; an image, mask or soft mask with less data than its dictionary
+  sizes; an image filter anywhere but last. From pdf.js's own reading of
+  the copy: a tiling pattern, colour space, ExtGState or image it drops or
+  replaces, a shown glyph it outlines otherwise than the embedded font
+  program, and text that clips in a font it has no outlines for. Version 6
+  also rewrites every `/ICCBased` colour space to the space pdf.js reads it
+  as, so a version 6 copy holds no ICC profile: a file with an honest
+  profile (Adobe RGB, a press CMYK profile) is sealed in the device colours
+  the signing page always showed. A version 1 to 5 copy is run through all
+  of these checks when it is sealed, and refused in the same way; it keeps
+  its profiles, which must be ones that can shift colours but neither show
+  nor hide content. Rules that read dictionaries alone run at every seal on
+  copies of any version: `/F`, `/DP`, `/FFilter` or `/FDecodeParms` on a
+  stream, an LZW `/EarlyChange` other than 0 or 1, a `/BitsPerComponent`
+  other than 1, 2, 4, 8 or 16, the numbers of patterns, forms, shadings,
+  functions and Type3 fonts, a tiling pattern's cell that names resources
+  the pattern does not hold, and the colour-space, calculator-function,
+  shading and transfer-function rules. These checks add time to a seal of
+  older copies; `--recanonicalize` moves their refusals to send for drafts.
+  After an upgrade to version 6 every stored copy is an older copy, so the
+  documents of every envelope already sent meet the version 6 checks when
+  it seals: one whose copy fails cannot be sealed, and has to be sent again
+  with a document that passes. Upload now costs more for content-heavy
+  files as well: a copy whose content decodes to 160 MiB takes about 24 s of
+  the upload job's 30 s (`PDF_JOB_TIMEOUT_UPLOAD_MS`), 21 s before.)
 - `--verify`: instead of canonicalizing, reads every stored canonical copy
   and checks it against the sha256 its row records. Rows without a copy are
   counted as `unsettled` and not listed. It never changes a row.
