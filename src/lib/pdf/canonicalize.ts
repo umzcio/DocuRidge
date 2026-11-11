@@ -10,8 +10,9 @@
  * holding only /Producer, and no object the trailer does not reach. Same
  * input, same bytes. Each page's content is first given its own Form
  * XObject, read as pdf.js reads the original (page-content.ts). No XObject
- * keeps an /OC, and every /ICCBased colour space becomes the space pdf.js
- * reads it as (colour-check.ts). The copy that results must then be one
+ * keeps an /OC, every /ICCBased colour space becomes the space pdf.js reads
+ * it as, and no ExtGState keeps a transfer function, which pdf.js applies
+ * only in a browser (colour-check.ts). The copy that results must then be one
  * pdf.js, which signers review it in, and PDFium, which the sealed file is
  * opened in, draw alike: its dictionaries, its content, its stream and
  * image data, and pdf.js's own reading of every page with the fonts it
@@ -27,7 +28,7 @@ import { PDFDocument, PDFString } from 'pdf-lib';
 import { checkPdfStructure } from '../verify/pdf-structure';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
 import { flattenPdfFormAppearances } from './form-appearance';
-import { rewriteIccBasedColourSpaces } from './colour-check';
+import { removeTransferFunctions, rewriteIccBasedColourSpaces } from './colour-check';
 import { CopyCheckError, assertCopyContentDrawsAlike, assertCopyResourcesDrawAlike } from './copy-checks';
 import { isolatePageContents } from './page-content';
 import { pageTreeLeaves, sealedMaxParseObjects } from './page-tree';
@@ -291,6 +292,11 @@ async function writeCanonical(source: PDFDocument): Promise<Uint8Array> {
   // (colour-check.ts). Done before the copy below, which then leaves the
   // profiles behind with everything else the pages no longer reach.
   drawnAlike(() => rewriteIccBasedColourSpaces(drawn));
+  // Nor does the pdf.js that checks the copy apply an ExtGState transfer
+  // function, which Chrome's pdf.js and PDFium do, each in its own shapes:
+  // the copy holds none (colour-check.ts), and the functions are left behind
+  // the same way.
+  await withPdfDecodeBudget(async () => removeTransferFunctions(drawn));
   const out = await PDFDocument.create({ updateMetadata: false });
   // Info is exactly `<< /Producer (DocuRidge) >>`, a literal string
   // (setProducer would write UTF-16 hex).

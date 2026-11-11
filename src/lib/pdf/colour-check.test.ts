@@ -9,11 +9,12 @@
 import { describe, expect, it } from 'vitest';
 import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
-import { assertColourResourcesDrawAlike, colourSpaceShape, rewriteIccBasedColourSpaces } from './colour-check';
+import { assertColourResourcesDrawAlike, colourSpaceShape, removeTransferFunctions, rewriteIccBasedColourSpaces } from './colour-check';
 import { colourOperandFault, colourProgram, type OperandSpace } from './content-lexer';
 import { assertColourOperandsAgree } from './page-content';
 import { SealedContentStructureError } from './page-tree';
 import { PDFJS_COLOUR_SPACE_REPLACED, PDFJS_EXT_GSTATE_DROPPED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
+import { everyContainer } from './pdf-values';
 import { ResourceDrawError, assertResourcesDrawAlike } from './resource-check';
 import { inkFraction, rasterPage } from './__fixtures__/raster';
 import { SQUARE_REGION } from './__fixtures__/divergence-pdf';
@@ -69,7 +70,6 @@ describe('PostScript calculator functions (/FunctionType 4) the two viewers eval
     ['a shading function with `not`', shadingCase((doc) => axialShading({ Function: calculator(doc, '{ pop 0 not }') })(doc))],
     ['an image whose tint transform throws above mid gray', spaceImage((doc) => separation(calculator(doc, '{ dup 0.5 gt { pop pop } if }')), [0, ...Array<number>(63).fill(255)])],
     ['an image whose tint transform uses `not`', spaceImage((doc) => separation(calculator(doc, '{ pop 0 not }')), [255])],
-    ['a transfer function with `not`', stateCase((doc) => ({ GS0: { TR: calculator(doc, '{ pop 0 not }') } }), `/GS0 gs 0 g ${FILL_SQUARE}`)],
   ])('%s', async (_name, build) => {
     expect(await upload(build)).toEqual(REFUSED);
     expect(await drawsAlike(build)).toMatch(/PostScript calculator function/);
@@ -431,29 +431,112 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
 describe('an ExtGState transfer function only one viewer applies is refused', () => {
   const invert = exponential([1], [0]);
   const hidden = `/GS0 gs 0 g ${FILL_SQUARE}`;
+  const sampled = (doc: PDFDocument, samples = [255, 0]) =>
+    stream(doc, new Uint8Array(samples), { FunctionType: 0, Domain: [0, 1], Range: [0, 1], Size: [samples.length], BitsPerSample: 8 });
+  const stitched = (parts: unknown[]) => ({ FunctionType: 3, Domain: [0, 1], Functions: parts, Bounds: parts.slice(1).map((_part, i) => (i + 1) / parts.length), Encode: parts.flatMap(() => [0, 1]) });
   it.each<[string, ColourCase]>([
     ['a /TR of an unknown function type: pdf.js drops the opacity with it', stateCase(() => ({ GS0: { ca: 0, TR: { FunctionType: 7 } } }), hidden)],
     ['a /TR that throws when evaluated', stateCase((doc) => ({ GS0: { ca: 0, TR: calculator(doc, '{ pop pop }') } }), hidden)],
     ['a bad /TR after another ExtGState hid the box', stateCase(() => ({ GS0: { ca: 0 }, GS1: { ca: 1, TR: { FunctionType: 7 } } }), `/GS0 gs /GS1 gs 0 g ${FILL_SQUARE}`)],
     ['a /TR array of three', stateCase(() => ({ GS0: { ca: 0, TR: ['Identity', 'Identity', 'Identity'] } }), hidden)],
     ['a /TR that is no function', stateCase(() => ({ GS0: { ca: 0, TR: 5 } }), hidden)],
-    ['a stitched /TR over an unknown function type', stateCase(() => ({ GS0: { TR: { FunctionType: 3, Domain: [0, 1], Functions: [{ FunctionType: 9 }], Bounds: [], Encode: [0, 1] } } }), hidden)],
+    ['a stitched /TR over an unknown function type', stateCase(() => ({ GS0: { TR: stitched([{ FunctionType: 9 }]) } }), hidden)],
     ['a /TR2 function, which PDFium applies and pdf.js ignores', stateCase(() => ({ GS0: { TR2: invert } }), hidden)],
     ['a /TR function beside /TR2 /Default, which PDFium ignores', stateCase(() => ({ GS0: { TR2: 'Default', TR: invert } }), hidden)],
+    ['a calculator /TR with `not`', stateCase((doc) => ({ GS0: { TR: calculator(doc, '{ pop 0 not }') } }), hidden)],
+    ['a /TR function in an ExtGState no resources list', (doc) => ({ content: `0 g ${FILL_SQUARE}`, resources: { Properties: { P0: { Spare: stream(doc, '', { Holder: [{ TR: invert }] }) } } } })],
+    ['a stitched /TR that names its parts more often than is followed', stateCase((doc) => {
+      const wide = (part: unknown) => doc.context.register(doc.context.obj(stitched(Array<unknown>(8).fill(part)) as never));
+      return { GS0: { TR: wide(wide(wide(wide(wide(invert))))) } };
+    }, hidden)],
   ])('%s', async (_name, build) => {
     expect(await upload(build)).toEqual(REFUSED);
     expect(await drawsAlike(build)).toMatch(/ExtGState|PostScript calculator function/);
   });
 
+  // A function every viewer builds is still drawn three ways. pdf.js applies
+  // one only as a canvas filter, which its node build (the upload check's)
+  // lacks: under an inverting /TR the box is black there and white in PDFium
+  // and Chrome's pdf.js (PDFium 151 and Chromium, measured). PDFium ignores
+  // an array of one, which pdf.js applies, and pdf.js in a browser stops
+  // drawing the page when a function stands among /Identity entries. So the
+  // copy is written without the function, and every viewer draws the box as
+  // the content colours it.
+  const withoutTransfer = async (build: ColourCase) => {
+    const { bytes } = ok(await upload(build));
+    for (const { dict } of everyContainer(await PDFDocument.load(bytes))) {
+      expect(dict?.get(PDFName.of('TR'), true)).toBeUndefined();
+      expect(dict?.get(PDFName.of('FunctionType'), true)).toBeUndefined();
+    }
+    return bytes;
+  };
+  it.each<[string, ColourCase]>([
+    ['an inverting exponential /TR', stateCase(() => ({ GS0: { TR: invert } }), hidden)],
+    ['an exponential /TR that leaves black as it is', stateCase(() => ({ GS0: { TR: exponential([0], [1]) } }), hidden)],
+    ['a sampled /TR, as Ghostscript writes `settransfer`', stateCase((doc) => ({ GS0: { Type: 'ExtGState', TR: sampled(doc) } }), hidden)],
+    ['three sampled functions and /Identity, as Ghostscript writes `setcolortransfer`', stateCase((doc) => ({ GS0: { Type: 'ExtGState', TR: [sampled(doc), sampled(doc, [0, 128]), sampled(doc), 'Identity'] } }), hidden)],
+    ['a stitched /TR', stateCase(() => ({ GS0: { TR: stitched([invert, invert]) } }), hidden)],
+    ['a calculator /TR both viewers compute alike', stateCase((doc) => ({ GS0: { TR: calculator(doc, '{ 1 exch sub }') } }), hidden)],
+    ['a /TR array of one function, which PDFium ignores and pdf.js applies', stateCase(() => ({ GS0: { TR: [invert] } }), hidden)],
+    ['four /TR functions', stateCase(() => ({ GS0: { TR: [invert, invert, invert, invert] } }), hidden)],
+    ['a /TR function among /Identity entries', stateCase(() => ({ GS0: { TR: [invert, 'Identity', exponential([0], [1]), 'Identity'] } }), hidden)],
+    ['a /TR function in a form\'s ExtGState', (doc) => ({
+      content: '/Fx Do',
+      resources: { XObject: { Fx: stream(doc, hidden, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Resources: { ExtGState: { GS0: { TR: invert } } } }) } },
+    })],
+    ['one ExtGState with a /TR function under two names', (doc) => {
+      const state = doc.context.register(doc.context.obj({ TR: invert }));
+      return { content: `/GS1 gs 0 g ${FILL_SQUARE}`, resources: { ExtGState: { GS0: state, GS1: state } } };
+    }],
+  ])('writes the copy without %s', async (_name, build) => {
+    expect(await ink(await withoutTransfer(build))).toBeGreaterThan(0.99);
+    // The file as uploaded, which is what a copy made before the rewrite holds, is refused.
+    expect(await drawsAlike(build)).toMatch(/An ExtGState has a transfer function \(\/TR\) other than \/Identity or \/Default/);
+  });
+
+  it('keeps the rest of an ExtGState whose /TR function it removes', async () => {
+    const bytes = await withoutTransfer(stateCase(() => ({ GS0: { ca: 0, TR: invert } }), hidden));
+    expect(await ink(bytes)).toBeLessThan(0.01);
+    const kept = await withoutTransfer(stateCase(() => ({ GS0: { ca: 0 }, GS1: { ca: 1, TR: invert } }), `/GS0 gs /GS1 gs 0 g ${FILL_SQUARE}`));
+    expect(await ink(kept)).toBeGreaterThan(0.99);
+  });
+
+  it('removes only a /TR a `gs` can name, and leaves what the copy is refused for', async () => {
+    const doc = await colourDocument(() => ({
+      content: hidden,
+      resources: {
+        ExtGState: {
+          GS0: { LW: 2, TR: invert },
+          GS1: { TR: { FunctionType: 7 } },
+          GS2: { TR2: 'Default', TR: invert },
+          GS3: { TR2: invert },
+          GS4: { TR: ['Identity', 'Identity', 'Identity'] },
+          GS5: { TR: [invert, invert] },
+          GS6: { TR: 'Identity' },
+          GS7: { TR: ['Identity'] },
+        },
+        Properties: { P0: { TR: invert } },
+      },
+    }));
+    removeTransferFunctions(doc);
+    const resources = doc.getPage(0).node.Resources()!;
+    const keys = (dict: PDFDict) => dict.keys().map((key) => key.decodeText());
+    const states = resources.lookup(PDFName.of('ExtGState'), PDFDict);
+    expect(states.keys().map((name) => keys(states.lookup(name, PDFDict)))).toEqual([['LW'], ['TR'], ['TR2', 'TR'], ['TR2'], ['TR'], ['TR'], ['TR'], ['TR']]);
+    expect(keys(resources.lookup(PDFName.of('Properties'), PDFDict).lookup(PDFName.of('P0'), PDFDict))).toEqual(['TR']);
+  });
+
   it.each<[string, ColourCase]>([
     ['no /TR', stateCase(() => ({ GS0: { CA: 1 } }), hidden)],
     ['/TR /Identity', stateCase(() => ({ GS0: { TR: 'Identity' } }), hidden)],
+    ['/TR /Default', stateCase(() => ({ GS0: { TR: 'Default' } }), hidden)],
     ['/TR2 /Default, as Adobe applications write it', stateCase(() => ({ GS0: { TR2: 'Default', BG2: 'Default', UCR2: 'Default', SA: true, OP: false } }), hidden)],
-    ['an exponential /TR', stateCase(() => ({ GS0: { TR: exponential([0], [1]) } }), hidden)],
-    ['four /TR functions', stateCase(() => ({ GS0: { TR: [exponential([0], [1]), 'Identity', exponential([0], [1]), 'Identity'] } }), hidden)],
-    ['a calculator /TR both viewers compute alike', stateCase((doc) => ({ GS0: { TR: calculator(doc, '{ 0.5 mul }') } }), hidden)],
-  ])('accepts %s', async (_name, build) => {
-    expect((await upload(build)).ok).toBe(true);
+    ['/TR2 /Default beside /TR /Identity', stateCase(() => ({ GS0: { TR2: 'Default', TR: 'Identity' } }), hidden)],
+    ['a /TR array of one /Identity', stateCase(() => ({ GS0: { TR: ['Identity'] } }), hidden)],
+    ['a /TR array of four /Identity', stateCase(() => ({ GS0: { TR: ['Identity', 'Identity', 'Identity', 'Identity'] } }), hidden)],
+  ])('accepts %s as it is', async (_name, build) => {
+    expect(await drawsAlike(build)).toBe('ok');
+    expect(await ink(ok(await upload(build)).bytes)).toBeGreaterThan(0.99);
   });
 
   it('pins pdf.js\'s warning for an ExtGState it drops', async () => {
@@ -483,6 +566,7 @@ describe('an ExtGState transfer function only one viewer applies is refused', ()
 
   it('refuses a copy made before the rule at the seal', async () => {
     expect(await sealRefused(await colourPdf(stateCase(() => ({ GS0: { ca: 0, TR: { FunctionType: 7 } } }), hidden)))).toBe(true);
+    expect(await sealRefused(await colourPdf(stateCase(() => ({ GS0: { TR: invert } }), hidden)))).toBe(true);
     expect(await sealRefused(await colourPdf(stateCase(() => ({ GS0: { TR: 'Identity' } }), hidden)))).toBe(false);
   });
 });

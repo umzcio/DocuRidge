@@ -3,7 +3,7 @@
  * (the signer's view) and PDFium (Chrome and Edge) turn into different
  * colours: the rules `assertResourcesDrawAlike` (resource-check.ts) holds
  * every canonical copy to, when it is made and again at every seal, and the
- * one rewrite canonicalization makes so that most of them never arise.
+ * two rewrites canonicalization makes so that most of them never arise.
  *
  * pdf.js 4.10 ignores ICC profiles: an /ICCBased space is its /Alternate
  * when that has /N components, else the device space of /N. PDFium converts
@@ -49,12 +49,17 @@
  *     extended radial shading, where PDFium paints it). A /ShadingType that
  *     is not an integer is refused (PDFium truncates it), as is the key
  *     /CS, which pdf.js alone reads ahead of /ColorSpace;
- *   - an ExtGState transfer function: /TR2 only /Default or /Identity, and
+ *   - no ExtGState transfer function: /TR2 only /Default or /Identity, and
  *     then no /TR function (PDFium reads /TR2 and ignores /TR beside it,
- *     pdf.js reads only /TR); /TR only /Identity, /Default, one function or
- *     an array of one or four, each /Identity or a function of type 0, 2, 3
- *     or 4 (pdf.js throws on any other and drops the whole ExtGState, with
- *     its opacity and soft mask; PDFium ignores just the /TR).
+ *     pdf.js reads only /TR); /TR only /Identity, /Default or an array of
+ *     one or four /Identity. pdf.js applies a function only as a canvas
+ *     filter, which its node build (the upload check's) lacks, as would a
+ *     browser whose canvas has no `filter`, so it draws unchanged what
+ *     PDFium and Chrome's pdf.js draw through the function; and on one it
+ *     cannot build pdf.js drops the whole ExtGState, with its opacity and
+ *     soft mask, where PDFium ignores just the /TR. A new copy holds none:
+ *     `removeTransferFunctions` takes out the ones a real tool writes, and
+ *     the rest are refused.
  *
  * Every indirect object, and the dictionaries and arrays nested in it, is
  * visited, so a colour space in a form's, a pattern's or a glyph's
@@ -80,6 +85,8 @@ const DEVICE_BY_COMPONENTS: Record<number, string> = { 1: 'DeviceGray', 3: 'Devi
 const DEFAULT_SPACES: ReadonlyArray<readonly [string, number]> = [['DefaultGray', 1], ['DefaultRGB', 3], ['DefaultCMYK', 4]];
 /** Nesting of colour spaces (an /Indexed over a /Separation over ...) and of stitched functions this check follows. */
 const MAX_SPACE_DEPTH = 8;
+/** Functions followed in the transfer functions of one document, the parts of stitched ones counted each time they are named. */
+const MAX_TRANSFER_PARTS = 4096;
 
 const nameOf = (value: unknown): string | undefined => (value instanceof PDFName ? value.decodeText() : undefined);
 
@@ -160,14 +167,15 @@ function deviceComponents(doc: PDFDocument, value: PDFObject | undefined): numbe
   return family instanceof PDFName && DEVICE_COMPONENTS.has(family.decodeText()) ? shape.components : undefined;
 }
 
+/** The transfer functions that set nothing in any viewer: the two names, not an array of them. */
+const isNoTransfer = (value: PDFObject | undefined) => value === N('Identity') || value === N('Default');
+
 /**
- * Throws `ResourceDrawError` unless every colour space, function, shading
- * and transfer function of `doc` is one pdf.js and PDFium turn into the same
- * colours (see the module comment). Called by `assertResourcesDrawAlike`,
- * so on every canonical copy, when it is written and at every seal, under a
- * decode budget.
+ * What the colour rules and the transfer-function rewrite both read of
+ * `doc`: its Type 4 functions, each shown once to be one both viewers
+ * compute alike, and which transfer functions pdf.js builds.
  */
-export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
+function functionReaders(doc: PDFDocument) {
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
   const refuse = (message: string): never => {
     throw new ResourceDrawError(message);
@@ -204,6 +212,44 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       refuse('A PostScript calculator function (/FunctionType 4) does not fit the inputs and outputs of its use');
     }
   };
+
+  /**
+   * Throws unless `value` is a transfer function pdf.js builds, of type 0, 2
+   * or 3, or a calculator function both viewers compute alike. On any other
+   * pdf.js throws, and drops the whole ExtGState with its opacity and soft
+   * mask, where PDFium ignores just the /TR.
+   */
+  let transferParts = 0;
+  const checkTransferFunction = (value: PDFObject | undefined, depth: number): void => {
+    const unbuildable = (): never => refuse('An ExtGState has a transfer function (/TR) that is not a function pdf.js builds');
+    const dict = dictionaryOf(value);
+    const type = resolve(dict?.get(N('FunctionType')));
+    const functionType = type instanceof PDFNumber ? type.asNumber() : NaN;
+    if (!dict || ![0, 2, 3, 4].includes(functionType) || depth > MAX_SPACE_DEPTH) return unbuildable();
+    // A stitching function can name the same parts over again at every level.
+    if (++transferParts > MAX_TRANSFER_PARTS) return unbuildable();
+    if (functionType === 4) {
+      if (!isType4(value)) return unbuildable();
+      if (depth === 0) checkCalculatorUse(value, 1, 1, 0, 1);
+      else calculator(value);
+    } else if (functionType === 3) {
+      const parts = resolve(dict.get(N('Functions')));
+      if (!(parts instanceof PDFArray)) return unbuildable();
+      for (const part of parts.asArray()) checkTransferFunction(resolve(part), depth + 1);
+    }
+  };
+  return { resolve, refuse, isType4, calculator, checkCalculatorUse, checkTransferFunction };
+}
+
+/**
+ * Throws `ResourceDrawError` unless every colour space, function, shading
+ * and transfer function of `doc` is one pdf.js and PDFium turn into the same
+ * colours (see the module comment). Called by `assertResourcesDrawAlike`,
+ * so on every canonical copy, when it is written and at every seal, under a
+ * decode budget.
+ */
+export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
+  const { resolve, refuse, isType4, calculator, checkCalculatorUse } = functionReaders(doc);
 
   const profiles = new Map<PDFStream, string | undefined>();
   const checkIccBased = (space: PDFArray) => {
@@ -260,40 +306,34 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     }
   };
 
-  const checkTransferFunction = (value: PDFObject | undefined, depth: number): void => {
-    const unbuildable = (): never => refuse('An ExtGState has a transfer function (/TR) that is not a function pdf.js builds');
-    const dict = dictionaryOf(value);
-    const type = resolve(dict?.get(N('FunctionType')));
-    const functionType = type instanceof PDFNumber ? type.asNumber() : NaN;
-    if (!dict || ![0, 2, 3, 4].includes(functionType) || depth > MAX_SPACE_DEPTH) return unbuildable();
-    if (functionType === 4) {
-      if (!isType4(value)) return unbuildable();
-      if (depth === 0) checkCalculatorUse(value, 1, 1, 0, 1);
-      else calculator(value);
-    } else if (functionType === 3) {
-      const parts = resolve(dict.get(N('Functions')));
-      if (!(parts instanceof PDFArray)) return unbuildable();
-      for (const part of parts.asArray()) checkTransferFunction(resolve(part), depth + 1);
-    }
-  };
+  // No transfer function, even one both viewers build. pdf.js applies one
+  // only as a canvas filter (`ctx.filter`, an SVG feComponentTransfer), which
+  // its node build, the one the upload check runs, does not have, nor would
+  // a browser whose canvas has no `filter`: there a box under an inverting
+  // /TR is black, where PDFium and Chrome's pdf.js draw it white, and no
+  // warning says so. The shapes part further: PDFium ignores an array of
+  // fewer than three, pdf.js applies an array of one and, given a function
+  // among /Identity entries, fails to draw the page in a browser. What is
+  // left sets nothing in any viewer. Canonicalization takes the functions
+  // real tools write out of the copy first (`removeTransferFunctions`), so
+  // this refuses the ones it leaves and a copy made before it did.
   const transferStates = new Set<PDFDict>();
   const checkTransfer = (state: PDFDict) => {
     if (transferStates.has(state)) return;
     transferStates.add(state);
-    const none = (value: PDFObject | undefined) => value === N('Identity') || value === N('Default');
     const second = state.get(N('TR2'), true);
     const first = state.get(N('TR'), true);
     if (second !== undefined) {
-      if (!none(resolve(second))) refuse('An ExtGState has a /TR2 other than /Default or /Identity, which pdf.js ignores');
-      if (first !== undefined && !none(resolve(first))) refuse('An ExtGState has a /TR function beside /TR2, which PDFium ignores');
+      if (!isNoTransfer(resolve(second))) refuse('An ExtGState has a /TR2 other than /Default or /Identity, which pdf.js ignores');
+      if (first !== undefined && !isNoTransfer(resolve(first))) refuse('An ExtGState has a /TR function beside /TR2, which PDFium ignores');
       return;
     }
     if (first === undefined) return;
     const value = resolve(first);
-    if (none(value)) return;
-    const entries = value instanceof PDFArray ? value.asArray().map(resolve) : [value];
-    if (entries.length !== 1 && entries.length !== 4) refuse('An ExtGState has a transfer function (/TR) of neither one nor four functions');
-    for (const entry of entries) if (entry !== N('Identity')) checkTransferFunction(entry, 0);
+    if (isNoTransfer(value)) return;
+    const entries = value instanceof PDFArray ? value.asArray().map(resolve) : undefined;
+    const identities = entries !== undefined && (entries.length === 1 || entries.length === 4) && entries.every((entry) => entry === N('Identity'));
+    if (!identities) refuse('An ExtGState has a transfer function (/TR) other than /Identity or /Default, which viewers apply differently');
   };
 
   const checkImage = (dict: PDFDict) => {
@@ -377,6 +417,55 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
   // function-based shading's /Function, or that nothing names.
   for (const fn of calculatorStreams) {
     if (evaluated.has(fn) || !placeholderOnly.has(fn)) calculator(fn);
+  }
+}
+
+/**
+ * Take out of `doc` every ExtGState transfer function (/TR) that is one
+ * function, or an array of one or four entries each /Identity or a function,
+ * of the kinds pdf.js builds (`checkTransferFunction`): what a real tool
+ * writes (Ghostscript, for PostScript that calls `settransfer` or
+ * `setcolortransfer`, writes sampled functions so). The viewers apply such a
+ * function differently or not at all (see `checkTransfer`), and the node
+ * build of pdf.js that checks the copy never does, so the copy is drawn
+ * without it everywhere, as that check sees it. The cost is the one the
+ * /ICCBased rewrite has: such a file is sealed in the colours its content
+ * names, not the ones its transfer function turned them into.
+ *
+ * Only the dictionaries a `gs` can name are changed, the entries of an
+ * /ExtGState resource dictionary, and only a /TR with no /TR2 beside it.
+ * Anything else (a /TR pdf.js cannot build, an array of another length, a
+ * /TR2 function) is left as it is, for `assertColourResourcesDrawAlike` to
+ * refuse in the copy if the pages still reach it. Run on the pages
+ * canonicalization has drawn, before they are copied into the file that is
+ * written: the functions are then unreachable and are not copied. Decodes
+ * calculator functions: run under a decode budget.
+ */
+export function removeTransferFunctions(doc: PDFDocument): void {
+  const { resolve, checkTransferFunction } = functionReaders(doc);
+  const seen = new Set<PDFDict>();
+  for (const { dict } of everyContainer(doc)) {
+    const states = resolve(dict?.get(N('ExtGState')));
+    if (!isPlainDict(states)) continue;
+    for (const listed of states.values()) {
+      const state = resolve(listed);
+      if (!isPlainDict(state) || seen.has(state)) continue;
+      seen.add(state);
+      const first = state.get(N('TR'), true);
+      if (first === undefined || state.get(N('TR2'), true) !== undefined) continue;
+      const value = resolve(first);
+      if (isNoTransfer(value)) continue;
+      const entries = value instanceof PDFArray ? value.asArray().map(resolve) : [value];
+      const functions = entries.filter((entry) => entry !== N('Identity'));
+      if ((entries.length !== 1 && entries.length !== 4) || functions.length === 0) continue;
+      try {
+        for (const fn of functions) checkTransferFunction(fn, 0);
+      } catch (err) {
+        if (err instanceof ResourceDrawError) continue;
+        throw err;
+      }
+      state.delete(N('TR'));
+    }
   }
 }
 

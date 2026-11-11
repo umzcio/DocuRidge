@@ -120,7 +120,9 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      replaces, a shown glyph it outlines otherwise than its font program
  *      does in FreeType, and text that clips in a font it has no outlines
  *      for. And every /ICCBased colour space is rewritten to the space
- *      pdf.js reads it as, so a version 6 copy carries no ICC profile.
+ *      pdf.js reads it as, and an ExtGState's transfer function (/TR) is
+ *      removed, so a version 6 copy carries no ICC profile and no transfer
+ *      function.
  *      Copies of earlier versions were held to none of these, so the seal
  *      runs all of them on such a copy (`assertCopyContentDrawsAlike`) and
  *      refuses one that fails. Their profiles stay, as rewriting them would
@@ -137,7 +139,8 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      (pattern-resources.ts); and the colour rules of colour-check.ts
  *      (/CalGray, a /Lab image's /Decode, /Default* spaces, /Separation
  *      /None, PostScript calculator functions, a shading's /Domain and
- *      /Background, an ExtGState's /TR and /TR2).
+ *      /Background, an ExtGState's /TR and /TR2, which may be no
+ *      function at all).
  */
 export const CURRENT_CANONICAL_VERSION = 6;
 
