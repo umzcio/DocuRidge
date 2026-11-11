@@ -28,6 +28,10 @@ function primaries(rows: number[][]): { r: number[]; g: number[]; b: number[] } 
 const PROPHOTO = { r: [0.7977, 0.288, 0], g: [0.1352, 0.7119, 0], b: [0.0313, 0.0001, 0.8249] };
 const ADOBE_RGB = { r: [0.6097, 0.3111, 0.0195], g: [0.2053, 0.6257, 0.0609], b: [0.1492, 0.0632, 0.7446] };
 const DISPLAY_P3 = { r: [0.5151, 0.2412, -0.0011], g: [0.292, 0.6922, 0.0419], b: [0.1571, 0.0666, 0.7841] };
+/** Apple's Generic RGB Profile and the Color LCD profile of a panel about sRGB's size (both gamma 1.8), and a wide-gamut desktop display's (gamma 1.96). */
+const GENERIC_RGB = { r: [0.4543, 0.2419, 0.0149], g: [0.3533, 0.6736, 0.0906], b: [0.1566, 0.0845, 0.7196] };
+const COLOR_LCD = { r: [0.3944, 0.2266, 0.0268], g: [0.4146, 0.6785, 0.1099], b: [0.1552, 0.0952, 0.6881] };
+const WIDE_DISPLAY = { r: [0.4465, 0.2171, 0.0044], g: [0.3807, 0.7198, 0.0713], b: [0.1371, 0.0631, 0.7492] };
 const WHITE = xyzTag(0.9642, 1, 0.8249);
 
 describe('iccProfileFault: profiles that can shift colours but neither show nor hide', () => {
@@ -43,6 +47,11 @@ describe('iccProfileFault: profiles that can shift colours but neither show nor 
     ['RGB, the sRGB curve', rgbProfile(table(srgbCurve)), 3],
     ['RGB, primaries a hair off sRGB\'s, as its profiles differ among themselves', rgbProfile(2.2, primaries([[1.0005, -0.0006, 0.0001], [0.0004, 0.9996, 0], [0, -0.0005, 1.0005]])), 3],
     ['RGB, primaries inside sRGB\'s that mix a little', rgbProfile(2.2, primaries([[0.9, 0.1, 0], [0.05, 0.9, 0.05], [0, 0.1, 0.9]])), 3],
+    // Primaries just past sRGB's. PDFium cuts what falls outside off, and the colours it cuts to one are
+    // less apart on the signing page than an eye tells: (0, 35, 30) and (4, 35, 30) under Generic RGB.
+    ['RGB, primaries a hundredth past sRGB\'s red', rgbProfile(2.2, primaries([[1.01, -0.01, 0], [0, 1, 0], [0, 0, 1]])), 3],
+    ['RGB, Apple\'s Generic RGB Profile, as Macs attached to screenshots and PDFs', rgbProfile(1.8, GENERIC_RGB), 3],
+    ['RGB, the Color LCD profile of a panel of sRGB\'s size', rgbProfile(1.8, COLOR_LCD), 3],
     ['a profile with bytes after the size it declares, which lcms does not read', Uint8Array.from([...grayProfile(), 1, 2, 3, 4]), 1],
   ])('%s', (_name, profile, components) => {
     expect(iccProfileFault(profile, components)).toBeUndefined();
@@ -71,7 +80,10 @@ describe('iccProfileFault: profiles that can', () => {
     ['Adobe RGB\'s primaries', rgbProfile(2.2, ADOBE_RGB), 3, /primaries past sRGB/],
     ['ProPhoto\'s primaries and gamma', rgbProfile(1.8, PROPHOTO), 3, /primaries past sRGB/],
     ['Display P3\'s primaries', rgbProfile(table(srgbCurve), DISPLAY_P3), 3, /primaries past sRGB/],
-    ['primaries a hundredth past sRGB\'s red', rgbProfile(2.2, primaries([[1.01, -0.01, 0], [0, 1, 0], [0, 0, 1]])), 3, /primaries past sRGB/],
+    // (150, 40, 0) is (150, 40, 17) there: an orange on an orange a signer tells apart.
+    ['a wide-gamut display\'s primaries', rgbProfile(1.96, WIDE_DISPLAY), 3, /primaries past sRGB/],
+    ['primaries a twentieth past sRGB\'s red', rgbProfile(2.2, primaries([[1.05, -0.05, 0], [0, 1, 0], [0, 0, 1]])), 3, /primaries past sRGB/],
+    ['primaries with no inverse', rgbProfile(2.2, primaries([[0.6, 0.2, 0.2], [0.2, 0.6, 0.2], [0.4, 0.4, 0.4]])), 3, /primaries/],
     ['primaries that send white past white', rgbProfile(2.2, primaries([[1, 0.05, 0], [0, 1, 0], [0, 0, 1]])), 3, /primaries past sRGB/],
     ['exchanged primaries', rgbProfile(2.2, SWAPPED_PRIMARIES), 3, /primaries far from/],
     ['primaries collapsed to gray', rgbProfile(2.2, { r: [0.3214, 0.3333, 0.275], g: [0.3214, 0.3333, 0.275], b: [0.3214, 0.3333, 0.275] }), 3, /primaries far from/],

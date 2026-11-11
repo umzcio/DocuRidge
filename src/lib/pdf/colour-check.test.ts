@@ -47,6 +47,10 @@ const ink = async (bytes: Uint8Array) => inkFraction(await rasterPage(bytes), SQ
 const sealRefused = async (original: Uint8Array) =>
   (await sealOne(await olderCopy(original)).catch((e: unknown) => e)) instanceof SealedContentStructureError;
 
+/** The primaries of Apple's Generic RGB Profile and of Adobe RGB (1998), as their profiles hold them. */
+const GENERIC_RGB = { r: [0.4543, 0.2419, 0.0149], g: [0.3533, 0.6736, 0.0906], b: [0.1566, 0.0845, 0.7196] };
+const ADOBE_RGB = { r: [0.6097, 0.3111, 0.0195], g: [0.2053, 0.6257, 0.0609], b: [0.1492, 0.0632, 0.7446] };
+
 /** The tint transform of a two-ink /DeviceN space, as Adobe's PDF library writes them (`cvr`, `roll`, `index`). */
 const TWO_INK_MIX = '{ 2 copy 0.9 mul 1.000000 cvr exch sub exch 0.2 mul 1.000000 cvr exch sub mul 1.000000 cvr exch sub 3 1 roll '
   + '2 copy 0.1 mul 1.0 exch sub exch 0.64 mul 1.0 exch sub mul 1.0 exch sub 3 1 roll '
@@ -509,6 +513,8 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
       ['a tone curve black to its midpoint, which merges what a signer tells apart', spaceFill((doc) => iccBased(doc, grayProfile(TONE.flat), 1), '/CS0 cs 0 sc'), /far from the tones|goes flat/],
       ['a linear gray profile, in which two blacks a signer sees as one are far apart', spaceFill((doc) => iccBased(doc, grayProfile(1), 1), '/CS0 cs 0 sc'), /far from the tones|jumps/],
       ['exchanged primaries', spaceFill((doc) => iccBased(doc, rgbProfile(TONE.gamma22, SWAPPED_PRIMARIES), 3), '/CS0 cs 0 0 0 sc'), /primaries/],
+      ['Apple\'s Generic RGB Profile, whose primaries lie just past sRGB\'s', spaceFill((doc) => iccBased(doc, rgbProfile(1.8, GENERIC_RGB), 3), '/CS0 cs 0 0 0 sc'), 'ok'],
+      ['Adobe RGB, in which PDFium brings to one colours a signer sees apart', spaceFill((doc) => iccBased(doc, rgbProfile(2.2, ADOBE_RGB), 3), '/CS0 cs 0 0 0 sc'), /primaries past sRGB/],
       ['a CMYK profile, however its table reads', spaceFill((doc) => iccBased(doc, cmykProfile(), 4, { Alternate: 'DeviceCMYK' }), '/CS0 cs 0 0 0 1 sc'), /CMYK profile/],
       ['something that is no profile', spaceFill((doc) => ['ICCBased', stream(doc, 'not a profile', { N: 3 })], '/CS0 cs 0 0 0 sc'), /cannot be read/],
       ['a gray profile under /N 3', spaceFill((doc) => iccBased(doc, grayProfile(), 3), '/CS0 cs 0 0 0 sc'), /another colour space/],
