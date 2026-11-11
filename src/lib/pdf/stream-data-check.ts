@@ -1,13 +1,14 @@
 /**
  * The data of a canonical copy's streams, read as pdf.js (the signer's
  * view) reads it and as PDFium (Chrome, Edge) does, wherever the two can be
- * told apart without drawing: every stream that is not only an image.
- * Image XObjects have their own check (`assertImagesDecodeAlike`,
- * resource-check.ts), which this one stands beside: both run when a copy is
- * made, and at seal time on a copy an earlier canonicalizer wrote.
+ * told apart without drawing: every stream that is not only an image, and
+ * every inline image in content. Image XObjects have their own check
+ * (`assertImagesDecodeAlike`, resource-check.ts), which this one stands
+ * beside: both run when a copy is made, and at seal time on a copy an
+ * earlier canonicalizer wrote.
  *
- * pdf.js decodes a form, a pattern cell, a glyph, a font program, an
- * /Indexed lookup table, a function's samples, a CMap or an ICC profile
+ * Streams. pdf.js decodes a form, a pattern cell, a glyph, a font program,
+ * an /Indexed lookup table, a function's samples, a CMap or an ICC profile
  * through whatever filters its dictionary names, leniently; PDFium decodes
  * the same bytes with zlib and its own LZW reader, which stop where pdf.js
  * reads on, and leaves a filter it does not know, or an image filter, to an
@@ -16,35 +17,59 @@
  * as pdf.js does, by their full names, and each of its Flate and LZW stages
  * must read alike in both, in full (strict-decode.ts).
  *
+ * Inline images. Content is copied byte for byte, an inline image's data
+ * with it, so that data is held to what an Image XObject's is: it decodes
+ * as pdf.js decodes it, its Flate and LZW stages read alike in both, and it
+ * holds every byte its dictionary sizes (pdf.js pads missing rows black,
+ * PDFium white after some filters and in some colour spaces). And it ends
+ * where PDFium ends it, which content-lexer.ts cannot tell for filtered
+ * data or a colour space named through the resources (`checkInlineImage`).
+ * One thing stays out of reach: where an inline image whose only filter is
+ * an image filter (DCT, CCITT) ends in PDFium, which sizes it by running
+ * that decoder. Ghostscript writes small bitmaps that way, so they are
+ * accepted as pdf.js ends them.
+ *
  * Worker-side: pdf-lib, node:zlib (through strict-decode.ts) and the
  * modules named above. No prisma, env, crypto, audit or logger imports, and
  * no file reads.
  */
 
-import { PDFName, PDFRawStream, type PDFDocument, type PDFRef } from 'pdf-lib';
+import { PDFDict, PDFName, PDFRawStream, PDFStream, type PDFDocument, type PDFRef } from 'pdf-lib';
+import { inlineImagesOf, storedInlineDataEnds, type InlineImageRead } from './content-lexer';
 import { PdfDecodeLimitError, chargePdfDecode, getPdfDecodeLimits, withPdfDecodeBudget } from './decode-limits';
+import { contentStreamsOf } from './page-content';
 import { imagesUsedOnlyAsImages } from './pdfjs-content-check';
-import { ResourceDrawError, decodableStages, decodeStage, stageReadsAlike, type DecodableStage } from './resource-check';
+import {
+  ResourceDrawError, componentCount, decodableStages, decodeStage, stageReadsAlike, type DecodableStage,
+} from './resource-check';
+import { inflateToEnd } from './strict-decode';
 
 const N = (name: string) => PDFName.of(name);
 const IMAGE = N('Image');
 const SUBTYPE = N('Subtype');
 /** Filters whose data is read twice. */
 const STRICT_FILTERS = new Set(['FlateDecode', 'LZWDecode']);
+/** Image filters an inline image may end with (content-lexer.ts lets no other through). */
+const INLINE_CODECS = new Set(['DCTDecode', 'CCITTFaxDecode']);
+
+const isPdfWhiteSpace = (c: number) => c === 0x00 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d || c === 0x20;
 
 /**
- * Throws `ResourceDrawError` when a stream of `doc` holds data pdf.js and
- * PDFium would read differently (see the module comment), and
- * `PdfDecodeLimitError` past the decode limits. Every stream is decoded once
- * as pdf.js reads it, under the limits every other decode is held to, and
- * its Flate and LZW stages once more as PDFium reads them, which puts out
- * no more: the budget is twice the document total, so a copy that passed
- * the other checks is not refused for its size here.
+ * Throws `ResourceDrawError` when a stream of `doc`, or an inline image in
+ * its content, holds data pdf.js and PDFium would read differently (see the
+ * module comment), and `PdfDecodeLimitError` past the decode limits. Every
+ * stream is decoded once as pdf.js reads it, under the limits every other
+ * decode is held to, and its Flate and LZW stages once more as PDFium reads
+ * them, which puts out no more: the budget is twice the document total, so
+ * a copy that passed the other checks is not refused for its size here.
+ * The inline images have a budget of their own, of the same size: their
+ * content streams are decoded once more to find them, and their data twice.
  */
 export async function assertStreamDataReadsAlike(doc: PDFDocument): Promise<void> {
   const limits = getPdfDecodeLimits();
   const twice = { maxStreamBytes: limits.maxStreamBytes, maxTotalBytes: 2 * limits.maxTotalBytes };
   await withPdfDecodeBudget(() => assertStreamsReadAlike(doc), twice);
+  await withPdfDecodeBudget(() => assertInlineImagesReadAlike(doc), twice);
 }
 
 /** The streams both viewers decode only as images: Image XObjects and their /Mask and /SMask streams, with no other use. */
@@ -92,4 +117,115 @@ async function assertStreamsReadAlike(doc: PDFDocument): Promise<void> {
       data = decoded;
     }
   }
+}
+
+async function assertInlineImagesReadAlike(doc: PDFDocument): Promise<void> {
+  for (const { bytes, resources } of contentStreamsOf(doc)) {
+    // No `BI`, no inline image: most content is not read a second time.
+    if (Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).indexOf('BI') < 0) continue;
+    const images = inlineImagesOf(bytes);
+    if (!images) throw new ResourceDrawError('A content stream cannot be read to its end');
+    for (const image of images) await checkInlineImage(doc, bytes, image, resources);
+  }
+}
+
+/** The components of the colour space `name` in `resources`, as an inline image names one. */
+function namedComponents(doc: PDFDocument, resources: PDFDict | undefined, name: string): number {
+  const spaces = resources?.lookup(N('ColorSpace'));
+  const components = spaces instanceof PDFDict && !(spaces instanceof PDFStream) ? componentCount(doc, spaces.get(N(name))) : undefined;
+  if (components === undefined) {
+    throw new ResourceDrawError('An inline image names a colour space its content stream\'s own resources do not hold');
+  }
+  return components;
+}
+
+/**
+ * Where the encoded data of an inline image's first filter ends, counted
+ * from the image's first data byte, or undefined when it does not end the
+ * way both viewers end it. PDFium runs that one decoder over the rest of
+ * the content stream and takes what it consumes: a zlib stream to its
+ * checksum, LZW to its end-of-data code, ASCII85 to the first byte that is
+ * neither a digit of it nor white space, ASCIIHex to the first `>`,
+ * RunLength to its end-of-data byte. Data without its end mark runs on
+ * into the operators after the image there, so the mark is required, in the
+ * one spelling both read (`~>` with nothing between).
+ */
+function encodedEnd(filter: string, data: Uint8Array): number | undefined {
+  if (filter === 'ASCIIHexDecode') {
+    const end = data.indexOf(0x3e);
+    return end < 0 ? undefined : end + 1;
+  }
+  if (filter === 'ASCII85Decode') {
+    for (let i = 0; i < data.length; i++) {
+      const c = data[i]!;
+      if ((c >= 0x21 && c <= 0x75) || c === 0x7a || c === 0x0a || c === 0x0d || c === 0x20 || c === 0x09) continue;
+      return c === 0x7e && data[i + 1] === 0x3e ? i + 2 : undefined;
+    }
+    return undefined;
+  }
+  if (filter === 'RunLengthDecode') {
+    for (let i = 0; i < data.length;) {
+      const run = data[i]!;
+      if (run === 128) return i + 1;
+      i += run < 128 ? run + 2 : 2;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * An inline image's data must draw alike (see the module comment). `bytes`
+ * is the content stream, `image` what content-lexer.ts read of it, which
+ * has already held its dictionary, its filters' names and parameters, and
+ * the `EI` after the data pdf.js takes, to the rules it can check alone.
+ * Here:
+ *
+ *   - stored data in a colour space named through `resources` is exactly
+ *     the bytes the dictionary sizes (`storedInlineDataEnds`);
+ *   - filtered data ends where its first filter's encoding ends, with only
+ *     white space between that and the `EI` (`encodedEnd`; for Flate and
+ *     LZW, where the strict reading ends), so PDFium, which takes what its
+ *     decoder consumes and then the next `EI`, ends the image at the same
+ *     `EI` as pdf.js. A zlib stream must be whole and sound here: PDFium
+ *     would read a broken one on into the content after the image;
+ *   - each stage decodes as pdf.js decodes it, in full, a Flate or LZW
+ *     stage to the same bytes as PDFium reads, and the last gives at least
+ *     the bytes the dictionary sizes. An image filter in the last place is
+ *     left to the viewers' decoders, the stages before it decoded in full.
+ */
+async function checkInlineImage(doc: PDFDocument, bytes: Uint8Array, image: InlineImageRead, resources: PDFDict | undefined): Promise<void> {
+  const what = 'An inline image\'s data';
+  const components = image.components ?? namedComponents(doc, resources, image.space!);
+  const data = bytes.subarray(image.start, image.start + image.length);
+  if (image.filters.length === 0) {
+    if (!storedInlineDataEnds(bytes, image, components)) throw new ResourceDrawError(`${what} is not the bytes its dictionary sizes`);
+    return;
+  }
+  const codec = INLINE_CODECS.has(image.filters[image.filters.length - 1]!);
+  const stages = (codec ? image.filters.slice(0, -1) : image.filters).map((name, i): DecodableStage => ({ name, early: image.early[i]! }));
+  let current: Uint8Array = data;
+  for (const [i, stage] of stages.entries()) {
+    const decoded = decodedStage(doc, stage, current, what);
+    let end: number | undefined;
+    if (i === 0 && stage.name === 'FlateDecode') {
+      // PDFium inflates from the image's first byte to the end of the
+      // zlib stream, whatever follows; that must be what pdf.js decoded.
+      const inflated = inflateToEnd(bytes.subarray(image.start), Math.max(1, decoded.length));
+      chargePdfDecode(decoded.length);
+      if (!inflated || Buffer.compare(inflated.out, decoded) !== 0) throw readDifference(what);
+      end = inflated.consumed;
+    } else {
+      const reading = await stageReadsAlike(stage, current, decoded, true);
+      chargePdfDecode(reading.bytes);
+      if (!reading.alike) throw readDifference(what);
+      end = i > 0 ? undefined : stage.name === 'LZWDecode' ? reading.consumed : encodedEnd(stage.name, current);
+    }
+    if (i === 0) {
+      const ends = end !== undefined && end <= data.length && data.subarray(end).every(isPdfWhiteSpace);
+      if (!ends) throw new ResourceDrawError(`${what} does not end where its encoding does`);
+    }
+    current = decoded;
+  }
+  const size = Math.ceil((image.width * components * image.bits) / 8) * image.height;
+  if (!codec && current.length < size) throw new ResourceDrawError('An inline image has less data than its dictionary sizes');
 }

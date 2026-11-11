@@ -1,18 +1,21 @@
 /**
  * Stream data pdf.js (the signer's view) and PDFium (Chrome, Edge) read
  * differently is refused at upload and at seal time: lenient Flate and LZW
- * data, LZW /EarlyChange, /F on any stream, images whose data ends early or
- * fails to decode, and sample sizes PDFium does not draw. The readings in comments were measured with
+ * data, LZW /EarlyChange, /F on any stream, images and inline images whose
+ * data ends early, fails to decode or ends in the wrong place, and sample
+ * sizes PDFium does not draw. The readings in comments were measured with
  * pdf.js 4.10 and pypdfium2 on the copies an earlier canonicalizer accepted
  * (see __fixtures__/stream-data-pdf.ts).
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { PDFDocument, PDFNull, PDFNumber, PDFString } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
+import { INLINE_IMAGE_BITS, graphicsStateBalance, inlineImagesOf } from './content-lexer';
 import { PdfDecodeLimitError } from './decode-limits';
 import { isolatePageContents } from './page-content';
 import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
-import { ResourceDrawError, assertImagesDecodeAlike, assertResourcesDrawAlike } from './resource-check';
+import { PDFJS_CONTENT_SEAL_MESSAGE, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
+import { IMAGE_BITS, ResourceDrawError, assertImagesDecodeAlike, assertResourcesDrawAlike } from './resource-check';
 import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
 import { assertStreamDataReadsAlike } from './stream-data-check';
 import { appendUprightPages } from './upright-page';
@@ -20,14 +23,16 @@ import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 import { SQUARE_REGION } from './__fixtures__/divergence-pdf';
 import { pageInk } from './__fixtures__/raster';
 import {
-  BLACK_JPEG, BLACK_SQUARE, DRAW_IMAGE, LzwCodes, asciiHex, filled, flate, flateThenBadBlocks, flateWithBadEmptyEnd,
-  flateWithEarlyMatch, formPdf, imagePdf, lzwEncoded, lzwEndThenStored, lzwForEarlyChange2, lzwLiterals,
+  BLACK_JPEG, BLACK_SQUARE, DRAW_IMAGE, LzwCodes, asciiHex, contentPdf, filled, flate, flateThenBadBlocks, flateWithBadEmptyEnd,
+  flateWithEarlyMatch, formPdf, imagePdf, inlineImage, lzwEncoded, lzwEndThenStored, lzwForEarlyChange2, lzwLiterals,
   lzwStartingInTable, pagePdf, runLength, streamOf, withWrongChecksum,
 } from './__fixtures__/stream-data-pdf';
 
 const latin1 = (text: string) => Buffer.from(text, 'latin1');
 const REFUSED = { ok: false, key: 'unreadable_pdf' };
 const RESOURCES_MESSAGE = "A document's canonical copy has content that viewers would draw differently, so it cannot be sealed.";
+const GRAPHICS_MESSAGE =
+  "A document's canonical copy has content that would hide or move the signatures and field values drawn on it, so it cannot be sealed.";
 
 function accepted(result: CanonicalizeResult): Uint8Array {
   if (!result.ok) throw new Error(`expected a canonical file, got the refusal ${result.key}`);
@@ -402,5 +407,208 @@ describe('/BitsPerComponent PDFium does not draw (find_019jiPqsWkjQLWikdZEG7FED)
       expect(() => assertResourcesDrawAlike(doc)).toThrow(ResourceDrawError);
     }
     await sealRefuses(cases[0]![1], RESOURCES_MESSAGE, true);
+  });
+
+  it('keeps the two lists of sample sizes equal', () => {
+    expect([...INLINE_IMAGE_BITS]).toEqual([...IMAGE_BITS]);
+  });
+});
+
+const GRAY_INLINE = '/CS /G /BPC 8';
+
+describe('inline image data (find_01Xac5K2b47BbVx1RjVdfsZe, find_01BjBE4oWgqkA4HN7RYz2yFy)', () => {
+  const inPage = (content: Uint8Array): Pdf => () => contentPdf(content);
+  const inForm = (content: Uint8Array): Pdf => () => contentPdf(content, { inForm: true });
+  const shortFlate = inlineImage(`/W 40 /H 40 ${GRAY_INLINE} /F /Fl`, flate(filled(800, 0xff)));
+  const early2 = inlineImage(`/W 20 /H 38 ${GRAY_INLINE} /F /LZW /DP << /EarlyChange 2 >>`, lzwForEarlyChange2(0xff, 90, 760));
+  const corrupt = inlineImage(`/W 100 /H 100 ${GRAY_INLINE} /F /Fl`, flateThenBadBlocks(filled(5000, 0)));
+  const corruptSmall = inlineImage(`/W 10 /H 10 ${GRAY_INLINE} /F /Fl`, flateThenBadBlocks(filled(50, 0)));
+  const cases: Array<[string, Pdf]> = [
+    // pdf.js 0.00, PDFium 0.67.
+    ['an inline LZW image with /EarlyChange 2', inPage(early2)],
+    ['one inside a Form XObject', inForm(early2)],
+    ['an inline LZW image with /EarlyChange null', inPage(inlineImage(`/W 20 /H 38 ${GRAY_INLINE} /F /LZW /DP << /EarlyChange null >>`, lzwLiterals(filled(760, 0))))],
+    ['an inline LZW image whose /DP is an array', inPage(inlineImage(`/W 20 /H 38 ${GRAY_INLINE} /F /LZW /DP [ << >> ]`, lzwLiterals(filled(760, 0))))],
+    // Short data: pdf.js pads white (0.00), PDFium black (0.50).
+    ['an inline Flate gray image with half its rows', inPage(shortFlate)],
+    ['one inside a Form XObject', inForm(shortFlate)],
+    ['an inline Flate RGB image with half its rows', inPage(inlineImage('/W 20 /H 20 /CS /RGB /BPC 8 /F /Fl', flate(filled(600, 0xff))))],
+    ['an inline Flate CMYK image with half its rows', inPage(inlineImage('/W 20 /H 20 /CS /CMYK /BPC 8 /F /Fl', flate(filled(800, 0))))],
+    ['an inline LZW gray image with half its rows', inPage(inlineImage(`/W 40 /H 40 ${GRAY_INLINE} /F /LZW`, lzwLiterals(filled(800, 0xff))))],
+    ['an inline RunLength gray image with half its rows', inPage(inlineImage(`/W 40 /H 40 ${GRAY_INLINE} /F /RL`, runLength(filled(800, 0xff))))],
+    ['an inline ASCIIHex gray image with half its rows', inPage(inlineImage(`/W 40 /H 40 ${GRAY_INLINE} /F /AHx`, asciiHex(filled(800, 0xff))))],
+    // Corrupt Flate data: pdf.js drops the image (0.00), PDFium draws the rows before the fault (1.00).
+    ['an inline Flate image whose data ends in bad blocks', inPage(corrupt)],
+    ['one inside a Form XObject', inForm(corrupt)],
+    ['a small one, which pdf.js decodes inside the operator list', inPage(corruptSmall)],
+    ['an inline Flate image whose data opens with a match before any output', inPage(inlineImage(`/W 80 /H 80 ${GRAY_INLINE} /F /Fl`, flateWithEarlyMatch(filled(6397, 0xff))))],
+    ['an inline LZW image whose data starts with a table code', inPage(inlineImage(`/W 20 /H 20 ${GRAY_INLINE} /F /LZW`, lzwStartingInTable(filled(399, 0))))],
+    ['an inline Flate image with a wrong checksum, which PDFium would read on past', inPage(inlineImage(`/W 10 /H 10 ${GRAY_INLINE} /F /Fl`, withWrongChecksum(flate(filled(100, 0)))))],
+    ['an inline image with a /Predictor', inPage(inlineImage(`/W 10 /H 10 ${GRAY_INLINE} /F /Fl /DP << /Predictor 12 /Columns 10 >>`, flate(filled(110, 0))))],
+    // Filters PDFium cannot size inline data by, or does not know there.
+    ['an inline image under /JBIG2Decode', inPage(inlineImage(`/W 10 /H 10 ${GRAY_INLINE} /F /JBIG2Decode`, filled(100, 0)))],
+    ['an inline image under an unknown filter', inPage(inlineImage(`/W 10 /H 10 ${GRAY_INLINE} /F /Nope`, filled(100, 0)))],
+    ['an inline image with an image filter that is not the last', inPage(inlineImage(`/W 10 /H 10 ${GRAY_INLINE} /F [/DCT /AHx]`, asciiHex(filled(100, 0))))],
+    ['an inline image of 3 bits per component', inPage(inlineImage('/W 8 /H 8 /CS /G /BPC 3 /F /Fl', flate(filled(24, 0xff)), { before: BLACK_SQUARE }))],
+    ['an inline image mask of 8 bits per component', inPage(inlineImage('/IM true /W 8 /H 8 /BPC 8', filled(8, 0), { before: '0 g ' }))],
+    ['an inline image with a fractional width', inPage(inlineImage(`/W 2.5 /H 2 ${GRAY_INLINE}`, filled(6, 0)))],
+  ];
+  refusesEach(cases);
+
+  acceptsEach([
+    ['an inline Flate image', inPage(inlineImage(`/W 100 /H 100 ${GRAY_INLINE} /F /Fl`, flate(filled(10000, 0)))), 1],
+    ['one inside a Form XObject', inForm(inlineImage(`/W 100 /H 100 ${GRAY_INLINE} /F /Fl`, flate(filled(10000, 0)))), 1],
+    ['an inline LZW image', inPage(inlineImage(`/W 40 /H 40 ${GRAY_INLINE} /F /LZW`, lzwEncoded(filled(1600, 0)))), 1],
+    ['an inline LZW image under /EarlyChange 0', inPage(inlineImage(`/W 40 /H 40 ${GRAY_INLINE} /F /LZW /DP << /EarlyChange 0 >>`, lzwEncoded(filled(1600, 0), 0))), 1],
+    ['an inline RunLength image', inPage(inlineImage(`/W 40 /H 40 ${GRAY_INLINE} /F /RL`, runLength(filled(1600, 0)))), 1],
+    ['an inline ASCIIHex image', inPage(inlineImage(`/W 40 /H 40 ${GRAY_INLINE} /F /AHx`, asciiHex(filled(1600, 0)))), 1],
+    ['an inline ASCIIHex over Flate image, by its full filter names', inPage(inlineImage(
+      `/W 40 /H 40 ${GRAY_INLINE} /Filter [/ASCIIHexDecode /FlateDecode]`, asciiHex(flate(filled(1600, 0))),
+    )), 1],
+    ['an inline DCT image, left to the viewers', inPage(inlineImage(`/W 64 /H 64 ${GRAY_INLINE} /F /DCT`, BLACK_JPEG)), 1],
+  ]);
+
+  it('refuses them at seal time in a copy an earlier canonicalizer wrote', async () => {
+    await sealRefuses(inPage(shortFlate));
+    // pdf.js's own warning for the image it drops comes first.
+    await sealRefuses(inForm(corrupt), PDFJS_CONTENT_SEAL_MESSAGE);
+    // A rule of the content lexer's own fails the content check before either.
+    await sealRefuses(inPage(early2), GRAPHICS_MESSAGE);
+  });
+
+  it('takes pdf.js\'s word for an inline image it drops, and not for the stub of an Image XObject', async () => {
+    // pdf.js warns from the image's decode, apart from the operator list.
+    const large = await contentPdf(corrupt);
+    const largeErr = await assertPdfjsDrawsAllContent(large, await PDFDocument.load(large)).catch((e: unknown) => e);
+    expect(largeErr).toBeInstanceOf(PdfjsContentError);
+    expect((largeErr as PdfjsContentError).kind).toBe('inline_image_dropped');
+    expect((largeErr as PdfjsContentError).warning).toBe('Unable to decode image "img_p0_1": "FormatError: Unknown block type in flate stream".');
+    // A small one in page content is decoded inside the operator list.
+    const small = await contentPdf(corruptSmall);
+    const smallErr = await assertPdfjsDrawsAllContent(small, await PDFDocument.load(small)).catch((e: unknown) => e);
+    expect((smallErr as PdfjsContentError).kind).toBe('inline_image_dropped');
+    expect((smallErr as PdfjsContentError).warning).toBe('Unable to decode inline image: "FormatError: Unknown block type in flate stream".');
+    // An honest Image XObject is checked through a one-pixel stub of 64
+    // bytes of its data, which fails the same way and says nothing of it.
+    const honest = await imagePdf(flate(filled(300 * 200, 0x80).map((v, i) => (v + i * 7) & 0xff)), { ...GRAY, Width: 300, Height: 200, Filter: 'FlateDecode' });
+    const doc = await PDFDocument.load(honest);
+    expect((await pdfjsEvaluatorWarnings(honest, doc)).some((warning) => warning.startsWith('Unable to decode image "'))).toBe(true);
+    await assertPdfjsDrawsAllContent(honest, doc);
+    // Nor when pdf.js paints the image many times through one operator, which does not carry its size.
+    const tiled = await imagePdf(flate(filled(300 * 200, 0x80).map((v, i) => (v + i * 7) & 0xff)), {
+      ...GRAY, Width: 300, Height: 200, Filter: 'FlateDecode',
+    }, Array.from({ length: 12 }, (_, i) => `q 20 0 0 20 ${100 + 20 * i} 100 cm /Im0 Do Q`).join(' '));
+    await assertPdfjsDrawsAllContent(tiled, await PDFDocument.load(tiled));
+    accepted(await canonicalizeUploadedPdf(tiled));
+  });
+});
+
+describe('where an inline image ends (find_01Fy6ApcyDCzyTa9xxm33T4c)', () => {
+  const balance = (content: string | Uint8Array) => graphicsStateBalance(typeof content === 'string' ? latin1(content) : content);
+  /** 60 bytes of stored data that hold an `EI`, operators and a comment. */
+  const planted = (space: string) => {
+    const inner = 'aa EI 0 g 100 100 200 200 re f %';
+    return Buffer.concat([latin1(`q 1 0 0 1 0 0 cm BI /W 60 /H 1 /CS ${space} /BPC 8 ID ${inner}${'x'.repeat(60 - inner.length)}`), latin1(' EI Q\n')]);
+  };
+  const named = (doc: PDFDocument) => ({ ColorSpace: { Cs1: ['CalGray', doc.context.obj({ WhitePoint: [1, 1, 1] })] } });
+  refusesEach([
+    // pdf.js ends the image at the planted `EI` and paints the square
+    // (1.00); PDFium takes the 60 bytes the dictionary sizes (0.00).
+    ['stored data with an `EI` and operators planted inside its size', () => contentPdf(planted('/G'))],
+    ['the same inside a Form XObject', () => contentPdf(planted('/G'), { inForm: true })],
+    ['the same in a colour space named through the resources', () => contentPdf(planted('/Cs1'), { resources: named })],
+    // The reverse: PDFium ends at the first `EI` and runs what follows;
+    // pdf.js reads on through the byte that is not text.
+    ['stored data of its size, then an `EI` pdf.js reads past', () => contentPdf(latin1(
+      `q 1 0 0 1 0 0 cm BI /W 4 /H 1 ${GRAY_INLINE} ID abcd EI \xff ${BLACK_SQUARE}\nEI Q\n`,
+    ))],
+    // pdf.js leaves out the byte after `ID` whatever it is (white pixel,
+    // 0.00); PDFium only white space, and reads `(` as the pixel (1.00).
+    ['data that starts right after ID, with no white space', () => contentPdf(inlineImage(`/W 1 /H 1 ${GRAY_INLINE}`, Uint8Array.of(0xff), { id: 'ID(', tail: ' EI Q\n' }))],
+    ['stored data longer than its size', () => contentPdf(inlineImage(`/W 2 /H 2 ${GRAY_INLINE}`, filled(6, 0x41)))],
+    ['stored data shorter than its size', () => contentPdf(inlineImage(`/W 2 /H 2 ${GRAY_INLINE}`, filled(3, 0)))],
+    ['Flate data with more than white space before the EI', () => contentPdf(inlineImage(`/W 10 /H 10 ${GRAY_INLINE} /F /Fl`, flate(filled(100, 0)), { tail: ' xx\nEI Q\n' }))],
+    ['RunLength data with no end-of-data byte', () => contentPdf(inlineImage(`/W 10 /H 10 ${GRAY_INLINE} /F /RL`, runLength(filled(100, 0)).subarray(0, 101)))],
+    ['LZW data with no end-of-data code', () => contentPdf(inlineImage(`/W 10 /H 10 ${GRAY_INLINE} /F /LZW`, lzwLiterals(filled(100, 0), 1, false)))],
+    ['ASCII85 data whose end mark is spaced out', () => contentPdf(inlineImage(`/W 1 /H 4 ${GRAY_INLINE} /F /A85`, latin1('!!!!!~ >')))],
+    ['a colour space the content\'s own resources do not hold', () => contentPdf(inlineImage('/W 2 /H 2 /CS /Cs9 /BPC 8', filled(4, 0)), { resources: named })],
+    ['a colour space named /I, which PDFium looks up as /Indexed', () => contentPdf(inlineImage('/W 2 /H 2 /CS /I /BPC 8', filled(4, 0)), {
+      resources: () => ({ ColorSpace: { I: 'DeviceGray', Indexed: 'DeviceRGB' } }),
+    })],
+  ]);
+
+  acceptsEach([
+    ['stored data of exactly its size', () => contentPdf(inlineImage(`/W 2 /H 2 ${GRAY_INLINE}`, filled(4, 0))), 1],
+    ['stored data in a colour space named through the resources', () => contentPdf(inlineImage('/W 2 /H 2 /CS /Cs1 /BPC 8', filled(4, 0)), { resources: named }), 1],
+    ['the same inside a Form XObject with resources of its own', () => contentPdf(inlineImage('/W 2 /H 2 /CS /Cs1 /BPC 8', filled(4, 0)), { resources: named, inForm: true }), 1],
+    ['stored data that holds `EI` followed by a byte that is not text, as binary data may', () => contentPdf(
+      inlineImage(`/W 8 /H 1 ${GRAY_INLINE}`, latin1('\x00 EI \xff\x00\x00'), { before: '' }),
+    ), 0.875],
+    ['a form that ends with its inline image\'s EI', () => pagePdf((doc) => ({
+      content: '/X0 Do',
+      resources: {
+        XObject: {
+          X0: streamOf(doc, latin1(`q 200 0 0 200 100 100 cm BI /W 1 /H 1 ${GRAY_INLINE} ID \x00\nEI`), { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800] }),
+        },
+      },
+    })), 1],
+    // As Ghostscript 10 writes small images: an 8x8 mask, a gray image, an RGB one.
+    ['an image mask as Ghostscript writes one', () => contentPdf(latin1(
+      '0 g q 200 0 0 200 100 100 cm\nBI\n/IM true\n/W 8\n/H 8\n/BPC 1\n/D[1\n0]\nID \xff\xff\xff\xff\xff\xff\xff\xff\nEI Q\n',
+    )), 1],
+    ['a gray image as Ghostscript writes one', () => contentPdf(latin1(
+      `q 200 0 0 200 100 100 cm\nBI\n/CS/G\n/W 4\n/H 4\n/BPC 8\nID ${'\x00'.repeat(16)}\nEI Q\n`,
+    )), 1],
+    ['an RGB image as Ghostscript writes one', () => contentPdf(latin1(
+      `q 200 0 0 200 100 100 cm\nBI\n/CS/RGB\n/W 2\n/H 2\n/BPC 8\nID ${'\x00'.repeat(12)}\nEI Q\n`,
+    )), 1],
+  ]);
+
+  it('reads each inline image where pdf.js reads it, and holds its end to the dictionary\'s size', () => {
+    const content = latin1(`q BI /W 3 /H 1 ${GRAY_INLINE} ID abc\nEI Q q BI /IM true /W 8 /H 2 /F /AHx ID 00ff>\nEI Q`);
+    expect(inlineImagesOf(content)).toMatchObject([
+      { start: 32, length: 3, end: 36, filters: [], width: 3, height: 1, bits: 8, components: 1 },
+      { length: 5, filters: ['ASCIIHexDecode'], early: [1], width: 8, height: 2, bits: 1, components: 1 },
+    ]);
+    expect(inlineImagesOf(latin1(`BI /W 1 /H 1 /CS /Cs1 /BPC 8 ID x EI`))).toMatchObject([{ space: 'Cs1', length: 1 }]);
+    expect(balance(`q BI /W 3 /H 1 ${GRAY_INLINE} ID abc\nEI Q`)).toBe('balanced');
+    for (const bad of [
+      `q BI /W 3 /H 1 ${GRAY_INLINE} ID abcd\nEI Q`, // one byte over
+      `q BI /W 3 /H 1 ${GRAY_INLINE} ID ab\nEI Q`, // one byte under
+      `q BI /W 3 /H 1 ${GRAY_INLINE} ID/abc\nEI Q`, // no white space after ID
+      `q BI /W 3 /H 1 ${GRAY_INLINE} ID abc`, // no EI: pdf.js makes one up at the end
+      `q BI /W 3 /H 1 ${GRAY_INLINE} /F /AHx ID 616263>EIQ`, // an EI run into the next token
+    ]) {
+      expect(balance(bad)).toBe('unreadable');
+      expect(inlineImagesOf(latin1(bad))).toBeUndefined();
+    }
+  });
+
+  it('refuses the planted `EI` at seal time in a copy an earlier canonicalizer wrote', async () => {
+    await sealRefuses(() => contentPdf(planted('/G')), GRAPHICS_MESSAGE);
+    await sealRefuses(() => contentPdf(planted('/Cs1'), { resources: named }));
+  });
+});
+
+describe('a canonical copy holding none of these still seals', () => {
+  it('checks a copy with images, a lookup table and inline images, and seals it', async () => {
+    const original = await pagePdf((doc) => ({
+      content: Buffer.concat([
+        latin1(`${DRAW_IMAGE} `), inlineImage(`/W 4 /H 4 ${GRAY_INLINE} /F /Fl`, flate(filled(16, 0))),
+        inlineImage('/IM true /W 8 /H 8', filled(8, 0), { before: '0 g ' }),
+      ]),
+      resources: {
+        XObject: {
+          Im0: streamOf(doc, flate(filled(64, 0)), {
+            Type: 'XObject', Subtype: 'Image', Width: 8, Height: 8, BitsPerComponent: 8, Filter: 'FlateDecode',
+            ColorSpace: ['Indexed', 'DeviceRGB', 1, streamOf(doc, lzwEncoded(PALETTE), { Filter: 'LZWDecode' })],
+          }),
+        },
+      },
+    }));
+    const canonical = accepted(await canonicalizeUploadedPdf(original));
+    expect(await pageInk(canonical, SQUARE_REGION)).toBeCloseTo(1, 1);
+    await seal(canonical);
+    await seal(await olderCopy(original));
   });
 });

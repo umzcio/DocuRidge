@@ -72,6 +72,15 @@ export const PDFJS_STREAM_CUT_SHORT = /^getOperatorList - ignoring errors during
 /** pdf.js 4.10's warning when a Type3 glyph's procedure throws and the whole glyph is drawn empty. */
 export const PDFJS_TYPE3_GLYPH_DROPPED = /^Type3 font resource "[^]*" is not available\.$/;
 
+/**
+ * pdf.js 4.10's warnings when an image's data fails to decode and the image
+ * is not drawn: a small inline image (its width and height together under
+ * 200, no mask) is decoded inside the operator list, any other apart from
+ * it, by the name the operator list paints it under.
+ */
+export const PDFJS_INLINE_IMAGE_DROPPED = /^Unable to decode inline image: "/;
+export const PDFJS_IMAGE_DROPPED = /^Unable to decode image "([^"]*)": "/;
+
 /** The seal's text for a canonical copy this check refuses. */
 export const PDFJS_CONTENT_SEAL_MESSAGE =
   "A document's canonical copy has content that the signing page stops drawing partway, so it cannot be sealed.";
@@ -80,7 +89,7 @@ export const PDFJS_CONTENT_SEAL_MESSAGE =
 export class PdfjsContentError extends Error {
   readonly code = 'pdf_pdfjs_content';
   constructor(
-    readonly kind: 'stream_cut_short' | 'type3_glyph_dropped' | 'uncoloured_pattern_without_colour',
+    readonly kind: 'stream_cut_short' | 'type3_glyph_dropped' | 'uncoloured_pattern_without_colour' | 'inline_image_dropped',
     /**
      * pdf.js's own warning, without its "Warning: " prefix, or what was
      * found in its operator list. For logs and tests; never shown to users.
@@ -91,7 +100,9 @@ export class PdfjsContentError extends Error {
       ? 'pdf.js stops drawing a content stream partway'
       : kind === 'type3_glyph_dropped'
         ? 'pdf.js draws a Type3 glyph empty'
-        : 'pdf.js cannot paint an uncoloured tiling pattern given no colour');
+        : kind === 'inline_image_dropped'
+          ? 'pdf.js drops an inline image it cannot decode'
+          : 'pdf.js cannot paint an uncoloured tiling pattern given no colour');
     this.name = 'PdfjsContentError';
   }
 }
@@ -106,14 +117,26 @@ export const PDFJS_UNCOLOURED_PATTERN_WITHOUT_COLOUR = 'an uncoloured (/PaintTyp
  * uncoloured tiling pattern set as a colour with no colour of its own
  * (`/Pattern cs /P0 scn`, no base colour space), which pdf.js accepts while
  * evaluating and then throws on when it paints (makeHexColor of null), so
- * the signing page shows nothing and PDFium draws nothing either. `doc` is
+ * the signing page shows nothing and PDFium draws nothing either. It also
+ * throws when pdf.js drops an inline image whose data it cannot decode,
+ * which PDFium draws as far as it decoded (stream-data-check.ts refuses
+ * such data first; this is the viewer's own word on it). An Image XObject
+ * raises the same warning here for no fault of its own: it is checked
+ * through a one-pixel stub with a few bytes of its data
+ * (`stubImageXObjects`). So a dropped image counts only when the operator
+ * list paints it larger than one pixel, which no stub is; an Image XObject's
+ * data has its own check (resource-check.ts). `doc` is
  * `bytes` as pdf-lib loaded them (the caller has it already); it is read,
  * never changed. A PdfDecodeLimitError means a stream pdf.js would decode is
  * over the decode limits.
  */
 export async function assertPdfjsDrawsAllContent(bytes: Uint8Array, doc: PDFDocument): Promise<void> {
-  const { warnings, uncolouredWithoutColour } = await runPdfjs(bytes, doc);
+  const { warnings, uncolouredWithoutColour, sizedImages } = await runPdfjs(bytes, doc);
   for (const warning of warnings) {
+    const dropped = PDFJS_IMAGE_DROPPED.exec(warning);
+    if (PDFJS_INLINE_IMAGE_DROPPED.test(warning) || (dropped && sizedImages.has(dropped[1]!))) {
+      throw new PdfjsContentError('inline_image_dropped', warning);
+    }
     if (PDFJS_STREAM_CUT_SHORT.test(warning)) throw new PdfjsContentError('stream_cut_short', warning);
     if (PDFJS_TYPE3_GLYPH_DROPPED.test(warning)) throw new PdfjsContentError('type3_glyph_dropped', warning);
   }
@@ -137,13 +160,17 @@ export async function pdfjsEvaluatorWarnings(bytes: Uint8Array, doc: PDFDocument
  * and whether any list, a form's, a pattern cell's or a Type3 glyph's
  * included, sets an uncoloured tiling pattern with no colour.
  */
-async function runPdfjs(bytes: Uint8Array, doc: PDFDocument): Promise<{ warnings: string[]; uncolouredWithoutColour: boolean }> {
+async function runPdfjs(
+  bytes: Uint8Array, doc: PDFDocument,
+): Promise<{ warnings: string[]; uncolouredWithoutColour: boolean; sizedImages: Set<string> }> {
   const stubs = stubImageXObjects(doc);
   await boundPdfjsDecodes(doc, new Set(stubs.map((stub) => stub.stream)));
   const checked = withStubs(bytes, doc, stubs);
   const pdfjs = await loadPdfjs();
   const colourOps = new Set([pdfjs.OPS.setFillColorN, pdfjs.OPS.setStrokeColorN]);
   let uncolouredWithoutColour = false;
+  // The names of the images painted larger than one pixel: none of them a stub.
+  const sizedImages = new Set<string>();
   const warnings = await oneAtATime(() => capturingWarnings(async () => {
     const task = pdfjs.getDocument({
       // pdf.js may transfer (detach) the buffer it is given.
@@ -169,13 +196,14 @@ async function runPdfjs(bytes: Uint8Array, doc: PDFDocument): Promise<{ warnings
         const list = await page.getOperatorList();
         const lists = [list, ...await settleDependencies(page, list, pdfjs.OPS.dependency)];
         if (!uncolouredWithoutColour) uncolouredWithoutColour = lists.some((l) => setsUncolouredWithoutColour(l, colourOps));
+        for (const l of lists) collectSizedImages(l, pdfjs.OPS.paintImageXObject, colourOps, sizedImages);
         page.cleanup();
       }
     } finally {
       await task.destroy();
     }
   }));
-  return { warnings, uncolouredWithoutColour };
+  return { warnings, uncolouredWithoutColour, sizedImages };
 }
 
 /** An operator list as pdf.js's API returns it, or as a tiling pattern's IR carries its cell's. */
@@ -204,6 +232,27 @@ function setsUncolouredWithoutColour(list: OperatorListIR, colourOps: Set<number
     if (cell && Array.isArray(cell.fnArray) && setsUncolouredWithoutColour(cell, colourOps)) return true;
   }
   return false;
+}
+
+/**
+ * Add to `into` the name of every image `list` paints with a width or
+ * height other than one pixel (`paintImageXObject`'s operands are the
+ * image's name, width and height), a tiling pattern's cell searched too, as
+ * `setsUncolouredWithoutColour` searches it. An image pdf.js paints through
+ * another operator (the same one many times in a row) is not listed: its
+ * size is not among that operator's operands.
+ */
+function collectSizedImages(list: OperatorListIR, paintImage: number, colourOps: Set<number>, into: Set<string>): void {
+  for (let i = 0; i < list.fnArray.length; i++) {
+    const args = list.argsArray[i];
+    if (!Array.isArray(args)) continue;
+    if (list.fnArray[i] === paintImage) {
+      if (typeof args[0] === 'string' && !(args[1] === 1 && args[2] === 1)) into.add(args[0]);
+    } else if (colourOps.has(list.fnArray[i]!) && args[0] === 'TilingPattern') {
+      const cell = args[2] as OperatorListIR | undefined;
+      if (cell && Array.isArray(cell.fnArray)) collectSizedImages(cell, paintImage, colourOps, into);
+    }
+  }
 }
 
 type Pdfjs = typeof import('pdfjs-dist/legacy/build/pdf.mjs');

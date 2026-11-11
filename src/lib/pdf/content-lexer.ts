@@ -476,6 +476,51 @@ export const INLINE_ARRAY_COMPONENTS: ReadonlyMap<string, number> = new Map([
   ['CalGray', 1], ['Indexed', 1], ['I', 1], ['Separation', 1], ['CalRGB', 3], ['Lab', 3],
 ]);
 
+/** The sample sizes PDFium draws: a copy of IMAGE_BITS in resource-check.ts (a test holds them equal). */
+export const INLINE_IMAGE_BITS: ReadonlySet<number> = new Set([1, 2, 4, 8, 16]);
+/**
+ * Names an inline image may not give its colour space, because the viewers
+ * would not look up the same resource: the values PDFium's inline parser
+ * expands (`kInlineValueAbbr`, the device ones aside), and the names pdf.js
+ * reads as spaces of its own.
+ */
+const INLINE_UNSHARED_SPACE_NAMES = new Set(['I', 'AHx', 'A85', 'LZW', 'Fl', 'RL', 'CCF', 'DCT', 'Pattern', 'DeviceRGBA']);
+/** An inline image's filters, by the names both viewers read them under, as their full names. */
+const INLINE_FILTERS: ReadonlyMap<string, string> = new Map([
+  ['Fl', 'FlateDecode'], ['FlateDecode', 'FlateDecode'], ['LZW', 'LZWDecode'], ['LZWDecode', 'LZWDecode'],
+  ['AHx', 'ASCIIHexDecode'], ['ASCIIHexDecode', 'ASCIIHexDecode'], ['A85', 'ASCII85Decode'], ['ASCII85Decode', 'ASCII85Decode'],
+  ['RL', 'RunLengthDecode'], ['RunLengthDecode', 'RunLengthDecode'],
+  ['DCT', 'DCTDecode'], ['DCTDecode', 'DCTDecode'], ['CCF', 'CCITTFaxDecode'], ['CCITTFaxDecode', 'CCITTFaxDecode'],
+]);
+/** The image filters among them, which decode to pixels and so come last. */
+const INLINE_CODECS = new Set(['DCTDecode', 'CCITTFaxDecode']);
+
+/**
+ * An inline image as pdf.js reads it, for the checks that need more than
+ * this module has (its data decoded, its colour space looked up):
+ * stream-data-check.ts.
+ */
+export interface InlineImageRead {
+  /** Offset in the content stream of the image's first data byte. */
+  start: number;
+  /** The bytes pdf.js takes as its data, from `start`. */
+  length: number;
+  /** Offset of the `EI` that ends it. */
+  end: number;
+  /** Its filters in order, by their full names; none when the data is stored as it is. */
+  filters: string[];
+  /** The /EarlyChange of each filter (1 for any but LZW). */
+  early: Array<0 | 1>;
+  /** /Width, /Height and the bits per component (1 for an image mask). */
+  width: number;
+  height: number;
+  bits: number;
+  /** The components of its colour space (1 for an image mask); undefined when `space` names a resource. */
+  components?: number;
+  /** The name of the /ColorSpace resource it is in, when it is in one. */
+  space?: string;
+}
+
 /**
  * The number of components of an inline image's colour space, as pdf.js
  * and PDFium both count them, or undefined (a named resource, which this
@@ -515,9 +560,16 @@ function inlineComponentCount(space: Value | undefined): number | undefined {
  *   - /Mask, if present, an array of 2 x components integers, each pair
  *     0 <= min <= max <= 2^bpc-1 (a stream cannot be inline), and none on
  *     an image mask: pdf.js and PDFium handle any other colour-key mask
- *     differently (`/Mask []` hides the image in pdf.js alone).
+ *     differently (`/Mask []` hides the image in pdf.js alone);
+ *   - a colour space both count without the resources, or else a name both
+ *     look up there under that name (not one of INLINE_UNSHARED_SPACE_NAMES);
+ *   - /W and /H positive integers, and /BPC one of INLINE_IMAGE_BITS, or on
+ *     an image mask absent or 1 (PDFium draws no image of 3 bits per
+ *     component, which pdf.js draws).
  *
- * Kept here rather than imported, as this module has no imports.
+ * Its filters are read by `Parser.inlineStages`, where it ends by
+ * `Parser.inlineImageRead`. Kept here rather than imported, as this module
+ * has no imports.
  */
 function checkInlineImageDictionary(dict: Map<string, Value>): void {
   function bad(what: string): never {
@@ -540,7 +592,26 @@ function checkInlineImageDictionary(dict: Map<string, Value>): void {
   // PDFium paints it as a stencil (JPX, which carries one, is not inline).
   if (imageMask !== true && (space === undefined || space === null)) bad('no /ColorSpace');
   const components = inlineComponentCount(space);
+  // A colour space neither viewer can count here is read through the
+  // content stream's resources, by its name: pdf.js looks up the name as
+  // written, PDFium the name its abbreviation table turns it into (`/CS /I`
+  // is /Indexed there), and pdf.js keeps /Pattern and /DeviceRGBA for itself.
+  if (imageMask !== true && components === undefined && !(space instanceof Name && !INLINE_UNSHARED_SPACE_NAMES.has(space.name))) {
+    bad('a /ColorSpace');
+  }
+  // PDFium sizes the data by /Width and /Height as integers; pdf.js drops
+  // an image with either below 1 and reads a fraction as it is.
+  for (const [short, full] of [['W', 'Width'], ['H', 'Height']] as const) {
+    const side = get(short, full);
+    if (!(typeof side === 'number' && Number.isInteger(side) && side > 0)) bad(`a /${full}`);
+  }
   const bpc = get('BPC', 'BitsPerComponent');
+  // PDFium drops an image whose sample size is not 1, 2, 4, 8 or 16, pdf.js
+  // unpacks any; a mask is 1 bit to both, and may say so or nothing
+  // (resource-check.ts, `checkImageBits`).
+  if (imageMask === true ? bpc !== undefined && bpc !== 1 : !(typeof bpc === 'number' && INLINE_IMAGE_BITS.has(bpc))) {
+    bad('a /BitsPerComponent');
+  }
   const bits = typeof bpc === 'number' && Number.isInteger(bpc) && bpc > 0 ? bpc : undefined;
   const numbers = (value: Value | undefined): number[] | undefined =>
     Array.isArray(value) && value.every((v) => typeof v === 'number') ? (value as number[]) : undefined;
@@ -578,6 +649,8 @@ function checkInlineImageDictionary(dict: Map<string, Value>): void {
 class Parser {
   buf1: Token = EOF;
   buf2: Token | null = EOF;
+  /** Every inline image read so far, in order. */
+  readonly inlineImages: InlineImageRead[] = [];
   constructor(readonly lexer: Lexer) {
     this.buf1 = this.lexer.getObj();
     this.buf2 = this.lexer.getObj();
@@ -674,6 +747,58 @@ class Parser {
     }
   }
 
+  /**
+   * An inline image's filters as both viewers must read them, by their full
+   * names, each with its /EarlyChange. Stops (`Stop`) at anything they read
+   * differently, by the rules an Image XObject's filters are held to
+   * (resource-check.ts) and those of an inline image's own:
+   *
+   *   - /F (/Filter) a name or an array of names, each a filter both decode
+   *     inline (INLINE_FILTERS): pdf.js draws an inline image through a
+   *     filter it does not know as if it were not there, or through
+   *     /JBIG2Decode and /JPXDecode, where PDFium, which cannot size such
+   *     data, draws no image;
+   *   - an image filter (DCT, CCITT) only in the last place (PDFium decodes
+   *     nothing of a chain with one anywhere else);
+   *   - /DP (/DecodeParms) shaped like /F: a dictionary for a name, an array
+   *     for an array, each entry a dictionary or null;
+   *   - an LZW /EarlyChange only 0 or 1 (pdf.js takes any value as it finds
+   *     it, PDFium reads all but 0 as 1);
+   *   - no /Predictor above 1: pdf-lib applies none, so the data could not be
+   *     checked as pdf.js decodes it (stream-data-check.ts).
+   */
+  private static inlineStages(dict: Map<string, Value>): { filters: string[]; early: Array<0 | 1> } {
+    function bad(what: string): never {
+      throw new Stop(`An inline image has ${what} viewers read differently`);
+    }
+    const get = (short: string, full: string) => (dict.has(short) ? dict.get(short) : dict.get(full));
+    const filter = get('F', 'Filter');
+    const params = get('DP', 'DecodeParms');
+    const names = filter === undefined || filter === null ? [] : Array.isArray(filter) ? filter : [filter];
+    if (params !== undefined && params !== null && (Array.isArray(filter) ? !Array.isArray(params) : !(params instanceof Map))) bad('a /DecodeParms');
+    const filters: string[] = [];
+    const early: Array<0 | 1> = [];
+    for (const [i, entry] of names.entries()) {
+      const full = entry instanceof Name ? INLINE_FILTERS.get(entry.name) : undefined;
+      if (full === undefined || (INLINE_CODECS.has(full) && i !== names.length - 1)) bad('a /Filter');
+      const param = Array.isArray(filter) ? (Array.isArray(params) ? params[i] : undefined) : params;
+      let change: 0 | 1 = 1;
+      if (param !== undefined && param !== null) {
+        if (!(param instanceof Map)) bad('a /DecodeParms');
+        const predicted = full === 'LZWDecode' || full === 'FlateDecode';
+        if (predicted && param.has('Predictor') && param.get('Predictor') !== 1) bad('a /Predictor');
+        if (full === 'LZWDecode' && param.has('EarlyChange')) {
+          const value = param.get('EarlyChange');
+          if (value !== 0 && value !== 1) bad('an /EarlyChange');
+          change = value;
+        }
+      }
+      filters.push(full);
+      early.push(change);
+    }
+    return { filters, early };
+  }
+
   makeInlineImage(depth: number): InlineImage {
     const stream = this.lexer.stream;
     const dict = new Map<string, Value>();
@@ -687,30 +812,88 @@ class Parser {
       dict.set(key, this.getObj(depth + 1) as Value);
     }
     checkInlineImageDictionary(dict);
+    const { filters, early } = Parser.inlineStages(dict);
+    // The data starts one byte after `ID`: pdf.js leaves that byte out
+    // whatever it is, PDFium only when it is white space.
+    const start = stream.pos;
+    if (start < 1 || special(stream.bytes[start - 1]!) !== 1) throw new Stop('An inline image\'s data does not start one white-space byte after ID');
+    let length: number;
     switch (Parser.inlineFilterName(dict)) {
       case 'DCT':
       case 'DCTDecode':
-        this.findDCTDecodeInlineStreamEnd(stream);
+        length = this.findDCTDecodeInlineStreamEnd(stream);
         break;
       case 'A85':
       case 'ASCII85Decode':
-        this.findASCII85DecodeInlineStreamEnd(stream);
+        length = this.findASCII85DecodeInlineStreamEnd(stream);
         break;
       case 'AHx':
       case 'ASCIIHexDecode':
-        this.findASCIIHexDecodeInlineStreamEnd(stream);
+        length = this.findASCIIHexDecodeInlineStreamEnd(stream);
         break;
       default:
-        this.findDefaultInlineStreamEnd(stream);
+        length = this.findDefaultInlineStreamEnd(stream);
     }
     Parser.checkInlineFilter(dict);
+    this.inlineImages.push(this.inlineImageRead(dict, filters, early, start, length));
     this.buf2 = Cmd.get('EI');
     this.shift();
     return new InlineImage();
   }
 
-  findDefaultInlineStreamEnd(stream: ByteStream): void {
+  /**
+   * The inline image pdf.js has just read, once it ends where every viewer
+   * ends it. pdf.js ends an inline image where its search stops (the first
+   * `EI` that white space and something like an operator follow, the
+   * encoded data's own end mark, or, finding neither, the end of the
+   * stream), and takes the bytes up to there as data. PDFium takes as many
+   * bytes as the dictionary sizes (stored data) or as its decoder consumes
+   * (filtered data), then skips to the next word that is exactly `EI`. An
+   * `EI` planted inside the sized bytes, with operators after it, is the end
+   * of the image and the start of those operators to pdf.js alone. So:
+   *
+   *   - after the data pdf.js takes come only white space, the `EI`, and one
+   *     byte of white space or the end of the stream: an `EI` pdf.js made
+   *     up at the end of a stream that has none, or one run into the next
+   *     token (`EIQ`), is no `EI` to PDFium;
+   *   - stored data whose size this module can tell (`W`, `H`, `BPC` and a
+   *     colour space counted without resources) is exactly that many bytes,
+   *     with only white space between them and the `EI`
+   *     (`storedInlineDataEnds`).
+   *
+   * Filtered data, and stored data in a colour space named through the
+   * resources, are held to the same by stream-data-check.ts, which can
+   * decode the one and look up the other.
+   */
+  private inlineImageRead(dict: Map<string, Value>, filters: string[], early: Array<0 | 1>, start: number, length: number): InlineImageRead {
+    const { bytes, pos: after, end: streamEnd } = this.lexer.stream;
+    let end = start + length;
+    if (length < 0) throw new Stop('An inline image has no data');
+    while (end < after && special(bytes[end]!) === 1) end++;
+    const closed = bytes[end] === 0x45 && bytes[end + 1] === 0x49
+      && (end + 2 === after ? after === streamEnd : end + 3 === after && special(bytes[end + 2]!) === 1);
+    if (!closed) throw new Stop('An inline image does not end at an EI every viewer finds');
+    const get = (short: string, full: string) => (dict.has(short) ? dict.get(short) : dict.get(full));
+    const mask = get('IM', 'ImageMask') === true;
+    const space = get('CS', 'ColorSpace');
+    const components = mask ? 1 : inlineComponentCount(space);
+    const read: InlineImageRead = {
+      start, length, end, filters, early,
+      width: get('W', 'Width') as number,
+      height: get('H', 'Height') as number,
+      bits: mask ? 1 : get('BPC', 'BitsPerComponent') as number,
+      ...(components !== undefined ? { components } : { space: (space as Name).name }),
+    };
+    if (filters.length === 0 && components !== undefined && !storedInlineDataEnds(bytes, read, components)) {
+      throw new Stop('An inline image\'s data is not the bytes its dictionary sizes');
+    }
+    return read;
+  }
+
+  /** Each of the four searches gives, as in pdf.js, the length of the data it found. */
+  findDefaultInlineStreamEnd(stream: ByteStream): number {
     const E = 0x45, I = 0x49, SPACE = 0x20, LF = 0x0a, CR = 0x0d, NUL = 0x00;
+    const startPos = stream.pos;
     const n = 15;
     let state = 0;
     let ch = 0;
@@ -765,12 +948,17 @@ class Parser {
       }
     }
     if (ch === -1 && maybeEIPos) stream.skip(-(stream.pos - maybeEIPos));
-    // pdf.js then steps back four bytes to measure the data, and forward again.
-    stream.skip(-4);
-    stream.skip(4);
+    // pdf.js measures the data back from there: without `EI` and the byte
+    // after it, and without the byte before them when that is white space.
+    let endOffset = 4;
+    stream.skip(-endOffset);
+    ch = stream.peekByte();
+    stream.skip(endOffset);
+    if (!isWhiteSpace(ch)) endOffset--;
+    return stream.pos - endOffset - startPos;
   }
 
-  findDCTDecodeInlineStreamEnd(stream: ByteStream): void {
+  findDCTDecodeInlineStreamEnd(stream: ByteStream): number {
     const startPos = stream.pos;
     let foundEOI = false;
     let b = 0;
@@ -798,15 +986,16 @@ class Parser {
       }
       if (foundEOI) break;
     }
+    const length = stream.pos - startPos;
     if (b === -1) {
-      stream.skip(-(stream.pos - startPos));
-      this.findDefaultInlineStreamEnd(stream);
-      return;
+      stream.skip(-length);
+      return this.findDefaultInlineStreamEnd(stream);
     }
     this.inlineStreamSkipEI(stream);
+    return length;
   }
 
-  findASCII85DecodeInlineStreamEnd(stream: ByteStream): void {
+  findASCII85DecodeInlineStreamEnd(stream: ByteStream): number {
     const TILDE = 0x7e, GT = 0x3e;
     const startPos = stream.pos;
     let ch = 0;
@@ -828,26 +1017,28 @@ class Parser {
         }
       }
     }
+    const length = stream.pos - startPos;
     if (ch === -1) {
-      stream.skip(-(stream.pos - startPos));
-      this.findDefaultInlineStreamEnd(stream);
-      return;
+      stream.skip(-length);
+      return this.findDefaultInlineStreamEnd(stream);
     }
     this.inlineStreamSkipEI(stream);
+    return length;
   }
 
-  findASCIIHexDecodeInlineStreamEnd(stream: ByteStream): void {
+  findASCIIHexDecodeInlineStreamEnd(stream: ByteStream): number {
     const startPos = stream.pos;
     let ch = 0;
     while ((ch = stream.getByte()) !== -1) {
       if (ch === 0x3e) break;
     }
+    const length = stream.pos - startPos;
     if (ch === -1) {
-      stream.skip(-(stream.pos - startPos));
-      this.findDefaultInlineStreamEnd(stream);
-      return;
+      stream.skip(-length);
+      return this.findDefaultInlineStreamEnd(stream);
     }
     this.inlineStreamSkipEI(stream);
+    return length;
   }
 
   inlineStreamSkipEI(stream: ByteStream): void {
@@ -875,6 +1066,11 @@ class Preprocessor {
   private numInvalidPathOps = 0;
   constructor(bytes: Uint8Array) {
     this.parser = new Parser(new Lexer(new ByteStream(bytes)));
+  }
+
+  /** Every inline image read so far (`Parser.inlineImages`). */
+  get inlineImages(): InlineImageRead[] {
+    return this.parser.inlineImages;
   }
 
   read(): Operation | undefined {
@@ -1243,4 +1439,35 @@ export function graphicsStateBalance(
   if (pathOpen) return 'path_left_open';
   if (textOpen) return 'text_left_open';
   return 'balanced';
+}
+
+/**
+ * Whether an inline image's stored (unfiltered) data is exactly the bytes
+ * its dictionary sizes, in a colour space of `components`: pdf.js took at
+ * least that many as its data, and between them and the `EI` it stopped at
+ * is only white space. PDFium takes that many bytes and then the next `EI`,
+ * so both end the image at one place and draw from the same bytes.
+ */
+export function storedInlineDataEnds(bytes: Uint8Array, image: InlineImageRead, components: number): boolean {
+  const size = Math.ceil((image.width * components * image.bits) / 8) * image.height;
+  if (image.length < size) return false;
+  for (let i = image.start + size; i < image.end; i++) if (special(bytes[i]!) !== 1) return false;
+  return true;
+}
+
+/**
+ * Every inline image pdf.js reads in a content stream, in order, each
+ * ending where every viewer ends it (`Parser.inlineImageRead`). Undefined
+ * when the stream cannot be read to its end as `graphicsStateBalance` reads
+ * it, which refuses such a stream on its own.
+ */
+export function inlineImagesOf(bytes: Uint8Array): InlineImageRead[] | undefined {
+  try {
+    const preprocessor = new Preprocessor(bytes);
+    while (preprocessor.read() !== undefined);
+    return preprocessor.inlineImages;
+  } catch (err) {
+    if (err instanceof Stop || err instanceof RangeError) return undefined;
+    throw err;
+  }
 }

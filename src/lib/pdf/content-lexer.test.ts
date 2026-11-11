@@ -50,20 +50,20 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     // The data is "Q ": pdf.js accepts the first `EI` followed by operators.
     expect(balance('q BI /W 1 /H 1 /CS /G /BPC 8 ID Q EI Q')).toBe('balanced');
     // An `EI` inside the data that is not followed by operators is data.
-    expect(balance('q BI /W 1 /H 1 /CS /G /BPC 8 ID QQ EI \xff\xfe Q EI Q')).toBe('balanced');
+    expect(balance('q BI /W 10 /H 1 /CS /G /BPC 8 ID QQ EI \xff\xfe Q EI Q')).toBe('balanced');
     // ASCIIHex data ends at `>`, so a later EI is the operator.
     expect(balance('q BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID 51>EI Q')).toBe('balanced');
     // But a restore after the image is still read.
     expect(balance('BI /W 1 /H 1 /CS /G /BPC 8 ID x EI Q')).toBe('restores_below_start');
     // The end search reads what follows an `EI` as pdf.js does, leniently
     // (`1-1` is a number to it, `xy` no operator), so this `EI` is data...
-    expect(balance('q BI /W 4 /H 1 /CS /G /BPC 8 ID ab EI 1-1xy EI Q')).toBe('balanced');
+    expect(balance('q BI /W 11 /H 1 /CS /G /BPC 8 ID ab EI 1-1xy EI Q')).toBe('balanced');
     // ...while what follows the `EI` that ends the image is read strictly.
     expect(balance('q BI /W 1 /H 1 /CS /G /BPC 8 ID x EI 1 gq Q')).toBe('unreadable');
   });
 
   it('refuses an inline image dictionary pdf.js and PDFium read differently', () => {
-    const image = (dict: string) => balance(`q BI ${dict} ID \x00 EI Q`);
+    const image = (dict: string) => balance(`q BI ${dict} ID ${/RGB/.test(dict) ? '\x00\x00\x00' : '\x00'} EI Q`);
     for (const dict of [
       // An image mask's /Decode other than [0 1] or [1 0], and a non-boolean /IM.
       '/IM true /W 1 /H 1 /D [0.5 0]', '/IM true /W 1 /H 1 /Decode [1 0 1 0]', '/IM 1 /W 1 /H 1', '/ImageMask /true /W 1 /H 1',
@@ -422,7 +422,7 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
       )).toBe('balanced');
       expect(glyph(
         '1000 0 0 0 800 800 d1\n0.01 0 0 0.01 0 0 cm\nq 80000 0 0 -80000 0 80000 cm\n'
-        + 'BI\n/IM true\n/W 8\n/H 8\n/BPC 1\n/D[1\n0]\nID B$\x18\x18$B\nEI Q\n',
+        + 'BI\n/IM true\n/W 8\n/H 8\n/BPC 1\n/D[1\n0]\nID B$\x18\x18$B\x00\x81\nEI Q\n',
       )).toBe('balanced');
     });
   });

@@ -483,3 +483,44 @@ export function assertGraphicsStateBalanced(doc: PDFDocument): void {
     if (bytes && runsXObject(bytes)) throw new GraphicsStateError('A Type3 glyph runs Do but its font has no /Resources of its own');
   }
 }
+
+/** A content stream pdf.js could run for a page, decoded, with the resources its own dictionary gives it. */
+export interface RunContentStream {
+  bytes: Uint8Array;
+  /** The stream's own /Resources (a page's, a form's, a pattern's), when it has a dictionary of them. */
+  resources?: PDFDict;
+}
+
+/**
+ * Every content stream `assertGraphicsStateBalanced` checks, decoded the
+ * same way: each page's /Contents joined as pdf.js joins them, every Form
+ * XObject, tiling-pattern cell, soft mask's /G and Type3 glyph procedure,
+ * each once. For checks of what content holds beyond its operators (inline
+ * images: stream-data-check.ts). Throws `GraphicsStateError` for a stream
+ * pdf-lib cannot decode as pdf.js would. Decodes every such stream: bound it
+ * with `withPdfDecodeBudget`.
+ */
+export function* contentStreamsOf(doc: PDFDocument): Generator<RunContentStream> {
+  const decoded = (stream: PDFStream | PDFDict) => {
+    try {
+      return stream instanceof PDFStream ? decodedBytes(doc, stream) : joinedPageContents(doc, stream);
+    } catch (err) {
+      if (err instanceof PdfDecodeLimitError) throw err;
+      throw new GraphicsStateError('A content stream cannot be decoded as pdf.js decodes it');
+    }
+  };
+  const withResources = (bytes: Uint8Array, dict: PDFDict): RunContentStream => {
+    const resources = dict.lookup(RESOURCES);
+    return isPlainDict(resources) ? { bytes, resources } : { bytes };
+  };
+  for (const page of doc.getPages()) {
+    const bytes = decoded(page.node);
+    if (bytes !== undefined) yield withResources(bytes, page.node);
+  }
+  const { glyphs, softMasks } = glyphAndSoftMaskStreams(doc);
+  const streams = new Set<PDFStream>([...softMasks, ...glyphs]);
+  for (const [, object] of doc.context.enumerateIndirectObjects()) {
+    if (object instanceof PDFStream && (object.dict.lookup(SUBTYPE) === PDFName.of('Form') || isTilingPattern(object))) streams.add(object);
+  }
+  for (const stream of streams) yield withResources(decoded(stream)!, stream.dict);
+}
