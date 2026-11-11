@@ -31,6 +31,7 @@ import { PdfComplexityError, assertSealCost, getPdfSealLimits, type PdfSealCost 
 import { SourcePolicyError, assertNoNeedAppearances, assertNoVisibleAnnotations, optionalContentPolicy } from './source-policy';
 import { appendUprightPages } from './upright-page';
 import { streamsHoldInlineOptionalContent } from './optional-content-scan';
+import { assertStreamDataReadsAlike } from './stream-data-check';
 import { UploadSyntaxError, withUploadSyntaxWatch } from './upload-syntax';
 import {
   UploadPasswordError, assertEncryptedOriginalAgreement, assertXrefAgreement, withUploadXrefRecord, type UploadParseRecord,
@@ -374,9 +375,12 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
   // that pdf.js draws otherwise than other viewers (resource-check.ts).
   await withPdfDecodeBudget(async () => drawnAlike(() => assertResourcesDrawAlike(canonical)));
   // 10c. Nor an image whose data pdf.js cannot decode, which it drops where
-  // other viewers draw what they decoded (resource-check.ts).
+  // other viewers draw what they decoded (resource-check.ts), nor any stream
+  // or inline image whose data PDFium reads otherwise than pdf.js
+  // (stream-data-check.ts).
   try {
     await assertImagesDecodeAlike(canonical);
+    await assertStreamDataReadsAlike(canonical);
   } catch (err) {
     if (err instanceof ResourceDrawError) refuse('unreadable_pdf');
     throw err;

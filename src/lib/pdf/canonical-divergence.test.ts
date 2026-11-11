@@ -761,6 +761,11 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
         } as never)),
       }),
     }, 1],
+    // Data that ends early: pdf.js pads the missing rows black; PDFium
+    // pads them black after Flate in gray, white in CMYK or under /Decode
+    // [1 0], and white after RunLength.
+    ['a Flate image whose data ends halfway down', { data: (raw) => deflateSync(raw.subarray(0, raw.length / 2)), extra: { Filter: 'FlateDecode' } }, undefined],
+    ['an unfiltered image whose data ends halfway down', { data: (raw) => raw.subarray(0, raw.length / 2), extra: {} }, undefined],
     ['a gray image of 0 with /Mask [0.5 255]', { data: (raw) => deflateSync(raw.fill(0)), extra: { Filter: 'FlateDecode', Mask: [PDFNumber.of(0.5), 255] } }, 1],
     ['an RGB image of 0 with a /Mask of four values', {
       data: () => deflateSync(new Uint8Array(200 * 200 * 3)), extra: { Filter: 'FlateDecode', ColorSpace: 'DeviceRGB', Mask: [10, 255, 10, 255] },
@@ -778,7 +783,6 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
     ['a gray image with /Decode [0.2 0], which both viewers scale alike', { extra: { Decode: [PDFNumber.of(0.2), 0] } }],
     ['a PNG-predicted image', { data: (raw) => pngRows(raw, 200, 0), extra: { Filter: 'FlateDecode', DecodeParms: { Predictor: 15, Columns: 200 } } }],
     ['a gray image of 0 with /Mask [10 255], which masks none of it', { data: (raw) => deflateSync(raw.fill(0)), extra: { Filter: 'FlateDecode', Mask: [10, 255] } }],
-    ['a Flate image whose data ends early but decodes (both pad it)', { data: (raw) => deflateSync(raw.subarray(0, raw.length / 2)), extra: { Filter: 'FlateDecode' } }],
   ])('accepts %s and draws it', async (_name, options) => {
     const { bytes } = ok(await canonicalizeUploadedPdf(await imageSquarePdf(options)));
     expect(await pageInk(bytes, SQUARE_REGION)).toBeGreaterThan(0.45);
@@ -787,7 +791,8 @@ describe('resources PDFium (Chrome, Edge) draws otherwise than pdf.js are refuse
   it('bounds the image bytes a seal decodes across all of an envelope\'s older copies', async () => {
     // Each copy's one image decodes to 200 x 200 = 40,000 bytes.
     const older = await olderCopy(await imageSquarePdf());
-    const budget = 60_000;
+    // Its Flate data is read twice, as pdf.js reads it and as zlib does.
+    const budget = 100_000;
     await sealDocuments([older], { imageDecodeBudgetBytes: budget });
     const err = await sealDocuments([older, older], { imageDecodeBudgetBytes: budget }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(SealedContentStructureError);

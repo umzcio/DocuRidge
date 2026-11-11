@@ -407,10 +407,15 @@ describe('assertImagesDecodeAlike', () => {
 
   it.each<[string, Uint8Array, Record<string, unknown>, string]>([
     ['unfiltered data', pixels, {}, 'ok'],
-    ['unfiltered data that ends early', pixels.subarray(0, 100), {}, 'ok'],
+    // Short data is padded black by pdf.js, and white by PDFium after some
+    // filters and in some colour spaces; the browser build of pdf.js drops a
+    // short unfiltered RGB image.
+    ['unfiltered data that ends early', pixels.subarray(0, 100), {}, 'draw'],
+    ['unfiltered data one byte short', pixels.subarray(0, 399), {}, 'draw'],
+    ['unfiltered data with bytes to spare', Uint8Array.from([...pixels, 1, 2, 3]), {}, 'ok'],
     ['Flate data', flate, { Filter: 'FlateDecode' }, 'ok'],
     ['Flate data in an array of filters', flate, { Filter: ['FlateDecode'] }, 'ok'],
-    ['Flate data that decodes short', deflateSync(pixels.subarray(0, 100)), { Filter: 'FlateDecode' }, 'ok'],
+    ['Flate data that decodes short', deflateSync(pixels.subarray(0, 100)), { Filter: 'FlateDecode' }, 'draw'],
     ['Flate data with junk after its end, which pdf.js never reads', Uint8Array.from([...flate, 0xff, 0xff, 0xff]), { Filter: 'FlateDecode' }, 'ok'],
     ['Flate data cut off halfway', flate.subarray(0, flate.length >> 1), { Filter: 'FlateDecode' }, 'draw'],
     ['Flate data with a bad header', Uint8Array.from([0x78, 0x00, ...flate.subarray(2)]), { Filter: 'FlateDecode' }, 'draw'],
@@ -483,9 +488,11 @@ describe('assertImagesDecodeAlike', () => {
         B: d.context.register(d.context.stream(flate, { Type: 'XObject', Subtype: 'Image', Width: 20, Height: 20, ColorSpace: 'DeviceGray', BitsPerComponent: 8, Filter: 'FlateDecode', Name: 'B' } as never)),
       },
     }));
-    const shared = { remaining: 1000 };
+    // Each image's Flate data is read twice (as pdf.js reads it, and as
+    // zlib does): 400 bytes each time.
+    const shared = { remaining: 2000 };
     await assertImagesDecodeAlike(doc, shared);
-    expect(shared.remaining).toBe(200);
+    expect(shared.remaining).toBe(400);
     await expect(assertImagesDecodeAlike(doc, shared)).rejects.toBeInstanceOf(ImageDecodeBudgetError);
     // An image whose size its dictionary does not give runs out mid-decode.
     const unsized = await withResources((d) => ({

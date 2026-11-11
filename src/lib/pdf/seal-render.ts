@@ -35,6 +35,7 @@ import {
   ImageDecodeBudgetError, SEAL_IMAGE_DECODE_TOTAL_BYTES, assertImagesDecodeAlike, assertResourcesDrawAlike, type ImageDecodeBudget,
 } from './resource-check';
 import { PDFJS_CONTENT_SEAL_MESSAGE, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
+import { assertStreamDataReadsAlike } from './stream-data-check';
 import { SealedContentStructureError, sealedMaxParseObjects } from './page-tree';
 import {
   PdfComplexityError,
@@ -228,6 +229,9 @@ export async function renderSealedEnvelope(
           throw err;
         }
       }, CANONICAL_RESOURCES_MESSAGE);
+      // And that every other stream, and every inline image, holds data both
+      // read alike (stream-data-check.ts).
+      await sourceStep(() => assertStreamDataReadsAlike(source), CANONICAL_RESOURCES_MESSAGE);
     }
     // Patterns, XObjects, soft masks and optional content pdf.js draws
     // otherwise than other viewers (resource-check.ts). Copies made before

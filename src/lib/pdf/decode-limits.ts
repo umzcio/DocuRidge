@@ -150,6 +150,24 @@ export async function withPdfDecodeBudgetUsage<T>(
   return { result, used: budget.used };
 }
 
+/**
+ * Count `bytes` that something other than pdf-lib decoded (the strict
+ * readings of strict-decode.ts, which run in zlib and in this process)
+ * against the budget of the scope it runs in, as the guard counts pdf-lib's
+ * own: past the scope's total it throws `PdfDecodeLimitError`, and the scope
+ * rethrows it when its work finishes. Outside a scope nothing is counted.
+ */
+export function chargePdfDecode(bytes: number): void {
+  const budget = budgets.getStore();
+  if (!budget) return;
+  budget.used += bytes;
+  if (budget.used > budget.limits.maxTotalBytes) {
+    const err = new PdfDecodeLimitError('total', budget.limits.maxTotalBytes);
+    if (!budget.error) budget.error = err;
+    throw err;
+  }
+}
+
 /** Filters whose /DecodeParms may carry a /Predictor. */
 const PREDICTED_FILTERS = new Set(['FlateDecode', 'Fl', 'LZWDecode', 'LZW']);
 

@@ -393,7 +393,7 @@ function decodedApart(doc: PDFDocument, dict: PDFDict): boolean {
  * from a dictionary held only under /XObject keys, or under /SMask or /Mask
  * in another candidate's dictionary. Walks every object once.
  */
-function imagesUsedOnlyAsImages(doc: PDFDocument, candidates: Map<PDFRawStream, PDFRef>): Set<PDFRawStream> {
+export function imagesUsedOnlyAsImages(doc: PDFDocument, candidates: Map<PDFRawStream, PDFRef>): Set<PDFRawStream> {
   const lookup = (ref: PDFRef) => doc.context.lookup(ref);
   // For each container, the keys it is held under ('[]' for an array element, '' for the trailer).
   const heldUnder = new Map<PDFObject, Set<string>>();

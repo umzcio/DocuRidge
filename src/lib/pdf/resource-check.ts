@@ -48,7 +48,14 @@
  *     (`checkImageDictionary`: no inline-image abbreviations, a boolean
  *     /ImageMask, a /Decode both apply alike), and its data only when pdf.js
  *     decodes it (`assertImagesDecodeAlike`): pdf.js drops an image whose
- *     data fails to decode, PDFium draws what it decoded.
+ *     data fails to decode, PDFium draws what it decoded;
+ *   - an image's /BitsPerComponent only as a value both draw with
+ *     (`checkImageBits`), and its data only when it holds every byte the
+ *     dictionary sizes and its Flate and LZW stages read alike in both
+ *     (`assertImagesDecodeAlike`);
+ *   - any stream's filters only under /Filter and /DecodeParms, never /F or
+ *     /DP, and an LZW stage's /EarlyChange only as 0 or 1
+ *     (`checkStreamFilters`).
  *
  * Every indirect object, and the dictionaries and arrays nested in it, is
  * visited, so resources of forms, patterns, Type3 fonts and soft masks are
@@ -56,8 +63,8 @@
  * uncoloured pattern cells, which are small (run it under a decode budget);
  * `assertImagesDecodeAlike` decodes images, and runs where that is paid for.
  *
- * Worker-side: pdf-lib and decode-limits.ts only. No prisma, env, crypto, audit or logger
- * imports, and no file reads.
+ * Worker-side: pdf-lib, decode-limits.ts and strict-decode.ts (node:zlib)
+ * only. No prisma, env, crypto, audit or logger imports, and no file reads.
  */
 
 import {
@@ -67,6 +74,7 @@ import {
 import { PdfDecodeLimitError, usesPredictor, withPdfDecodeBudget, withPdfDecodeBudgetUsage } from './decode-limits';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { SourcePolicyError } from './source-policy';
+import { flateReadsAlike, lzwReadsAlike, type LzwReading } from './strict-decode';
 
 /** A resource pdf.js would draw otherwise than other viewers (the caller refuses the copy as unreadable). */
 export class ResourceDrawError extends Error {
@@ -352,7 +360,7 @@ export const ARRAY_COMPONENTS: ReadonlyMap<string, number> = new Map([
  * caller's resources (a name other than a device space, /Pattern, anything
  * malformed).
  */
-function componentCount(doc: PDFDocument, value: PDFObject | undefined): number | undefined {
+export function componentCount(doc: PDFDocument, value: PDFObject | undefined): number | undefined {
   const resolve = (v: PDFObject | undefined) => (v instanceof PDFRef ? doc.context.lookup(v) : v);
   const space = resolve(value);
   const family = space instanceof PDFArray ? resolve(space.get(0)) : space;
@@ -463,6 +471,8 @@ function checkImageMasks(doc: PDFDocument, dict: PDFDict): void {
  *     /Indexed space only [0 2^bpc-1], the default;
  *   - a /ColorSpace, unless it is an image mask or its first filter is
  *     JPXDecode;
+ *   - a /ColorSpace that, as a name, is a device space's;
+ *   - a /BitsPerComponent both draw with (`checkImageBits`);
  *   - its /Mask and /SMask as `checkImageMasks` says.
  */
 function checkImageDictionary(doc: PDFDocument, dict: PDFDict, options: { nested?: boolean } = {}): void {
@@ -488,6 +498,14 @@ function checkImageDictionary(doc: PDFDocument, dict: PDFDict, options: { nested
   if (imageMask !== PDFBool.True && dict.get(N('ColorSpace')) === undefined && first !== N('JPXDecode')) {
     throw new ResourceDrawError('An image that is not a mask has no /ColorSpace');
   }
+  // Nor may its colour space be a name other than a device space's:
+  // pdf.js looks no such name up for an XObject and draws the image in
+  // gray; PDFium finds it in the page's resources, or draws nothing.
+  const named = resolve(dict.get(N('ColorSpace')));
+  if (imageMask !== PDFBool.True && named instanceof PDFName && !DEVICE_COMPONENTS.has(named.decodeText())) {
+    throw new ResourceDrawError('An Image XObject names a colour space that is not a device space');
+  }
+  checkImageBits(dict, imageMask === PDFBool.True, first);
   if (!options.nested) checkImageMasks(doc, dict);
   const raw = dict.get(N('Decode'));
   if (raw === undefined) return;
@@ -515,6 +533,31 @@ function checkImageDictionary(doc: PDFDocument, dict: PDFDict, options: { nested
   }
 }
 
+/** The sample sizes PDFium draws (`IsAllowedBitsPerComponent`); pdf.js reads any. */
+export const IMAGE_BITS = new Set([1, 2, 4, 8, 16]);
+
+/**
+ * An image's /BitsPerComponent must be one both viewers draw with: PDFium
+ * drops an image whose value is not 1, 2, 4, 8 or 16 (a DCT, CCITT or JBIG2
+ * image aside, whose sample size it knows), pdf.js unpacks any number of
+ * bits and draws it; and pdf.js drops an image that is not a mask and has
+ * none, a DCT one included, which PDFium draws. So the entry must be a
+ * direct integer, one of IMAGE_BITS (a null counts as present, and is
+ * refused). An image mask, which both read as 1 bit, may leave it out or
+ * give 1: PDFium drops a mask whose value is outside 0 to 16, pdf.js never
+ * looks. An image whose first filter is JPXDecode takes its sample size
+ * from its own data in both. `first` is the image's first filter.
+ */
+function checkImageBits(dict: PDFDict, mask: boolean, first: PDFObject | undefined): void {
+  const raw = dict.get(N('BitsPerComponent'), true);
+  const bits = raw instanceof PDFNumber ? raw.asNumber() : undefined;
+  if (mask) {
+    if (raw !== undefined && bits !== 1) throw new ResourceDrawError('An image mask\'s /BitsPerComponent is not 1');
+  } else if (first !== N('JPXDecode') && (bits === undefined || !IMAGE_BITS.has(bits))) {
+    throw new ResourceDrawError('An image\'s /BitsPerComponent is not one viewers draw alike');
+  }
+}
+
 /** Filters pdf-lib decodes as pdf.js does, by their full names (the abbreviations are for inline images). */
 const DECODABLE_FILTERS = new Set(['FlateDecode', 'LZWDecode', 'ASCIIHexDecode', 'ASCII85Decode', 'RunLengthDecode']);
 /** Filters only images use, which pdf-lib does not decode: such an image is left to the viewers' own decoders. */
@@ -534,11 +577,14 @@ export const IMAGE_DECODE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
 /**
  * The most the images of all of an envelope's documents may decode to in
  * one seal job, across the copies it checks (those an earlier canonicalizer
- * wrote; seal-render.ts). Decoding runs at about 1.5 to 1.8 s a GiB, so this
- * is at most about 15 s of the job's 60 s (PDF_JOB_TIMEOUT_SEAL_MS), leaving
- * the rest for the other checks, the copy, the stamps and the digest; four
- * copies at the per-document total fit. Past it the seal fails at once,
- * rather than timing out on every retry.
+ * wrote; seal-render.ts), both readings of a Flate or LZW stage counted
+ * (pdf-lib's, and zlib's or the strict LZW reader's). pdf-lib decodes at
+ * 1.5 s a GiB for data that deflates well and about 7 s a GiB for a noisy
+ * scan that deflates to 0.59 of its size; zlib reads the same scan again at
+ * about 2.4 s a GiB. So this is at most 4 GiB of such images and about 40 s
+ * of the job's 60 s (PDF_JOB_TIMEOUT_SEAL_MS), the rest left for the other
+ * checks, the copy, the stamps and the digest. Past it the seal fails at
+ * once, rather than timing out on every retry.
  */
 export const SEAL_IMAGE_DECODE_TOTAL_BYTES = 8 * 1024 * 1024 * 1024;
 
@@ -556,26 +602,166 @@ export class ImageDecodeBudgetError extends Error {
   }
 }
 
-/** How an image's data is read: the bytes pdf.js asks for, and the PNG predictor rows over them. */
+/** One stage of a stream's filter chain: its filter, and the parameters pdf.js pairs with it. */
+export interface FilterStage {
+  /** The filter's name, or undefined when the entry is not a name. */
+  name: string | undefined;
+  /** Its /DecodeParms entry, resolved; undefined when it has none (a null included). */
+  param: PDFObject | undefined;
+}
+
+/**
+ * A stream's filter stages as pdf.js builds them (`Parser.filter`), read
+ * from /Filter and /DecodeParms alone (a stream with /F or /DP is refused,
+ * `checkStreamFilters`): a name is one stage with whatever /DecodeParms
+ * holds, an array one stage per element, each with the element of a
+ * /DecodeParms array at its place, or with none when /DecodeParms is not an
+ * array. No /Filter is no stage. Undefined when /Filter is anything else,
+ * which pdf-lib refuses to decode.
+ */
+export function filterStages(doc: PDFDocument, dict: PDFDict): FilterStage[] | undefined {
+  const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
+  const present = (value: PDFObject | undefined) => (value === PDFNull ? undefined : value);
+  const nameOf = (value: PDFObject | undefined) => (value instanceof PDFName ? value.decodeText() : undefined);
+  const filter = resolve(dict.get(N('Filter')));
+  const parms = present(resolve(dict.get(N('DecodeParms'))));
+  if (filter === undefined) return [];
+  if (filter instanceof PDFName) return [{ name: nameOf(filter), param: parms }];
+  if (!(filter instanceof PDFArray)) return undefined;
+  return filter.asArray().map((entry, i) => ({
+    name: nameOf(resolve(entry)),
+    param: parms instanceof PDFArray && i < parms.size() ? present(resolve(parms.get(i))) : undefined,
+  }));
+}
+
+/** The keys pdf.js reads in place of /Filter and /DecodeParms (`dict.get("F", "Filter")`), and the external-file ones beside them. */
+const ABBREVIATED_FILTER_KEYS = ['F', 'DP', 'FFilter', 'FDecodeParms'];
+const LZW_FILTERS = new Set(['LZWDecode', 'LZW']);
+
+/**
+ * The /EarlyChange of an LZW stage with parameters `param`, or undefined
+ * when the viewers read them differently. pdf.js takes the entry as it
+ * finds it (2 widens its codes a step sooner again, a null counts as 0),
+ * pdf-lib takes a number and else 1, and PDFium reads any integer but 0 as
+ * 1; and pdf.js gives the stream no data at all when the parameters are
+ * anything but a dictionary (it calls `has` on them). So: no parameters, or
+ * a dictionary whose /EarlyChange is absent or the direct integer 0 or 1.
+ */
+export function lzwEarlyChange(param: PDFObject | undefined): 0 | 1 | undefined {
+  if (param === undefined) return 1;
+  if (!isPlainDict(param)) return undefined;
+  const early = param.get(N('EarlyChange'), true);
+  if (early === undefined) return 1;
+  const value = early instanceof PDFNumber ? early.asNumber() : undefined;
+  return value === 0 || value === 1 ? value : undefined;
+}
+
+/**
+ * Every stream's dictionary must name its filters as all viewers read
+ * them, whatever the stream is for (an image, a form, a font program, an
+ * /Indexed lookup table, a function, a CMap):
+ *
+ *   - no /F, /DP, /FFilter or /FDecodeParms key, a null included: pdf.js
+ *     decodes by /F and /DP whenever they are present, ahead of /Filter and
+ *     /DecodeParms, on any stream; PDFium and pdf-lib never do. A lookup
+ *     table with `/F /AHx` is one palette to the signer and another in
+ *     Chrome;
+ *   - an LZW stage's parameters only as `lzwEarlyChange` allows.
+ */
+function checkStreamFilters(doc: PDFDocument, dict: PDFDict): void {
+  for (const key of ABBREVIATED_FILTER_KEYS) {
+    if (dict.get(N(key), true) !== undefined) throw new ResourceDrawError(`A stream has the key /${key}, which viewers read differently`);
+  }
+  for (const stage of filterStages(doc, dict) ?? []) {
+    if (stage.name !== undefined && LZW_FILTERS.has(stage.name) && lzwEarlyChange(stage.param) === undefined) {
+      throw new ResourceDrawError('An LZW filter has parameters viewers read differently');
+    }
+  }
+}
+
+/** A filter stage pdf-lib decodes as pdf.js does. */
+export interface DecodableStage {
+  /** One of DECODABLE_FILTERS. */
+  name: string;
+  /** An LZW stage's /EarlyChange. */
+  early: 0 | 1;
+}
+
+/**
+ * A stream's filters when pdf-lib decodes every one of them as pdf.js does
+ * (DECODABLE_FILTERS by their full names, an LZW stage's parameters as
+ * `lzwEarlyChange` allows), else undefined. A /Predictor is not looked at:
+ * it works on a stage's output, which is what `decodeStage` gives.
+ */
+export function decodableStages(doc: PDFDocument, dict: PDFDict): DecodableStage[] | undefined {
+  const filters = filterStages(doc, dict);
+  if (!filters) return undefined;
+  const stages: DecodableStage[] = [];
+  for (const { name, param } of filters) {
+    if (name === undefined || !DECODABLE_FILTERS.has(name)) return undefined;
+    const early = name === 'LZWDecode' ? lzwEarlyChange(param) : 1;
+    if (early === undefined) return undefined;
+    stages.push({ name, early });
+  }
+  return stages;
+}
+
+/**
+ * Decode one stage of a filter chain as pdf.js does: all of `data` (with
+ * no `length`), or only as far as `length` bytes of output, as pdf.js reads
+ * an image's last stage. Throws what pdf-lib throws on data it cannot
+ * decode. Run under a decode budget.
+ */
+export function decodeStage(doc: PDFDocument, stage: DecodableStage, data: Uint8Array, length?: number): Uint8Array {
+  const dict = doc.context.obj({
+    Filter: stage.name,
+    ...(stage.name === 'LZWDecode' ? { DecodeParms: { EarlyChange: stage.early } } : {}),
+  });
+  const decoder = decodePDFRawStream(PDFRawStream.of(dict, data));
+  return (length === undefined ? decoder.decode() : decoder.getBytes(length)) as Uint8Array;
+}
+
+/**
+ * Whether PDFium reads a Flate or LZW stage's `data` as the bytes `decoded`
+ * that pdf.js (pdf-lib) decoded from it: all of them with `whole`, else
+ * those bytes and maybe more after them (strict-decode.ts). The other
+ * filters are not read twice. Also gives the bytes the second reading put
+ * out, for the caller's budget, and for LZW where its end-of-data code
+ * came.
+ */
+export async function stageReadsAlike(stage: DecodableStage, data: Uint8Array, decoded: Uint8Array, whole: boolean): Promise<LzwReading> {
+  if (stage.name === 'FlateDecode') return flateReadsAlike(data, decoded, whole);
+  if (stage.name === 'LZWDecode') return lzwReadsAlike(data, stage.early, decoded, whole);
+  return { alike: true, bytes: 0 };
+}
+
+/** How an image's data is read: the stages pdf-lib decodes, the bytes pdf.js asks for, and the PNG predictor rows over them. */
 interface ImageRead {
-  /** The bytes pdf.js reads (`getBytes(length)`), when the dictionary gives them. */
+  /** The filters pdf-lib decodes, in order: all of them, or those before an image filter. */
+  stages: DecodableStage[];
+  /** Whether an image filter (DCT, JPX, JBIG2, CCITT) ends the chain: its data is left to the viewers' own decoders. */
+  codec: boolean;
+  /** The bytes pdf.js reads (`getBytes(length)`), when the dictionary gives them and no image filter decodes them. */
   length?: number;
   /** A PNG predictor (/Predictor 10 to 15) on the last filter: the bytes in a row, before its tag. */
   pngRow?: number;
 }
 
 /**
- * How pdf.js reads `stream`'s data, or undefined when it has an image filter
- * (left alone). Throws `ResourceDrawError` when pdf-lib cannot decode it as
- * pdf.js does: a filter that is not one of DECODABLE_FILTERS by its full
- * name, a /DecodeParms not shaped like the /Filter (a dictionary for a name,
- * an array for an array), a /Predictor pdf.js refuses (only 2 and 10 to 15
- * are predictors) or one on any but the last filter (pdf-lib applies none, so
- * what it passes on would not be what pdf.js decodes), or predictor
- * parameters pdf.js reads otherwise (/BPC, or a /Colors, /Columns or
- * /BitsPerComponent that is not a usable positive integer).
+ * How pdf.js reads `stream`'s data. Throws `ResourceDrawError` when pdf-lib
+ * cannot decode it as pdf.js does: a filter that is neither one of
+ * DECODABLE_FILTERS by its full name nor an image filter in the last place
+ * (PDFium decodes nothing of a chain with an image filter anywhere else,
+ * and draws from the stored bytes), a /DecodeParms not shaped like the
+ * /Filter (a dictionary for a name, an array for an array), LZW parameters
+ * the viewers read differently (`lzwEarlyChange`), a /Predictor pdf.js
+ * refuses (only 2 and 10 to 15 are predictors) or one on any but the last
+ * filter (pdf-lib applies none, so what it passes on would not be what
+ * pdf.js decodes), or predictor parameters pdf.js reads otherwise (/BPC, or
+ * a /Colors, /Columns or /BitsPerComponent that is not a usable positive
+ * integer).
  */
-function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead | undefined {
+function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead {
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
   const dict = stream.dict;
   const bad = (): never => {
@@ -583,29 +769,20 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead | undefine
   };
   const filter = resolve(dict.get(N('Filter')));
   const parms = resolve(dict.get(N('DecodeParms')));
-  let filters: PDFObject[];
-  let params: Array<PDFObject | undefined>;
-  if (filter === undefined) {
-    return undefined; // Unfiltered: nothing to fail (short data is padded alike).
-  } else if (filter instanceof PDFName) {
-    if (parms !== undefined && !isPlainDict(parms)) bad();
-    filters = [filter];
-    params = [parms];
-  } else if (filter instanceof PDFArray) {
-    filters = filter.asArray().map(resolve) as PDFObject[];
-    if (parms !== undefined && !(parms instanceof PDFArray && parms.size() === filters.length)) bad();
-    params = filters.map((_, i) => (parms instanceof PDFArray ? resolve(parms.get(i)) : undefined));
-  } else {
-    return bad();
-  }
-  if (filters.some((name) => name instanceof PDFName && IMAGE_FILTERS.has(name.decodeText()))) return undefined;
+  if (filter instanceof PDFName ? parms !== undefined && !isPlainDict(parms)
+    : filter instanceof PDFArray && parms !== undefined && !(parms instanceof PDFArray && parms.size() === filter.size())) bad();
+  const filters = filterStages(doc, dict) ?? bad();
+  const last = filters[filters.length - 1];
+  const codec = last?.name !== undefined && IMAGE_FILTERS.has(last.name);
+  const stages: DecodableStage[] = [];
   let pngRow: number | undefined;
-  for (const [i, name] of filters.entries()) {
-    if (!(name instanceof PDFName) || !DECODABLE_FILTERS.has(name.decodeText())) return bad();
-    const param = params[i];
-    if (param === undefined || param === PDFNull) continue;
+  for (const [i, { name, param }] of (codec ? filters.slice(0, -1) : filters).entries()) {
+    if (name === undefined || !DECODABLE_FILTERS.has(name)) return bad();
+    const early = name === 'LZWDecode' ? lzwEarlyChange(param) ?? bad() : 1;
+    stages.push({ name, early });
+    if (param === undefined) continue;
     if (!isPlainDict(param)) return bad();
-    if (!PREDICTED_FILTERS.has(name.decodeText())) continue;
+    if (!PREDICTED_FILTERS.has(name)) continue;
     const predictor = resolve(param.get(N('Predictor')));
     const p = predictor === undefined ? 1 : predictor instanceof PDFNumber ? predictor.asNumber() : NaN;
     if (!Number.isInteger(p) || (p > 2 && (p < 10 || p > 15))) bad();
@@ -618,6 +795,7 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead | undefine
     if (!PREDICTOR_BITS.has(bits)) bad();
     if (p >= 10) pngRow = Math.ceil((columns * colors * bits) / 8);
   }
+  if (codec) return { stages, codec };
   // The bytes pdf.js asks the decoded stream for (PDFImage), when the
   // dictionary sizes the image.
   const width = positiveInteger(doc, dict, 'Width');
@@ -626,22 +804,36 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead | undefine
   const bits = mask ? 1 : positiveInteger(doc, dict, 'BitsPerComponent');
   const components = mask ? 1 : componentCount(doc, dict.get(N('ColorSpace')));
   const length = width && height && bits && components ? Math.ceil((width * components * bits) / 8) * height : undefined;
-  return { ...(length !== undefined ? { length } : {}), ...(pngRow !== undefined ? { pngRow } : {}) };
+  return { stages, codec, ...(length !== undefined ? { length } : {}), ...(pngRow !== undefined ? { pngRow } : {}) };
 }
 
 /**
- * Throws `ResourceDrawError` when pdf.js could not decode an Image XObject
- * of `doc` that PDFium draws. pdf.js decodes an image apart from the rest of
- * the page, and when its data fails to decode (a truncated or corrupt Flate
- * stream, a PNG predictor row tagged above 4, an unsupported /Predictor) it
- * drops the image, while PDFium draws what it could decode. So each image
- * whose filters pdf-lib decodes as pdf.js does (Flate, LZW, ASCIIHex,
- * ASCII85, RunLength, and chains of them) is decoded as far as pdf.js reads
- * it: the bytes its dictionary sizes (`ceil(W * bpc * ncomp / 8) * H`), or,
- * when it does not size them, all of it; a PNG predictor's row tags are
- * checked over those rows. Images with an image filter (DCT, JPX, JBIG2,
- * CCITT) are left alone. Data that ends early but decodes is padded alike
- * by both viewers and is accepted.
+ * Throws `ResourceDrawError` when an Image XObject of `doc` holds data
+ * pdf.js and PDFium would not draw alike:
+ *
+ *   - Data pdf.js cannot decode. pdf.js decodes an image apart from the
+ *     rest of the page, and when its data fails to decode (a truncated or
+ *     corrupt Flate stream, a PNG predictor row tagged above 4, an
+ *     unsupported /Predictor) it drops the image, while PDFium draws what
+ *     it could decode. So each image is decoded as far as pdf.js reads it:
+ *     the bytes its dictionary sizes (`ceil(W * bpc * ncomp / 8) * H`), or,
+ *     when it does not size them, all of it; a PNG predictor's row tags are
+ *     checked over those rows. Before an image filter (DCT, JPX, JBIG2,
+ *     CCITT), which must be the chain's last, the other stages are decoded
+ *     in full: pdf.js drops a `[/FlateDecode /DCTDecode]` image whose Flate
+ *     data fails anywhere, PDFium decodes the JPEG it inflated before the
+ *     failure. What the image filter itself decodes is left to the viewers.
+ *   - Data that ends early. An image with fewer bytes than its dictionary
+ *     sizes is padded differently: the missing rows are black in pdf.js,
+ *     and in PDFium black after Flate but white after RunLength, in CMYK or
+ *     under `/Decode [1 0]`; the browser build of pdf.js drops a short
+ *     unfiltered RGB image altogether. So an image, filtered or not, must
+ *     hold at least the bytes pdf.js reads, a PNG predictor's rows whole.
+ *   - Flate or LZW data the two decode differently. pdf.js's decoders read
+ *     on through data zlib and PDFium's LZW reader stop at, so each such
+ *     stage is read both ways and the readings must agree
+ *     (strict-decode.ts): in full, or for the image's last stage in the
+ *     bytes it is drawn from.
  *
  * Each image decodes under a budget of its own (decode-limits.ts) whose
  * per-stream cap is IMAGE_DECODE_STREAM_BYTES, not the general one: pdf-lib
@@ -649,10 +841,14 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead | undefine
  * scan is 101 MB, past the general 64 MiB. The images of one document may
  * decode IMAGE_DECODE_TOTAL_BYTES in all, so a scan of many large pages is
  * accepted while a small file of many images that inflate without bound
- * is not. Past either bound is `PdfDecodeLimitError`. A /Mask or /SMask
- * stream is decoded as an image whatever its /Subtype. pdf-lib's
- * Flate decoder throws where pdf.js ends the stream quietly in one place (a
- * block header cut off at the end), which can only refuse more.
+ * is not. Past either bound is `PdfDecodeLimitError`. The second reading of
+ * a Flate or LZW stage puts out no more than the first and is not counted
+ * against that total, so what a document may hold is unchanged; a budget
+ * shared across documents (`shared`, the seal's) is a bound on time, and
+ * is charged for both readings. A /Mask or /SMask stream is decoded as an
+ * image whatever its /Subtype. pdf-lib's Flate decoder throws where pdf.js
+ * ends the stream quietly in one place (a block header cut off at the
+ * end), which can only refuse more.
  */
 export async function assertImagesDecodeAlike(doc: PDFDocument, shared?: ImageDecodeBudget): Promise<void> {
   // Every Image XObject, and every /Mask or /SMask stream of one, which
@@ -669,7 +865,11 @@ export async function assertImagesDecodeAlike(doc: PDFDocument, shared?: ImageDe
   let used = 0;
   for (const image of images) {
     const read = imageRead(doc, image);
-    if (!read) continue;
+    // The stored bytes are the image: nothing to decode, only to count.
+    if (read.stages.length === 0) {
+      if (!read.codec && read.length !== undefined && image.contents.length < read.length) throw shortImage();
+      continue;
+    }
     const remaining = IMAGE_DECODE_TOTAL_BYTES - used;
     const sharedRemaining = shared ? shared.remaining : Infinity;
     // What this image will reserve, when its dictionary says: refused
@@ -679,49 +879,82 @@ export async function assertImagesDecodeAlike(doc: PDFDocument, shared?: ImageDe
       ? read.length
       : Math.ceil(read.length / read.pngRow) * (read.pngRow + 1);
     if (reserved > remaining) throw new PdfDecodeLimitError('total', IMAGE_DECODE_TOTAL_BYTES);
-    if (reserved > sharedRemaining) throw new ImageDecodeBudgetError();
+    // The shared budget also pays for the second reading of a last stage that has one.
+    const last = read.codec ? undefined : read.stages[read.stages.length - 1]?.name;
+    const readings = last === 'FlateDecode' || last === 'LZWDecode' ? 2 : 1;
+    if (readings * reserved > sharedRemaining) throw new ImageDecodeBudgetError();
     const cap = Math.min(IMAGE_DECODE_STREAM_BYTES, remaining);
     const limits = { maxStreamBytes: IMAGE_DECODE_STREAM_BYTES, maxTotalBytes: Math.min(cap, sharedRemaining) };
-    let decoded: number;
+    let decoded: { bytes: number; again: number };
     try {
-      decoded = await decodeImage(image, read, reserved, limits);
+      decoded = await decodeImage(doc, image, read, reserved, limits);
     } catch (err) {
       // An image its dictionary does not size can run past the shared
       // budget only while decoding.
       if (err instanceof PdfDecodeLimitError && err.limit === 'total' && sharedRemaining < cap) throw new ImageDecodeBudgetError();
       throw err;
     }
-    used += decoded;
-    if (shared) shared.remaining -= decoded;
+    used += decoded.bytes;
+    if (shared) {
+      shared.remaining -= decoded.bytes + decoded.again;
+      if (shared.remaining < 0) throw new ImageDecodeBudgetError();
+    }
   }
 }
 
-/** Decode `image` as `assertImagesDecodeAlike` reads it, under `limits`; the bytes it took, every filter stage counted. */
+const shortImage = () => new ResourceDrawError('An image has less data than its dictionary sizes');
+
+/**
+ * Decode `image` as `assertImagesDecodeAlike` reads it, under `limits`:
+ * `bytes` it took, every filter stage counted, and the bytes its Flate and
+ * LZW stages put out `again`, read as PDFium reads them.
+ */
 async function decodeImage(
-  image: PDFRawStream, read: ImageRead, reserved: number, limits: { maxStreamBytes: number; maxTotalBytes: number },
-): Promise<number> {
+  doc: PDFDocument, image: PDFRawStream, read: ImageRead, reserved: number, limits: { maxStreamBytes: number; maxTotalBytes: number },
+): Promise<{ bytes: number; again: number }> {
+  let again = 0;
   const { result, used } = await withPdfDecodeBudgetUsage(async () => {
     try {
-      const decoded = decodePDFRawStream(image);
-      if (read.pngRow === undefined) {
-        return Math.max(reserved, decoded.getBytes(read.length ?? 0).length); // 0: all of it
+      let data = image.contents;
+      let taken = 0;
+      for (const [i, stage] of read.stages.entries()) {
+        // A stage that feeds another, or an image filter, is read whole.
+        if (i < read.stages.length - 1 || read.codec) {
+          const decoded = decodeStage(doc, stage, data);
+          again += await agreed(stage, data, decoded, true);
+          data = decoded;
+          continue;
+        }
+        const row = read.pngRow;
+        const rows = row === undefined || read.length === undefined ? undefined : Math.ceil(read.length / row);
+        const want = row === undefined ? read.length : rows === undefined ? undefined : rows * (row + 1);
+        const raw = decodeStage(doc, stage, data, want ?? 0); // 0: all of it
+        if (want !== undefined && raw.length < want) throw shortImage();
+        // pdf.js reads each row's tag, then its bytes; it stops at a row
+        // with no bytes, and throws on a tag other than 0 to 4.
+        if (row !== undefined) {
+          for (let offset = 0; offset + 1 < raw.length; offset += row + 1) {
+            if (raw[offset]! > 4) throw new ResourceDrawError('An image\'s PNG predictor row has an unknown tag');
+          }
+        }
+        again += await agreed(stage, data, raw, want === undefined);
+        taken = raw.length;
       }
-      const row = read.pngRow;
-      const rows = read.length === undefined ? undefined : Math.ceil(read.length / row);
-      const raw = decoded.getBytes(rows === undefined ? 0 : rows * (row + 1));
-      // pdf.js reads each row's tag, then its bytes; it stops at a row
-      // with no bytes, and throws on a tag other than 0 to 4.
-      for (let offset = 0; offset + 1 < raw.length; offset += row + 1) {
-        if (raw[offset]! > 4) throw new ResourceDrawError('An image\'s PNG predictor row has an unknown tag');
-      }
-      return Math.max(reserved, raw.length);
+      return Math.max(reserved, taken);
     } catch (err) {
       if (err instanceof PdfDecodeLimitError || err instanceof ResourceDrawError) throw err;
       throw new ResourceDrawError('An image\'s data cannot be decoded as pdf.js decodes it');
     }
   }, limits);
   // Every stage of the chain counts, as the per-image budget counted it.
-  return Math.max(result, used);
+  return { bytes: Math.max(result, used), again };
+}
+
+/** The bytes a second, strict reading of a stage put out; throws when it differs from pdf.js's. */
+async function agreed(stage: DecodableStage, data: Uint8Array, decoded: Uint8Array, whole: boolean): Promise<number> {
+  const reading = await stageReadsAlike(stage, data, decoded, whole);
+  if (!reading.alike) throw new ResourceDrawError('An image\'s data decodes differently in pdf.js and in other viewers');
+  return reading.bytes;
 }
 
 /**
@@ -782,6 +1015,7 @@ export function assertResourcesDrawAlike(doc: PDFDocument): void {
 
   for (const { dict, stream } of everyDictionary(doc)) {
     if (stream) {
+      checkStreamFilters(doc, dict);
       const patternType = resolve(dict.get(N('PatternType')));
       if (patternType instanceof PDFNumber && patternType.asNumber() === 1) {
         const paintType = resolve(dict.get(N('PaintType')));
