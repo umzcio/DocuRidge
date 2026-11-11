@@ -524,6 +524,18 @@ export class CffProgram {
     return wrappedMatrix(matrix, this.top.matrix, upm);
   }
 
+  /**
+   * The glyph FreeType loads for character identifier `cid` of a CID-keyed
+   * program (`cff_charset_cid_to_gindex`): the first the charset gives it,
+   * glyph 0 for CID 0 whatever the charset says, and -1 for one the charset
+   * leaves out, which FreeType fails to load. In a program that is not
+   * CID-keyed the identifier is the glyph index.
+   */
+  glyphOfCid(cid: number): number {
+    if (!this.cidKeyed || cid === 0) return cid;
+    return this.sids ? this.sids.indexOf(cid) : -1;
+  }
+
   /** The name the charset gives glyph `gid`, when the font is not CID-keyed and the name can be read. */
   glyphName(gid: number): string | undefined {
     if (this.cidKeyed || !this.sids || gid < 0 || gid >= this.glyphCount) return undefined;

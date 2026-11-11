@@ -61,13 +61,14 @@ export function trueTypeComposite(component: number, contours = -1): Uint8Array 
  * - `loca` replaces the offsets the entries would have, to make ranges
  *   that overlap or run backwards.
  * - `cmap` maps character codes to glyphs, for use as a simple font; a
- *   CID-keyed font needs none.
+ *   CID-keyed font needs none. `macCmap` adds a Macintosh subtable
+ *   (format 0) with a mapping of its own.
  * - `bearings` replaces the left side bearings, which are otherwise each
  *   glyph's `xMin`, as font tools write them.
  */
 export function trueTypeFont(
   glyphs: Uint8Array[],
-  options: { loca?: number[]; cmap?: Record<number, number>; bearings?: number[] } = {},
+  options: { loca?: number[]; cmap?: Record<number, number>; macCmap?: Record<number, number>; bearings?: number[] } = {},
 ): Uint8Array {
   const padded = glyphs.map((glyph) => bytes(glyph, new Array<number>((4 - (glyph.length % 4)) % 4).fill(0)));
   const offsets = [0];
@@ -103,7 +104,12 @@ export function trueTypeFont(
       segments.flatMap((s) => u16(s.delta)),
       segments.flatMap(() => u16(0)),
     );
-    tables.cmap = bytes(u16(0), u16(1), u16(3), u16(1), u32(12), subtable);
+    if (options.macCmap) {
+      const mac = bytes(u16(0), u16(262), u16(0), Array.from({ length: 256 }, (_, code) => options.macCmap![code] ?? 0));
+      tables.cmap = bytes(u16(0), u16(2), u16(1), u16(0), u32(20), u16(3), u16(1), u32(20 + mac.length), mac, subtable);
+    } else {
+      tables.cmap = bytes(u16(0), u16(1), u16(3), u16(1), u32(12), subtable);
+    }
   }
   const tags = Object.keys(tables).sort();
   let offset = 12 + tags.length * 16;
@@ -351,12 +357,16 @@ const descriptor = (doc: Doc, name: string, flags: number, file: Record<string, 
   CapHeight: 700, StemV: 80, ...file,
 });
 
-/** A CID-keyed font over a TrueType program: the two-byte code `<0001>` shows glyph 1. */
-export function cidTrueTypeFont(doc: Doc, program: Uint8Array): PDFRef {
+/**
+ * A CID-keyed font over a TrueType program: the two-byte code `<0001>`
+ * shows glyph 1, or with `cidToGid` the glyph that array gives CID 1.
+ */
+export function cidTrueTypeFont(doc: Doc, program: Uint8Array, cidToGid?: number[]): PDFRef {
   const descendant = object(doc, {
     Type: 'Font', Subtype: 'CIDFontType2', BaseFont: 'FixTT',
     CIDSystemInfo: { Registry: PDFString.of('Adobe'), Ordering: PDFString.of('Identity'), Supplement: 0 },
-    DW: 1000, CIDToGIDMap: 'Identity', FontDescriptor: descriptor(doc, 'FixTT', 4, { FontFile2: fontFile(doc, program) }),
+    DW: 1000, CIDToGIDMap: cidToGid ? doc.context.register(doc.context.stream(Uint8Array.from(cidToGid.flatMap((gid) => u16(gid))))) : 'Identity',
+    FontDescriptor: descriptor(doc, 'FixTT', 4, { FontFile2: fontFile(doc, program) }),
   });
   return object(doc, { Type: 'Font', Subtype: 'Type0', BaseFont: 'FixTT', Encoding: 'Identity-H', DescendantFonts: [descendant] });
 }
@@ -367,6 +377,16 @@ export function simpleTrueTypeFont(doc: Doc, program: Uint8Array): PDFRef {
     Type: 'Font', Subtype: 'TrueType', BaseFont: 'FixTT', FirstChar: 32, LastChar: 126, Widths: new Array<number>(95).fill(1000),
     Encoding: 'WinAnsiEncoding', FontDescriptor: descriptor(doc, 'FixTT', 32, { FontFile2: fontFile(doc, program) }),
   });
+}
+
+/** A CID-keyed font over a bare CID-keyed CFF program from `cidCffFont`: the two-byte code `<0001>` shows CID 1. */
+export function cidCffFontDict(doc: Doc, program: Uint8Array): PDFRef {
+  const descendant = object(doc, {
+    Type: 'Font', Subtype: 'CIDFontType0', BaseFont: 'Fix',
+    CIDSystemInfo: { Registry: PDFString.of('Adobe'), Ordering: PDFString.of('Identity'), Supplement: 0 },
+    DW: 1000, FontDescriptor: descriptor(doc, 'Fix', 4, { FontFile3: fontFile(doc, program, { Subtype: 'CIDFontType0C' }) }),
+  });
+  return object(doc, { Type: 'Font', Subtype: 'Type0', BaseFont: 'Fix', Encoding: 'Identity-H', DescendantFonts: [descendant] });
 }
 
 /** A simple font over a bare CFF program from `cffFont`: `(A)` shows its first glyph. */

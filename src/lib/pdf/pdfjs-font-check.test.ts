@@ -14,8 +14,8 @@ import { SealedContentStructureError } from './page-tree';
 import { PDFJS_CHARSTRING_OPERANDS_SHORT, PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
 import { pdfjsPathBox } from './pdfjs-font-check';
 import {
-  boxTextFont, cffFont, cidTrueTypeFont, fontPagePdf, fontPageStream, helveticaFont, trueTypeBox, trueTypeComposite, trueTypeFont,
-  type1Box, type1CFont, type1Font, type1FontDict, type1Hex, type2Box, type Charstring,
+  boxTextFont, cffFont, cidCffFont, cidCffFontDict, cidTrueTypeFont, fontPagePdf, fontPageStream, helveticaFont, simpleTrueTypeFont,
+  trueTypeBox, trueTypeComposite, trueTypeFont, type1Box, type1CFont, type1Font, type1FontDict, type1Hex, type2Box, type Charstring,
 } from './__fixtures__/font-programs';
 import { olderCopy, sealOne } from './__fixtures__/stored-copy';
 
@@ -301,6 +301,74 @@ describe('a TrueType glyph pdf.js\'s repair empties where FreeType draws it is r
 
   it('accepts a repaired glyph no page shows', async () => {
     expect(await verdict(show('<0001>'), trueType([trueTypeComposite(1, -2)]))).toMatchObject(accepted);
+  });
+});
+
+describe('a shown code pdf.js has no glyph for is refused when the font program gives other viewers one to draw', () => {
+  // pdf.js draws nothing for such a code. FreeType gives a code the font
+  // does not map glyph 0, which PDFium and poppler draw: with a simple
+  // TrueType font whose glyph 0 is the box, pdf.js 0 dark pixels, PDFium
+  // 5,600. But a code mapped to a glyph with no outline, a space, is one
+  // pdf.js leaves without a glyph too, in most real files.
+  const SMALL = [300, 300, 400, 400] as const;
+  const simple = (glyphs: Uint8Array[], options: Parameters<typeof trueTypeFont>[1]): Fonts => (doc) =>
+    ({ Font: { F1: simpleTrueTypeFont(doc, trueTypeFont(glyphs, options)) } });
+
+  it('a code a simple TrueType font does not map, where glyph 0 has an outline', async () => {
+    const result = await verdict(show('(AB)'), simple([trueTypeBox(), trueTypeBox(SMALL)], { cmap: { 65: 1 } }));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/no glyph for a shown code of a truetype font, where other viewers draw the font's glyph 0/);
+  });
+
+  it('accepts one where glyph 0 is empty, and a code mapped to a glyph with no outline whatever glyph 0 is', async () => {
+    expect(await verdict(show('(AB)'), simple([EMPTY, trueTypeBox(SMALL)], { cmap: { 65: 1 } }))).toMatchObject(accepted);
+    expect(await verdict(show('(A B)'), simple([trueTypeBox(), trueTypeBox(SMALL), EMPTY], { cmap: { 65: 1, 66: 1, 32: 2 } }))).toMatchObject(accepted);
+  });
+
+  it('a code only one of two cmap subtables maps to an empty glyph: a viewer that reads the other draws glyph 0', async () => {
+    const glyphs = [trueTypeBox(), trueTypeBox(SMALL), EMPTY];
+    const result = await verdict(show('(A A)'), simple(glyphs, { cmap: { 65: 1, 32: 2 }, macCmap: { 65: 1 } }));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(await verdict(show('(A A)'), simple(glyphs, { cmap: { 65: 1, 32: 2 }, macCmap: { 65: 1, 32: 2 } }))).toMatchObject(accepted);
+  });
+
+  it('a CID whose glyph, through /CIDToGIDMap, has an outline pdf.js does not show', async () => {
+    // pdf.js maps a CID to the glyph the map gives it, so a code is only without a glyph when that glyph is empty or past the last.
+    const glyphs = [trueTypeBox(), trueTypeBox(SMALL), EMPTY];
+    const mapped = (map: number[]): Fonts => (doc) => ({ Font: { F1: cidTrueTypeFont(doc, trueTypeFont(glyphs), map) } });
+    expect(await verdict(show('<00010002>'), mapped([0, 1, 2]))).toMatchObject(accepted);
+    expect(await verdict(show('<00010002>'), mapped([0, 1, 9]))).toMatchObject(accepted);
+    // A code past the end of the map: viewers need not agree what it shows.
+    expect(await verdict(show('<00010005>'), mapped([0, 1, 2]))).toMatchObject({ kind: 'font_glyph_unreadable', ...refused });
+  });
+
+  it('accepts a CID past the last glyph, and one a CID-keyed CFF program leaves out of its charset', async () => {
+    expect(await verdict(show('<00010002>'), trueType([EMPTY]))).toMatchObject(accepted);
+    const keyed: Fonts = (doc) => ({ Font: { F1: cidCffFontDict(doc, cidCffFont([[...type2Box(), 'endchar']])) } });
+    expect(await verdict(show('<00010005>'), keyed)).toMatchObject(accepted);
+  });
+
+  // A Type 1 program without `.notdef`: FreeType adds an empty one, which
+  // a code naming no glyph gets. pdf.js draws the program's first glyph
+  // for such a code: 100 dark pixels for `(C)` here, PDFium none.
+  const type1Without = (glyphs: Record<string, Charstring>): Fonts => (doc) => ({ Font: { F1: type1FontDict(doc, type1Font(glyphs)) } });
+  const A: Charstring = [...type1Box(SMALL), 'endchar'];
+  const B: Charstring = [...type1Box(), 'endchar'];
+
+  it('a code that names no glyph of a Type 1 program with no .notdef, for which pdf.js draws its first glyph', async () => {
+    const result = await verdict(show('(AC)'), type1Without({ A, B }));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/names none in a Type 1 font with no \.notdef/);
+  });
+
+  it('accepts the codes that name its glyphs, and a code that names none when the program has a .notdef both draw', async () => {
+    expect(await verdict(show('(AB)'), type1Without({ A, B }))).toMatchObject(accepted);
+    expect(await verdict(show('(AC)'), type1Without({ '.notdef': B, A }))).toMatchObject(accepted);
+  });
+
+  it('at seal time, in a copy an earlier version stored', async () => {
+    const stored = await olderCopy(await fontPagePdf(show('(AB)'), simple([trueTypeBox(), trueTypeBox(SMALL)], { cmap: { 65: 1 } })));
+    await expect(sealOne(stored)).rejects.toBeInstanceOf(SealedContentStructureError);
   });
 });
 

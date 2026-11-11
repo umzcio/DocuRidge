@@ -187,6 +187,11 @@ export class TrueTypeProgram {
   private readonly metrics: SfntTable;
   private readonly longMetrics: number;
 
+  /** The program's bytes. */
+  get data(): Uint8Array {
+    return this.bytes.data;
+  }
+
   constructor(data: Uint8Array) {
     if (sfntFlavour(data) !== 'truetype') throw new FontProgramError('not a TrueType font program');
     this.bytes = new FontBytes(data);

@@ -331,6 +331,11 @@ export class Type1Program {
     this.matrix = matrix;
   }
 
+  /** Whether the program defines `.notdef` itself; without one FreeType adds an empty glyph of its own. */
+  get hasNotdef(): boolean {
+    return this.entries.some((entry) => entry.name === '.notdef');
+  }
+
   /** Glyphs FreeType counts: the charstrings it kept, `.notdef` included. */
   get glyphCount(): number {
     return this.charstrings.length;

@@ -42,7 +42,17 @@
  *   traced to its program;
  * - a TrueType code pdf.js left without a glyph is accepted only when
  *   pdf.js emptied no glyph of that font that FreeType draws, since that
- *   is how its repair unmaps a code.
+ *   is how its repair unmaps a code;
+ * - and a code pdf.js has no glyph for, in any font, only when the glyph
+ *   the program gives it in the other viewers has no outline. pdf.js draws
+ *   nothing for such a code. That is right for a code mapped to an empty
+ *   glyph (a space, which pdf.js unmaps in every TrueType font), but a
+ *   code the program does not map at all gets glyph 0 from FreeType,
+ *   which PDFium and poppler draw: the box of most TrueType fonts, or
+ *   anything its author drew (`unmappedCodeDrawn`). The other way round,
+ *   pdf.js draws the first glyph of a Type 1 program that has no `.notdef`
+ *   for a code that names none, where FreeType draws an empty glyph of its
+ *   own, so such a code is refused as well.
  *
  * Only glyphs that are shown count, so a font pdf.js repairs elsewhere, and
  * one it falls back from altogether (it then has no outlines to compare,
@@ -102,6 +112,7 @@ import {
 } from 'pdf-lib';
 import { withPdfDecodeBudget } from './decode-limits';
 import { CffProgram } from './font-cff';
+import { cmapSubtables } from './font-cmap';
 import { coverageDifference, outlineEdges, sameEdges, samePath, transposed } from './font-coverage';
 import {
   FONT_READ_STEP_BUDGET, FontProgramError, OP_CUBIC, OP_LINE, OP_MOVE, OP_QUAD, pathBox, type FontReadBudget, type GlyphBox,
@@ -191,6 +202,13 @@ interface PdfjsFont {
   missingFile?: boolean;
   isType3Font?: boolean;
   toFontChar?: Record<number, number>;
+  /** The character identifier of each code of a composite font, but for an identity CMap. */
+  cMap?: { _map?: Record<number, unknown> } | null;
+  /** What pdf.js takes each code to stand for: from /ToUnicode, or from the glyph name the encoding gives it. */
+  toUnicode?: { _map?: Record<number, unknown> } | null;
+  /** The glyph name each code of a simple font has: by /Differences, and by the encoding under them. */
+  differences?: Record<number, unknown> | null;
+  defaultEncoding?: Record<number, unknown> | null;
 }
 
 /** Where pdf.js keeps fonts and glyph outlines. */
@@ -230,6 +248,8 @@ interface Probe {
   ref: PDFRef;
   copy?: PDFDict;
   program: PDFRawStream;
+  /** The font dictionary itself. */
+  font: PDFDict;
 }
 
 /** The text and colour state the rules follow through an operator list. */
@@ -630,6 +650,7 @@ export class PdfjsFontCheck {
   async compare(getPage: (pageNumber: number) => Promise<PdfjsPage>): Promise<void> {
     if (this.finding || this.used.size === 0) return;
     const programs = new Map<string, Set<PDFRawStream>>();
+    const dictionaries = new Map<string, Set<PDFDict>>();
     if (this.realPages !== null) {
       const page = await getPage(this.realPages + 1);
       const list = await page.getOperatorList();
@@ -642,6 +663,9 @@ export class PdfjsFontCheck {
           let set = programs.get(name);
           if (!set) programs.set(name, (set = new Set()));
           set.add(this.probes[i]!.program);
+          let dicts = dictionaries.get(name);
+          if (!dicts) dictionaries.set(name, (dicts = new Set()));
+          dicts.add(this.probes[i]!.font);
         });
       }
     }
@@ -666,7 +690,7 @@ export class PdfjsFontCheck {
         }
         try {
           if (original instanceof FontProgramError) throw original;
-          this.compareFont(use, original);
+          this.compareFont(use, original, [...(dictionaries.get(name) ?? [])]);
         } catch (err) {
           if (!(err instanceof FontProgramError)) throw err;
           this.find('font_glyph_unreadable', err.message);
@@ -676,8 +700,8 @@ export class PdfjsFontCheck {
     });
   }
 
-  /** Every noted glyph of one pdf.js font against the program it came from. */
-  private compareFont(use: FontUse, original: Original): void {
+  /** Every noted glyph of one pdf.js font against the program it came from, which the font dictionaries `dicts` embed. */
+  private compareFont(use: FontUse, original: Original, dicts: PDFDict[]): void {
     const data = use.font.data!;
     const rewrittenFlavour = sfntFlavour(data);
     if ((original.kind === 'truetype') !== (rewrittenFlavour === 'truetype') || rewrittenFlavour === null) {
@@ -700,7 +724,24 @@ export class PdfjsFontCheck {
             return;
           }
         }
+        // And only when the glyph the program gives the code in the other
+        // viewers, glyph 0 where it gives none, is one they draw nothing for.
+        const drawnElsewhere = dicts.length === 0 ? 'a font dictionary that cannot be traced'
+          : dicts.map((dict) => unmappedCodeDrawn(this.doc, dict, use.font, original, glyph.originalCharCode, this.budget)).find((what) => what !== null);
+        if (drawnElsewhere) {
+          this.find('font_glyph_differs', `pdf.js has no glyph for a shown code of a ${original.kind} font, where other viewers draw ${drawnElsewhere}`);
+          return;
+        }
         continue;
+      }
+      // A Type 1 program with no `.notdef`: pdf.js draws its first glyph
+      // for a code that names none, FreeType an empty one of its own.
+      if (original.kind === 'type1' && !original.program.hasNotdef) {
+        const name = glyphNameOf(use.font, glyph.originalCharCode);
+        if (name === undefined || original.program.glyphIndex(name) < 0) {
+          this.find('font_glyph_differs', 'pdf.js draws a glyph for a shown code that names none in a Type 1 font with no .notdef, where other viewers draw nothing');
+          return;
+        }
       }
       if (path === undefined || (glyph.accent && accentPath === undefined)) {
         throw new FontProgramError('pdf.js built no outline for a glyph it shows');
@@ -787,6 +828,112 @@ function readsFlex1AsPdfjs(drawnEdges: number[], variant: GlyphPath, outline: Gl
     i += count + 1;
   }
   return samePath(inEms, 0, outline, matrix, GLYPH_SLIVER_WIDTH);
+}
+
+const NO_BREAK_SPACE = 0xa0;
+/** Where Mac OS Roman, the encoding of a Macintosh `cmap` subtable, has the no-break space: its one blank past ASCII. */
+const MAC_NO_BREAK_SPACE = 0xca;
+
+/** The glyph name pdf.js gives `code` in a simple font: by /Differences, else by the encoding under them. */
+function glyphNameOf(font: PdfjsFont, code: number): string | undefined {
+  const name = font.differences?.[code] ?? font.defaultEncoding?.[code];
+  return typeof name === 'string' && name !== '' ? name : undefined;
+}
+
+/**
+ * What the viewers built on FreeType draw for `code`, a code the font
+ * dictionary `dict` shows and pdf.js has no glyph for (and so draws
+ * nothing): `null` when they draw nothing either, else what they draw, for
+ * the refusal.
+ *
+ * pdf.js leaves a code without a glyph in two cases that look alike from
+ * outside. The font program maps the code to a glyph with no outline: a
+ * space, in nearly every file with a TrueType font, which pdf.js unmaps
+ * and every viewer draws as nothing. Or the program does not map the code
+ * at all: FreeType then gives glyph 0, `.notdef`, which PDFium and poppler
+ * draw, a box in most TrueType fonts and whatever its author drew in a
+ * crafted one. So the glyph is looked up in the original program as the
+ * other viewers would, and its outline must be empty:
+ *
+ * - a composite font: the glyph of the code's character identifier, through
+ *   /CIDToGIDMap for TrueType outlines and the charset for CFF ones. One
+ *   past the last glyph, or outside the charset, is not loaded at all;
+ * - a simple TrueType font: the glyph its `cmap` gives the code. Viewers
+ *   pick a subtable and a key by rules of their own (the code; in a symbol
+ *   subtable the code in the range F000 to F2FF; in a Unicode or Macintosh
+ *   one what the code's glyph name stands for), so every subtable is asked,
+ *   under each key a viewer reads it by. Where every one has a glyph with
+ *   no outline for the code, that is what any viewer draws. Where one has
+ *   none, a viewer reading that subtable draws glyph 0, which must then be
+ *   empty too. (A glyph with an outline is one pdf.js would have found.);
+ * - any other simple font: glyph 0, which FreeType gives a name the
+ *   program lacks.
+ */
+function unmappedCodeDrawn(
+  doc: PDFDocument, dict: PDFDict, font: PdfjsFont, original: Original, code: number, budget: FontReadBudget,
+): string | null {
+  const inked = (gid: number): boolean => {
+    if (original.kind === 'truetype') return original.program.glyphOutline(gid, budget).path.length > 0;
+    return pathBox(original.program.glyphPath(gid, budget), IDENTITY) !== null;
+  };
+  const notdef = () => (inked(0) ? 'the font\'s glyph 0' : null);
+  const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
+  if (resolve(dict.get(N('Subtype'))) !== N('Type0')) {
+    if (original.kind !== 'truetype') return notdef();
+    const { program } = original;
+    const subtables = cmapSubtables(program.data);
+    if (!subtables) throw new FontProgramError('a TrueType font program with a cmap this reader does not follow');
+    // With no cmap at all PDFium takes the code for the glyph index.
+    if (subtables.length === 0) return inked(code) ? 'the glyph whose index is the code' : notdef();
+    const mapped = font.toUnicode?._map?.[code];
+    const unicode = typeof mapped === 'string' && mapped !== '' ? mapped.codePointAt(0)! : code;
+    for (const subtable of subtables) {
+      let keys: number[];
+      if (subtable.platform === 3 && subtable.encoding === 0) keys = [code, 0xf000 + code, 0xf100 + code, 0xf200 + code];
+      else if (subtable.platform === 1) keys = [code, unicode === NO_BREAK_SPACE ? MAC_NO_BREAK_SPACE : unicode < 128 ? unicode : code];
+      else if (subtable.platform === 0 || (subtable.platform === 3 && (subtable.encoding === 1 || subtable.encoding === 10))) keys = [code, unicode];
+      else keys = [code];
+      let blank = false;
+      for (const key of keys) {
+        const gid = subtable.glyph(key);
+        if (gid === undefined) throw new FontProgramError('a TrueType font program with a cmap this reader does not follow');
+        // FreeType takes an index past the last glyph for none.
+        if (gid > 0 && gid < program.glyphCount && !inked(gid)) blank = true;
+      }
+      // A viewer that reads this subtable finds no glyph for the code, and draws glyph 0.
+      if (!blank) return notdef();
+    }
+    return null;
+  }
+  // A composite font: the code's character identifier, then its glyph.
+  const encoding = resolve(dict.get(N('Encoding')));
+  const identity = encoding === N('Identity-H') || encoding === N('Identity-V');
+  const cid = identity ? code : font.cMap?._map?.[code];
+  if (typeof cid !== 'number' || !Number.isInteger(cid) || cid < 0) {
+    throw new FontProgramError('a shown code the font\'s CMap gives no character identifier');
+  }
+  const descendants = resolve(dict.get(N('DescendantFonts')));
+  const descendant = descendants instanceof PDFArray ? resolve(descendants.size() > 0 ? descendants.get(0) : undefined) : descendants;
+  if (!(descendant instanceof PDFDict)) throw new FontProgramError('a composite font without a descendant');
+  let gid: number;
+  if (resolve(descendant.get(N('Subtype'))) === N('CIDFontType2')) {
+    const map = resolve(descendant.get(N('CIDToGIDMap')));
+    if (map === undefined || map === N('Identity')) {
+      gid = cid;
+    } else if (map instanceof PDFRawStream) {
+      const bytes = decodePDFRawStream(map).decode();
+      // Past the end of the map viewers need not agree.
+      if (2 * cid + 1 >= bytes.length) throw new FontProgramError('a shown code past the end of the font\'s /CIDToGIDMap');
+      gid = (bytes[2 * cid]! << 8) | bytes[2 * cid + 1]!;
+    } else {
+      throw new FontProgramError('a /CIDToGIDMap that is neither /Identity nor a stream');
+    }
+  } else if (original.kind === 'cff') {
+    gid = original.program.glyphOfCid(cid);
+  } else {
+    throw new FontProgramError('a composite font whose glyphs this reader cannot find by character identifier');
+  }
+  return gid >= 0 && inked(gid) ? 'the glyph of the code\'s character identifier' : null;
 }
 
 /** A glyph of the original program: its outline, the matrix that takes it to ems, and how far (in ems) the browser moves pdf.js's copy of it. */
@@ -905,7 +1052,7 @@ function embeddedFonts(doc: PDFDocument): Probe[] {
     else seenDicts.add(font);
     const program = embeddedProgram(font, resolve);
     if (!program) return;
-    probes.push(value instanceof PDFRef ? { ref: value, program } : { ref: PDFRef.of(0), copy: font, program });
+    probes.push(value instanceof PDFRef ? { ref: value, program, font } : { ref: PDFRef.of(0), copy: font, program, font });
   };
   const visited = new Set<PDFObject>();
   const pending: PDFObject[] = [];
