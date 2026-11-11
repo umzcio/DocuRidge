@@ -15,21 +15,35 @@
  * content-lexer.ts rules model where pdf.js's tokenizer stops; this models
  * the evaluator by running it, on the bytes signers are served.
  *
- * What is refused is exactly those two warnings, and a third of the same
- * kind: "handleTilingType - ignoring pattern", given when pdf.js cannot
- * build a tiling pattern and paints with the colour set before it, where
- * other viewers paint the pattern they read (resource-check.ts refuses the
- * dictionaries known to cause it; the warning catches any other); and two
- * kinds that mean pdf.js went on with something else than the file says: a
- * colour space it could not build and replaced with gray
- * (PDFJS_COLOUR_SPACE_REPLACED), and an ExtGState it dropped whole
- * (PDFJS_EXT_GSTATE_DROPPED). pdf.js warns about many
- * things honest files do (unsupported shading types, TrueType fonts it
+ * Of what pdf.js says, exactly those two warnings are refused, a third of
+ * the same kind ("handleTilingType - ignoring pattern", given when pdf.js
+ * cannot build a tiling pattern and paints with the colour set before it,
+ * where other viewers paint the pattern they read; resource-check.ts
+ * refuses the dictionaries known to cause it, the warning catches any
+ * other), two kinds that mean pdf.js went on with something else than the
+ * file says (a colour space it could not build and replaced with gray,
+ * PDFJS_COLOUR_SPACE_REPLACED, and an ExtGState it dropped whole,
+ * PDFJS_EXT_GSTATE_DROPPED), an image painted larger than one pixel whose
+ * data it could not decode (PDFJS_INLINE_IMAGE_DROPPED,
+ * PDFJS_IMAGE_DROPPED), and one about fonts (below). pdf.js warns about
+ * many things honest files do (unsupported shading types, font tables it
  * repairs, missing standard font data) without dropping content after them,
  * so the rest are ignored. One more thing is refused from the operator
  * lists themselves, which pdf.js builds without a warning but its canvas
  * throws on: an uncoloured tiling pattern set with no colour
  * (`setsUncolouredWithoutColour`).
+ *
+ * Fonts are judged by what is drawn, not by warnings. pdf.js rewrites every
+ * embedded font program before it draws from it, and that a font was
+ * repaired says nothing about whether a glyph on the page changed: most
+ * repairs change none, and the ones that empty a glyph FreeType draws are
+ * silent. So the check compares each glyph a page shows, as pdf.js outlines
+ * it, with the same glyph of the original program as FreeType reads it, and
+ * refuses a copy where they differ (pdfjs-font-check.ts, which also says
+ * how each pdf.js font is traced to its program). The one font warning
+ * refused is
+ * `PDFJS_CHARSTRING_OPERANDS_SHORT`, for a change the comparison of control
+ * boxes can miss.
  *
  * `stopAtErrors` (ignoreErrors off) is no help: it
  * turns those benign warnings into failures too, and stops at the first one,
@@ -63,6 +77,13 @@
  * that can cut a stream short (an inline image's /OC, a mask's decode, both
  * run inside the operator list), and in a Type3 glyph a removed image throws
  * and drops a glyph the viewer draws; so it stays -1, as in the viewer.
+ * The font rules add little: pdf.js already outlines every shown glyph, and
+ * reading the same glyphs from the original programs took at most 35 ms a
+ * file over 378 files from real tools (about 11,000 glyphs in 415 fonts;
+ * the whole check went from 2.7 s to 3.1 s over them), and 0.2 s for a font
+ * of 60,000 glyphs with every one shown. A budget on the work the readers
+ * do across one document (`FONT_READ_STEP_BUDGET`) bounds what a hostile
+ * font can make them spend, at about 0.3 s.
  *
  * Worker-side, like page-content.ts: pdf-lib, decode-limits.ts and
  * pdfjs-dist (loaded on first use, so the Next.js server, which imports the
@@ -74,6 +95,7 @@ import {
   PDFArray, PDFBool, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFRef, decodePDFRawStream, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
 import { PdfDecodeLimitError, withPdfDecodeBudget } from './decode-limits';
+import { PdfjsFontCheck, type FontFinding } from './pdfjs-font-check';
 
 /** pdf.js 4.10's warning when a content stream's evaluation throws and the rest of the stream is dropped. */
 export const PDFJS_STREAM_CUT_SHORT = /^getOperatorList - ignoring errors during "/;
@@ -118,6 +140,14 @@ export const PDFJS_COLOUR_SPACE_REPLACED =
  */
 export const PDFJS_EXT_GSTATE_DROPPED =
   /^getOperatorList - ignoring ExtGState: "(?!FormatError: (?:ExtGState|GState) should be a dictionary\."\.$)/;
+/**
+ * pdf.js 4.10's warning when a CFF charstring gives an operator fewer
+ * operands than its table asks for. It then ends the glyph at that operator
+ * (given none) or empties the glyph (given some), where FreeType draws what
+ * the operands allow and goes on; a glyph cut short can keep its control
+ * box, so the box comparison of pdfjs-font-check.ts would not see it.
+ */
+export const PDFJS_CHARSTRING_OPERANDS_SHORT = /^Not enough parameters for /;
 
 /** The seal's text for a canonical copy this check refuses. */
 export const PDFJS_CONTENT_SEAL_MESSAGE =
@@ -129,29 +159,31 @@ export class PdfjsContentError extends Error {
   constructor(
     readonly kind:
       | 'stream_cut_short' | 'type3_glyph_dropped' | 'uncoloured_pattern_without_colour'
-      | 'inline_image_dropped' | 'tiling_pattern_dropped' | 'colour_space_replaced' | 'ext_gstate_dropped',
+      | 'inline_image_dropped' | 'tiling_pattern_dropped' | 'colour_space_replaced' | 'ext_gstate_dropped'
+      | 'font_operands_short' | FontFinding['kind'],
     /**
      * pdf.js's own warning, without its "Warning: " prefix, or what was
      * found in its operator list. For logs and tests; never shown to users.
      */
     readonly warning: string,
   ) {
-    super(kind === 'colour_space_replaced'
-      ? 'pdf.js cannot build a colour space and paints in gray'
-      : kind === 'ext_gstate_dropped'
-      ? 'pdf.js drops an ExtGState it cannot set'
-      : kind === 'stream_cut_short'
-      ? 'pdf.js stops drawing a content stream partway'
-      : kind === 'type3_glyph_dropped'
-        ? 'pdf.js draws a Type3 glyph empty'
-        : kind === 'inline_image_dropped'
-          ? 'pdf.js drops an inline image it cannot decode'
-          : kind === 'tiling_pattern_dropped'
-            ? 'pdf.js drops a tiling pattern it cannot build'
-            : 'pdf.js cannot paint an uncoloured tiling pattern given no colour');
+    super(PDFJS_CONTENT_ERRORS[kind]);
     this.name = 'PdfjsContentError';
   }
 }
+
+const PDFJS_CONTENT_ERRORS: Record<PdfjsContentError['kind'], string> = {
+  stream_cut_short: 'pdf.js stops drawing a content stream partway',
+  type3_glyph_dropped: 'pdf.js draws a Type3 glyph empty',
+  uncoloured_pattern_without_colour: 'pdf.js cannot paint an uncoloured tiling pattern given no colour',
+  inline_image_dropped: 'pdf.js drops an inline image it cannot decode',
+  tiling_pattern_dropped: 'pdf.js drops a tiling pattern it cannot build',
+  colour_space_replaced: 'pdf.js cannot build a colour space and paints in gray',
+  ext_gstate_dropped: 'pdf.js drops an ExtGState it cannot set',
+  font_operands_short: 'pdf.js cuts short or empties a glyph whose charstring other viewers draw',
+  font_glyph_differs: 'pdf.js draws a glyph otherwise than its font program does in other viewers',
+  font_glyph_unreadable: 'a glyph pdf.js draws cannot be compared with its font program',
+};
 
 /** What `assertPdfjsDrawsAllContent` reports for an uncoloured pattern painted with no colour. */
 export const PDFJS_UNCOLOURED_PATTERN_WITHOUT_COLOUR = 'an uncoloured (/PaintType 2) tiling pattern set with no colour';
@@ -175,9 +207,14 @@ export const PDFJS_UNCOLOURED_PATTERN_WITHOUT_COLOUR = 'an uncoloured (/PaintTyp
  * `bytes` as pdf-lib loaded them (the caller has it already); it is read,
  * never changed. A PdfDecodeLimitError means a stream pdf.js would decode is
  * over the decode limits.
+ *
+ * It throws as well for a font pdf.js and the viewers built on FreeType
+ * draw from differently (pdfjs-font-check.ts): a shown glyph whose outline
+ * in pdf.js is not the embedded program's, or cannot be compared with it;
+ * a CFF charstring pdf.js cuts short for want of operands.
  */
 export async function assertPdfjsDrawsAllContent(bytes: Uint8Array, doc: PDFDocument): Promise<void> {
-  const { warnings, uncolouredWithoutColour, sizedImages } = await runPdfjs(bytes, doc);
+  const { warnings, uncolouredWithoutColour, sizedImages, fontFinding } = await runPdfjs(bytes, doc);
   for (const warning of warnings) {
     const dropped = PDFJS_IMAGE_DROPPED.exec(warning);
     if (PDFJS_INLINE_IMAGE_DROPPED.test(warning) || (dropped && sizedImages.has(dropped[1]!))) {
@@ -192,6 +229,9 @@ export async function assertPdfjsDrawsAllContent(bytes: Uint8Array, doc: PDFDocu
   if (uncolouredWithoutColour) {
     throw new PdfjsContentError('uncoloured_pattern_without_colour', PDFJS_UNCOLOURED_PATTERN_WITHOUT_COLOUR);
   }
+  const short = warnings.find((warning) => PDFJS_CHARSTRING_OPERANDS_SHORT.test(warning));
+  if (short !== undefined) throw new PdfjsContentError('font_operands_short', short);
+  if (fontFinding) throw new PdfjsContentError(fontFinding.kind, fontFinding.detail);
 }
 
 /**
@@ -206,21 +246,26 @@ export async function pdfjsEvaluatorWarnings(bytes: Uint8Array, doc: PDFDocument
 
 /**
  * pdf.js's operator lists for every page of `bytes`: the warnings it gave,
- * and whether any list, a form's, a pattern cell's or a Type3 glyph's
- * included, sets an uncoloured tiling pattern with no colour.
+ * whether any list, a form's, a pattern cell's or a Type3 glyph's
+ * included, sets an uncoloured tiling pattern with no colour, and what the
+ * font rules found in them (pdfjs-font-check.ts).
  */
 async function runPdfjs(
-  bytes: Uint8Array, doc: PDFDocument,
-): Promise<{ warnings: string[]; uncolouredWithoutColour: boolean; sizedImages: Set<string> }> {
+  bytes: Uint8Array,
+  doc: PDFDocument,
+): Promise<{ warnings: string[]; uncolouredWithoutColour: boolean; sizedImages: Set<string>; fontFinding: FontFinding | null }> {
   const stubs = stubImageXObjects(doc);
   await boundPdfjsDecodes(doc, new Set(stubs.map((stub) => stub.stream)));
-  const checked = withStubs(bytes, doc, stubs);
   const pdfjs = await loadPdfjs();
+  const fontCheck = new PdfjsFontCheck(pdfjs.OPS, doc);
+  // The font rules add a page of their own after the document's, which
+  // names every embedded font (pdfjs-font-check.ts).
+  const checked = fontCheck.withProbePage(withStubs(bytes, doc, stubs));
   const colourOps = new Set([pdfjs.OPS.setFillColorN, pdfjs.OPS.setStrokeColorN]);
   let uncolouredWithoutColour = false;
   // The names of the images painted larger than one pixel: none of them a stub.
   const sizedImages = new Set<string>();
-  const warnings = await oneAtATime(() => capturingWarnings(async () => {
+  const warnings = await oneAtATime(() => capturingWarnings(async (heard) => {
     const task = pdfjs.getDocument({
       // pdf.js may transfer (detach) the buffer it is given.
       data: checked.slice(),
@@ -237,22 +282,33 @@ async function runPdfjs(
       // Neither is set by the viewer, and the worker child may not read files.
       cMapUrl: undefined,
       standardFontDataUrl: undefined,
+      // The viewer does not set this either. It changes nothing pdf.js
+      // draws: its fonts keep the program pdf.js rewrote and the map from
+      // codes to its characters, which the font rules compare.
+      fontExtraProperties: true,
     });
     try {
       const pdf = await task.promise;
-      for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+      const pageCount = fontCheck.pageCount(pdf.numPages);
+      for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
         const page = await pdf.getPage(pageNumber);
         const list = await page.getOperatorList();
         const lists = [list, ...await settleDependencies(page, list, pdfjs.OPS.dependency)];
         if (!uncolouredWithoutColour) uncolouredWithoutColour = lists.some((l) => setsUncolouredWithoutColour(l, colourOps));
         for (const l of lists) collectSizedImages(l, pdfjs.OPS.paintImageXObject, colourOps, sizedImages);
+        fontCheck.readPage(page, lists);
         page.cleanup();
       }
+      // What pdf.js says while it reads the fonts' own page is about fonts
+      // no page of the document may use, and is dropped.
+      const heardOnPages = heard.length;
+      await fontCheck.compare((pageNumber) => pdf.getPage(pageNumber));
+      heard.length = heardOnPages;
     } finally {
       await task.destroy();
     }
   }));
-  return { warnings, uncolouredWithoutColour, sizedImages };
+  return { warnings, uncolouredWithoutColour, sizedImages, fontFinding: fontCheck.finding };
 }
 
 /** An operator list as pdf.js's API returns it, or as a tiling pattern's IR carries its cell's. */
@@ -365,12 +421,12 @@ function installWarningFilter(): void {
   /* eslint-enable no-console */
 }
 
-/** Run `fn` with the warnings pdf.js gives meanwhile collected and returned. */
-async function capturingWarnings(fn: () => Promise<void>): Promise<string[]> {
+/** Run `fn` with the warnings pdf.js gives meanwhile collected and returned; `fn` is handed the list as it grows. */
+async function capturingWarnings(fn: (heard: string[]) => Promise<void>): Promise<string[]> {
   const warnings: string[] = [];
   collector = warnings;
   try {
-    await fn();
+    await fn(warnings);
   } finally {
     collector = undefined;
   }

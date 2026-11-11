@@ -1,0 +1,764 @@
+/**
+ * The font rules of the pdf.js check (pdfjs-content-check.ts runs them
+ * while it has each page's operator lists): what pdf.js draws for a glyph
+ * must be what the embedded font program draws in the viewers built on
+ * FreeType.
+ *
+ * pdf.js never draws from an embedded font program as it is. It parses the
+ * program, repairs it by its own rules and writes a new one, which the
+ * signing page hands to the browser; PDFium (Chrome, Edge), poppler and
+ * Ghostscript give the original bytes to FreeType. The two part silently:
+ * pdf.js empties a CFF glyph that nests subroutines more than 10 deep, a
+ * Type 1 glyph with an operator short of operands, a TrueType composite
+ * whose contour count is below -1, a TrueType glyph whose `loca` range
+ * another entry points into; FreeType draws all four. A signer would see
+ * blank where the sealed file shows a clause. The canonical copy keeps font
+ * programs byte for byte, so the difference cannot be removed, only
+ * refused.
+ *
+ * Rule A, glyph by glyph. The check already runs pdf.js with
+ * `disableFontFace`, which makes its worker send the outline of every glyph
+ * a page shows (a `FontPath`, built from the program pdf.js rewrote). Each
+ * is compared with the same glyph read from the original program the way
+ * FreeType reads it (font-truetype.ts, font-cff.ts, font-type1.ts,
+ * font-charstring.ts):
+ *
+ * - one drawn and the other empty, or control boxes more than
+ *   GLYPH_BOX_TOLERANCE of an em apart on any side, refuses the copy
+ *   (`font_glyph_differs`);
+ * - a shown glyph that cannot be compared refuses it too
+ *   (`font_glyph_unreadable`): its program is one the readers do not read
+ *   as FreeType does, pdf.js built no outline for it, or the font cannot be
+ *   traced to its program;
+ * - a TrueType code pdf.js left without a glyph is accepted only when
+ *   pdf.js emptied no glyph of that font that FreeType draws, since that
+ *   is how its repair unmaps a code.
+ *
+ * Only glyphs that are shown count, so a font pdf.js repairs elsewhere, and
+ * one it falls back from altogether (it then has no outlines to compare,
+ * and draws the text in a system font), stay accepted.
+ *
+ * Where a TrueType glyph is drawn has one more term. FreeType, like every
+ * TrueType rasterizer, moves an outline so that its left side bearing
+ * (`hmtx`) is where the `xMin` of its header says it starts; Ghostscript
+ * writes subsets where the two differ. The browser does the same with the
+ * font pdf.js rewrote, so the two are compared as each viewer moves them.
+ * But pdf.js draws text that clips, and text filled or stroked with a
+ * pattern, from its own outline, which it does not move; a glyph shown that
+ * way is compared unmoved, and so refused when its bearing would move it
+ * further than the tolerance.
+ *
+ * Which program a pdf.js font came from is asked of pdf.js itself. Its
+ * font objects carry no reference to the PDF's, and their names
+ * (`g_d0_f3`) number fonts in the order they were loaded. So one page is
+ * appended to the bytes pdf.js is given, after the real ones and only
+ * there: it sets every font dictionary of the file that embeds a program,
+ * in a known order, and pdf.js answers with the name it gave each (it keeps
+ * one translated font per dictionary, and per descriptor for dictionaries
+ * it treats as one). The page is read after every real page, so it changes
+ * nothing pdf.js does for them.
+ *
+ * Not covered: hinting. FreeType runs a TrueType font's instructions when
+ * it hints, and PDFium hints small text, so a glyph program can still move
+ * points there that pdf.js, which runs none, leaves in place. Nor a font
+ * pdf.js falls back from: the signing page then shows the text in a system
+ * font, by its Unicode values, where other viewers draw the embedded
+ * glyphs.
+ *
+ * Worker-side like pdfjs-content-check.ts: pdf-lib and the readers, no
+ * file reads.
+ */
+
+import {
+  PDFArray, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFRef, decodePDFRawStream, type PDFDocument, type PDFObject,
+} from 'pdf-lib';
+import { withPdfDecodeBudget } from './decode-limits';
+import { CffProgram } from './font-cff';
+import {
+  FONT_READ_STEP_BUDGET, FontProgramError, pathBox, unionBox, type FontReadBudget, type GlyphBox, type Matrix,
+} from './font-outline';
+import { TrueTypeProgram, sfntFlavour, sfntGlyphCount, sfntTable, sfntUnitsPerEm } from './font-truetype';
+import { Type1Program } from './font-type1';
+
+/** How far apart, in ems, a side of two control boxes may be. */
+export const GLYPH_BOX_TOLERANCE = 0.02;
+
+/** What a font rule found. */
+export interface FontFinding {
+  kind: 'font_glyph_differs' | 'font_glyph_unreadable';
+  /** For logs and tests; never shown to users. */
+  detail: string;
+}
+
+/** An operator list as pdf.js's API returns it. */
+interface OperatorListIR {
+  fnArray: number[];
+  argsArray: unknown[];
+}
+
+/** A glyph as pdf.js puts it in a text operator's arguments. */
+interface PdfjsGlyph {
+  originalCharCode: number;
+  fontChar: string;
+  accent: { fontChar: string; offset: { x: number; y: number } } | null;
+  isInFont: boolean;
+}
+
+/** A font as pdf.js's API holds it (with `fontExtraProperties`). */
+interface PdfjsFont {
+  data?: Uint8Array | null;
+  missingFile?: boolean;
+  isType3Font?: boolean;
+  toFontChar?: Record<number, number>;
+}
+
+/** Where pdf.js keeps fonts and glyph outlines. */
+interface CommonObjs {
+  has(id: string): boolean;
+  get(id: string): unknown;
+}
+
+/** The page of pdf.js the rules read. */
+interface PdfjsPage {
+  commonObjs: CommonObjs;
+  getOperatorList(): Promise<OperatorListIR>;
+  cleanup(): unknown;
+}
+
+/** One glyph a page shows in a font pdf.js has a program for. */
+interface GlyphUse {
+  glyph: PdfjsGlyph;
+  /** pdf.js's outline for it, and for its accent; undefined when pdf.js sent none. */
+  path: string | undefined;
+  accentPath: string | undefined;
+  /** Shown where the signing page draws from the font the browser loaded. */
+  asText: boolean;
+  /** Shown where the signing page draws from pdf.js's own outline: text that clips, or is painted with a pattern. */
+  asPath: boolean;
+}
+
+interface FontUse {
+  font: PdfjsFont;
+  /** By the character pdf.js draws, and the code when no glyph stands for it. */
+  glyphs: Map<string, GlyphUse>;
+}
+
+/** A font dictionary the probe page sets, and the program its descriptor embeds. */
+interface Probe {
+  /** The object the probe page names: the font itself, or a copy of a font dictionary held directly. */
+  ref: PDFRef;
+  copy?: PDFDict;
+  program: PDFRawStream;
+}
+
+/** The text and colour state the rules follow through an operator list. */
+interface TextState {
+  font: string | null;
+  mode: unknown;
+  patternFill: boolean;
+  patternStroke: boolean;
+}
+
+const N = (name: string) => PDFName.of(name);
+const FONT_FILE_KEYS = ['FontFile', 'FontFile2', 'FontFile3'];
+const latin1 = (text: string) => Buffer.from(text, 'latin1');
+
+/** A font program read as FreeType reads it. */
+type Original =
+  | { kind: 'truetype'; program: TrueTypeProgram }
+  | { kind: 'cff'; program: CffProgram }
+  | { kind: 'type1'; program: Type1Program };
+
+/** `data` as the viewers built on FreeType open it; `FontProgramError` when the readers do not. */
+function readOriginal(data: Uint8Array): Original {
+  const flavour = sfntFlavour(data);
+  if (flavour === 'truetype') return { kind: 'truetype', program: new TrueTypeProgram(data) };
+  if (flavour === 'opentype-cff') {
+    const table = sfntTable(data, 'CFF ');
+    const unitsPerEm = sfntUnitsPerEm(data);
+    if (!table || !unitsPerEm || !sfntTable(data, 'hhea') || !sfntTable(data, 'maxp')) {
+      throw new FontProgramError('an OpenType font program without the tables FreeType opens it by');
+    }
+    return { kind: 'cff', program: new CffProgram(data, table.offset, unitsPerEm) };
+  }
+  if (data.length >= 4 && String.fromCharCode(data[0]!, data[1]!, data[2]!, data[3]!) === 'ttcf') {
+    throw new FontProgramError('a TrueType collection');
+  }
+  // FreeType tries its Type 1 driver on a PostScript header, then its CFF driver.
+  if ((data[0] === 0x25 && data[1] === 0x21) || (data[0] === 0x80 && data[1] === 0x01)) {
+    return { kind: 'type1', program: new Type1Program(data) };
+  }
+  return { kind: 'cff', program: new CffProgram(data) };
+}
+
+/**
+ * The control box of the outline pdf.js sent for a glyph (an SVG path in
+ * em units: `M`, `L`, `Q`, `C` with their numbers, `Z`), by the rule of
+ * `pathBox`; `undefined` when the path holds anything else, such as the
+ * `NaN` an operator short of operands leaves.
+ */
+export function pdfjsPathBox(path: string): GlyphBox | null | undefined {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const token = /([MLQCZ])|(-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)|(\s+)|(.)/g;
+  let command = '';
+  let numbers: number[] = [];
+  let pending: [number, number] | null = null;
+  const add = (x: number, y: number) => {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  };
+  const flush = (): boolean => {
+    const wanted = command === 'M' || command === 'L' ? 2 : command === 'Q' ? 4 : command === 'C' ? 6 : 0;
+    if (numbers.length !== wanted) return false;
+    if (command === 'M') {
+      pending = [numbers[0]!, numbers[1]!];
+    } else if (wanted > 0) {
+      if (pending) {
+        add(pending[0], pending[1]);
+        pending = null;
+      }
+      for (let i = 0; i < wanted; i += 2) add(numbers[i]!, numbers[i + 1]!);
+    }
+    return true;
+  };
+  for (let match = token.exec(path); match; match = token.exec(path)) {
+    if (match[1]) {
+      if (!flush()) return undefined;
+      command = match[1];
+      numbers = [];
+    } else if (match[2]) {
+      const value = Number(match[2]);
+      if (!Number.isFinite(value) || command === '' || command === 'Z') return undefined;
+      numbers.push(value);
+    } else if (match[4]) {
+      return undefined;
+    }
+  }
+  if (!flush()) return undefined;
+  return minX === Infinity ? null : [minX, minY, maxX, maxY];
+}
+
+/** Whether two control boxes are of different glyphs: one empty, or a side further apart than the tolerance. */
+function boxesDiffer(a: GlyphBox | null, b: GlyphBox | null): boolean {
+  if (!a || !b) return a !== b;
+  return a.some((value, i) => Math.abs(value - b[i]!) > GLYPH_BOX_TOLERANCE);
+}
+
+const boxText = (box: GlyphBox | null) => (box ? `[${box.map((v) => v.toFixed(3)).join(' ')}]` : 'empty');
+const moved = (box: GlyphBox | null, dx: number): GlyphBox | null => (box && dx !== 0 ? [box[0] + dx, box[1], box[2] + dx, box[3]] : box);
+
+/**
+ * The glyph index pdf.js's own renderer draws for a character of the font
+ * it rewrote: its `parseCmap` and `lookupCmap` (font_renderer.js), which
+ * read one subtable of the `cmap` pdf.js wrote, format 4 or 12.
+ */
+export function rewrittenGlyphIds(data: Uint8Array): (char: string) => number {
+  const table = sfntTable(data, 'cmap');
+  if (!table) throw new FontProgramError('a font pdf.js rewrote without a cmap');
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const start = table.offset;
+  const offset = view.getUint16(start + 2) === 1 ? view.getUint32(start + 8) : view.getUint32(start + 16);
+  const format = view.getUint16(start + offset);
+  interface Range { start: number; end: number; idDelta: number; ids?: number[] }
+  const ranges: Range[] = [];
+  if (format === 4) {
+    const segments = view.getUint16(start + offset + 6) >> 1;
+    let p = start + offset + 14;
+    for (let i = 0; i < segments; i++, p += 2) ranges.push({ end: view.getUint16(p), start: 0, idDelta: 0 });
+    p += 2;
+    for (let i = 0; i < segments; i++, p += 2) ranges[i]!.start = view.getUint16(p);
+    for (let i = 0; i < segments; i++, p += 2) ranges[i]!.idDelta = view.getUint16(p);
+    for (let i = 0; i < segments; i++, p += 2) {
+      let idOffset = view.getUint16(p);
+      if (idOffset === 0) continue;
+      const ids: number[] = [];
+      for (let j = 0, count = ranges[i]!.end - ranges[i]!.start + 1; j < count; j++) {
+        ids.push(view.getUint16(p + idOffset));
+        idOffset += 2;
+      }
+      ranges[i]!.ids = ids;
+    }
+  } else if (format === 12) {
+    const groups = view.getUint32(start + offset + 12);
+    let p = start + offset + 16;
+    for (let i = 0; i < groups; i++, p += 12) {
+      const first = view.getUint32(p);
+      ranges.push({ start: first, end: view.getUint32(p + 4), idDelta: view.getUint32(p + 8) - first });
+    }
+  } else {
+    throw new FontProgramError('a font pdf.js rewrote with a cmap of an unknown format');
+  }
+  return (char) => {
+    const code = char.codePointAt(0);
+    if (code === undefined || ranges.length === 0) return 0;
+    let l = 0;
+    let r = ranges.length - 1;
+    while (l < r) {
+      const c = (l + r + 1) >> 1;
+      if (code < ranges[c]!.start) r = c - 1;
+      else l = c;
+    }
+    const range = ranges[l]!;
+    if (range.start <= code && code <= range.end) {
+      return (range.idDelta + (range.ids ? range.ids[code - range.start]! : code)) & 0xffff;
+    }
+    return 0;
+  };
+}
+
+/** The font rules, over one run of pdf.js. */
+export class PdfjsFontCheck {
+  /** The first thing a rule found. */
+  finding: FontFinding | null = null;
+  /** How much rule A compared, for tests and measurements. */
+  readonly compared = { fonts: 0, glyphs: 0 };
+
+  private readonly showOps: Set<number>;
+  private readonly used = new Map<string, FontUse>();
+  private probes: Probe[] = [];
+  private realPages: number | null = null;
+  private readonly budget: FontReadBudget = { steps: FONT_READ_STEP_BUDGET };
+
+  /** `ops` is pdf.js's `OPS` table; `doc` the document as pdf-lib loaded it, which is read, never changed. */
+  constructor(private readonly ops: Record<string, number>, private readonly doc: PDFDocument) {
+    this.showOps = new Set([ops.showText!, ops.showSpacedText!, ops.nextLineShowText!, ops.nextLineSetSpacingShowText!]);
+  }
+
+  private find(kind: FontFinding['kind'], detail: string): void {
+    this.finding ??= { kind, detail };
+  }
+
+  // ----- the probe page -----
+
+  /**
+   * `bytes` (what pdf.js is about to be given) with the probe page appended
+   * as an incremental update: a page after the last real one that sets
+   * every font dictionary with an embedded program. `bytes` come back
+   * unchanged when there is nothing to probe, or no update can be written
+   * (no final classic `startxref`, a page tree whose root does not count
+   * its pages plainly); fonts are then untraceable, and a shown glyph of
+   * one refuses the copy.
+   */
+  withProbePage(bytes: Uint8Array): Uint8Array {
+    const { doc } = this;
+    const probes = embeddedFonts(doc);
+    if (probes.length === 0) return bytes;
+    const tail = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).subarray(-64).toString('latin1');
+    const startxref = /startxref\s+(\d+)\s+%%EOF\s*$/.exec(tail);
+    const rootRef = doc.context.trailerInfo.Root;
+    if (!startxref || !(rootRef instanceof PDFRef)) return bytes;
+    const catalog = doc.context.lookup(rootRef);
+    if (!(catalog instanceof PDFDict)) return bytes;
+    const pagesRef = catalog.get(N('Pages'));
+    const pages = pagesRef instanceof PDFRef ? doc.context.lookup(pagesRef) : undefined;
+    const count = pages instanceof PDFDict ? pages.lookup(N('Count')) : undefined;
+    const pageCount = doc.getPageCount();
+    if (!(pagesRef instanceof PDFRef) || !(count instanceof PDFNumber) || count.asNumber() !== pageCount) return bytes;
+
+    let next = doc.context.largestObjectNumber + 1;
+    const first = next;
+    const objects: string[] = [];
+    const add = (body: string): PDFRef => {
+      objects.push(body);
+      return PDFRef.of(next++);
+    };
+    for (const probe of probes) if (probe.copy) probe.ref = add(probe.copy.toString());
+    const stream = `BT ${probes.map((_, i) => `/P${i} 1 Tf`).join(' ')} ET`;
+    const contentRef = add(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
+    const fonts = probes.map((probe, i) => `/P${i} ${probe.ref.toString()}`).join(' ');
+    const newPagesRef = PDFRef.of(next + 1);
+    const pageRef = add(
+      `<< /Type /Page /Parent ${newPagesRef.toString()} /MediaBox [ 0 0 1 1 ] /Resources << /Font << ${fonts} >> >> /Contents ${contentRef.toString()} >>`,
+    );
+    add(`<< /Type /Pages /Kids [ ${pagesRef.toString()} ${pageRef.toString()} ] /Count ${pageCount + 1} >>`);
+    const newCatalog = catalog.clone(doc.context);
+    newCatalog.set(N('Pages'), newPagesRef);
+    const newRootRef = add(newCatalog.toString());
+
+    const parts: Uint8Array[] = [bytes, latin1('\n')];
+    let offset = bytes.length + 1;
+    let xref = `xref\n${first} ${objects.length}\n`;
+    objects.forEach((body, i) => {
+      const object = latin1(`${first + i} 0 obj\n${body}\nendobj\n`);
+      xref += `${String(offset).padStart(10, '0')} 00000 n \n`;
+      parts.push(object);
+      offset += object.length;
+    });
+    xref += `trailer\n<< /Size ${next} /Root ${newRootRef.toString()} /Prev ${startxref[1]} >>\nstartxref\n${offset}\n%%EOF\n`;
+    parts.push(latin1(xref));
+    this.probes = probes;
+    this.realPages = pageCount;
+    // pdf.js takes a plain Uint8Array only.
+    return new Uint8Array(Buffer.concat(parts));
+  }
+
+  /** The pages of the document itself, of the `numPages` pdf.js counts in what it was given. */
+  pageCount(numPages: number): number {
+    return this.realPages !== null && numPages === this.realPages + 1 ? this.realPages : numPages;
+  }
+
+  // ----- reading pages -----
+
+  /**
+   * Read one page's operator lists, the page's own first and then those of
+   * the Type3 glyphs it depends on, once pdf.js has sent everything they
+   * need: note every glyph shown in a font with a program.
+   */
+  readPage(page: PdfjsPage, lists: OperatorListIR[]): void {
+    // A glyph's procedure runs in the state of the text that shows it, which
+    // may paint with a pattern.
+    lists.forEach((list, i) => this.readList(page.commonObjs, list, i > 0));
+  }
+
+  /**
+   * One operator list, from the state its evaluation starts in: no font,
+   * and text that fills. A form runs inside its caller's list and state; a
+   * Type3 glyph and a pattern cell have lists of their own. `patterned`
+   * says the caller may be painting with a pattern, which a glyph's
+   * procedure inherits on the canvas.
+   */
+  private readList(objs: CommonObjs, list: OperatorListIR, patterned: boolean): void {
+    const { ops } = this;
+    let state: TextState = { font: null, mode: 0, patternFill: patterned, patternStroke: patterned };
+    const stack: TextState[] = [];
+    for (let i = 0; i < list.fnArray.length; i++) {
+      const fn = list.fnArray[i]!;
+      const args = list.argsArray[i] as unknown[] | null;
+      if (fn === ops.save || fn === ops.paintFormXObjectBegin) {
+        stack.push({ ...state });
+      } else if (fn === ops.restore || fn === ops.paintFormXObjectEnd) {
+        state = stack.pop() ?? state;
+      } else if (fn === ops.setFont) {
+        state.font = typeof args?.[0] === 'string' ? args[0] : null;
+      } else if (fn === ops.setTextRenderingMode) {
+        state.mode = args?.[0];
+      } else if (fn === ops.setGState) {
+        for (const entry of (args?.[0] as unknown[] | undefined) ?? []) {
+          if (Array.isArray(entry) && entry[0] === 'Font' && Array.isArray(entry[1])) {
+            state.font = typeof entry[1][0] === 'string' ? entry[1][0] : null;
+          }
+        }
+      } else if (fn === ops.setFillColorN || fn === ops.setStrokeColorN) {
+        if (fn === ops.setFillColorN) state.patternFill = true;
+        else state.patternStroke = true;
+        // A tiling pattern carries its cell's operator list, drawn on a canvas of its own.
+        const cell = Array.isArray(args) && args[0] === 'TilingPattern' ? args[2] as OperatorListIR | undefined : undefined;
+        if (cell && Array.isArray(cell.fnArray) && Array.isArray(cell.argsArray)) this.readList(objs, cell, false);
+      } else if (fn === ops.setFillRGBColor || fn === ops.setFillTransparent) {
+        state.patternFill = false;
+      } else if (fn === ops.setStrokeRGBColor || fn === ops.setStrokeTransparent) {
+        state.patternStroke = false;
+      } else if (this.showOps.has(fn)) {
+        this.readText(objs, state, Array.isArray(args?.[0]) ? args[0] as unknown[] : []);
+      }
+    }
+  }
+
+  private readText(objs: CommonObjs, state: TextState, shown: unknown[]): void {
+    const name = state.font;
+    const value = name !== null && objs.has(name) ? objs.get(name) : null;
+    const font = value !== null && typeof value === 'object' ? value as PdfjsFont : null;
+    const hasOutlines = font !== null && !font.isType3Font && !font.missingFile && font.data instanceof Uint8Array && font.data.length > 0;
+    // Any mode but fill, stroke, both or neither adds the text to the clip in pdf.js.
+    const { mode } = state;
+    const clips = !(mode === 0 || mode === 1 || mode === 2 || mode === 3);
+    if (!hasOutlines || name === null) return;
+    const asPath = clips || state.patternFill || state.patternStroke;
+    let use = this.used.get(name);
+    if (!use) this.used.set(name, (use = { font: font!, glyphs: new Map() }));
+    for (const item of shown) {
+      if (item === null || typeof item !== 'object') continue;
+      const glyph = item as PdfjsGlyph;
+      // A composed glyph is told apart by its code: two may share a base and an accent.
+      const key = !glyph.isInFont ? `-${glyph.originalCharCode}`
+        : glyph.accent ? `*${glyph.originalCharCode}` : `+${glyph.fontChar}`;
+      let noted = use.glyphs.get(key);
+      if (!noted) {
+        const outline = (char: string) => {
+          const id = `${name}_path_${char}`;
+          const path = objs.has(id) ? objs.get(id) : undefined;
+          return typeof path === 'string' ? path : undefined;
+        };
+        noted = {
+          glyph, path: outline(glyph.fontChar), accentPath: glyph.accent ? outline(glyph.accent.fontChar) : undefined,
+          asText: false, asPath: false,
+        };
+        use.glyphs.set(key, noted);
+      }
+      if (asPath) noted.asPath = true;
+      else noted.asText = true;
+    }
+  }
+
+  // ----- comparing -----
+
+  /**
+   * After the last real page: ask pdf.js, through the probe page, which
+   * font dictionary each of its fonts came from, and compare every glyph
+   * noted with the program that dictionary embeds. `getPage` loads a page
+   * of the document pdf.js was given.
+   */
+  async compare(getPage: (pageNumber: number) => Promise<PdfjsPage>): Promise<void> {
+    if (this.finding || this.used.size === 0) return;
+    const programs = new Map<string, Set<PDFRawStream>>();
+    if (this.realPages !== null) {
+      const page = await getPage(this.realPages + 1);
+      const list = await page.getOperatorList();
+      const names = list.fnArray.flatMap((fn, i) => (fn === this.ops.setFont ? [(list.argsArray[i] as unknown[])[0]] : []));
+      page.cleanup();
+      // One `Tf` per probe, in order; anything else and no font can be traced.
+      if (names.length === this.probes.length) {
+        names.forEach((name, i) => {
+          if (typeof name !== 'string') return;
+          let set = programs.get(name);
+          if (!set) programs.set(name, (set = new Set()));
+          set.add(this.probes[i]!.program);
+        });
+      }
+    }
+    const originals = new Map<PDFRawStream, Original | FontProgramError>();
+    await withPdfDecodeBudget(async () => {
+      for (const [name, use] of this.used) {
+        const traced = programs.get(name);
+        if (!traced || traced.size !== 1) {
+          this.find('font_glyph_unreadable', 'a font pdf.js draws from cannot be traced to one embedded program');
+          return;
+        }
+        const [stream] = traced as unknown as [PDFRawStream];
+        let original = originals.get(stream);
+        if (!original) {
+          try {
+            original = readOriginal(decodePDFRawStream(stream).decode());
+          } catch (err) {
+            if (!(err instanceof FontProgramError)) throw err;
+            original = err;
+          }
+          originals.set(stream, original);
+        }
+        try {
+          if (original instanceof FontProgramError) throw original;
+          this.compareFont(use, original);
+        } catch (err) {
+          if (!(err instanceof FontProgramError)) throw err;
+          this.find('font_glyph_unreadable', err.message);
+        }
+        if (this.finding) return;
+      }
+    });
+  }
+
+  /** Every noted glyph of one pdf.js font against the program it came from. */
+  private compareFont(use: FontUse, original: Original): void {
+    const data = use.font.data!;
+    const rewrittenFlavour = sfntFlavour(data);
+    if ((original.kind === 'truetype') !== (rewrittenFlavour === 'truetype') || rewrittenFlavour === null) {
+      throw new FontProgramError('a font program pdf.js read as another kind of font than FreeType does');
+    }
+    const glyphIdOf = rewrittenGlyphIds(data);
+    const source = glyphSource(original, data, this.budget);
+    this.compared.fonts++;
+
+    let emptiedByRepair: boolean | undefined;
+    for (const { glyph, path, accentPath, asText, asPath } of use.glyphs.values()) {
+      if (!glyph.isInFont) {
+        // pdf.js draws nothing for a code it has no glyph for. Its TrueType
+        // repair unmaps the codes of glyphs it emptied, so the code is only
+        // one no viewer has a glyph for when it emptied none FreeType draws.
+        if (original.kind === 'truetype') {
+          emptiedByRepair ??= repairEmptiedGlyphs(original.program, new TrueTypeProgram(data), this.budget);
+          if (emptiedByRepair) {
+            this.find('font_glyph_differs', 'pdf.js has no glyph for a shown code in a TrueType font whose glyphs its repair emptied');
+            return;
+          }
+        }
+        continue;
+      }
+      if (path === undefined || (glyph.accent && accentPath === undefined)) {
+        throw new FontProgramError('pdf.js built no outline for a glyph it shows');
+      }
+      let drawn = pdfjsPathBox(path);
+      // A glyph pdf.js composes of two (`seac`) is drawn as its base, then its accent moved into place.
+      let glyphId = glyphIdOf(glyph.fontChar);
+      if (glyph.accent) {
+        const accent = pdfjsPathBox(accentPath!);
+        if (accent === undefined) drawn = undefined;
+        else if (drawn !== undefined) {
+          const { x, y } = glyph.accent.offset;
+          drawn = unionBox(drawn, accent && [accent[0] + x, accent[1] + y, accent[2] + x, accent[3] + y]);
+        }
+        const composed = use.font.toFontChar?.[glyph.originalCharCode];
+        if (typeof composed !== 'number') throw new FontProgramError('a composed glyph pdf.js does not name');
+        glyphId = glyphIdOf(String.fromCodePoint(composed));
+      }
+      if (drawn === undefined) throw new FontProgramError('pdf.js built an outline that is not a path');
+      const { box: expected, browserShift } = source(glyphId);
+      this.compared.glyphs++;
+      // The browser moves a glyph of the font pdf.js rewrote as FreeType
+      // moves one of the original; pdf.js's own outline stays where it is.
+      const views: Array<GlyphBox | null> = [];
+      if (asText) views.push(moved(drawn, browserShift));
+      if (asPath) views.push(drawn);
+      for (const view of views) {
+        if (!boxesDiffer(view, expected)) continue;
+        this.find(
+          'font_glyph_differs',
+          `glyph ${glyphId} of a ${original.kind} font: pdf.js draws ${boxText(view)}, the font program ${boxText(expected)}`,
+        );
+        return;
+      }
+    }
+  }
+}
+
+/** What a glyph of the original program draws, and how far the browser moves pdf.js's copy of it (both in ems). */
+interface SourceGlyph {
+  box: GlyphBox | null;
+  browserShift: number;
+}
+
+/**
+ * For a glyph index of the font pdf.js rewrote, the glyph it stands for in
+ * the original program. pdf.js keeps the glyphs of a TrueType or CFF
+ * program in order and appends a copy of the first; it rebuilds a Type 1
+ * program glyph by glyph.
+ */
+function glyphSource(original: Original, rewritten: Uint8Array, budget: FontReadBudget): (glyphId: number) => SourceGlyph {
+  // Glyphs in the font pdf.js wrote: those it counted in the original, and the copy of the first.
+  const rewrittenCount = sfntGlyphCount(rewritten);
+  const sameGlyphs = (count: number) => {
+    if (rewrittenCount !== count && rewrittenCount !== count + 1) {
+      throw new FontProgramError('a font program pdf.js counts the glyphs of otherwise than FreeType does');
+    }
+    return (glyphId: number) => (glyphId === count && rewrittenCount === count + 1 ? 0 : glyphId);
+  };
+  if (original.kind === 'truetype') {
+    const { program } = original;
+    const originalGlyph = sameGlyphs(program.declaredGlyphCount);
+    const written = new TrueTypeProgram(rewritten);
+    const em = program.unitsPerEm;
+    const matrix: Matrix = [1 / em, 0, 0, 1 / em, 0, 0];
+    return (glyphId) => ({
+      box: bounded(pathBox(program.glyphPath(originalGlyph(glyphId), budget), matrix)),
+      browserShift: -written.glyphOutline(glyphId, budget).origin / written.unitsPerEm,
+    });
+  }
+  if (original.kind === 'cff') {
+    const { program } = original;
+    const originalGlyph = sameGlyphs(program.glyphCount);
+    return (glyphId) => {
+      const gid = originalGlyph(glyphId);
+      return { box: bounded(pathBox(program.glyphPath(gid, budget), program.glyphMatrix(gid))), browserShift: 0 };
+    };
+  }
+  // A Type 1 program becomes a CFF one: an empty `.notdef`, then the
+  // program's charstrings in the order pdf.js read them, with every one
+  // called `.notdef` moved to the front. pdf.js and FreeType find the
+  // charstrings by different rules, so the order is checked against the
+  // names pdf.js wrote. Its charset lags its glyphs by one (glyph g carries
+  // the name of glyph g - 1, and the last name is not written), which the
+  // tests pin.
+  const { program } = original;
+  const order: Array<{ name: string; index: number }> = [];
+  for (const entry of program.entries) {
+    if (entry.name === '.notdef') order.unshift(entry);
+    else order.push(entry);
+  }
+  const table = sfntTable(rewritten, 'CFF ');
+  if (!table) throw new FontProgramError('a font pdf.js rewrote without a CFF table');
+  const written = new CffProgram(rewritten, table.offset, sfntUnitsPerEm(rewritten) || undefined);
+  const sameOrder = rewrittenCount === order.length + 1
+    && written.glyphName(1) === '.notdef'
+    && order.every((entry, i) => i + 2 > order.length || written.glyphName(i + 2) === entry.name);
+  if (!sameOrder) throw new FontProgramError('a Type 1 font program pdf.js finds other charstrings in than FreeType does');
+  return (glyphId) => {
+    if (glyphId === 0) return { box: null, browserShift: 0 };
+    const entry = order[glyphId - 1];
+    if (!entry) throw new FontProgramError('a glyph past the last of a Type 1 font program');
+    return { box: bounded(pathBox(program.glyphPath(entry.index, budget), program.matrix)), browserShift: 0 };
+  };
+}
+
+/** Ems past which a glyph's box is beyond what FreeType's fixed-point coordinates hold alike in every viewer. */
+const MAX_GLYPH_EXTENT = 100;
+
+function bounded(box: GlyphBox | null): GlyphBox | null {
+  if (box && box.some((value) => Math.abs(value) > MAX_GLYPH_EXTENT)) {
+    throw new FontProgramError('a glyph larger than a hundred ems');
+  }
+  return box;
+}
+
+/** Whether pdf.js's rewriting left empty a glyph FreeType draws from the original. */
+function repairEmptiedGlyphs(original: TrueTypeProgram, rewritten: TrueTypeProgram, budget: FontReadBudget): boolean {
+  for (let gid = 0; gid < original.glyphCount; gid++) {
+    if (original.glyphOutline(gid, budget).path.length > 0 && rewritten.glyphOutline(gid, budget).path.length === 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Every font dictionary of `doc` that a viewer reads an embedded program
+ * for: the value of a name in any `/Font` dictionary, or the font of any
+ * `/Font [font size]` array (an ExtGState's). One whose descriptor names
+ * more than one font file is left out, since viewers need not agree on
+ * which to read; pdf.js's font for it then traces to no program.
+ */
+function embeddedFonts(doc: PDFDocument): Probe[] {
+  const { context } = doc;
+  const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? context.lookup(value) : value);
+  const probes: Probe[] = [];
+  const seenRefs = new Set<PDFRef>();
+  const seenDicts = new Set<PDFDict>();
+  const consider = (value: PDFObject | undefined) => {
+    const font = resolve(value);
+    if (!(font instanceof PDFDict)) return;
+    if (value instanceof PDFRef ? seenRefs.has(value) : seenDicts.has(font)) return;
+    if (value instanceof PDFRef) seenRefs.add(value);
+    else seenDicts.add(font);
+    const program = embeddedProgram(font, resolve);
+    if (!program) return;
+    probes.push(value instanceof PDFRef ? { ref: value, program } : { ref: PDFRef.of(0), copy: font, program });
+  };
+  const visited = new Set<PDFObject>();
+  const pending: PDFObject[] = [];
+  for (const [, object] of context.enumerateIndirectObjects()) pending.push(object instanceof PDFRawStream ? object.dict : object);
+  while (pending.length > 0) {
+    const object = pending.pop()!;
+    if (visited.has(object)) continue;
+    visited.add(object);
+    if (object instanceof PDFDict) {
+      for (const [key, value] of object.entries()) {
+        if (key === N('Font')) {
+          const fonts = resolve(value);
+          if (fonts instanceof PDFDict) for (const [, font] of fonts.entries()) consider(font);
+          else if (fonts instanceof PDFArray && fonts.size() > 0) consider(fonts.get(0));
+        }
+        if (value instanceof PDFDict || value instanceof PDFArray) pending.push(value);
+      }
+    } else if (object instanceof PDFArray) {
+      for (const value of object.asArray()) if (value instanceof PDFDict || value instanceof PDFArray) pending.push(value);
+    }
+  }
+  return probes;
+}
+
+/** The one font file `font`'s descriptor embeds (its descendant's, for a Type0 font), if it embeds exactly one. */
+function embeddedProgram(font: PDFDict, resolve: (value: PDFObject | undefined) => PDFObject | undefined): PDFRawStream | undefined {
+  let holder: PDFObject | undefined = font;
+  if (resolve(font.get(N('Subtype'))) === N('Type0')) {
+    const descendants = resolve(font.get(N('DescendantFonts')));
+    holder = descendants instanceof PDFArray ? resolve(descendants.size() > 0 ? descendants.get(0) : undefined) : descendants;
+  }
+  if (!(holder instanceof PDFDict)) return undefined;
+  const descriptor = resolve(holder.get(N('FontDescriptor')));
+  if (!(descriptor instanceof PDFDict)) return undefined;
+  const files = FONT_FILE_KEYS.filter((key) => descriptor.get(N(key)) !== undefined);
+  if (files.length !== 1) return undefined;
+  const file = resolve(descriptor.get(N(files[0]!)));
+  return file instanceof PDFRawStream ? file : undefined;
+}
