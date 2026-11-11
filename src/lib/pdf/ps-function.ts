@@ -1,0 +1,289 @@
+/**
+ * Whether pdf.js 4.10 and PDFium compute the same values from a PostScript
+ * calculator function (/FunctionType 4), told from the program alone.
+ *
+ * The two interpreters are different programs. pdf.js keeps JavaScript
+ * values on its stack (doubles, and real booleans), PDFium 32-bit floats
+ * only; `0 not` is -1 to pdf.js (a bitwise not) and 1 to PDFium (a logical
+ * one), `2 -1 bitshift` is 1 and 0, a word neither knows stops pdf.js and
+ * is the number 0 to PDFium, and a stack that runs dry throws in pdf.js
+ * and reads as 0 in PDFium. A tint transform or a shading function built
+ * on any of these paints black in one viewer and white in the other.
+ *
+ * Sampling the two on a grid of inputs cannot show them equal: a function
+ * that jumps (`dup 0.5 lt {pop 0} {pop 1} ifelse`) is read alike at every
+ * grid point and differently at the one input, a hair below 0.5, that a
+ * float rounds up to 0.5 and a double does not, and the content chooses its
+ * inputs. So a program is accepted only when its outputs can be PROVEN
+ * to agree for every input in its /Domain: it is run once on intervals,
+ * each value carrying the range it can take and a bound on how far
+ * PDFium's float can be from pdf.js's double. That proof exists for
+ * programs without jumps:
+ *
+ *   - numbers written plainly (`12`, `-0.5`, `.25`; no exponent, radix or
+ *     leading `+`), which both lexers read as the same number;
+ *   - `add sub mul neg abs`, and `div` by a value that cannot be zero;
+ *   - `dup exch pop`, and `index copy roll` whose counts are integers
+ *     written in the program;
+ *   - `cvr`, which changes nothing in either;
+ *   - the clamp `dup c gt {pop c} if` (and `ge`, `lt`, `le`): the smaller,
+ *     or larger, of the value and `c`, in which a comparison the two decide
+ *     differently changes the result by no more than they already differ.
+ *
+ * This is what the spot-colour tint transforms of real producers use: the
+ * `dup c mul exch` chains of Scribus, QuarkXPress and CorelDRAW, and the
+ * `1.0 cvr exch sub ... N -1 roll` mixing of Adobe's DeviceN. Anything else
+ * (`if` and `ifelse` in general, comparisons, booleans, bitwise operators,
+ * `round truncate floor ceiling cvi idiv mod`, `sqrt exp ln log sin cos
+ * atan`) is refused. Chrome writes such programs, but only as the function
+ * of a function-based shading (/ShadingType 1), which pdf.js never
+ * evaluates; colour-check.ts leaves those alone.
+ *
+ * The stack is followed exactly, so it can neither run dry nor pass
+ * pdf.js's 100 values, and must end holding at least the function's
+ * outputs. Tokens must be separated by whitespace or braces: pdf.js splits
+ * `1exch` into a number and an operator, PDFium reads one word.
+ *
+ * Worker-side and pure: no imports at all.
+ */
+
+/** A value on the stack, for every input in the function's /Domain at once. */
+interface Value {
+  /** The least and greatest pdf.js's double can be. */
+  lo: number;
+  hi: number;
+  /** How far PDFium's float can be from pdf.js's double. */
+  err: number;
+  /** Set when it is an integer written in the program, which both hold exactly. */
+  int?: number;
+}
+
+/** pdf.js throws when a push would pass 100 values, and when a `copy` would reach 100. */
+const MAX_STACK = 99;
+/** The most a program's tokens may number (Adobe's eight-ink DeviceN transforms run to a few hundred). */
+const MAX_TOKENS = 20_000;
+/** No value may grow past this, far below where a float overflows. */
+const MAX_MAGNITUDE = 1e12;
+/**
+ * How far apart the two viewers' outputs may be, per unit of the output's
+ * /Range (at least 1): a quarter of one 8-bit colour step, which no eye and
+ * no threshold can turn into shown and hidden.
+ */
+const TOLERANCE = 1e-3;
+
+/** A number both lexers read alike: digits with at most one point, an optional minus. */
+const PLAIN_NUMBER = /^-?(?:\d+\.?\d*|\.\d+)$/;
+const PLAIN_INTEGER = /^-?\d+$/;
+const COMPARISONS = new Set(['gt', 'ge', 'lt', 'le']);
+
+const magnitude = (v: Value) => Math.max(Math.abs(v.lo), Math.abs(v.hi));
+/** A bound on the rounding of one float operation whose result is at most `m` in size (one unit in the last place). */
+const rounding = (m: number) => m * 2 ** -23 + 1e-37;
+
+function tokens(program: Uint8Array): string[] | undefined {
+  const out: string[] = [];
+  let word = '';
+  const end = () => {
+    if (word) out.push(word);
+    word = '';
+  };
+  for (const c of program) {
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) {
+      end();
+    } else if (c === 0x7b || c === 0x7d) {
+      end();
+      out.push(String.fromCharCode(c));
+    } else if (c > 0x20 && c < 0x7f && !'%()<>[]/'.includes(String.fromCharCode(c))) {
+      word += String.fromCharCode(c);
+    } else {
+      // A NUL or form feed (whitespace to PDFium only), a comment, a
+      // delimiter or a byte outside ASCII.
+      return undefined;
+    }
+    if (out.length > MAX_TOKENS) return undefined;
+  }
+  end();
+  return out;
+}
+
+function literal(token: string | undefined): Value | undefined {
+  if (token === undefined || token.length > 32 || !PLAIN_NUMBER.test(token)) return undefined;
+  const value = Number.parseFloat(token);
+  if (!Number.isFinite(value) || Math.abs(value) > MAX_MAGNITUDE) return undefined;
+  // PDFium reads the same digits as a float: off by its rounding, and by
+  // one more unit for how it converts.
+  const err = Math.abs(Math.fround(value) - value) + rounding(Math.abs(value));
+  const exact = PLAIN_INTEGER.test(token) && Math.abs(value) <= 2 ** 24;
+  return exact ? { lo: value, hi: value, err: 0, int: value } : { lo: value, hi: value, err };
+}
+
+/** `value` with a new range and error, no longer a written integer. */
+const computed = (lo: number, hi: number, err: number): Value => ({ lo, hi, err: err + rounding(Math.max(Math.abs(lo), Math.abs(hi)) + err) });
+
+/**
+ * Why pdf.js and PDFium cannot be shown to compute the same values from
+ * `program` (a /FunctionType 4 stream's decoded data) for every input in
+ * `domain` (`[min max ...]`, a pair per input), or undefined when they do,
+ * to within TOLERANCE of each output's `range`.
+ */
+export function postScriptFunctionFault(
+  program: Uint8Array, domain: readonly number[], range: readonly number[],
+): string | undefined {
+  const bounded = (pairs: readonly number[]) => pairs.length >= 2 && pairs.length % 2 === 0 &&
+    pairs.every((v, i) => Number.isFinite(v) && Math.abs(v) <= MAX_MAGNITUDE && (i % 2 === 0 || pairs[i - 1]! <= v));
+  if (!bounded(domain) || !bounded(range)) return 'a /Domain or /Range that is not pairs of numbers in order';
+  const words = tokens(program);
+  if (!words) return 'a byte its two readers split differently';
+  if (words.length < 2 || words[0] !== '{' || words[words.length - 1] !== '}') return 'no braces around the whole program';
+
+  // The inputs: pdf.js rounds each to a float as PDFium holds it, but the
+  // two read the operand's digits by different routines.
+  const stack: Value[] = [];
+  for (let i = 0; i < domain.length; i += 2) {
+    const [lo, hi] = [domain[i]!, domain[i + 1]!];
+    stack.push({ lo, hi, err: 2 * rounding(Math.max(Math.abs(lo), Math.abs(hi))) });
+  }
+  const outputs = range.length / 2;
+  let fault: string | undefined;
+  const pop = (): Value => {
+    const value = stack.pop();
+    if (!value) fault ??= 'a stack that runs dry';
+    return value ?? { lo: 0, hi: 0, err: 0 };
+  };
+  const push = (value: Value) => {
+    if (!(magnitude(value) <= MAX_MAGNITUDE) || !(value.err <= MAX_MAGNITUDE)) fault ??= 'a value too large to follow';
+    if (stack.length >= MAX_STACK) fault ??= 'a stack past 100 values';
+    else stack.push(value);
+  };
+  /** A count written in the program, popped. */
+  const count = (): number => {
+    const value = pop();
+    if (value.int === undefined) fault ??= 'a stack operator whose count the program computes';
+    return value.int ?? 0;
+  };
+
+  for (let i = 1; i < words.length - 1 && !fault; i++) {
+    const word = words[i]!;
+    const number = literal(word);
+    if (number) {
+      push(number);
+      continue;
+    }
+    switch (word) {
+      case 'add':
+      case 'sub': {
+        const b = pop();
+        const a = pop();
+        push(word === 'add' ? computed(a.lo + b.lo, a.hi + b.hi, a.err + b.err) : computed(a.lo - b.hi, a.hi - b.lo, a.err + b.err));
+        break;
+      }
+      case 'mul': {
+        const b = pop();
+        const a = pop();
+        const products = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi];
+        push(computed(Math.min(...products), Math.max(...products), magnitude(a) * b.err + magnitude(b) * a.err + a.err * b.err));
+        break;
+      }
+      case 'div': {
+        const b = pop();
+        const a = pop();
+        // The least the divisor can be in size, in either viewer.
+        const least = (b.lo > 0 ? b.lo : -b.hi) - b.err;
+        if (!(least > 1e-6)) {
+          fault ??= 'a division by a value that may be zero';
+          break;
+        }
+        const quotients = [a.lo / b.lo, a.lo / b.hi, a.hi / b.lo, a.hi / b.hi];
+        const [lo, hi] = [Math.min(...quotients), Math.max(...quotients)];
+        push(computed(lo, hi, (a.err + Math.max(Math.abs(lo), Math.abs(hi)) * b.err) / least));
+        break;
+      }
+      case 'neg': {
+        const a = pop();
+        push({ lo: -a.hi, hi: -a.lo, err: a.err });
+        break;
+      }
+      case 'abs': {
+        const a = pop();
+        push({ lo: a.lo > 0 ? a.lo : a.hi < 0 ? -a.hi : 0, hi: magnitude(a), err: a.err });
+        break;
+      }
+      case 'cvr':
+        break;
+      case 'pop':
+        pop();
+        break;
+      case 'exch': {
+        const b = pop();
+        const a = pop();
+        push(b);
+        push(a);
+        break;
+      }
+      case 'dup': {
+        // The clamp `dup c gt {pop c} if`: the top value, held to at most
+        // (`gt`, `ge`) or at least (`lt`, `le`) the number `c`.
+        const limit = literal(words[i + 1]);
+        const compare = words[i + 2]!;
+        if (limit && COMPARISONS.has(compare) && words[i + 3] === '{') {
+          const again = literal(words[i + 5]);
+          if (words[i + 4] !== 'pop' || !again || again.lo !== limit.lo || words[i + 6] !== '}' || words[i + 7] !== 'if') {
+            fault ??= 'a conditional other than a clamp';
+            break;
+          }
+          const a = pop();
+          const c = limit.lo;
+          const least = compare === 'lt' || compare === 'le';
+          push({
+            lo: least ? Math.max(a.lo, c) : Math.min(a.lo, c),
+            hi: least ? Math.max(a.hi, c) : Math.min(a.hi, c),
+            err: Math.max(a.err, limit.err),
+          });
+          i += 7;
+          break;
+        }
+        const a = pop();
+        push(a);
+        push(a);
+        break;
+      }
+      case 'index': {
+        const n = count();
+        if (n < 0 || n >= stack.length) fault ??= 'an index past the stack';
+        else push(stack[stack.length - 1 - n]!);
+        break;
+      }
+      case 'copy': {
+        const n = count();
+        if (n < 0 || n > stack.length || stack.length + n > MAX_STACK) fault ??= 'a copy past the stack';
+        else stack.push(...stack.slice(stack.length - n));
+        break;
+      }
+      case 'roll': {
+        const j = count();
+        const n = count();
+        if (n < 1 || n > stack.length) {
+          fault ??= 'a roll past the stack';
+          break;
+        }
+        const group = stack.splice(stack.length - n, n);
+        // Positive `j` moves the top `j` values to the bottom of the group.
+        const shift = ((j % n) + n) % n;
+        stack.push(...group.slice(n - shift), ...group.slice(0, n - shift));
+        break;
+      }
+      default:
+        fault ??= word === '{' || word === '}' || word === 'if' || word === 'ifelse'
+          ? 'a conditional other than a clamp'
+          : `the word ${word.slice(0, 16)}, outside the operators both viewers compute alike`;
+    }
+  }
+  if (fault) return fault;
+  if (stack.length < outputs) return 'fewer values left than the function has outputs';
+  for (let i = 0; i < outputs; i++) {
+    const value = stack[stack.length - outputs + i]!;
+    const width = Math.max(1, range[2 * i + 1]! - range[2 * i]!);
+    if (!(value.err <= TOLERANCE * width)) return 'values the two viewers round too differently';
+  }
+  return undefined;
+}

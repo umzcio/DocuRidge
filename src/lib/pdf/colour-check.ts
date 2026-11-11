@@ -1,0 +1,246 @@
+/**
+ * Functions that pdf.js
+ * (the signer's view) and PDFium (Chrome and Edge) turn into different
+ * colours: the rules `assertResourcesDrawAlike` (resource-check.ts) holds
+ * every canonical copy to, when it is made and again at every seal.
+ *
+ * What a copy may hold (`assertColourResourcesDrawAlike`):
+ *
+ *   - a PostScript calculator function (/FunctionType 4) only when both
+ *     viewers provably compute the same values from it (ps-function.ts),
+ *     with as many inputs and outputs as its use gives and takes, and a
+ *     /Domain holding every input (pdf.js does not clamp to it; PDFium
+ *     does). The function of a function-based shading (/ShadingType 1) is
+ *     exempt: pdf.js never evaluates one (it paints a placeholder), and
+ *     Chrome writes such functions for gradients it cannot write otherwise.
+ *
+ * Every indirect object, and the dictionaries and arrays nested in it, is
+ * visited, so a colour space in a form's, a pattern's or a glyph's
+ * resources, an image's, a shading's or another space's is checked as well
+ * as a page's. Decodes Type 4 programs, which are small: run under a decode
+ * budget.
+ *
+ * Worker-side: pdf-lib, decode-limits.ts and ps-function.ts. No
+ * prisma, env, crypto, audit or logger imports, and no file reads.
+ */
+
+import {
+  PDFArray, PDFBool, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString,
+  decodePDFRawStream, type PDFDocument, type PDFObject,
+} from 'pdf-lib';
+import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
+import { postScriptFunctionFault } from './ps-function';
+import { ResourceDrawError } from './resource-check';
+import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
+
+const N = (name: string) => PDFName.of(name);
+const DEVICE_COMPONENTS = new Map([['DeviceGray', 1], ['DeviceRGB', 3], ['DeviceCMYK', 4]]);
+const DEVICE_BY_COMPONENTS: Record<number, string> = { 1: 'DeviceGray', 3: 'DeviceRGB', 4: 'DeviceCMYK' };
+const DEFAULT_SPACES: ReadonlyArray<readonly [string, number]> = [['DefaultGray', 1], ['DefaultRGB', 3], ['DefaultCMYK', 4]];
+/** Nesting of colour spaces (an /Indexed over a /Separation over ...) and of stitched functions this check follows. */
+const MAX_SPACE_DEPTH = 8;
+/** Nesting of direct dictionaries and arrays the walk descends. */
+const MAX_DIRECT_DEPTH = 256;
+
+const isPlainDict = (value: unknown): value is PDFDict => value instanceof PDFDict && !(value instanceof PDFStream);
+const dictionaryOf = (value: unknown): PDFDict | undefined =>
+  value instanceof PDFStream ? value.dict : isPlainDict(value) ? value : undefined;
+const nameOf = (value: unknown): string | undefined => (value instanceof PDFName ? value.decodeText() : undefined);
+
+/**
+ * A colour space as both viewers build it: how many operands a colour in it
+ * takes, whether they feed a tint transform (/Separation, /DeviceN), and
+ * the highest index of an /Indexed space; or `'pattern'`.
+ */
+export type ColourSpaceShape = { components: number; tint: boolean; high?: number } | 'pattern';
+
+/**
+ * The shape of the colour space `value` (a name, an array, or a reference
+ * to one), or undefined when pdf.js and PDFium would not both build that
+ * space from it: a name other than a device space or /Pattern (pdf.js
+ * resolves any other against the resources of whatever content is running,
+ * PDFium does not), an abbreviation, a device space with parameters, an
+ * unknown family, anything malformed.
+ */
+export function colourSpaceShape(doc: PDFDocument, value: PDFObject | undefined, depth = 0): ColourSpaceShape | undefined {
+  if (depth > MAX_SPACE_DEPTH) return undefined;
+  const resolve = (v: PDFObject | undefined) => (v instanceof PDFRef ? doc.context.lookup(v) : v);
+  const space = resolve(value);
+  const plain = (components: number | undefined): ColourSpaceShape | undefined =>
+    (components === undefined ? undefined : { components, tint: false });
+  if (space instanceof PDFName) {
+    return space === N('Pattern') ? 'pattern' : plain(DEVICE_COMPONENTS.get(space.decodeText()));
+  }
+  if (!(space instanceof PDFArray) || space.size() === 0) return undefined;
+  const family = nameOf(resolve(space.get(0)));
+  const base = (index: number) => {
+    const shape = colourSpaceShape(doc, space.get(index), depth + 1);
+    return shape === 'pattern' ? undefined : shape;
+  };
+  switch (family) {
+    case 'DeviceGray':
+    case 'DeviceRGB':
+    case 'DeviceCMYK':
+      return space.size() === 1 ? plain(DEVICE_COMPONENTS.get(family)) : undefined;
+    case 'CalGray':
+      return isPlainDict(resolve(space.get(1))) ? plain(1) : undefined;
+    case 'CalRGB':
+    case 'Lab':
+      return isPlainDict(resolve(space.get(1))) ? plain(3) : undefined;
+    case 'ICCBased': {
+      const profile = space.size() > 1 ? resolve(space.get(1)) : undefined;
+      const n = profile instanceof PDFStream ? resolve(profile.dict.get(N('N'))) : undefined;
+      return n instanceof PDFNumber && DEVICE_BY_COMPONENTS[n.asNumber()] ? plain(n.asNumber()) : undefined;
+    }
+    case 'Indexed': {
+      if (space.size() < 4 || !base(1)) return undefined;
+      const high = resolve(space.get(2));
+      const lookup = resolve(space.get(3));
+      const sized = high instanceof PDFNumber && Number.isInteger(high.asNumber()) && high.asNumber() >= 0 && high.asNumber() <= 255;
+      return sized && (lookup instanceof PDFString || lookup instanceof PDFHexString || lookup instanceof PDFStream)
+        ? { components: 1, tint: false, high: (high as PDFNumber).asNumber() } : undefined;
+    }
+    case 'Separation':
+    case 'DeviceN': {
+      if (space.size() < 4 || !base(2) || !dictionaryOf(resolve(space.get(3)))) return undefined;
+      const names = resolve(space.get(1));
+      if (family === 'Separation') return names instanceof PDFName ? { components: 1, tint: true } : undefined;
+      const inks = names instanceof PDFArray ? names.asArray().map(resolve) : [];
+      return inks.length > 0 && inks.every((ink) => ink instanceof PDFName) ? { components: inks.length, tint: true } : undefined;
+    }
+    case 'Pattern':
+      return space.size() === 1 || base(1) ? 'pattern' : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Every dictionary and array of `doc`: each indirect object (a stream's
+ * dictionary, with the stream), and each one nested directly in another.
+ * Bounded by PDF_MAX_SEAL_OBJECTS, as the other whole-file walks are.
+ */
+function* everyContainer(doc: PDFDocument): Generator<{ dict?: PDFDict; array?: PDFArray; stream?: PDFStream }> {
+  const maxObjects = getPdfSealLimits().maxSealObjects;
+  const seen = new Set<PDFObject>();
+  const pending: Array<{ object: PDFObject; depth: number }> = doc.context
+    .enumerateIndirectObjects()
+    .map(([, object]) => ({ object, depth: 0 }));
+  let visits = 0;
+  while (pending.length) {
+    const { object, depth } = pending.pop()!;
+    const dict = object instanceof PDFStream ? object.dict : object instanceof PDFDict ? object : undefined;
+    if (!dict && !(object instanceof PDFArray)) continue;
+    if (seen.has(object)) continue;
+    seen.add(object);
+    if (++visits > maxObjects || depth > MAX_DIRECT_DEPTH) {
+      throw new PdfComplexityError('seal_objects', `PDF pages reach more than ${maxObjects} objects`);
+    }
+    if (dict) yield object instanceof PDFStream ? { dict, stream: object } : { dict };
+    else yield { array: object as PDFArray };
+    // References are not followed: every indirect object is visited anyway.
+    for (const child of dict ? dict.values() : (object as PDFArray).asArray()) {
+      if (child instanceof PDFDict || child instanceof PDFArray) pending.push({ object: child, depth: depth + 1 });
+    }
+  }
+}
+
+/** A stream's decoded data, or undefined when pdf-lib cannot decode it as pdf.js does. */
+function decoded(doc: PDFDocument, stream: PDFStream): Uint8Array | undefined {
+  try {
+    if (!(stream instanceof PDFRawStream) || usesPredictor(doc, stream)) return undefined;
+    return decodePDFRawStream(stream).decode();
+  } catch (err) {
+    if (err instanceof PdfDecodeLimitError) throw err;
+    return undefined;
+  }
+}
+
+/** The entries of `value` as numbers when it is an array of direct numbers, else undefined. */
+function directNumbers(value: PDFObject | undefined): number[] | undefined {
+  if (!(value instanceof PDFArray)) return undefined;
+  const entries = value.asArray();
+  return entries.every((entry) => entry instanceof PDFNumber) ? entries.map((entry) => (entry as PDFNumber).asNumber()) : undefined;
+}
+
+/**
+ * Throws `ResourceDrawError` unless every colour space, function, shading
+ * and transfer function of `doc` is one pdf.js and PDFium turn into the same
+ * colours (see the module comment). Called by `assertResourcesDrawAlike`,
+ * so on every canonical copy, when it is written and at every seal, under a
+ * decode budget.
+ */
+export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
+  const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
+  const refuse = (message: string): never => {
+    throw new ResourceDrawError(message);
+  };
+  const isType4 = (value: unknown): value is PDFStream => {
+    if (!(value instanceof PDFStream)) return false;
+    const type = resolve(value.dict.get(N('FunctionType')));
+    return type instanceof PDFNumber && type.asNumber() === 4;
+  };
+
+  // Each Type 4 function's inputs, outputs and /Domain, once it is shown to
+  // be one both viewers compute alike.
+  const calculators = new Map<PDFStream, { inputs: number; outputs: number; domain: number[] }>();
+  const calculator = (fn: PDFStream) => {
+    let shape = calculators.get(fn);
+    if (shape) return shape;
+    const domain = directNumbers(resolve(fn.dict.get(N('Domain'))));
+    const range = directNumbers(resolve(fn.dict.get(N('Range'))));
+    const program = decoded(doc, fn);
+    const fault = !domain || !range
+      ? 'a /Domain or /Range that is not an array of direct numbers'
+      : !program ? 'data that cannot be decoded as pdf.js decodes it' : postScriptFunctionFault(program, domain, range);
+    if (fault !== undefined) refuse(`A PostScript calculator function (/FunctionType 4) has ${fault}`);
+    shape = { inputs: domain!.length / 2, outputs: range!.length / 2, domain: domain! };
+    calculators.set(fn, shape);
+    return shape;
+  };
+  /** A Type 4 function where it is used: it must take `inputs` values, each anywhere in `from..to`, and give `outputs`. */
+  const checkCalculatorUse = (fn: PDFObject | undefined, inputs: number, outputs: number | undefined, from: number, to: number) => {
+    if (!isType4(fn)) return;
+    const shape = calculator(fn);
+    const holds = shape.domain.every((bound, i) => (i % 2 === 0 ? bound <= from : bound >= to));
+    if (shape.inputs !== inputs || shape.outputs !== outputs || !holds) {
+      refuse('A PostScript calculator function (/FunctionType 4) does not fit the inputs and outputs of its use');
+    }
+  };
+
+  // Type 4 functions, and whether each is used anywhere but as the
+  // /Function of a function-based shading.
+  const evaluated = new Set<PDFStream>();
+  const placeholderOnly = new Set<PDFStream>();
+  const noteUse = (value: PDFObject, shadingOne: boolean) => {
+    const target = value instanceof PDFRef ? doc.context.lookup(value) : undefined;
+    if (isType4(target)) (shadingOne ? placeholderOnly : evaluated).add(target);
+  };
+  const calculatorStreams: PDFStream[] = [];
+
+  for (const { dict, array, stream } of everyContainer(doc)) {
+    if (array) {
+      for (const value of array.asArray()) noteUse(value, false);
+      const family = array.size() > 0 ? nameOf(resolve(array.get(0))) : undefined;
+      if ((family === 'Separation' || family === 'DeviceN') && array.size() >= 4) {
+        const shape = colourSpaceShape(doc, array);
+        const alternate = colourSpaceShape(doc, array.get(2));
+        const outputs = alternate && alternate !== 'pattern' ? alternate.components : undefined;
+        const inks = resolve(array.get(1));
+        const inputs = shape && shape !== 'pattern' ? shape.components : inks instanceof PDFArray ? inks.size() : 1;
+        checkCalculatorUse(resolve(array.get(3)), inputs, outputs, 0, 1);
+      }
+      continue;
+    }
+    if (!dict) continue;
+    if (stream && isType4(stream)) calculatorStreams.push(stream);
+    const shadingType = resolve(dict.get(N('ShadingType')));
+    const functionBased = shadingType instanceof PDFNumber && shadingType.asNumber() === 1;
+    for (const [key, value] of dict.entries()) noteUse(value, functionBased && key === N('Function'));
+  }
+  // A Type 4 function pdf.js evaluates: any that is used other than as a
+  // function-based shading's /Function, or that nothing names.
+  for (const fn of calculatorStreams) {
+    if (evaluated.has(fn) || !placeholderOnly.has(fn)) calculator(fn);
+  }
+}

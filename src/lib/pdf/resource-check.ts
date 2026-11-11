@@ -83,6 +83,7 @@ import {
   PDFArray, PDFBool, PDFContentStream, PDFDict, PDFHexString, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString,
   decodePDFRawStream, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
+import { assertColourResourcesDrawAlike } from './colour-check';
 import { PdfDecodeLimitError, usesPredictor, withPdfDecodeBudget, withPdfDecodeBudgetUsage } from './decode-limits';
 import { geometryFault } from './geometry-check';
 import { tilingCellResourceFault, type CategoryCache } from './pattern-resources';
@@ -1095,5 +1096,7 @@ export function assertResourcesDrawAlike(doc: PDFDocument): void {
       checkExtGState(dict);
     }
   }
+  // Colour spaces, functions, shadings and transfer functions (colour-check.ts).
+  assertColourResourcesDrawAlike(doc);
   assertOptionalContentAlike(doc);
 }
