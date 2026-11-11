@@ -1657,9 +1657,15 @@ export function extGStatesSetInText(bytes: Uint8Array, options: { always?: boole
  * /DeviceN space, where each must lie in 0 to 1) and, for an /Indexed
  * space, its highest index (the operand must be an integer up to it);
  * `'pattern'` (operands are a pattern's, checked elsewhere) or `'unknown'`
- * (not checked).
+ * (not checked). `glyphStart` marks the /DeviceGray a Type3 glyph starts
+ * in, for as long as the glyph has not set a space or a device colour
+ * itself: there a colour may come with up to GLYPH_START_OPERANDS operands,
+ * of which both viewers take the first (`colourOperandFault`).
  */
-export type OperandSpace = { components: number; tint: boolean; high?: number } | 'pattern' | 'unknown';
+export type OperandSpace = { components: number; tint: boolean; high?: number; glyphStart?: true } | 'pattern' | 'unknown';
+
+/** The most operands a colour in a glyph's starting space may have: as many as a device or ICC colour. */
+const GLYPH_START_OPERANDS = 4;
 
 /** What one content stream does to colour spaces and colours, in order (`colourProgram`); opaque outside this module. */
 export interface ColourProgram {
@@ -1888,6 +1894,15 @@ export type ColourFault = 'colour_space_unresolved' | 'colour_operands';
  *     index (pdf.js rounds 0.6 to 1 and reads past the table, PDFium
  *     truncates and clamps).
  *
+ * One surplus is taken: in the /DeviceGray a Type3 glyph starts in
+ * (`glyphStart`), `sc` or `scn` with up to four numbers. Ghostscript writes
+ * a coloured glyph's colours with no `cs` of their own when it converts a
+ * page to an ICC space (`0 0.6 0 scn`, meant for the page's space); both
+ * viewers start every glyph in /DeviceGray whatever its caller was in, and
+ * both take the first operand for the gray. No more than four: PDFium keeps
+ * an operator's last 16 operands and pdf.js all of them, so past that the
+ * first is not the same number in both.
+ *
  * Operands in an `'unknown'` space (one the caller could not resolve, in a
  * stream whose resources it does not know) are not checked.
  */
@@ -1918,7 +1933,9 @@ export function colourOperandFault(program: ColourProgram, context: ColourContex
       if (current === 'pattern' || current === 'unknown') continue;
       const numbers = (payload & 64) !== 0;
       const unit = (payload & 128) !== 0;
-      if (!numbers || (payload & 63) !== current.components || (current.tint && !unit)) return 'colour_operands';
+      const count = payload & 63;
+      const surplus = current.glyphStart === true && count > current.components && count <= GLYPH_START_OPERANDS;
+      if (!numbers || (count !== current.components && !surplus) || (current.tint && !unit)) return 'colour_operands';
       const index = (payload >> 8) - 1;
       if (current.high !== undefined && (index < 0 || index > current.high)) return 'colour_operands';
       continue;

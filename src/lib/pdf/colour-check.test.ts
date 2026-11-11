@@ -254,6 +254,27 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
       content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
       resources: { ColorSpace: { CS0: ['DeviceRGB'] }, Font: { F3: type3Font(doc, '1000 0 d0 /CS0 cs 1 sc 0 0 1000 1000 re f', { Widths: [1000], Resources: undefined }) } },
     })],
+    ['a Type3 glyph that gives a space it set itself more operands than it takes', (doc) => ({
+      content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
+      resources: { Font: { F3: type3Font(doc, '1000 0 d0 /DeviceGray cs 0 1 1 sc 0 0 1000 1000 re f', { Widths: [1000] }) } },
+    })],
+    ['one that does so after `g`', (doc) => ({
+      content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
+      resources: { Font: { F3: type3Font(doc, '1000 0 d0 0 g 0 1 1 sc 0 0 1000 1000 re f', { Widths: [1000] }) } },
+    })],
+    ['one that gives the space it starts in no operand, or a name', (doc) => ({
+      content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
+      resources: { Font: { F3: type3Font(doc, '1000 0 d0 0 0 /P0 scn 0 0 1000 1000 re f', { Widths: [1000] }) } },
+    })],
+    // PDFium keeps an operator's last 16 operands, pdf.js all of them, so the first is another.
+    ['one that gives it more operands than any device colour has', (doc) => ({
+      content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
+      resources: { Font: { F3: type3Font(doc, `1000 0 d0 1 ${'0 '.repeat(16)}scn 0 0 1000 1000 re f`, { Widths: [1000] }) } },
+    })],
+    ['a tiling pattern\'s cell that gives the space it starts in three operands', (doc) => ({
+      content: `/Pattern cs /P0 scn ${FILL_SQUARE}`,
+      resources: { Pattern: { P0: stream(doc, '0 0 0 sc 0 0 10 10 re f', { PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 10, 10], XStep: 10, YStep: 10, Resources: {} }) } },
+    })],
     ['one that gives the space its full count of operands', (doc) => ({
       content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
       resources: { ColorSpace: { CS0: ['DeviceRGB'] }, Font: { F3: type3Font(doc, '1000 0 d0 /CS0 cs 0 0 0 sc 0 0 1000 1000 re f', { Widths: [1000], Resources: undefined }) } },
@@ -285,6 +306,29 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
     ['device colours in a Type3 glyph whose font has no /Resources', (doc) => ({
       content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
       resources: { Font: { F3: type3Font(doc, '1000 0 d0 /DeviceRGB cs 0 0 0 sc 0 0 1000 1000 re f', { Widths: [1000], Resources: undefined }) } },
+    })],
+    // Ghostscript writes a coloured glyph so when the page is in an ICC space
+    // (-dPDFSETTINGS=/printer): no `cs` in the glyph, and as many operands as
+    // the page's space takes. Both viewers start a glyph in /DeviceGray and
+    // take the first: pdf.js and PDFium (0, 0, 0).
+    ['a Type3 glyph that gives the space it starts in three operands, as Ghostscript writes one under an ICC page space', (doc) => ({
+      content: '/DeviceRGB cs 1 0 0 sc BT /F3 200 Tf 100 100 Td (a) Tj ET',
+      resources: { Font: { F3: type3Font(doc, '1000 0 d0 0 0.599609 0 scn 0 0 1000 1000 re f', { Widths: [1000] }) } },
+    })],
+    ['one that does so for stroke and fill, inside `q`, with four', (doc) => ({
+      content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
+      resources: { Font: { F3: type3Font(doc, '1000 0 d0 q 0 1 1 1 SCN 0 0 0 1 sc 0 0 1000 1000 re B Q', { Widths: [1000], Resources: undefined }) } },
+    })],
+    ['a form such a glyph runs, in the space the glyph started in', (doc) => ({
+      content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
+      resources: {
+        Font: {
+          F3: type3Font(doc, '1000 0 d0 /X Do', {
+            Widths: [1000],
+            Resources: { XObject: { X: stream(doc, '0 1 1 scn 0 0 1000 1000 re f', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 1000, 1000] }) } },
+          }),
+        },
+      },
     })],
     ['a /CalRGB colour', spaceFill(() => ['CalRGB', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 0 0 0 sc')],
     ['a spot colour at full tint', spaceFill(() => separation(exponential([1], [0])), '/CS0 cs 1 scn')],

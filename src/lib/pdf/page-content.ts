@@ -755,6 +755,8 @@ export function assertShadingBackgroundsAgree(doc: PDFDocument, content: CopyCon
 
 /** The colour space both viewers start a page, a pattern cell and a glyph in. */
 const INITIAL_SPACE: OperandSpace = { components: 1, tint: false };
+/** The same for a Type3 glyph, where a colour given too many operands is one both read alike (content-lexer.ts, `OperandSpace`). */
+const GLYPH_INITIAL_SPACE: OperandSpace = { components: 1, tint: false, glyphStart: true };
 /** Forms nested past this many `Do`s are not followed (`assertSealCost` refuses a copy long before). */
 const MAX_COLOUR_DEPTH = 256;
 
@@ -775,7 +777,9 @@ const MAX_COLOUR_DEPTH = 256;
  * mask's /G is followed from each `gs` that sets it, both in the spaces
  * current there (pdf.js) and in the initial ones (PDFium). Tiling pattern
  * cells and Type3 glyphs start from the initial space in both viewers, and
- * are followed against their own /Resources. A glyph whose font has none
+ * are followed against their own /Resources. A glyph may give that space
+ * the operands of a wider one, as Ghostscript writes a coloured glyph under
+ * an ICC page space: both take the first. A glyph whose font has none
  * may name no colour space: each viewer runs it against the resources of
  * whatever content first showed the font, which this check cannot follow
  * and which need not hold the space the other viewer finds there
@@ -797,7 +801,8 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
     if (n === undefined) ids.set(value, (n = ids.size));
     return n;
   };
-  const spaceKey = (space: OperandSpace) => (typeof space === 'string' ? space : `${space.components}${space.tint ? 't' : ''}${space.high ?? ''}`);
+  const spaceKey = (space: OperandSpace) =>
+    (typeof space === 'string' ? space : `${space.components}${space.tint ? 't' : ''}${space.glyphStart ? 'g' : ''}${space.high ?? ''}`);
   const followed = new Set<string>();
   let visits = 0;
 
@@ -872,7 +877,9 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
       const resources = dict!.lookup(RESOURCES);
       for (const value of procs.values()) {
         const glyph = doc.context.lookup(value);
-        if (glyph instanceof PDFStream) follow(glyph, isPlainDict(resources) ? resources : undefined, INITIAL_SPACE, INITIAL_SPACE, 'Type3 glyph', 0);
+        if (glyph instanceof PDFStream) {
+          follow(glyph, isPlainDict(resources) ? resources : undefined, GLYPH_INITIAL_SPACE, GLYPH_INITIAL_SPACE, 'Type3 glyph', 0);
+        }
       }
     }
     for (const child of dict ? dict.values() : (object as PDFArray).asArray()) {
