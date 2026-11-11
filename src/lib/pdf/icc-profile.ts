@@ -67,6 +67,10 @@
  * did before this check. Anything this reader cannot parse is refused: it
  * runs only on copies made before the rewrite, never on an upload.
  *
+ * The tone and matrix rules are also what a /CalRGB space is held to, in
+ * every copy (`matrixShaperFault`; calrgb-space.ts): it is the same kind of
+ * conversion, written as numbers in the file.
+ *
  * Worker-side and pure: no imports at all.
  */
 

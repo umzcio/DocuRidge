@@ -647,15 +647,19 @@ function checkInlineImageDictionary(dict: Map<string, Value>): void {
     const side = get(short, full);
     if (!(typeof side === 'number' && Number.isInteger(side) && side > 0)) bad(`a /${full}`);
   }
-  // Colour spaces viewers convert differently (colour-check.ts holds an
-  // Image XObject to the same): /CalGray anywhere in the space, and a /Lab
-  // image with a /Decode (pdf.js ignores it, PDFium applies it).
+  // Colour spaces viewers convert differently unless their parameters are
+  // ones colour-check.ts passes (a /CalRGB space's numbers, a /Lab space's
+  // white, a /Separation or /DeviceN space's alternate and tint transform),
+  // and /CalGray, which they always do: none of them written out in the
+  // image, anywhere in its space, where those rules do not reach (they read
+  // the file's objects, not its content). An inline image may be in such a
+  // space by the name its content's resources hold it under, which is the
+  // one way the PDF format has for it and the way producers write it.
   const holdsFamily = (value: Value | undefined, family: string): boolean => Array.isArray(value) &&
     ((value[0] instanceof Name && value[0].name === family) || value.some((v) => holdsFamily(v, family)));
-  if (holdsFamily(space, 'CalGray')) bad('a /CalGray colour space');
-  const spaceFamily = Array.isArray(space) && space[0] instanceof Name ? space[0].name : undefined;
-  const mapped = get('D', 'Decode');
-  if (mapped !== undefined && spaceFamily === 'Lab') bad('a /Decode on a /Lab image');
+  for (const family of ['CalGray', 'CalRGB', 'Lab', 'Separation', 'DeviceN']) {
+    if (holdsFamily(space, family)) bad(`a /${family} colour space written out in it, which`);
+  }
   const bpc = get('BPC', 'BitsPerComponent');
   // PDFium drops an image whose sample size is not 1, 2, 4, 8 or 16, pdf.js
   // unpacks any; a mask is 1 bit to both, and may say so or nothing
@@ -1677,17 +1681,22 @@ export function extGStatesSetInText(bytes: Uint8Array, options: { always?: boole
 /**
  * A colour space as a colour operator's operands are checked against it:
  * how many it takes, whether they feed a tint transform (a /Separation or
- * /DeviceN space, where each must lie in 0 to 1) and, for an /Indexed
- * space, its highest index (the operand must be an integer up to it);
- * `'pattern'` (operands are a pattern's, checked elsewhere) or `'unknown'`
- * (not checked). `startSurplus` marks the /DeviceGray a stream starts in
- * where a colour given more operands than that space takes is no
- * difference between the viewers (a Type3 glyph's, and in PDFium's reading
- * an /Alpha soft mask's), for as long as the stream has not set a space or
- * a device colour itself: there a colour may come with up to
- * START_SURPLUS_OPERANDS operands (`colourOperandFault`).
+ * /DeviceN space, where each must lie in 0 to 1), for an /Indexed space
+ * its highest index (the operand must be an integer up to it) and, for a
+ * /CalRGB or /Lab space, the `bounds` each operand must lie within, a low
+ * and a high end for each (one viewer brings an operand outside them back
+ * in, the other computes with it as written); `'pattern'` (operands are a
+ * pattern's, checked elsewhere) or `'unknown'` (not checked). `startSurplus`
+ * marks the /DeviceGray a stream starts in where a colour given more
+ * operands than that space takes is no difference between the viewers (a
+ * Type3 glyph's, and in PDFium's reading an /Alpha soft mask's), for as
+ * long as the stream has not set a space or a device colour itself: there a
+ * colour may come with up to START_SURPLUS_OPERANDS operands
+ * (`colourOperandFault`).
  */
-export type OperandSpace = { components: number; tint: boolean; high?: number; startSurplus?: true } | 'pattern' | 'unknown';
+export type OperandSpace =
+  | { components: number; tint: boolean; high?: number; bounds?: readonly number[]; startSurplus?: true }
+  | 'pattern' | 'unknown';
 
 /** The most operands a colour in such a starting space may have: as many as a device or ICC colour. */
 const START_SURPLUS_OPERANDS = 4;
@@ -1696,10 +1705,16 @@ const PDFIUM_OPERANDS_KEPT = 16;
 /** Of the operands of `sc` and `SC` PDFium keeps the last four, as many as a device colour has (`Handle_SetColor_Fill`). */
 const PDFIUM_SC_OPERANDS_KEPT = 4;
 
-/** What one content stream does to colour spaces and colours, in order (`colourProgram`); opaque outside this module. */
+/**
+ * What one content stream does to colour spaces and colours, in order
+ * (`colourProgram`); opaque outside this module. `values` holds the
+ * operands of the few colours whose numbers matter beyond their count:
+ * those of up to four numbers not all within 0 to 1.
+ */
 export interface ColourProgram {
   readonly codes: number[];
   readonly names: string[];
+  readonly values: number[];
 }
 
 const COLOUR_SAVE = 0;
@@ -1712,7 +1727,8 @@ const COLOUR_STATE = 6;
 /**
  * Bits of a COLOUR_SET's payload: the operand count (below COUNT_MASK + 1),
  * whether all are numbers, whether all lie in 0 to 1, a lone index plus one
- * (nine bits from INDEX_SHIFT), and whether the operator is `sc` or `SC`.
+ * (nine bits from INDEX_SHIFT), whether the operator is `sc` or `SC`, and
+ * whether the operands are kept: the next code is then where in `values`.
  */
 const COUNT_MASK = 63;
 const SET_NUMBERS = 64;
@@ -1720,6 +1736,9 @@ const SET_UNIT = 128;
 const INDEX_SHIFT = 8;
 const INDEX_MASK = 511;
 const SET_BY_SC = 1 << 17;
+const SET_VALUES_KEPT = 1 << 18;
+/** The most operands a colour may have for them to be kept: a /Lab or /CalRGB colour has three. */
+const VALUES_KEPT_UP_TO = 4;
 /** Colour operators by what they set: [stroke, components]; 0 components for `sc` and `scn`. */
 const COLOUR_OPERATORS: Record<string, readonly [boolean, number]> = Object.assign(Object.create(null) as Record<string, readonly [boolean, number]>, {
   g: [false, 1], rg: [false, 3], k: [false, 4], G: [true, 1], RG: [true, 3], K: [true, 4],
@@ -1797,6 +1816,7 @@ class FactsCollector {
   private readonly shadingsPainted = new Set<string>();
   private readonly codes: number[] = [];
   private readonly names: string[] = [];
+  private readonly values: number[] = [];
   private readonly nameIndexes = new Map<string, number>();
   private textOpen = false;
 
@@ -1812,7 +1832,7 @@ class FactsCollector {
       statesSet: this.statesSet,
       statesSetInText: this.statesSetInText,
       categories: this.categories,
-      colour: { codes: this.codes, names: this.names },
+      colour: { codes: this.codes, names: this.names, values: this.values },
       inlineImages: this.preprocessor?.inlineImages ?? [],
       shadingsPainted: this.shadingsPainted,
     };
@@ -1896,8 +1916,13 @@ class FactsCollector {
     const index = operands.length === 1 && numbers && Number.isInteger(first) && (first as number) >= 0 && (first as number) <= 255
       ? (first as number) + 1 : 0;
     const bySc = operator === 'sc' || operator === 'SC';
+    const kept = numbers && !unit && operands.length <= VALUES_KEPT_UP_TO;
     this.emit(COLOUR_SET, colour[0],
-      operands.length | (numbers ? SET_NUMBERS : 0) | (unit ? SET_UNIT : 0) | (index << INDEX_SHIFT) | (bySc ? SET_BY_SC : 0));
+      operands.length | (numbers ? SET_NUMBERS : 0) | (unit ? SET_UNIT : 0) | (index << INDEX_SHIFT) | (bySc ? SET_BY_SC : 0) | (kept ? SET_VALUES_KEPT : 0));
+    if (kept) {
+      this.codes.push(this.values.length);
+      for (const value of operands) this.values.push(value as number);
+    }
   }
 }
 
@@ -1934,11 +1959,14 @@ export type ColourFault = 'colour_space_unresolved' | 'colour_operands';
  *     (pdf.js runs the tint transform on it, PDFium clamps it first), or,
  *     for an /Indexed space, with anything but an integer up to its highest
  *     index (pdf.js rounds 0.6 to 1 and reads past the table, PDFium
- *     truncates and clamps); or, in any space, with more operands than
- *     PDFium keeps: the last 16 for `scn` and `SCN` (for a /DeviceN space
- *     of 17 inks that is too few, and it sets no colour where pdf.js sets
- *     one), the last four for `sc` and `SC` (so it sets none in a /DeviceN
- *     space of five inks).
+ *     truncates and clamps), or, for a /CalRGB or /Lab space, with a number
+ *     outside the space's `bounds` (pdf.js brings a /CalRGB component back
+ *     within 0 to 1 and a /Lab a* or b* within the space's /Range, PDFium
+ *     computes with either as written); or, in any space, with more
+ *     operands than PDFium keeps: the last 16 for `scn` and `SCN` (for a
+ *     /DeviceN space of 17 inks that is too few, and it sets no colour
+ *     where pdf.js sets one), the last four for `sc` and `SC` (so it sets
+ *     none in a /DeviceN space of five inks).
  *
  * One surplus is taken: in a starting /DeviceGray marked `startSurplus`,
  * `sc` or `scn` with up to four numbers. Ghostscript writes a colour with
@@ -1958,7 +1986,8 @@ export function colourOperandFault(program: ColourProgram, context: ColourContex
   let fill = context.fill;
   let stroke = context.stroke;
   const saved: Array<[OperandSpace, OperandSpace]> = [];
-  for (const packed of program.codes) {
+  for (let at = 0; at < program.codes.length; at++) {
+    const packed = program.codes[at]!;
     const code = packed & 7;
     const forStroke = (packed & 8) !== 0;
     const payload = packed >> 4;
@@ -1978,6 +2007,8 @@ export function colourOperandFault(program: ColourProgram, context: ColourContex
       continue;
     } else if (code === COLOUR_SET) {
       const count = payload & COUNT_MASK;
+      // The operands kept for this colour: the code after it says where.
+      const valuesAt = (payload & SET_VALUES_KEPT) !== 0 ? program.codes[++at]! : undefined;
       if (count > ((payload & SET_BY_SC) !== 0 ? PDFIUM_SC_OPERANDS_KEPT : PDFIUM_OPERANDS_KEPT)) return 'colour_operands';
       const current = forStroke ? stroke : fill;
       if (current === 'pattern' || current === 'unknown') continue;
@@ -1987,6 +2018,17 @@ export function colourOperandFault(program: ColourProgram, context: ColourContex
       if (!numbers || (count !== current.components && !surplus) || (current.tint && !unit)) return 'colour_operands';
       const index = ((payload >> INDEX_SHIFT) & INDEX_MASK) - 1;
       if (current.high !== undefined && (index < 0 || index > current.high)) return 'colour_operands';
+      if (current.bounds && !surplus) {
+        const bounds = current.bounds;
+        // Operands all within 0 to 1 are not kept: they pass where every bound takes that in.
+        const within = unit
+          ? bounds.every((bound, i) => (i % 2 === 0 ? bound <= 0 : bound >= 1))
+          : valuesAt !== undefined && bounds.every((bound, i) => {
+            const value = program.values[valuesAt + (i >> 1)]!;
+            return i % 2 === 0 ? value >= bound : value <= bound;
+          });
+        if (!within) return 'colour_operands';
+      }
       continue;
     } else if (code === COLOUR_DEVICE) {
       space = { components: payload, tint: false };

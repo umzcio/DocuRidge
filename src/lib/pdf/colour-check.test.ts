@@ -19,7 +19,7 @@ import { ResourceDrawError, assertResourcesDrawAlike } from './resource-check';
 import { inkFraction, rasterPage } from './__fixtures__/raster';
 import { SQUARE_REGION } from './__fixtures__/divergence-pdf';
 import {
-  FILL_SQUARE, SHADE_SQUARE, SWAPPED_PRIMARIES, TONE, axialShading, calculator, cmykProfile, colourDocument, colourPdf,
+  FILL_SQUARE, SHADE_SQUARE, SWAPPED_PRIMARIES, TONE, axialShading, calRgb, calculator, cmykProfile, colourDocument, colourPdf,
   exponential, grayProfile, iccBased, rgbProfile, separation, shadingCase, spaceFill, spaceImage, stateCase, stream,
   type ColourCase,
 } from './__fixtures__/colour-pdf';
@@ -297,6 +297,14 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
       content: '1 G /CS0 CS 1 1 1 1 1 SC 100 100 200 200 re S',
       resources: { ColorSpace: { CS0: ['DeviceN', ['A', 'B', 'C', 'D', 'E'].map((ink) => PDFName.of(ink)), 'DeviceGray', calculator(doc, '{ pop pop pop pop 1 exch sub }', 1, 5)] } },
     })],
+    // pdf.js (135, 121, 118), PDFium (255, 249, 245): pdf.js brings a /CalRGB component back within 0 to 1 first.
+    ['a /CalRGB colour with a component above 1', spaceFill(() => calRgb(), '/CS0 cs 5 5 5 sc')],
+    ['a /CalRGB colour with a component below 0', spaceFill(() => calRgb(), '/CS0 cs -1 0 0 sc')],
+    // pdf.js (255, 255, 255), PDFium (0, 255, 0): pdf.js brings a* and b* back within the space's /Range.
+    ['a /Lab colour whose a* lies outside the space\'s /Range', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [0, 0, 0, 0] }], '/CS0 cs 100 -500 200 sc')],
+    ['a /Lab colour whose b* lies outside a narrow /Range', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [-10, 10, -10, 10] }], '/CS0 cs 60 5 -90 sc')],
+    ['a /Lab colour outside the default /Range', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 50 0 101 sc')],
+    ['a /Lab colour of numbers within 0 to 1 in a /Range that does not take those in', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [0, 0, 0, 0] }], '/CS0 cs 1 0.5 0 sc')],
     ['one that gives the space its full count of operands', (doc) => ({
       content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
       resources: { ColorSpace: { CS0: ['DeviceRGB'] }, Font: { F3: type3Font(doc, '1000 0 d0 /CS0 cs 0 0 0 sc 0 0 1000 1000 re f', { Widths: [1000], Resources: undefined }) } },
@@ -360,7 +368,8 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
         },
       },
     })],
-    ['a /CalRGB colour', spaceFill(() => ['CalRGB', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 0 0 0 sc')],
+    ['a /CalRGB colour', spaceFill(() => calRgb(), '/CS0 cs 0 0 0 sc')],
+    ['a /Lab colour, its a* and b* within the /Range', spaceFill(() => ['Lab', { WhitePoint: [0.9642, 1, 0.8249], Range: [-2, 2, -2, 2] }], '/CS0 cs 0 2 -2 sc')],
     ['a /DeviceN colour of five inks set with `scn`', (doc) => ({
       content: `/CS0 cs 1 1 1 1 1 scn ${FILL_SQUARE}`,
       resources: { ColorSpace: { CS0: ['DeviceN', ['A', 'B', 'C', 'D', 'E'].map((ink) => PDFName.of(ink)), 'DeviceGray', calculator(doc, '{ pop pop pop pop 1 exch sub }', 1, 5)] } },
@@ -427,9 +436,23 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
       ['but `sc` with more than four operands is, in any space', '/U0 cs 1 2 3 4 5 sc', 'colour_operands'],
       ['`SC` with five, in a pattern space', '/Pattern CS 1 2 3 4 5 SC', 'colour_operands'],
       ['`sc` with four', '/CS0 cs 0 0 0 1 sc', undefined],
+      ['bounds: numbers within them', '/L0 cs 50 -128 127 sc', undefined],
+      ['bounds: the first number of any size', '/L0 cs 300 0 0 sc -50 0 0 sc', undefined],
+      ['bounds: a number below', '/L0 cs 50 -128.5 0 sc', 'colour_operands'],
+      ['bounds: a number above, set with `scn`', '/L0 cs 50 0 127.5 scn', 'colour_operands'],
+      ['bounds: numbers within 0 to 1, which every bound here takes in', '/L0 cs 1 0.5 0 sc', undefined],
+      ['bounds: numbers within 0 to 1, which a bound does not take in', '/N0 cs 1 0.5 0 sc', 'colour_operands'],
+      ['bounds: zeros in a space that takes only those', '/N0 cs 100 0 0 sc', undefined],
+      ['bounds of 0 to 1: a number past 1', '/C0 cs 0 0 1.5 sc', 'colour_operands'],
+      ['bounds of 0 to 1: numbers within', '/C0 cs 0 0.5 1 sc', undefined],
+      ['bounds are told apart by where each colour\'s numbers are kept', '/L0 cs 50 0 0 sc /C0 cs 0 0 2 sc', 'colour_operands'],
+      ['and kept through a colour in between that has none', '/L0 cs 50 0 0 sc 0.5 0 0 sc 50 0 200 sc', 'colour_operands'],
     ])('%s', (_name, content, expected) => {
       expect(fault(content, {
         CS0: { components: 4, tint: false }, T0: { components: 1, tint: true }, I0: { components: 1, tint: false, high: 3 }, U0: 'unknown',
+        L0: { components: 3, tint: false, bounds: [-Infinity, Infinity, -128, 127, -128, 127] },
+        N0: { components: 3, tint: false, bounds: [-Infinity, Infinity, 0, 0, 0, 0] },
+        C0: { components: 3, tint: false, bounds: [0, 1, 0, 1, 0, 1] },
       })).toBe(expected);
     });
 
@@ -632,6 +655,112 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     expect(await upload(build)).toEqual(REFUSED);
   });
 
+  // PDFium draws an image in a /CalRGB space as if it were /DeviceRGB, and
+  // converts a colour content sets by sRGB's primaries scaled to the white
+  // point; pdf.js converts both through the gammas and the matrix, with a
+  // white point adaptation and a black point compensation of its own. Only
+  // a space that is sRGB by its numbers is the same thing three times.
+  describe('a /CalRGB space is refused unless it is sRGB by its numbers', () => {
+    const picture = Array.from({ length: 192 }, (_, i) => [200, 100, 50][i % 3]!);
+    it.each<[string, ColourCase]>([
+      // pdf.js (0, 0, 0), PDFium (255, 255, 255).
+      ['a /BlackPoint, which only pdf.js compensates for', spaceFill(() => calRgb({ WhitePoint: [1, 1, 1], BlackPoint: [99.9, 99.9, 99.9] }), '/CS0 cs 0.995 0.995 0.995 sc')],
+      ['a /BlackPoint under a D65 white', spaceFill(() => calRgb({ BlackPoint: [90, 90, 90] }), '/CS0 cs 0.7 0.7 0.7 sc')],
+      // pdf.js (194, 184, 188), PDFium (255, 255, 255): pdf.js reads a negative gamma as 1.
+      ['a negative /Gamma', spaceFill(() => calRgb({ Gamma: [-1, -1, -1] }), '/CS0 cs 0.5 0.5 0.5 sc')],
+      ['a /Gamma of two numbers', spaceFill(() => calRgb({ Gamma: [2.2, 2.2] }), '/CS0 cs 0 0 0 sc')],
+      // pdf.js (0, 0, 0), PDFium (255, 250, 0).
+      ['a /Matrix of six numbers', spaceFill(() => calRgb({ Matrix: [0.4124, 0.2126, 0.0193, 0.3576, 0.7152, 0.1192] }), '/CS0 cs 1 1 1 sc')],
+      ['a name in the /Matrix', spaceFill(() => calRgb({ Matrix: [0.4124, 0.2126, 0.0193, 0.3576, 0.7152, 0.1192, 0.1805, 0.0722, 'x'] }), '/CS0 cs 0 0 0 sc')],
+      // pdf.js (0, 255, 106), PDFium (88, 0, 114) for white.
+      ['a /WhitePoint far from any white', spaceFill(() => calRgb({ WhitePoint: [5, 1, 5] }), '/CS0 cs 1 1 1 sc')],
+      ['a /WhitePoint of [0 1 0]', spaceFill(() => calRgb({ WhitePoint: [0, 1, 0] }), '/CS0 cs 1 1 1 sc')],
+      ['no /WhitePoint', spaceFill(() => calRgb({ WhitePoint: undefined }), '/CS0 cs 0 0 0 sc')],
+      // pdf.js (0, 0, 0), PDFium (255, 255, 255): the picture PDFium shows is black on the signing page.
+      ['an image under a /Matrix of zeros', spaceImage(() => calRgb({ Matrix: Array<number>(9).fill(0) }), Array<number>(192).fill(255))],
+      // pdf.js (0, 255, 0), PDFium (255, 0, 0).
+      ['an image under a /Matrix that exchanges red and green', spaceImage(() => calRgb({ Matrix: [0.3576, 0.7152, 0.1192, 0.4124, 0.2126, 0.0193, 0.1805, 0.0722, 0.9505] }), Array.from({ length: 192 }, (_, i) => (i % 3 === 0 ? 255 : 0)))],
+      // pdf.js (94, 94, 94), PDFium (200, 200, 200).
+      ['an image under a /Gamma of 9', spaceImage(() => calRgb({ Gamma: [9, 9, 9] }), Array<number>(192).fill(200))],
+      // pdf.js (204, 183, 180), PDFium (128, 128, 128).
+      ['an image in a space with neither /Gamma nor /Matrix', spaceImage(() => ['CalRGB', { WhitePoint: [0.9505, 1, 1.089] }], Array<number>(192).fill(128))],
+      // pdf.js (188, 188, 188), PDFium (128, 128, 128).
+      ['an image in a space with no /Gamma', spaceImage(() => calRgb({ Gamma: undefined }), Array<number>(192).fill(128))],
+      // pdf.js (0, 255, 0), PDFium (140, 255, 0): pdf.js cuts what lies outside sRGB to one colour.
+      ['an image in Adobe RGB\'s primaries', spaceImage(() => calRgb({ Matrix: [0.5767, 0.2973, 0.027, 0.1856, 0.6274, 0.0707, 0.1882, 0.0753, 0.9911] }), Array.from({ length: 192 }, (_, i) => [140, 255, 0][i % 3]!))],
+      // pdf.js (207, 98, 46), PDFium (194, 99, 38) for a colour and (200, 100, 50) for an image: neither adapts a D50 white as the space means it.
+      ['sRGB\'s primaries under a D50 white', spaceFill(() => calRgb({ WhitePoint: [0.9642, 1, 0.8249], Matrix: [0.4361, 0.2225, 0.0139, 0.3851, 0.7169, 0.0971, 0.1431, 0.0606, 0.7141] }), '/CS0 cs 0 0 0 sc')],
+      ['a space under an /Indexed one', spaceFill(() => ['Indexed', calRgb({ Gamma: [9, 9, 9] }), 1, PDFHexString.of('000000FFFFFF')], '/CS0 cs 0 sc')],
+    ])('refuses %s', async (_name, build) => {
+      expect(await upload(build)).toEqual(REFUSED);
+      expect(await drawsAlike(build)).toMatch(/A \/CalRGB colour space/);
+      expect(await sealRefused(await colourPdf(build))).toBe(true);
+    });
+
+    // The rules above read a file's objects. A space written out in an
+    // inline image is in its content, where they do not reach, so none of
+    // the kinds they hold to their parameters may be written there.
+    it.each<[string, string]>([
+      ['/CalRGB', '[/CalRGB << /WhitePoint [0.9505 1 1.089] /Gamma [9 9 9] >>]'],
+      ['/Lab', '[/Lab << /WhitePoint [5 1 5] >>]'],
+      ['/Separation', '[/Separation /Spot /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0] /N 1 >>]'],
+      ['/DeviceN', '[/DeviceN [/A /B /C] /DeviceGray << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0] /N 1 >>]'],
+      ['/Indexed space over a /Lab', '[/I [/Lab << /WhitePoint [5 1 5] >>] 0 <FF8080>]'],
+    ])('refuses an inline image in a %s space written out in it', async (_name, space) => {
+      const build: ColourCase = () => ({ content: `q 200 0 0 200 100 100 cm BI /W 1 /H 1 /BPC 8 /CS ${space} ID \x00\x00\x00 EI Q`, resources: {} });
+      expect(await upload(build)).toEqual(REFUSED);
+      expect(await sealRefused(await colourPdf(build))).toBe(true);
+    });
+
+    it('accepts an inline image in such a space by the name the resources hold it under', async () => {
+      const build: ColourCase = () => ({
+        content: 'q 200 0 0 200 100 100 cm BI /W 1 /H 1 /BPC 8 /CS /CS0 ID \x00\x00\x00 EI Q', resources: { ColorSpace: { CS0: calRgb() } },
+      });
+      expect(await ink(ok(await upload(build)).bytes)).toBeGreaterThan(0.99);
+    });
+
+    it('accepts sRGB as /CalRGB, for a colour and for an image, which every reading shows alike', async () => {
+      const fill = spaceFill(() => calRgb(), '/CS0 cs 0 0 0 sc');
+      expect(await ink(ok(await upload(fill)).bytes)).toBeGreaterThan(0.99);
+      expect(await sealRefused(await colourPdf(fill))).toBe(false);
+      // A picture of (200, 100, 50) is (201, 100, 46) through the space in pdf.js and as written in PDFium.
+      expect((await upload(spaceImage(() => calRgb(), picture))).ok).toBe(true);
+      expect(await ink(ok(await upload(spaceImage(() => calRgb(), Array<number>(192).fill(0)))).bytes)).toBeGreaterThan(0.99);
+      for (const over of [{ BlackPoint: [0, 0, 0] }, { BlackPoint: [0.01, 0.01, 0.01] }, { Gamma: [1.8, 1.8, 1.8] }, { Gamma: [2.4, 2.2, 2.2] }, { WhitePoint: [0.95047, 1, 1.08883] }]) {
+        expect(await drawsAlike(spaceFill(() => calRgb(over), '/CS0 cs 0 0 0 sc')), JSON.stringify(over)).toBe('ok');
+      }
+    });
+  });
+
+  // PDFium converts every /Lab colour from one white, near D65; pdf.js
+  // scales by the /WhitePoint given: white is (255, 0, 255) to pdf.js under
+  // [5 1 5] and white to PDFium.
+  describe('a /Lab space is refused unless its white is D50 or D65', () => {
+    it.each<[string, ColourCase]>([
+      ['a /WhitePoint far from any white', spaceFill(() => ['Lab', { WhitePoint: [5, 1, 5] }], '/CS0 cs 100 0 0 sc')],
+      ['a /WhitePoint of [0 1 0]', spaceFill(() => ['Lab', { WhitePoint: [0, 1, 0] }], '/CS0 cs 100 0 0 sc')],
+      ['the equal-energy white, which tints pdf.js\'s grays', spaceFill(() => ['Lab', { WhitePoint: [1, 1, 1] }], '/CS0 cs 50 0 0 sc')],
+      ['an image under such a /WhitePoint', spaceImage(() => ['Lab', { WhitePoint: [5, 1, 5] }], Array.from({ length: 192 }, (_, i) => (i % 3 === 0 ? 255 : 128)))],
+      ['no /WhitePoint', spaceFill(() => ['Lab', { Range: [-100, 100, -100, 100] }], '/CS0 cs 0 0 0 sc')],
+      ['a /Range of two numbers, which pdf.js reads as no bound', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [-100, 100] }], '/CS0 cs 0 0 0 sc')],
+      ['a /Range with a pair out of order, from which pdf.js falls back', spaceImage(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [100, -100, 100, -100] }], Array<number>(192).fill(0))],
+    ])('refuses %s', async (_name, build) => {
+      expect(await upload(build)).toEqual(REFUSED);
+      expect(await drawsAlike(build)).toMatch(/A \/Lab colour space/);
+    });
+
+    it.each<[string, number[]]>([
+      ['D50', [0.9642, 1, 0.8249]],
+      ['D50 as WeasyPrint writes it', [0.964296, 1, 0.825105]],
+      ['D65', [0.9505, 1, 1.089]],
+      ['D65 as WeasyPrint writes it', [0.950456, 1, 1.089058]],
+    ])('accepts %s', async (_name, white) => {
+      const build = spaceFill(() => ['Lab', { WhitePoint: white, Range: [-125, 125, -125, 125] }], '/CS0 cs 0 0 0 sc');
+      expect(await ink(ok(await upload(build)).bytes)).toBeGreaterThan(0.99);
+      expect(await sealRefused(await colourPdf(build))).toBe(false);
+    });
+  });
+
   // PDFium does not build a /Separation or /DeviceN space over an alternate
   // that is itself one, or an /Indexed space, and keeps the colour it had:
   // pdf.js (0, 0, 0), PDFium (255, 255, 255).
@@ -692,7 +821,7 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     ['a /Lab image with no /Decode', spaceImage(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], Array.from({ length: 192 }, (_, i) => (i % 3 === 0 ? 0 : 128)))],
     ['a /Lab image with its default /Decode', spaceImage(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [-128, 127, -128, 127] }],
       Array.from({ length: 192 }, (_, i) => (i % 3 === 0 ? 0 : 128)), { Decode: [0, 100, -128, 127, -128, 127] })],
-    ['a /CalRGB colour', spaceFill(() => ['CalRGB', { WhitePoint: [0.9505, 1, 1.089], Gamma: [2.2, 2.2, 2.2] }], '/CS0 cs 0 0 0 sc')],
+    ['a /CalRGB colour', spaceFill(() => calRgb(), '/CS0 cs 0 0 0 sc')],
     ['a /Separation image under an inverting /Decode', spaceImage(() => separation(exponential([1], [0])), [0], { Decode: [1, 0] })],
     ['one whose /Decode keeps within 0 to 1, whatever the /Domain', spaceImage(
       () => separation({ FunctionType: 2, Domain: [0, 2], C0: [1], C1: [0], N: 1 }), [255], { Decode: [0.25, 1] },

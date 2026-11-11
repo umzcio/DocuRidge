@@ -814,7 +814,8 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
     return n;
   };
   const spaceKey = (space: OperandSpace) =>
-    (typeof space === 'string' ? space : `${space.components}${space.tint ? 't' : ''}${space.startSurplus ? 'g' : ''}${space.high ?? ''}`);
+    (typeof space === 'string' ? space
+      : `${space.components}${space.tint ? 't' : ''}${space.startSurplus ? 'g' : ''}${space.high ?? ''}${space.bounds ? `b${space.bounds.join(',')}` : ''}`);
   const followed = new Set<string>();
   let visits = 0;
 

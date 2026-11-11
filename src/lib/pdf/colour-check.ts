@@ -20,6 +20,24 @@
  *
  *   - no /CalGray space: pdf.js and PDFium convert one differently at every
  *     gamma (0.2 is mid gray in one and near black in the other);
+ *   - a /CalRGB space only when it is sRGB by its numbers
+ *     (`calRgbDictionaryFault`, calrgb-space.ts): PDFium draws an image in
+ *     one as if it were /DeviceRGB and converts a colour by a rule of its
+ *     own, pdf.js converts both through the gammas and the matrix, and
+ *     only pdf.js compensates for a /BlackPoint;
+ *   - a /Lab space only with a D50 or D65 /WhitePoint and a /Range of two
+ *     pairs in order (`labDictionaryFault`): PDFium converts from one fixed
+ *     white, pdf.js from the one given;
+ *   - a /Separation or /DeviceN space only over an alternate that is not
+ *     itself one, nor an /Indexed space (`colourSpaceShape`), with a tint
+ *     transform that takes a number for each colorant and gives at least
+ *     one for each component of the alternate; and an axial or radial
+ *     shading only with a function, or as many functions as its space has
+ *     components, that do the same for its one input (geometry-check.ts,
+ *     `functionCounts`): PDFium sets no colour from a function of other
+ *     counts, pdf.js paints with what it gets. A sampled tint transform of
+ *     several inks must also be one both interpolate alike between its
+ *     samples (`sampledReadingsFault`);
  *   - an /ICCBased space only with /N 1, 3 or 4, an /Alternate that is
  *     absent or the device space of /N, and a profile icc-profile.ts
  *     passes;
@@ -80,17 +98,23 @@
  * Every indirect object, and the dictionaries and arrays nested in it, is
  * visited, so a colour space in a form's, a pattern's or a glyph's
  * resources, an image's, a shading's or another space's is checked as well
- * as a page's. Decodes ICC profiles and Type 4 programs, which are small:
- * run under a decode budget.
+ * as a page's. A space written out in an inline image is in content, where
+ * this does not reach: content-lexer.ts refuses there every kind held to
+ * its parameters here. The numbers a colour operator gives a /CalRGB or
+ * /Lab space are held to the space's bounds where content is followed
+ * (`ColourSpaceShape`; page-content.ts, `assertColourOperandsAgree`).
+ * Decodes ICC profiles and Type 4 programs, which are small: run under a
+ * decode budget.
  *
- * Worker-side: pdf-lib, pdf-values.ts and the two pure readers
- * (icc-profile.ts, ps-function.ts). No prisma, env, crypto, audit or logger
- * imports, and no file reads.
+ * Worker-side: pdf-lib, pdf-values.ts, geometry-check.ts and the pure
+ * readers (icc-profile.ts, calrgb-space.ts, ps-function.ts). No prisma, env,
+ * crypto, audit or logger imports, and no file reads.
  */
 
 import {
   PDFArray, PDFBool, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRef, PDFStream, PDFString, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
+import { calRgbFault } from './calrgb-space';
 import { functionCounts, sampledReadingsFault } from './geometry-check';
 import { iccProfileFault } from './icc-profile';
 import { ResourceDrawError, decodedAsPdfjs, dictionaryOf, directNumbers, everyContainer, isPlainDict } from './pdf-values';
@@ -109,10 +133,27 @@ const nameOf = (value: unknown): string | undefined => (value instanceof PDFName
 
 /**
  * A colour space as both viewers build it: how many operands a colour in it
- * takes, whether they feed a tint transform (/Separation, /DeviceN), and
- * the highest index of an /Indexed space; or `'pattern'`.
+ * takes, whether they feed a tint transform (/Separation, /DeviceN), the
+ * highest index of an /Indexed space, and for a /CalRGB or /Lab space the
+ * `bounds` its operands must keep to, a low and a high end for each (0 to 1
+ * for /CalRGB; for /Lab the space's /Range for a* and b*, and none for L*);
+ * or `'pattern'`.
  */
-export type ColourSpaceShape = { components: number; tint: boolean; high?: number } | 'pattern';
+export type ColourSpaceShape = { components: number; tint: boolean; high?: number; bounds?: readonly number[] } | 'pattern';
+
+const UNIT_BOUNDS: readonly number[] = [0, 1, 0, 1, 0, 1];
+
+/**
+ * The /Range of a /Lab space's dictionary, four numbers, a pair in order
+ * for a* and for b*; the default when there is none; undefined for anything
+ * else (pdf.js falls back to the default from a pair out of order and reads
+ * a short array as no bound at all; PDFium reads what is written).
+ */
+function labRange(parameters: PDFDict, resolve: (value: PDFObject | undefined) => PDFObject | undefined): number[] | undefined {
+  if (parameters.get(N('Range')) === undefined) return [-100, 100, -100, 100];
+  const range = directNumbers(resolve(parameters.get(N('Range'))));
+  return range?.length === 4 && range[0]! <= range[1]! && range[2]! <= range[3]! ? range : undefined;
+}
 
 /**
  * The shape of the colour space `value` (a name, an array, or a reference
@@ -148,8 +189,13 @@ export function colourSpaceShape(doc: PDFDocument, value: PDFObject | undefined,
     case 'CalGray':
       return isPlainDict(resolve(space.get(1))) ? plain(1) : undefined;
     case 'CalRGB':
-    case 'Lab':
-      return isPlainDict(resolve(space.get(1))) ? plain(3) : undefined;
+      return isPlainDict(resolve(space.get(1))) ? { components: 3, tint: false, bounds: UNIT_BOUNDS } : undefined;
+    case 'Lab': {
+      const parameters = resolve(space.get(1));
+      const range = isPlainDict(parameters) ? labRange(parameters, resolve) : undefined;
+      // L* as it comes: neither viewer bounds it, and both paint the same for one below 0 or above 100.
+      return range ? { components: 3, tint: false, bounds: [-Infinity, Infinity, ...range] } : undefined;
+    }
     case 'ICCBased': {
       const profile = space.size() > 1 ? resolve(space.get(1)) : undefined;
       const n = profile instanceof PDFStream ? resolve(profile.dict.get(N('N'))) : undefined;
@@ -203,6 +249,60 @@ export function backgroundShownBySh(doc: PDFDocument, dict: PDFDict): boolean {
   const extend = resolve(dict.get(N('Extend')));
   const both = extend instanceof PDFArray && extend.size() === 2 && extend.asArray().every((value) => value === PDFBool.True);
   return !(type instanceof PDFNumber && type.asNumber() === 2 && both);
+}
+
+/** How far above 0 a /CalRGB space's /BlackPoint may be: pdf.js then moves no colour by half a step of 255 for it, and PDFium never reads it. */
+const BLACK_POINT_MAX = 0.1;
+/** How far from 1 pdf.js may bring a component of a /Lab space's white, in linear light: a step of 255 and a half, at white. */
+const LAB_WHITE_TOLERANCE = 0.02;
+
+/**
+ * Why a /CalRGB space's dictionary is one the viewers convert differently,
+ * or undefined (calrgb-space.ts). Its entries must be what both read: a
+ * /WhitePoint of three numbers, the second 1; a /Gamma, if present, of
+ * three numbers above 0 (pdf.js reads a negative one as 1, PDFium raises
+ * to it); a /Matrix, if present, of nine (pdf.js reads the entries a short
+ * one lacks as no number, PDFium as 0); and a /BlackPoint, which pdf.js
+ * alone compensates for, of nothing or next to it.
+ */
+function calRgbDictionaryFault(parameters: PDFDict, resolve: (value: PDFObject | undefined) => PDFObject | undefined): string | undefined {
+  const numbers = (key: string, count: number, fallback: number[]): number[] | undefined => {
+    if (parameters.get(N(key)) === undefined) return fallback;
+    const values = directNumbers(resolve(parameters.get(N(key))));
+    return values?.length === count ? values : undefined;
+  };
+  const white = numbers('WhitePoint', 3, []);
+  if (!white?.length || !(white[0]! > 0 && white[1] === 1 && white[2]! > 0)) return 'has a /WhitePoint that is not three numbers, the second 1';
+  const black = numbers('BlackPoint', 3, [0, 0, 0]);
+  if (!black?.every((value) => value >= 0 && value <= BLACK_POINT_MAX)) return 'has a /BlackPoint, which only pdf.js compensates for';
+  const gamma = numbers('Gamma', 3, [1, 1, 1]);
+  const matrix = numbers('Matrix', 9, [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+  if (!gamma?.every((value) => value > 0) || !matrix) return 'has a /Gamma that is not three numbers above 0, or a /Matrix that is not nine';
+  return calRgbFault(white, gamma, matrix) === undefined ? undefined : 'is far from the device colours PDFium draws its images in';
+}
+
+/**
+ * Why a /Lab space's dictionary is one the viewers convert differently, or
+ * undefined. PDFium converts every /Lab colour from one fixed white, close
+ * to D65, whatever /WhitePoint says; pdf.js scales by the /WhitePoint
+ * given, with a matrix for D50 when its Z is below 1 and for D65
+ * otherwise. Under the white points producers write (D50, D65) white is
+ * white and gray is gray in both; under any other pdf.js tints every
+ * colour (white is magenta under [5 1 5]) and PDFium none. So the white
+ * pdf.js makes of the /WhitePoint must be white: each component within
+ * LAB_WHITE_TOLERANCE of 1. And /Range must be two pairs in order
+ * (`labRange`).
+ */
+function labDictionaryFault(parameters: PDFDict, resolve: (value: PDFObject | undefined) => PDFObject | undefined): string | undefined {
+  const white = directNumbers(resolve(parameters.get(N('WhitePoint'))));
+  if (white?.length !== 3 || white[1] !== 1) return 'has a /WhitePoint that is not three numbers, the second 1';
+  const [x, , z] = white as [number, number, number];
+  // pdf.js's two matrices (`LabCS`), applied to the white point.
+  const made = z < 1
+    ? [3.1339 * x - 1.617 - 0.4906 * z, -0.9785 * x + 1.916 + 0.0333 * z, 0.072 * x - 0.229 + 1.4057 * z]
+    : [3.2406 * x - 1.5372 - 0.4986 * z, -0.9689 * x + 1.8758 + 0.0415 * z, 0.0557 * x - 0.204 + 1.057 * z];
+  if (!made.every((value) => Math.abs(value - 1) <= LAB_WHITE_TOLERANCE)) return 'has a /WhitePoint that is neither D50 nor D65, which only pdf.js applies';
+  return labRange(parameters, resolve) ? undefined : 'has a /Range that is not two pairs of numbers, each in order';
 }
 
 /** The transfer functions that set nothing in any viewer: the two names, not an array of them. */
@@ -363,6 +463,18 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
   // What `sampledReadingsFault` found for each tint transform of several inputs.
   const readings = new Map<PDFStream, string | undefined>();
 
+  // A /CalRGB or a /Lab space, by its dictionary (each is checked once).
+  const parameterFaults = new Map<PDFObject, string | undefined>();
+  const checkParameters = (space: PDFArray, family: 'CalRGB' | 'Lab') => {
+    const parameters = space.size() > 1 ? resolve(space.get(1)) : undefined;
+    if (!isPlainDict(parameters)) return refuse(`A /${family} colour space has no dictionary`);
+    if (!parameterFaults.has(parameters)) {
+      parameterFaults.set(parameters, (family === 'Lab' ? labDictionaryFault : calRgbDictionaryFault)(parameters, resolve));
+    }
+    const fault = parameterFaults.get(parameters);
+    if (fault !== undefined) refuse(`A /${family} colour space ${fault}`);
+  };
+
   // An /Indexed space (see the module comment). Its lookup table is a
   // string, or a stream, which is decoded once.
   const lookupSizes = new Map<PDFStream, number | undefined>();
@@ -456,6 +568,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       for (const value of array.asArray()) noteUse(value, false);
       const family = array.size() > 0 ? nameOf(resolve(array.get(0))) : undefined;
       if (family === 'CalGray') refuse('A /CalGray colour space, which viewers convert differently');
+      if (family === 'CalRGB' || family === 'Lab') checkParameters(array, family);
       if (family === 'ICCBased') checkIccBased(array);
       if (family === 'Indexed') checkIndexed(array);
       if (family === 'Separation' && array.size() > 1 && resolve(array.get(1)) === N('None')) {

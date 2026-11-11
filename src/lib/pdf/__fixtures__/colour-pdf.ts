@@ -46,6 +46,11 @@ export const exponential = (c0: number[], c1: number[]) => ({ FunctionType: 2, D
 /** A /Separation space over `alternate` with the tint transform `fn`. */
 export const separation = (fn: unknown, alternate: unknown = 'DeviceGray', name = 'Spot') => ['Separation', name, alternate, fn];
 
+/** sRGB as a /CalRGB space, the way Ghostscript, Distiller and pdfTeX write it, with `over` over its dictionary. */
+export const calRgb = (over: Record<string, unknown> = {}) => ['CalRGB', {
+  WhitePoint: [0.9505, 1, 1.089], Gamma: [2.2, 2.2, 2.2], Matrix: [0.4124, 0.2126, 0.0193, 0.3576, 0.7152, 0.1192, 0.1805, 0.0722, 0.9505], ...over,
+}];
+
 /** An 8 by 8 image at 8 bits in `space`, every sample `samples` (one value, or all of them). */
 export const image = (doc: PDFDocument, space: unknown, samples: number[], extra: Record<string, unknown> = {}): PDFRef =>
   stream(doc, new Uint8Array(samples.length === 1 ? Array<number>(64).fill(samples[0]!) : samples), {
