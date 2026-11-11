@@ -570,10 +570,38 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
         .toBe('[ /Indexed [ /DeviceRGB ] 1 <FFFFFF000000> ]');
     });
 
+    // MuPDF writes the /ICCBased space of a Lab TIFF with /Alternate /Lab, a
+    // bare name. pdf.js looks a name up in the /ColorSpace resources of
+    // whatever content is running; where no resources of the file hold one
+    // it finds nothing anywhere, warns, and reads the device space of /N.
+    it('reads an /Alternate that names nothing in the file as none', async () => {
+      for (const [name, components, device] of [['Lab', 3, '[ /DeviceRGB ]'], ['Nope', 1, '[ /DeviceGray ]']] as const) {
+        const build = spaceImage((doc) => iccBased(doc, components === 3 ? rgbProfile() : grayProfile(), components, { Alternate: name }), Array<number>(64 * components).fill(0));
+        const original = await colourPdf(build);
+        expect(await ink(original)).toBeGreaterThan(0.99);
+        const { bytes } = ok(await canonicalizeUploadedPdf(original));
+        expect(await ink(bytes)).toBeGreaterThan(0.99);
+        expect(holdsIccBased(bytes)).toBe(false);
+        const doc = await colourDocument((d) => ({ content: '', resources: { ColorSpace: { CS0: iccBased(d, rgbProfile(), components, { Alternate: name }) } } }));
+        rewriteIccBasedColourSpaces(doc);
+        expect(doc.getPage(0).node.Resources()!.lookup(PDFName.of('ColorSpace'), PDFDict).lookup(PDFName.of('CS0'))!.toString()).toBe(device);
+      }
+    });
+
     it.each<[string, ColourCase]>([
       ['/N 5', spaceFill((doc) => iccBased(doc, rgbProfile(), 5), '0 g')],
       ['no profile stream', spaceFill(() => ['ICCBased', { N: 3 }], '0 g')],
-      ['an /Alternate named in the resources of whatever runs', spaceFill((doc) => iccBased(doc, rgbProfile(), 3, { Alternate: 'CS9' }), '0 g')],
+      ['an /Alternate named in the resources of whatever runs', (doc) => ({
+        content: `0 g ${FILL_SQUARE}`, resources: { ColorSpace: { CS0: iccBased(doc, rgbProfile(), 3, { Alternate: 'CS9' }), CS9: ['DeviceRGB'] } },
+      })],
+      ['an /Alternate named in the resources of a form, though not where the space is', (doc) => ({
+        content: `0 g ${FILL_SQUARE}`,
+        resources: {
+          ColorSpace: { CS0: iccBased(doc, rgbProfile(), 3, { Alternate: 'Lab' }) },
+          XObject: { F0: stream(doc, '', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 1, 1], Resources: { ColorSpace: { Lab: calRgb() } } }) },
+        },
+      })],
+      ['/Alternate /DeviceRGBA, four components to pdf.js alone', spaceFill((doc) => iccBased(doc, cmykProfile(), 4, { Alternate: 'DeviceRGBA' }), '0 g')],
       ['an /Alternate of an unknown family', spaceFill((doc) => iccBased(doc, rgbProfile(), 3, { Alternate: ['Foo'] }), '0 g')],
       ['a /CalGray /Alternate, which pdf.js would use', spaceFill((doc) => iccBased(doc, grayProfile(), 1, { Alternate: ['CalGray', { WhitePoint: [0.9505, 1, 1.089], Gamma: 100 }] }), '0 g')],
     ])('refuses %s', async (_name, build) => {

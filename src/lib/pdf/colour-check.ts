@@ -707,8 +707,10 @@ export function removeTransferFunctions(doc: PDFDocument): void {
  *
  * Throws `ResourceDrawError` (the upload is refused) for an /ICCBased space
  * with no profile stream, an /N other than 1, 3 or 4, or an /Alternate
- * pdf.js would read against the resources of whatever content is running
- * (a name other than a device space) or cannot build.
+ * pdf.js could read against the resources of whatever content is running
+ * (a name, other than a device space's, that some /ColorSpace dictionary
+ * of the file holds a space under) or cannot build. A name none holds is
+ * no alternate to pdf.js anywhere: it reads the device space of /N.
  */
 export function rewriteIccBasedColourSpaces(doc: PDFDocument): void {
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
@@ -717,6 +719,18 @@ export function rewriteIccBasedColourSpaces(doc: PDFDocument): void {
   };
   const isIccBased = (value: unknown): value is PDFArray =>
     value instanceof PDFArray && value.size() > 0 && nameOf(resolve(value.get(0))) === 'ICCBased';
+  // The names under which any /ColorSpace dictionary of the file holds a
+  // space: what pdf.js could read a name as, against some content's resources.
+  let named: Set<string> | undefined;
+  const resourceNames = (): Set<string> => {
+    if (named) return named;
+    named = new Set();
+    for (const { dict } of everyContainer(doc)) {
+      const spaces = dictionaryOf(resolve(dict?.get(N('ColorSpace'))));
+      for (const key of spaces ? spaces.keys() : []) named.add(key.decodeText());
+    }
+    return named;
+  };
   const replacements = new Map<PDFArray, PDFObject[]>();
   const building = new Set<PDFArray>();
   const replacement = (space: PDFArray): PDFObject[] => {
@@ -737,6 +751,10 @@ export function rewriteIccBasedColourSpaces(doc: PDFDocument): void {
     if (alternate === undefined || ['DeviceGray', 'DeviceRGB', 'DeviceCMYK', 'G', 'RGB', 'CMYK', 'Pattern'].includes(family ?? '')) {
       // None, or one pdf.js either reads as the device space of /N or
       // ignores for having another count (a /Pattern space has none).
+    } else if (alternate instanceof PDFName && family !== 'DeviceRGBA' && !resourceNames().has(family!)) {
+      // A name no /ColorSpace resources of the file give a space: pdf.js
+      // finds none for it whatever content is running, and falls back to
+      // the device space of /N (MuPDF writes /Alternate /Lab so).
     } else if (isIccBased(alternate)) {
       const inner = replacement(alternate);
       const shape = colourSpaceShape(doc, doc.context.obj(inner));
