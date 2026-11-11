@@ -13,7 +13,7 @@ import { assertColourResourcesDrawAlike, colourSpaceShape, rewriteIccBasedColour
 import { colourOperandFault, colourProgram, type OperandSpace } from './content-lexer';
 import { GraphicsStateError, assertColourOperandsAgree, isolatePageContents } from './page-content';
 import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
-import { PDFJS_COLOUR_SPACE_REPLACED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
+import { PDFJS_COLOUR_SPACE_REPLACED, PDFJS_EXT_GSTATE_DROPPED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
 import { ResourceDrawError, assertResourcesDrawAlike } from './resource-check';
 import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
 import { appendUprightPages } from './upright-page';
@@ -452,6 +452,65 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     for (const unbuildable of ['RGB', 'Nope', ['DeviceRGB', 1], ['Foo'], ['Indexed', 'DeviceRGB', 300, PDFHexString.of('00')], ['Separation', 'Spot', 'DeviceCMYK'], ['DeviceN', [], 'DeviceCMYK', exponential([0], [1])], 5]) {
       expect(shape(unbuildable), JSON.stringify(unbuildable)).toBeUndefined();
     }
+  });
+});
+
+describe('an ExtGState transfer function only one viewer applies is refused', () => {
+  const invert = exponential([1], [0]);
+  const hidden = `/GS0 gs 0 g ${FILL_SQUARE}`;
+  it.each<[string, ColourCase]>([
+    ['a /TR of an unknown function type: pdf.js drops the opacity with it', stateCase(() => ({ GS0: { ca: 0, TR: { FunctionType: 7 } } }), hidden)],
+    ['a /TR that throws when evaluated', stateCase((doc) => ({ GS0: { ca: 0, TR: calculator(doc, '{ pop pop }') } }), hidden)],
+    ['a bad /TR after another ExtGState hid the box', stateCase(() => ({ GS0: { ca: 0 }, GS1: { ca: 1, TR: { FunctionType: 7 } } }), `/GS0 gs /GS1 gs 0 g ${FILL_SQUARE}`)],
+    ['a /TR array of three', stateCase(() => ({ GS0: { ca: 0, TR: ['Identity', 'Identity', 'Identity'] } }), hidden)],
+    ['a /TR that is no function', stateCase(() => ({ GS0: { ca: 0, TR: 5 } }), hidden)],
+    ['a stitched /TR over an unknown function type', stateCase(() => ({ GS0: { TR: { FunctionType: 3, Domain: [0, 1], Functions: [{ FunctionType: 9 }], Bounds: [], Encode: [0, 1] } } }), hidden)],
+    ['a /TR2 function, which PDFium applies and pdf.js ignores', stateCase(() => ({ GS0: { TR2: invert } }), hidden)],
+    ['a /TR function beside /TR2 /Default, which PDFium ignores', stateCase(() => ({ GS0: { TR2: 'Default', TR: invert } }), hidden)],
+  ])('%s', async (_name, build) => {
+    expect(await upload(build)).toEqual(REFUSED);
+    expect(await drawsAlike(build)).toMatch(/ExtGState|PostScript calculator function/);
+  });
+
+  it.each<[string, ColourCase]>([
+    ['no /TR', stateCase(() => ({ GS0: { CA: 1 } }), hidden)],
+    ['/TR /Identity', stateCase(() => ({ GS0: { TR: 'Identity' } }), hidden)],
+    ['/TR2 /Default, as Adobe applications write it', stateCase(() => ({ GS0: { TR2: 'Default', BG2: 'Default', UCR2: 'Default', SA: true, OP: false } }), hidden)],
+    ['an exponential /TR', stateCase(() => ({ GS0: { TR: exponential([0], [1]) } }), hidden)],
+    ['four /TR functions', stateCase(() => ({ GS0: { TR: [exponential([0], [1]), 'Identity', exponential([0], [1]), 'Identity'] } }), hidden)],
+    ['a calculator /TR both viewers compute alike', stateCase((doc) => ({ GS0: { TR: calculator(doc, '{ 0.5 mul }') } }), hidden)],
+  ])('accepts %s', async (_name, build) => {
+    expect((await upload(build)).ok).toBe(true);
+  });
+
+  it('pins pdf.js\'s warning for an ExtGState it drops', async () => {
+    const bytes = await colourPdf(stateCase(() => ({ GS0: { ca: 0, TR: { FunctionType: 7 } } }), hidden));
+    const err = await assertPdfjsDrawsAllContent(bytes, await PDFDocument.load(bytes)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PdfjsContentError);
+    expect((err as PdfjsContentError).kind).toBe('ext_gstate_dropped');
+    expect((err as PdfjsContentError).warning).toMatch(PDFJS_EXT_GSTATE_DROPPED);
+    expect((err as PdfjsContentError).warning).toBe('getOperatorList - ignoring ExtGState: "FormatError: Unknown type of function".');
+  });
+
+  it('leaves alone a `gs` that names no dictionary, which no viewer applies', async () => {
+    for (const [resources, reason] of [
+      [{ ExtGState: {} }, 'GState should be a dictionary.'],
+      [{}, 'ExtGState should be a dictionary.'],
+    ] as const) {
+      const bytes = await colourPdf(() => ({ content: `/Nope gs 0 g ${FILL_SQUARE}`, resources }));
+      const warnings = await pdfjsEvaluatorWarnings(bytes, await PDFDocument.load(bytes));
+      expect(warnings).toEqual([`getOperatorList - ignoring ExtGState: "FormatError: ${reason}".`]);
+      expect(PDFJS_EXT_GSTATE_DROPPED.test(warnings[0]!)).toBe(false);
+      const { bytes: canonical } = ok(await canonicalizeUploadedPdf(bytes));
+      expect(await ink(canonical)).toBeGreaterThan(0.99);
+    }
+    // A `gs` given something other than a name is not that case.
+    expect(PDFJS_EXT_GSTATE_DROPPED.test('getOperatorList - ignoring ExtGState: "FormatError: GState must be referred to by name.".')).toBe(true);
+  });
+
+  it('refuses a copy made before the rule at the seal', async () => {
+    expect(await sealRefused(await colourPdf(stateCase(() => ({ GS0: { ca: 0, TR: { FunctionType: 7 } } }), hidden)))).toBe(true);
+    expect(await sealRefused(await colourPdf(stateCase(() => ({ GS0: { TR: 'Identity' } }), hidden)))).toBe(false);
   });
 });
 

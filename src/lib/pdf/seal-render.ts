@@ -34,7 +34,7 @@ import { assertColourOperandsAgree, assertGraphicsStateBalanced } from './page-c
 import {
   ImageDecodeBudgetError, SEAL_IMAGE_DECODE_TOTAL_BYTES, assertImagesDecodeAlike, assertResourcesDrawAlike, type ImageDecodeBudget,
 } from './resource-check';
-import { PDFJS_CONTENT_SEAL_MESSAGE, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
+import { PDFJS_CONTENT_SEAL_MESSAGE, PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
 import { assertStreamDataReadsAlike } from './stream-data-check';
 import { SealedContentStructureError, sealedMaxParseObjects } from './page-tree';
 import {
@@ -226,7 +226,18 @@ export async function renderSealedEnvelope(
         CANONICAL_RESOURCES_MESSAGE,
       );
       // And that pdf.js draws all of it, as canonicalization now requires.
-      await sourceStep(() => assertPdfjsDrawsAllContent(item.bytes, source), PDFJS_CONTENT_SEAL_MESSAGE);
+      await sourceStep(async () => {
+        try {
+          await assertPdfjsDrawsAllContent(item.bytes, source);
+        } catch (err) {
+          // Not content cut short: a colour space or an ExtGState pdf.js
+          // replaced or dropped, which other viewers draw with.
+          if (err instanceof PdfjsContentError && (err.kind === 'colour_space_replaced' || err.kind === 'ext_gstate_dropped')) {
+            throw new SealedContentStructureError(CANONICAL_RESOURCES_MESSAGE);
+          }
+          throw err;
+        }
+      }, PDFJS_CONTENT_SEAL_MESSAGE);
       // And that pdf.js decodes every image other viewers draw (resource-check.ts).
       await sourceStep(async () => {
         try {

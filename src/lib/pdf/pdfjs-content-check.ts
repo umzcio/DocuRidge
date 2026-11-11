@@ -19,10 +19,11 @@
  * kind: "handleTilingType - ignoring pattern", given when pdf.js cannot
  * build a tiling pattern and paints with the colour set before it, where
  * other viewers paint the pattern they read (resource-check.ts refuses the
- * dictionaries known to cause it; the warning catches any other); and one
- * that means pdf.js went on with something else than the file says: a
+ * dictionaries known to cause it; the warning catches any other); and two
+ * kinds that mean pdf.js went on with something else than the file says: a
  * colour space it could not build and replaced with gray
- * (PDFJS_COLOUR_SPACE_REPLACED). pdf.js warns about many
+ * (PDFJS_COLOUR_SPACE_REPLACED), and an ExtGState it dropped whole
+ * (PDFJS_EXT_GSTATE_DROPPED). pdf.js warns about many
  * things honest files do (unsupported shading types, TrueType fonts it
  * repairs, missing standard font data) without dropping content after them,
  * so the rest are ignored. One more thing is refused from the operator
@@ -106,6 +107,18 @@ export const PDFJS_IMAGE_DROPPED = /^Unable to decode image "([^"]*)": "/;
  */
 export const PDFJS_COLOUR_SPACE_REPLACED =
   /^(?:Unrecognized ColorSpace: |Unrecognized ColorSpace object: |Unimplemented ColorSpace object: |parseColorSpace - ignoring ColorSpace: ")/;
+/**
+ * pdf.js 4.10's warning when setting an ExtGState throws (a /TR that is
+ * not a function it can build or evaluate, a soft mask it cannot read): it
+ * drops the whole dictionary, its opacity, blend mode and soft mask with
+ * it, where PDFium ignores only the entry it cannot read. A `gs` whose name
+ * the resources do not hold as a dictionary gives the same warning, with
+ * one of the two "should be a dictionary" reasons; there is then nothing
+ * for any viewer to apply, PDFium skips it too, and it is left alone.
+ */
+export const PDFJS_EXT_GSTATE_DROPPED =
+  /^getOperatorList - ignoring ExtGState: "(?!FormatError: (?:ExtGState|GState) should be a dictionary\."\.$)/;
+
 /** The seal's text for a canonical copy this check refuses. */
 export const PDFJS_CONTENT_SEAL_MESSAGE =
   "A document's canonical copy has content that the signing page stops drawing partway, so it cannot be sealed.";
@@ -116,7 +129,7 @@ export class PdfjsContentError extends Error {
   constructor(
     readonly kind:
       | 'stream_cut_short' | 'type3_glyph_dropped' | 'uncoloured_pattern_without_colour'
-      | 'inline_image_dropped' | 'tiling_pattern_dropped' | 'colour_space_replaced',
+      | 'inline_image_dropped' | 'tiling_pattern_dropped' | 'colour_space_replaced' | 'ext_gstate_dropped',
     /**
      * pdf.js's own warning, without its "Warning: " prefix, or what was
      * found in its operator list. For logs and tests; never shown to users.
@@ -125,6 +138,8 @@ export class PdfjsContentError extends Error {
   ) {
     super(kind === 'colour_space_replaced'
       ? 'pdf.js cannot build a colour space and paints in gray'
+      : kind === 'ext_gstate_dropped'
+      ? 'pdf.js drops an ExtGState it cannot set'
       : kind === 'stream_cut_short'
       ? 'pdf.js stops drawing a content stream partway'
       : kind === 'type3_glyph_dropped'
@@ -172,6 +187,7 @@ export async function assertPdfjsDrawsAllContent(bytes: Uint8Array, doc: PDFDocu
     if (PDFJS_TYPE3_GLYPH_DROPPED.test(warning)) throw new PdfjsContentError('type3_glyph_dropped', warning);
     if (PDFJS_TILING_PATTERN_DROPPED.test(warning)) throw new PdfjsContentError('tiling_pattern_dropped', warning);
     if (PDFJS_COLOUR_SPACE_REPLACED.test(warning)) throw new PdfjsContentError('colour_space_replaced', warning);
+    if (PDFJS_EXT_GSTATE_DROPPED.test(warning)) throw new PdfjsContentError('ext_gstate_dropped', warning);
   }
   if (uncolouredWithoutColour) {
     throw new PdfjsContentError('uncoloured_pattern_without_colour', PDFJS_UNCOLOURED_PATTERN_WITHOUT_COLOUR);

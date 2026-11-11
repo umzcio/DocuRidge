@@ -1,5 +1,5 @@
 /**
- * Colour spaces, functions and shadings that pdf.js
+ * Colour spaces, functions, shadings and transfer functions that pdf.js
  * (the signer's view) and PDFium (Chrome and Edge) turn into different
  * colours: the rules `assertResourcesDrawAlike` (resource-check.ts) holds
  * every canonical copy to, when it is made and again at every seal, and the
@@ -48,7 +48,13 @@
  *     `sh`, where other viewers ignore it, and ignores it around an
  *     extended radial shading, where PDFium paints it). A /ShadingType that
  *     is not an integer is refused (PDFium truncates it), as is the key
- *     /CS, which pdf.js alone reads ahead of /ColorSpace.
+ *     /CS, which pdf.js alone reads ahead of /ColorSpace;
+ *   - an ExtGState transfer function: /TR2 only /Default or /Identity, and
+ *     then no /TR function (PDFium reads /TR2 and ignores /TR beside it,
+ *     pdf.js reads only /TR); /TR only /Identity, /Default, one function or
+ *     an array of one or four, each /Identity or a function of type 0, 2, 3
+ *     or 4 (pdf.js throws on any other and drops the whole ExtGState, with
+ *     its opacity and soft mask; PDFium ignores just the /TR).
  *
  * Every indirect object, and the dictionaries and arrays nested in it, is
  * visited, so a colour space in a form's, a pattern's or a glyph's
@@ -309,6 +315,42 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     }
   };
 
+  const checkTransferFunction = (value: PDFObject | undefined, depth: number): void => {
+    const unbuildable = (): never => refuse('An ExtGState has a transfer function (/TR) that is not a function pdf.js builds');
+    const dict = dictionaryOf(value);
+    const type = resolve(dict?.get(N('FunctionType')));
+    const functionType = type instanceof PDFNumber ? type.asNumber() : NaN;
+    if (!dict || ![0, 2, 3, 4].includes(functionType) || depth > MAX_SPACE_DEPTH) return unbuildable();
+    if (functionType === 4) {
+      if (!isType4(value)) return unbuildable();
+      if (depth === 0) checkCalculatorUse(value, 1, 1, 0, 1);
+      else calculator(value);
+    } else if (functionType === 3) {
+      const parts = resolve(dict.get(N('Functions')));
+      if (!(parts instanceof PDFArray)) return unbuildable();
+      for (const part of parts.asArray()) checkTransferFunction(resolve(part), depth + 1);
+    }
+  };
+  const transferStates = new Set<PDFDict>();
+  const checkTransfer = (state: PDFDict) => {
+    if (transferStates.has(state)) return;
+    transferStates.add(state);
+    const none = (value: PDFObject | undefined) => value === N('Identity') || value === N('Default');
+    const second = state.get(N('TR2'), true);
+    const first = state.get(N('TR'), true);
+    if (second !== undefined) {
+      if (!none(resolve(second))) refuse('An ExtGState has a /TR2 other than /Default or /Identity, which pdf.js ignores');
+      if (first !== undefined && !none(resolve(first))) refuse('An ExtGState has a /TR function beside /TR2, which PDFium ignores');
+      return;
+    }
+    if (first === undefined) return;
+    const value = resolve(first);
+    if (none(value)) return;
+    const entries = value instanceof PDFArray ? value.asArray().map(resolve) : [value];
+    if (entries.length !== 1 && entries.length !== 4) refuse('An ExtGState has a transfer function (/TR) of neither one nor four functions');
+    for (const entry of entries) if (entry !== N('Identity')) checkTransferFunction(entry, 0);
+  };
+
   const checkImage = (dict: PDFDict) => {
     const space = resolve(dict.get(N('ColorSpace')));
     const family = space instanceof PDFArray && space.size() > 0 ? nameOf(resolve(space.get(0))) : undefined;
@@ -360,6 +402,18 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     for (const [key, value] of dict.entries()) noteUse(value, functionBased && key === N('Function'));
     if (dict.get(N('ShadingType')) !== undefined) checkShading(dict);
     if (stream && resolve(dict.get(N('Subtype'))) === N('Image')) checkImage(dict);
+    const states = resolve(dict.get(N('ExtGState')));
+    if (isPlainDict(states)) {
+      for (const value of states.values()) {
+        const state = resolve(value);
+        if (isPlainDict(state)) checkTransfer(state);
+      }
+    }
+    // An ExtGState listed nowhere is held to the same rule. A soft mask
+    // dictionary's own /TR (it has a /G) is resource-check.ts's.
+    if (!stream && dict.get(N('G')) === undefined && (dict.get(N('TR'), true) !== undefined || dict.get(N('TR2'), true) !== undefined)) {
+      checkTransfer(dict);
+    }
     const spaces = resolve(dict.get(N('ColorSpace')));
     if (isPlainDict(spaces)) {
       for (const [name, components] of DEFAULT_SPACES) {
