@@ -24,6 +24,7 @@ import { PDFDocument, PDFString } from 'pdf-lib';
 import { checkPdfStructure } from '../verify/pdf-structure';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
 import { flattenPdfFormAppearances } from './form-appearance';
+import { rewriteIccBasedColourSpaces } from './colour-check';
 import { GraphicsStateError, assertColourOperandsAgree, assertGraphicsStateBalanced, isolatePageContents } from './page-content';
 import { pageTreeLeaves, sealedMaxParseObjects } from './page-tree';
 import { PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
@@ -285,6 +286,11 @@ async function writeCanonical(source: PDFDocument): Promise<Uint8Array> {
   const drawn = await PDFDocument.create({ updateMetadata: false });
   await withPdfDecodeBudget(() => appendUprightPages(drawn, source.getPages()));
   await withPdfDecodeBudget(() => drawn.flush());
+  // pdf.js ignores ICC profiles and PDFium converts through them, so each
+  // /ICCBased colour space becomes the space pdf.js reads it as
+  // (colour-check.ts). Done before the copy below, which then leaves the
+  // profiles behind with everything else the pages no longer reach.
+  drawnAlike(() => rewriteIccBasedColourSpaces(drawn));
   const out = await PDFDocument.create({ updateMetadata: false });
   // Info is exactly `<< /Producer (DocuRidge) >>`, a literal string
   // (setProducer would write UTF-16 hex).

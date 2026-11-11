@@ -2,10 +2,35 @@
  * Colour spaces, functions and shadings that pdf.js
  * (the signer's view) and PDFium (Chrome and Edge) turn into different
  * colours: the rules `assertResourcesDrawAlike` (resource-check.ts) holds
- * every canonical copy to, when it is made and again at every seal.
+ * every canonical copy to, when it is made and again at every seal, and the
+ * one rewrite canonicalization makes so that most of them never arise.
+ *
+ * pdf.js 4.10 ignores ICC profiles: an /ICCBased space is its /Alternate
+ * when that has /N components, else the device space of /N. PDFium converts
+ * through the profile, and a profile can map any colour to any other (a
+ * reversed tone curve turns black to white). So a new canonical copy holds
+ * no /ICCBased space: `rewriteIccBasedColourSpaces` replaces each with what
+ * pdf.js uses, and the signer's view is unchanged. A file whose profile was
+ * honest (Adobe RGB, a press CMYK profile) then shows in Chrome the colours
+ * pdf.js showed the signer, rather than the profile's. A copy stored before
+ * that rewrite keeps its profiles, and seals only when each can shift
+ * colours but neither show nor hide (icc-profile.ts).
  *
  * What a copy may hold (`assertColourResourcesDrawAlike`):
  *
+ *   - no /CalGray space: pdf.js and PDFium convert one differently at every
+ *     gamma (0.2 is mid gray in one and near black in the other);
+ *   - an /ICCBased space only with /N 1, 3 or 4, an /Alternate that is
+ *     absent or the device space of /N, and a profile icc-profile.ts
+ *     passes;
+ *   - /DefaultGray, /DefaultRGB and /DefaultCMYK (which PDFium applies to
+ *     the device spaces content names and pdf.js ignores) only as the
+ *     device space itself, or such an /ICCBased space, of that many
+ *     components;
+ *   - a /Lab image only with no /Decode, or its default (pdf.js ignores
+ *     the map of a Lab image, PDFium applies it);
+ *   - no /Separation space for the colorant /None, which PDFium does not
+ *     paint and pdf.js paints through the tint transform;
  *   - a PostScript calculator function (/FunctionType 4) only when both
  *     viewers provably compute the same values from it (ps-function.ts),
  *     with as many inputs and outputs as its use gives and takes, and a
@@ -28,10 +53,10 @@
  * Every indirect object, and the dictionaries and arrays nested in it, is
  * visited, so a colour space in a form's, a pattern's or a glyph's
  * resources, an image's, a shading's or another space's is checked as well
- * as a page's. Decodes Type 4 programs, which are small: run under a decode
- * budget.
+ * as a page's. Decodes ICC profiles and Type 4 programs, which are small:
+ * run under a decode budget.
  *
- * Worker-side: pdf-lib, decode-limits.ts and ps-function.ts. No
+ * Worker-side: pdf-lib, decode-limits.ts and the two pure readers. No
  * prisma, env, crypto, audit or logger imports, and no file reads.
  */
 
@@ -40,6 +65,7 @@ import {
   decodePDFRawStream, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
 import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
+import { iccProfileFault } from './icc-profile';
 import { postScriptFunctionFault } from './ps-function';
 import { ResourceDrawError } from './resource-check';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
@@ -124,6 +150,15 @@ export function colourSpaceShape(doc: PDFDocument, value: PDFObject | undefined,
     default:
       return undefined;
   }
+}
+
+/** The component count of a device colour space given as a name or a one-element array, or undefined. */
+function deviceComponents(doc: PDFDocument, value: PDFObject | undefined): number | undefined {
+  const shape = colourSpaceShape(doc, value);
+  if (!shape || shape === 'pattern') return undefined;
+  const space = value instanceof PDFRef ? doc.context.lookup(value) : value;
+  const family = space instanceof PDFArray ? space.lookup(0) : space;
+  return family instanceof PDFName && DEVICE_COMPONENTS.has(family.decodeText()) ? shape.components : undefined;
 }
 
 /**
@@ -219,6 +254,27 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     }
   };
 
+  const profiles = new Map<PDFStream, string | undefined>();
+  const checkIccBased = (space: PDFArray) => {
+    const profile = space.size() > 1 ? resolve(space.get(1)) : undefined;
+    const n = profile instanceof PDFStream ? resolve(profile.dict.get(N('N'))) : undefined;
+    const components = n instanceof PDFNumber ? n.asNumber() : NaN;
+    if (!(profile instanceof PDFStream) || !DEVICE_BY_COMPONENTS[components]) {
+      return refuse('An /ICCBased colour space has no profile stream with /N 1, 3 or 4');
+    }
+    // `get`: a null is no /Alternate to either viewer.
+    const alternate = profile.dict.get(N('Alternate'));
+    if (alternate !== undefined && deviceComponents(doc, alternate) !== components) {
+      refuse('An /ICCBased colour space has an /Alternate other than the device space of its /N');
+    }
+    if (!profiles.has(profile)) {
+      const data = decoded(doc, profile);
+      profiles.set(profile, data ? iccProfileFault(data, components) : 'cannot be decoded as pdf.js decodes it');
+    }
+    const fault = profiles.get(profile);
+    if (fault !== undefined) refuse(`An /ICCBased colour space has a profile that ${fault}`);
+  };
+
   const checkShading = (dict: PDFDict) => {
     const type = resolve(dict.get(N('ShadingType')));
     if (!(type instanceof PDFNumber) || !Number.isInteger(type.asNumber())) refuse('A shading\'s /ShadingType is not an integer');
@@ -253,6 +309,21 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     }
   };
 
+  const checkImage = (dict: PDFDict) => {
+    const space = resolve(dict.get(N('ColorSpace')));
+    const family = space instanceof PDFArray && space.size() > 0 ? nameOf(resolve(space.get(0))) : undefined;
+    if (dict.get(N('Decode'), true) === undefined) return;
+    if (family === 'Lab') {
+      const decode = directNumbers(resolve(dict.get(N('Decode'))));
+      const parameters = dictionaryOf(resolve((space as PDFArray).get(1)));
+      const range = parameters?.get(N('Range')) === undefined ? [-100, 100, -100, 100] : directNumbers(resolve(parameters.get(N('Range'))));
+      const standard = range?.length === 4 ? [0, 100, ...range] : undefined;
+      if (!decode || !standard || decode.length !== 6 || decode.some((value, i) => value !== standard[i])) {
+        refuse('A /Lab image has a /Decode other than its default');
+      }
+    }
+  };
+
   // Type 4 functions, and whether each is used anywhere but as the
   // /Function of a function-based shading.
   const evaluated = new Set<PDFStream>();
@@ -267,6 +338,11 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     if (array) {
       for (const value of array.asArray()) noteUse(value, false);
       const family = array.size() > 0 ? nameOf(resolve(array.get(0))) : undefined;
+      if (family === 'CalGray') refuse('A /CalGray colour space, which viewers convert differently');
+      if (family === 'ICCBased') checkIccBased(array);
+      if (family === 'Separation' && array.size() > 1 && resolve(array.get(1)) === N('None')) {
+        refuse('A /Separation colour space for the colorant /None, which only pdf.js paints');
+      }
       if ((family === 'Separation' || family === 'DeviceN') && array.size() >= 4) {
         const shape = colourSpaceShape(doc, array);
         const alternate = colourSpaceShape(doc, array.get(2));
@@ -283,10 +359,90 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     const functionBased = shadingType instanceof PDFNumber && shadingType.asNumber() === 1;
     for (const [key, value] of dict.entries()) noteUse(value, functionBased && key === N('Function'));
     if (dict.get(N('ShadingType')) !== undefined) checkShading(dict);
+    if (stream && resolve(dict.get(N('Subtype'))) === N('Image')) checkImage(dict);
+    const spaces = resolve(dict.get(N('ColorSpace')));
+    if (isPlainDict(spaces)) {
+      for (const [name, components] of DEFAULT_SPACES) {
+        const value = spaces.get(N(name), true);
+        if (value === undefined) continue;
+        const shape = colourSpaceShape(doc, value);
+        const space = resolve(value);
+        const family = space instanceof PDFArray && space.size() > 0 ? nameOf(resolve(space.get(0))) : nameOf(space);
+        const alike = shape && shape !== 'pattern' && shape.components === components &&
+          (family === 'ICCBased' || DEVICE_COMPONENTS.has(family ?? ''));
+        if (!alike) refuse(`A /${name} colour space is neither the device space nor a profile of ${components} components`);
+      }
+    }
   }
   // A Type 4 function pdf.js evaluates: any that is used other than as a
   // function-based shading's /Function, or that nothing names.
   for (const fn of calculatorStreams) {
     if (evaluated.has(fn) || !placeholderOnly.has(fn)) calculator(fn);
+  }
+}
+
+/**
+ * Replace every `[/ICCBased profile]` array of `doc` with the colour space
+ * pdf.js 4.10 reads it as (`ColorSpace._parse`): its /Alternate when that
+ * builds a space of /N components (the alternate's own elements, with any
+ * /ICCBased space inside it replaced in turn), else the one-element device
+ * space of /N, which every viewer reads as the device space. The array
+ * object is changed in place, so every use of it (a resource, an image's
+ * /ColorSpace, the base of an /Indexed or the alternate of a /Separation, a
+ * /DefaultRGB) follows. Run on the pages canonicalization has drawn, before
+ * they are copied into the file that is written: the profiles are then
+ * unreachable and are not copied.
+ *
+ * Throws `ResourceDrawError` (the upload is refused) for an /ICCBased space
+ * with no profile stream, an /N other than 1, 3 or 4, or an /Alternate
+ * pdf.js would read against the resources of whatever content is running
+ * (a name other than a device space) or cannot build.
+ */
+export function rewriteIccBasedColourSpaces(doc: PDFDocument): void {
+  const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
+  const refuse = (message: string): never => {
+    throw new ResourceDrawError(message);
+  };
+  const isIccBased = (value: unknown): value is PDFArray =>
+    value instanceof PDFArray && value.size() > 0 && nameOf(resolve(value.get(0))) === 'ICCBased';
+  const replacements = new Map<PDFArray, PDFObject[]>();
+  const building = new Set<PDFArray>();
+  const replacement = (space: PDFArray): PDFObject[] => {
+    const known = replacements.get(space);
+    if (known) return known;
+    if (building.has(space)) return refuse('An /ICCBased colour space is its own /Alternate');
+    building.add(space);
+    const profile = space.size() > 1 ? resolve(space.get(1)) : undefined;
+    const n = profile instanceof PDFStream ? resolve(profile.dict.get(N('N'))) : undefined;
+    const components = n instanceof PDFNumber ? n.asNumber() : NaN;
+    if (!(profile instanceof PDFStream) || !DEVICE_BY_COMPONENTS[components]) {
+      return refuse('An /ICCBased colour space has no profile stream with /N 1, 3 or 4');
+    }
+    const device: PDFObject[] = [N(DEVICE_BY_COMPONENTS[components]!)];
+    let elements = device;
+    const alternate = resolve(profile.dict.get(N('Alternate')));
+    const family = alternate instanceof PDFArray && alternate.size() > 0 ? nameOf(resolve(alternate.get(0))) : nameOf(alternate);
+    if (alternate === undefined || ['DeviceGray', 'DeviceRGB', 'DeviceCMYK', 'G', 'RGB', 'CMYK', 'Pattern'].includes(family ?? '')) {
+      // None, or one pdf.js either reads as the device space of /N or
+      // ignores for having another count (a /Pattern space has none).
+    } else if (isIccBased(alternate)) {
+      const inner = replacement(alternate);
+      const shape = colourSpaceShape(doc, doc.context.obj(inner));
+      if (shape && shape !== 'pattern' && shape.components === components) elements = inner;
+    } else {
+      const shape = alternate instanceof PDFArray ? colourSpaceShape(doc, alternate) : undefined;
+      if (!shape || shape === 'pattern') return refuse('An /ICCBased colour space has an /Alternate viewers build differently');
+      if (shape.components === components) elements = (alternate as PDFArray).asArray().slice();
+    }
+    building.delete(space);
+    replacements.set(space, elements);
+    return elements;
+  };
+  for (const { array } of everyContainer(doc)) if (isIccBased(array)) replacement(array);
+  // Every replacement is worked out before any array changes, so that an
+  // /Alternate is read as it was written.
+  for (const [space, elements] of replacements) {
+    while (space.size() > 0) space.remove(space.size() - 1);
+    for (const element of elements) space.push(element);
   }
 }

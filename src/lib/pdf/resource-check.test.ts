@@ -7,6 +7,7 @@ import {
 import { PdfDecodeLimitError } from './decode-limits';
 import { INLINE_ARRAY_COMPONENTS, INLINE_DEVICE_COMPONENTS } from './content-lexer';
 import { SourcePolicyError } from './source-policy';
+import { cmykProfile, iccBased } from './__fixtures__/colour-pdf';
 
 type Build = (doc: PDFDocument) => Record<string, unknown>;
 
@@ -327,7 +328,7 @@ describe('assertResourcesDrawAlike: image dictionaries', () => {
     ['a gray image with /Decode [/One 0]', gray({ Decode: ['One', 0] }), 'draw'],
     ['an RGB image with /Decode [1 0]', gray({ ColorSpace: 'DeviceRGB', Decode: [1, 0] }), 'draw'],
     ['an RGB image with /Decode [1 0 1 0 1 0]', gray({ ColorSpace: 'DeviceRGB', Decode: [1, 0, 1, 0, 1, 0] }), 'ok'],
-    ['an ICC (N 4) image with eight /Decode values', (doc) => gray({ ColorSpace: ['ICCBased', stream(doc, { N: 4 })], Decode: [0, 1, 0, 1, 0, 1, 0, 1] })(doc), 'ok'],
+    ['an ICC (N 4) image with eight /Decode values', (doc) => gray({ ColorSpace: iccBased(doc, cmykProfile(), 4), Decode: [0, 1, 0, 1, 0, 1, 0, 1] })(doc), 'ok'],
     ['a 1-bit gray image with /Decode [0.6 0]', gray({ BitsPerComponent: 1, Decode: [PDFNumber.of(0.6), 0] }), 'draw'],
     ['a 1-bit gray image with /Decode [1 0]', gray({ BitsPerComponent: 1, Decode: [1, 0] }), 'ok'],
     ['an Indexed image with its default /Decode', gray({ ColorSpace: ['Indexed', 'DeviceGray', 0, PDFString.of('x')], Decode: [0, 255] }), 'ok'],

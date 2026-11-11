@@ -9,6 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
+import { assertColourResourcesDrawAlike, colourSpaceShape, rewriteIccBasedColourSpaces } from './colour-check';
 import { colourOperandFault, colourProgram, type OperandSpace } from './content-lexer';
 import { GraphicsStateError, assertColourOperandsAgree, isolatePageContents } from './page-content';
 import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
@@ -307,4 +308,155 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
     await expect(colourDocument(masked('1 1 1 sc 0 0 600 800 re f')).then(assertColourOperandsAgree)).rejects.toBeInstanceOf(GraphicsStateError);
     assertColourOperandsAgree(await colourDocument(masked('1 g 0 0 600 800 re f')));
   });
+});
+
+describe('colour spaces pdf.js and PDFium convert differently', () => {
+  /** Whether a file still names an /ICCBased space, or holds a profile (pdf-lib writes these streams as they are). */
+  const holdsIccBased = (bytes: Uint8Array) => {
+    const text = Buffer.from(bytes).toString('latin1');
+    return text.includes('/ICCBased') || text.includes('acsp');
+  };
+
+  describe('an upload\'s /ICCBased spaces become what pdf.js reads them as', () => {
+    it.each<[string, ColourCase, number]>([
+      // [name, case, ink of the square in pdf.js before and after]
+      ['a gray profile with a reversed tone curve, white in PDFium', spaceFill((doc) => iccBased(doc, grayProfile(TONE.reversed), 1), '/CS0 cs 0 sc'), 1],
+      ['an RGB profile with reversed tone curves', spaceFill((doc) => iccBased(doc, rgbProfile(TONE.reversed), 3), '/CS0 cs 0 0 0 sc'), 1],
+      ['an image through a reversed RGB profile', spaceImage((doc) => iccBased(doc, rgbProfile(TONE.reversed), 3, { Alternate: 'DeviceRGB' }), Array<number>(192).fill(0)), 1],
+      ['an /Indexed /Alternate, which pdf.js uses and PDFium does not', spaceFill((doc) => iccBased(doc, grayProfile(), 1, { Alternate: ['Indexed', 'DeviceRGB', 1, PDFHexString.of('FFFFFF000000')] }), '/CS0 cs 0 sc'), 0],
+      ['an honest sRGB profile', spaceFill((doc) => iccBased(doc, rgbProfile(), 3, { Alternate: 'DeviceRGB' }), '/CS0 cs 0 0 0 sc'), 1],
+      ['a CMYK profile', spaceFill((doc) => iccBased(doc, cmykProfile(), 4), '/CS0 cs 0 0 0 1 sc'), 1],
+      ['a profile as the base of an /Indexed space', spaceFill((doc) => ['Indexed', iccBased(doc, rgbProfile(TONE.reversed), 3), 1, PDFHexString.of('FFFFFF000000')], '/CS0 cs 1 sc'), 1],
+      ['a profile as the alternate of a spot colour', spaceFill((doc) => separation(exponential([1], [0]), iccBased(doc, grayProfile(TONE.reversed), 1)), '/CS0 cs 1 scn'), 1],
+      ['a profile as /DefaultRGB, which PDFium alone applies', (doc) => ({
+        content: `/DeviceRGB cs 0 0 0 sc ${FILL_SQUARE}`, resources: { ColorSpace: { DefaultRGB: iccBased(doc, rgbProfile(TONE.reversed), 3) } },
+      }), 1],
+    ])('%s', async (_name, build, expected) => {
+      const original = await colourPdf(build);
+      expect(await ink(original)).toBeCloseTo(expected, 1);
+      const { bytes } = ok(await canonicalizeUploadedPdf(original));
+      // The signer's view is unchanged, and no profile is left for another viewer to read.
+      expect(await ink(bytes)).toBeCloseTo(expected, 1);
+      expect(holdsIccBased(original)).toBe(true);
+      expect(holdsIccBased(bytes)).toBe(false);
+    });
+
+    it('writes the device space of /N, or the /Alternate pdf.js uses', async () => {
+      const rewritten = async (space: (doc: PDFDocument) => unknown) => {
+        const doc = await colourDocument((d) => ({ content: '', resources: { ColorSpace: { CS0: space(d) } } }));
+        rewriteIccBasedColourSpaces(doc);
+        return doc.getPage(0).node.Resources()!.lookup(PDFName.of('ColorSpace'), PDFDict).lookup(PDFName.of('CS0'))!.toString();
+      };
+      expect(await rewritten((d) => iccBased(d, grayProfile(), 1))).toBe('[ /DeviceGray ]');
+      expect(await rewritten((d) => iccBased(d, rgbProfile(), 3, { Alternate: 'DeviceRGB' }))).toBe('[ /DeviceRGB ]');
+      expect(await rewritten((d) => iccBased(d, cmykProfile(), 4, { Alternate: 'DeviceCMYK' }))).toBe('[ /DeviceCMYK ]');
+      // An /Alternate of another count is ignored by pdf.js.
+      expect(await rewritten((d) => iccBased(d, rgbProfile(), 3, { Alternate: 'DeviceGray' }))).toBe('[ /DeviceRGB ]');
+      expect(await rewritten((d) => iccBased(d, rgbProfile(), 3, { Alternate: ['CalRGB', { WhitePoint: [0.9505, 1, 1.089] }] })))
+        .toMatch(/^\[ \/CalRGB /);
+      expect(await rewritten((d) => iccBased(d, grayProfile(), 1, { Alternate: iccBased(d, grayProfile(), 1) }))).toBe('[ /DeviceGray ]');
+      expect(await rewritten((d) => ['Indexed', iccBased(d, rgbProfile(), 3), 1, PDFHexString.of('FFFFFF000000')]))
+        .toBe('[ /Indexed [ /DeviceRGB ] 1 <FFFFFF000000> ]');
+    });
+
+    it.each<[string, ColourCase]>([
+      ['/N 5', spaceFill((doc) => iccBased(doc, rgbProfile(), 5), '0 g')],
+      ['no profile stream', spaceFill(() => ['ICCBased', { N: 3 }], '0 g')],
+      ['an /Alternate named in the resources of whatever runs', spaceFill((doc) => iccBased(doc, rgbProfile(), 3, { Alternate: 'CS9' }), '0 g')],
+      ['an /Alternate of an unknown family', spaceFill((doc) => iccBased(doc, rgbProfile(), 3, { Alternate: ['Foo'] }), '0 g')],
+      ['a /CalGray /Alternate, which pdf.js would use', spaceFill((doc) => iccBased(doc, grayProfile(), 1, { Alternate: ['CalGray', { WhitePoint: [0.9505, 1, 1.089], Gamma: 100 }] }), '0 g')],
+    ])('refuses %s', async (_name, build) => {
+      expect(await upload(build)).toEqual(REFUSED);
+    });
+  });
+
+  describe('a copy made before the rewrite seals only with profiles that cannot show or hide', () => {
+    it.each<[string, ColourCase, 'ok' | RegExp]>([
+      ['a gamma 2.2 gray profile', spaceFill((doc) => iccBased(doc, grayProfile(), 1), '/CS0 cs 0 sc'), 'ok'],
+      ['a linear gray profile', spaceFill((doc) => iccBased(doc, grayProfile(1), 1), '/CS0 cs 0 sc'), 'ok'],
+      ['an sRGB-like matrix profile, /Alternate /DeviceRGB', spaceFill((doc) => iccBased(doc, rgbProfile(), 3, { Alternate: 'DeviceRGB' }), '/CS0 cs 0 0 0 sc'), 'ok'],
+      ['a gamma 1.8 RGB profile', spaceFill((doc) => iccBased(doc, rgbProfile(1.8), 3), '/CS0 cs 0 0 0 sc'), 'ok'],
+      ['a press-like CMYK table', spaceFill((doc) => iccBased(doc, cmykProfile(), 4, { Alternate: 'DeviceCMYK' }), '/CS0 cs 0 0 0 1 sc'), 'ok'],
+      ['a profile as /DefaultRGB', (doc) => ({ content: `0 0 0 rg ${FILL_SQUARE}`, resources: { ColorSpace: { DefaultRGB: iccBased(doc, rgbProfile(), 3) } } }), 'ok'],
+      ['a reversed gray tone curve', spaceFill((doc) => iccBased(doc, grayProfile(TONE.reversed), 1), '/CS0 cs 0 sc'), /does not run from dark to light/],
+      ['a reversed RGB tone curve', spaceFill((doc) => iccBased(doc, rgbProfile(TONE.reversed), 3), '/CS0 cs 0 0 0 sc'), /does not run from dark to light/],
+      ['a threshold tone curve, which tells apart what a signer sees as one', spaceFill((doc) => iccBased(doc, grayProfile(TONE.threshold), 1), '/CS0 cs 0 sc'), /jumps/],
+      ['a tone curve black to its midpoint, which merges what a signer tells apart', spaceFill((doc) => iccBased(doc, grayProfile(TONE.flat), 1), '/CS0 cs 0 sc'), /goes flat/],
+      ['exchanged primaries', spaceFill((doc) => iccBased(doc, rgbProfile(TONE.gamma22, SWAPPED_PRIMARIES), 3), '/CS0 cs 0 0 0 sc'), /primaries/],
+      ['a CMYK table that lightens with ink', spaceFill((doc) => iccBased(doc, cmykProfile((c, m, y, k) => (c + m + y + k ? 100 : 20)), 4), '/CS0 cs 0 0 0 1 sc'), /lookup table/],
+      ['something that is no profile', spaceFill((doc) => ['ICCBased', stream(doc, 'not a profile', { N: 3 })], '/CS0 cs 0 0 0 sc'), /cannot be read/],
+      ['a gray profile under /N 3', spaceFill((doc) => iccBased(doc, grayProfile(), 3), '/CS0 cs 0 0 0 sc'), /another colour space/],
+      ['/N 5', spaceFill((doc) => iccBased(doc, rgbProfile(), 5), '0 g'), /\/N 1, 3 or 4/],
+      ['an /Indexed /Alternate', spaceFill((doc) => iccBased(doc, grayProfile(), 1, { Alternate: ['Indexed', 'DeviceRGB', 1, PDFHexString.of('FFFFFF000000')] }), '/CS0 cs 0 sc'), /\/Alternate/],
+      ['an /Alternate of another count', spaceFill((doc) => iccBased(doc, rgbProfile(), 3, { Alternate: 'DeviceGray' }), '/CS0 cs 0 0 0 sc'), /\/Alternate/],
+      ['a profile of another count as /DefaultRGB', (doc) => ({ content: `0 0 0 rg ${FILL_SQUARE}`, resources: { ColorSpace: { DefaultRGB: iccBased(doc, grayProfile(), 1) } } }), /DefaultRGB/],
+    ])('%s', async (_name, build, expected) => {
+      const result = await drawsAlike(build);
+      if (expected === 'ok') expect(result).toBe('ok');
+      else expect(result).toMatch(expected);
+    });
+
+    it('seals an older copy with an honest profile, and refuses one with a reversed profile', async () => {
+      const honest = await colourPdf(spaceFill((doc) => iccBased(doc, rgbProfile(), 3, { Alternate: 'DeviceRGB' }), '/CS0 cs 0 0 0 sc'));
+      const older = await olderCopy(honest);
+      expect(holdsIccBased(older)).toBe(true);
+      expect(await ink(await seal(older))).toBeGreaterThan(0.99);
+      expect(await sealRefused(await colourPdf(spaceFill((doc) => iccBased(doc, rgbProfile(TONE.reversed), 3), '/CS0 cs 0 0 0 sc')))).toBe(true);
+    });
+  });
+
+  it.each<[string, ColourCase]>([
+    ['a /CalGray colour', spaceFill(() => ['CalGray', { WhitePoint: [0.9505, 1, 1.089], Gamma: 100 }], '/CS0 cs 0.95 sc')],
+    ['a /CalGray image', spaceImage(() => ['CalGray', { WhitePoint: [0.9505, 1, 1.089] }], [242])],
+    ['a /CalGray space under an /Indexed one', spaceFill(() => ['Indexed', ['CalGray', { WhitePoint: [0.9505, 1, 1.089] }], 1, PDFHexString.of('FF00')], '/CS0 cs 1 sc')],
+    ['an inline /CalGray image', () => ({ content: 'q 200 0 0 200 100 100 cm BI /W 1 /H 1 /BPC 8 /CS [/CalGray << /WhitePoint [0.9505 1 1.089] >>] ID \x00 EI Q', resources: {} })],
+    ['a /Lab image with a /Decode pdf.js ignores', spaceImage(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], Array<number>(192).fill(0), { Decode: [100, 100, 0, 0, 0, 0] })],
+    ['an inline /Lab image with a /Decode', () => ({ content: 'q 200 0 0 200 100 100 cm BI /W 1 /H 1 /BPC 8 /CS [/Lab << /WhitePoint [0.9505 1 1.089] >>] /D [100 100 0 0 0 0] ID \x00\x00\x00 EI Q', resources: {} })],
+    ['a spot colour named /None, which PDFium does not paint', spaceFill(() => separation(exponential([1], [0]), 'DeviceGray', 'None'), '/CS0 cs 1 scn')],
+    ['/DefaultGray as a spot colour, which PDFium alone applies', (doc) => ({
+      content: `/DeviceGray cs 0 sc ${FILL_SQUARE}`, resources: { ColorSpace: { DefaultGray: separation(calculator(doc, '{ 1 exch sub }')) } },
+    })],
+    ['/DefaultGray as an /Indexed space', () => ({
+      content: `/DeviceGray cs 0 sc ${FILL_SQUARE}`, resources: { ColorSpace: { DefaultGray: ['Indexed', 'DeviceGray', 1, PDFHexString.of('FF00')] } },
+    })],
+    ['/DefaultRGB as /CalRGB', () => ({
+      content: `/DeviceRGB cs 0 0 0 sc ${FILL_SQUARE}`, resources: { ColorSpace: { DefaultRGB: ['CalRGB', { WhitePoint: [0.9505, 1, 1.089], Gamma: [9, 9, 9] }] } },
+    })],
+  ])('refuses %s', async (_name, build) => {
+    expect(await upload(build)).toEqual(REFUSED);
+  });
+
+  it.each<[string, ColourCase]>([
+    ['a /Lab colour', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 5 0 0 sc')],
+    ['a /Lab image with no /Decode', spaceImage(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], Array.from({ length: 192 }, (_, i) => (i % 3 === 0 ? 0 : 128)))],
+    ['a /Lab image with its default /Decode', spaceImage(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [-128, 127, -128, 127] }],
+      Array.from({ length: 192 }, (_, i) => (i % 3 === 0 ? 0 : 128)), { Decode: [0, 100, -128, 127, -128, 127] })],
+    ['a /CalRGB colour', spaceFill(() => ['CalRGB', { WhitePoint: [0.9505, 1, 1.089], Gamma: [2.2, 2.2, 2.2] }], '/CS0 cs 0 0 0 sc')],
+    ['/DefaultRGB as the device space', () => ({ content: `/DeviceRGB cs 0 0 0 sc ${FILL_SQUARE}`, resources: { ColorSpace: { DefaultRGB: 'DeviceRGB' } } })],
+    ['a spot colour named /All', spaceFill(() => separation(exponential([1], [0]), 'DeviceGray', 'All'), '/CS0 cs 1 scn')],
+  ])('accepts %s', async (_name, build) => {
+    const { bytes } = ok(await upload(build));
+    expect(await ink(bytes)).toBeGreaterThan(0.99);
+  });
+
+  it('tells a colour space\'s shape as both viewers build it', async () => {
+    const doc = await PDFDocument.create();
+    const shape = (value: unknown) => colourSpaceShape(doc, doc.context.obj(value as never));
+    expect(shape('DeviceCMYK')).toEqual({ components: 4, tint: false });
+    expect(shape(['DeviceRGB'])).toEqual({ components: 3, tint: false });
+    expect(shape('Pattern')).toBe('pattern');
+    expect(shape(['Pattern', 'DeviceRGB'])).toBe('pattern');
+    expect(shape(['Separation', 'Spot', 'DeviceCMYK', exponential([0], [1])])).toEqual({ components: 1, tint: true });
+    expect(shape(['DeviceN', ['A', 'B', 'C'], 'DeviceCMYK', exponential([0], [1])])).toEqual({ components: 3, tint: true });
+    expect(shape(['Indexed', 'DeviceRGB', 7, PDFHexString.of('00')])).toEqual({ components: 1, tint: false, high: 7 });
+    for (const unbuildable of ['RGB', 'Nope', ['DeviceRGB', 1], ['Foo'], ['Indexed', 'DeviceRGB', 300, PDFHexString.of('00')], ['Separation', 'Spot', 'DeviceCMYK'], ['DeviceN', [], 'DeviceCMYK', exponential([0], [1])], 5]) {
+      expect(shape(unbuildable), JSON.stringify(unbuildable)).toBeUndefined();
+    }
+  });
+});
+
+it('the colour rules run from assertResourcesDrawAlike, so on every copy at every seal', async () => {
+  const doc = await colourDocument(spaceFill(() => ['CalGray', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 0 sc'));
+  expect(() => assertColourResourcesDrawAlike(doc)).toThrow(ResourceDrawError);
+  expect(() => assertResourcesDrawAlike(doc)).toThrow(ResourceDrawError);
 });

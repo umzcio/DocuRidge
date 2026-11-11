@@ -610,6 +610,15 @@ function checkInlineImageDictionary(dict: Map<string, Value>): void {
     const side = get(short, full);
     if (!(typeof side === 'number' && Number.isInteger(side) && side > 0)) bad(`a /${full}`);
   }
+  // Colour spaces viewers convert differently (colour-check.ts holds an
+  // Image XObject to the same): /CalGray anywhere in the space, and a /Lab
+  // image with a /Decode (pdf.js ignores it, PDFium applies it).
+  const holdsFamily = (value: Value | undefined, family: string): boolean => Array.isArray(value) &&
+    ((value[0] instanceof Name && value[0].name === family) || value.some((v) => holdsFamily(v, family)));
+  if (holdsFamily(space, 'CalGray')) bad('a /CalGray colour space');
+  const spaceFamily = Array.isArray(space) && space[0] instanceof Name ? space[0].name : undefined;
+  const mapped = get('D', 'Decode');
+  if (mapped !== undefined && spaceFamily === 'Lab') bad('a /Decode on a /Lab image');
   const bpc = get('BPC', 'BitsPerComponent');
   // PDFium drops an image whose sample size is not 1, 2, 4, 8 or 16, pdf.js
   // unpacks any; a mask is 1 bit to both, and may say so or nothing
