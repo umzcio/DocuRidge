@@ -87,6 +87,38 @@ describe('a CID-keyed font\'s glyph takes the Top DICT\'s matrix times its Font 
   });
 });
 
+describe('a glyph\'s Font DICT is the one its FDSelect range names', () => {
+  const SMALL: Charstring = [...type2Box([6, 0, 58, 45]), 'endchar'];
+  const scale = (program: CffProgram, gid: number) => Math.round(program.glyphMatrix(gid)[0] * 1e6) / 1e6;
+
+  it('in a format 3 table, from the range the glyph falls in', () => {
+    const fds = [cffMatrix('0.001'), cffMatrix('0.002'), cffMatrix('0.004')];
+    // Glyphs 0 and 1 in the first Font DICT, 2 in the third, 3 and 4 in the second.
+    const program = new CffProgram(cidCffFont([SMALL, SMALL, SMALL, SMALL], { fds, select: [[0, 0], [2, 2], [3, 1]] }));
+    expect([0, 1, 2, 3, 4].map((gid) => scale(program, gid))).toEqual([0.001, 0.001, 0.004, 0.002, 0.002]);
+    // A glyph before the first range takes the first Font DICT, as FreeType's walk leaves it.
+    const late = new CffProgram(cidCffFont([SMALL, SMALL], { fds, select: [[1, 1], [2, 2]] }));
+    expect([0, 1, 2].map((gid) => scale(late, gid))).toEqual([0.001, 0.002, 0.004]);
+  });
+
+  it('without walking the table from its start for every glyph', () => {
+    // A range a glyph: walked from the first range each time, 20,000 glyphs are two hundred million steps that nothing charges.
+    const glyphs = 20000;
+    const program = new CffProgram(cidCffFont(new Array<Charstring>(glyphs).fill(['endchar']), {
+      fds: [[], cffMatrix('0.002')], select: Array.from({ length: glyphs + 1 }, (_, gid) => [gid, gid % 2] as const),
+    }));
+    let reads = 0;
+    const counted = program as unknown as { u16(at: number): number };
+    const u16 = counted.u16.bind(program);
+    counted.u16 = (at) => {
+      reads++;
+      return u16(at);
+    };
+    for (let gid = 0; gid <= glyphs; gid++) expect(scale(program, gid)).toBe(gid % 2 ? 0.002 : 0.001);
+    expect(reads).toBeLessThan(glyphs * 40);
+  });
+});
+
 describe('a FontMatrix is taken as written only when FreeType keeps it so', () => {
   it('takes the usual matrices', () => {
     expect(plainFontMatrix([0.001, 0, 0, 0.001, 0, 0])).toEqual([0.001, 0, 0, 0.001, 0, 0]);

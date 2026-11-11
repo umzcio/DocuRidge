@@ -381,24 +381,30 @@ export class CffProgram {
     return { format, at: at + 3, size };
   }
 
-  /** `cff_fd_select_get`. */
+  /**
+   * `cff_fd_select_get`. FreeType walks a format 3 table from its first
+   * range (or from the range it found last); the ranges ascend
+   * (`loadFdSelect`), so the range it would stop at is the first that ends
+   * past the glyph, which is found here by halving: a table of 65,535
+   * ranges asked about as many glyphs is otherwise four thousand million
+   * steps nothing charges.
+   */
   private fontDictIndex(gid: number): number {
     const select = this.fdSelect;
     if (!select) return 0;
     if (select.format === 0) return this.data[select.at + gid]!;
-    let p = select.at;
-    const limit = p + select.size;
-    let first = this.u16(p);
-    p += 2;
-    do {
-      if (gid < first) break;
-      const fd = this.data[p]!;
-      const end = this.u16(p + 1);
-      p += 3;
-      if (gid < end) return fd;
-      first = end;
-    } while (p < limit);
-    return 0;
+    // The table: where its first range starts, then for each range its font dictionary and where the next starts.
+    const ranges = (select.size - 2) / 3;
+    const endOf = (range: number) => this.u16(select.at + 2 + range * 3 + 1);
+    if (gid < this.u16(select.at)) return 0;
+    let low = 0;
+    let high = ranges;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (endOf(middle) > gid) high = middle;
+      else low = middle + 1;
+    }
+    return low < ranges ? this.data[select.at + 2 + low * 3]! : 0;
   }
 
   /** `cff_charset_load`. */

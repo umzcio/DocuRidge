@@ -222,13 +222,20 @@ export const cffMatrix = (text: string): number[] => [...real(text), 139, 139, .
  * A bare CID-keyed CFF font program, as Ghostscript writes a
  * /CIDFontType0C: `glyphs` are Type 2 charstrings, CIDs 1, 2, ... after an
  * empty CID 0, all in one Font DICT. `top` and `fd` are extra bytes for the
- * Top DICT and that Font DICT (a `cffMatrix`, say).
+ * Top DICT and that Font DICT (a `cffMatrix`, say). With `fds` the font has
+ * a Font DICT for each entry, and `select` says which a glyph takes, as an
+ * FDSelect of format 3 does: `[first glyph, Font DICT]` for each range, in
+ * order, the last running to the last glyph.
  */
-export function cidCffFont(glyphs: Charstring[], options: { top?: number[]; fd?: number[] } = {}): Uint8Array {
+export function cidCffFont(
+  glyphs: Charstring[], options: { top?: number[]; fd?: number[]; fds?: number[][]; select?: Array<readonly [number, number]> } = {},
+): Uint8Array {
   const charStrings = index([[139, 14], ...glyphs.map((glyph) => charstring(glyph, TYPE2_OPS, false))]);
   const charset = [0, ...glyphs.flatMap((_, i) => u16(i + 1))];
-  const fdSelect = [0, ...new Array<number>(glyphs.length + 1).fill(0)];
-  const fdArray = index([options.fd ?? []]);
+  const fdSelect = options.select
+    ? [3, ...u16(options.select.length), ...options.select.flatMap(([first, dict]) => [...u16(first), dict]), ...u16(glyphs.length + 1)]
+    : [0, ...new Array<number>(glyphs.length + 1).fill(0)];
+  const fdArray = index(options.fds ?? [options.fd ?? []]);
   const header = [1, 0, 4, 4];
   const names = index([ascii('Fix')]);
   // The registry and ordering, string identifiers 391 and 392.
