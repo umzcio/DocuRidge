@@ -288,6 +288,15 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
         },
       },
     })],
+    // pdf.js (0, 0, 0), PDFium (255, 255, 255): of the operands of `sc` PDFium keeps four, too few for the space.
+    ['a /DeviceN colour of five inks set with `sc`, of whose operands PDFium keeps four', (doc) => ({
+      content: `1 g /CS0 cs 1 1 1 1 1 sc ${FILL_SQUARE}`,
+      resources: { ColorSpace: { CS0: ['DeviceN', ['A', 'B', 'C', 'D', 'E'].map((ink) => PDFName.of(ink)), 'DeviceGray', calculator(doc, '{ pop pop pop pop 1 exch sub }', 1, 5)] } },
+    })],
+    ['the same for the stroke, with `SC`', (doc) => ({
+      content: '1 G /CS0 CS 1 1 1 1 1 SC 100 100 200 200 re S',
+      resources: { ColorSpace: { CS0: ['DeviceN', ['A', 'B', 'C', 'D', 'E'].map((ink) => PDFName.of(ink)), 'DeviceGray', calculator(doc, '{ pop pop pop pop 1 exch sub }', 1, 5)] } },
+    })],
     ['one that gives the space its full count of operands', (doc) => ({
       content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
       resources: { ColorSpace: { CS0: ['DeviceRGB'] }, Font: { F3: type3Font(doc, '1000 0 d0 /CS0 cs 0 0 0 sc 0 0 1000 1000 re f', { Widths: [1000], Resources: undefined }) } },
@@ -352,6 +361,14 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
       },
     })],
     ['a /CalRGB colour', spaceFill(() => ['CalRGB', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 0 0 0 sc')],
+    ['a /DeviceN colour of five inks set with `scn`', (doc) => ({
+      content: `/CS0 cs 1 1 1 1 1 scn ${FILL_SQUARE}`,
+      resources: { ColorSpace: { CS0: ['DeviceN', ['A', 'B', 'C', 'D', 'E'].map((ink) => PDFName.of(ink)), 'DeviceGray', calculator(doc, '{ pop pop pop pop 1 exch sub }', 1, 5)] } },
+    })],
+    ['a /DeviceN colour of four inks set with `sc`', (doc) => ({
+      content: `/CS0 cs 1 1 1 1 sc ${FILL_SQUARE}`,
+      resources: { ColorSpace: { CS0: ['DeviceN', ['A', 'B', 'C', 'D'].map((ink) => PDFName.of(ink)), 'DeviceGray', calculator(doc, '{ pop pop pop 1 exch sub }', 1, 4)] } },
+    })],
     ['a spot colour at full tint', spaceFill(() => separation(exponential([1], [0])), '/CS0 cs 1 scn')],
     ['a form that sets its own space, against its own resources', (doc) => ({
       content: '1 0 0 rg /F0 Do',
@@ -407,6 +424,9 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
       ['an index in range', '/I0 cs 3 sc', undefined],
       ['an index out of range', '/I0 cs 4 sc', 'colour_operands'],
       ['an unknown space is not checked', '/U0 cs 1 2 3 4 5 scn', undefined],
+      ['but `sc` with more than four operands is, in any space', '/U0 cs 1 2 3 4 5 sc', 'colour_operands'],
+      ['`SC` with five, in a pattern space', '/Pattern CS 1 2 3 4 5 SC', 'colour_operands'],
+      ['`sc` with four', '/CS0 cs 0 0 0 1 sc', undefined],
     ])('%s', (_name, content, expected) => {
       expect(fault(content, {
         CS0: { components: 4, tint: false }, T0: { components: 1, tint: true }, I0: { components: 1, tint: false, high: 3 }, U0: 'unknown',

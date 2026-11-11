@@ -1691,6 +1691,8 @@ export type OperandSpace = { components: number; tint: boolean; high?: number; g
 const GLYPH_START_OPERANDS = 4;
 /** PDFium keeps the last 16 operands of an operator (`kParamBufSize`); pdf.js keeps them all. */
 const PDFIUM_OPERANDS_KEPT = 16;
+/** Of the operands of `sc` and `SC` PDFium keeps the last four, as many as a device colour has (`Handle_SetColor_Fill`). */
+const PDFIUM_SC_OPERANDS_KEPT = 4;
 
 /** What one content stream does to colour spaces and colours, in order (`colourProgram`); opaque outside this module. */
 export interface ColourProgram {
@@ -1705,6 +1707,17 @@ const COLOUR_SPACE = 3;
 const COLOUR_SET = 4;
 const COLOUR_XOBJECT = 5;
 const COLOUR_STATE = 6;
+/**
+ * Bits of a COLOUR_SET's payload: the operand count (below COUNT_MASK + 1),
+ * whether all are numbers, whether all lie in 0 to 1, a lone index plus one
+ * (nine bits from INDEX_SHIFT), and whether the operator is `sc` or `SC`.
+ */
+const COUNT_MASK = 63;
+const SET_NUMBERS = 64;
+const SET_UNIT = 128;
+const INDEX_SHIFT = 8;
+const INDEX_MASK = 511;
+const SET_BY_SC = 1 << 17;
 /** Colour operators by what they set: [stroke, components]; 0 components for `sc` and `scn`. */
 const COLOUR_OPERATORS: Record<string, readonly [boolean, number]> = Object.assign(Object.create(null) as Record<string, readonly [boolean, number]>, {
   g: [false, 1], rg: [false, 3], k: [false, 4], G: [true, 1], RG: [true, 3], K: [true, 4],
@@ -1880,7 +1893,9 @@ class FactsCollector {
     // A lone integer from 0 to 255, as an /Indexed space takes: kept, plus one.
     const index = operands.length === 1 && numbers && Number.isInteger(first) && (first as number) >= 0 && (first as number) <= 255
       ? (first as number) + 1 : 0;
-    this.emit(COLOUR_SET, colour[0], operands.length | (numbers ? 64 : 0) | (unit ? 128 : 0) | (index << 8));
+    const bySc = operator === 'sc' || operator === 'SC';
+    this.emit(COLOUR_SET, colour[0],
+      operands.length | (numbers ? SET_NUMBERS : 0) | (unit ? SET_UNIT : 0) | (index << INDEX_SHIFT) | (bySc ? SET_BY_SC : 0));
   }
 }
 
@@ -1917,9 +1932,11 @@ export type ColourFault = 'colour_space_unresolved' | 'colour_operands';
  *     (pdf.js runs the tint transform on it, PDFium clamps it first), or,
  *     for an /Indexed space, with anything but an integer up to its highest
  *     index (pdf.js rounds 0.6 to 1 and reads past the table, PDFium
- *     truncates and clamps); or, in any space, with more than 16 operands,
- *     of which PDFium keeps the last 16 (for a /DeviceN space of 17 inks
- *     that is too few, and it sets no colour where pdf.js sets one).
+ *     truncates and clamps); or, in any space, with more operands than
+ *     PDFium keeps: the last 16 for `scn` and `SCN` (for a /DeviceN space
+ *     of 17 inks that is too few, and it sets no colour where pdf.js sets
+ *     one), the last four for `sc` and `SC` (so it sets none in a /DeviceN
+ *     space of five inks).
  *
  * One surplus is taken: in the /DeviceGray a Type3 glyph starts in
  * (`glyphStart`), `sc` or `scn` with up to four numbers. Ghostscript writes
@@ -1956,15 +1973,15 @@ export function colourOperandFault(program: ColourProgram, context: ColourContex
       context.graphicsState?.(program.names[payload]!, fill, stroke);
       continue;
     } else if (code === COLOUR_SET) {
-      if ((payload & 63) > PDFIUM_OPERANDS_KEPT) return 'colour_operands';
+      const count = payload & COUNT_MASK;
+      if (count > ((payload & SET_BY_SC) !== 0 ? PDFIUM_SC_OPERANDS_KEPT : PDFIUM_OPERANDS_KEPT)) return 'colour_operands';
       const current = forStroke ? stroke : fill;
       if (current === 'pattern' || current === 'unknown') continue;
-      const numbers = (payload & 64) !== 0;
-      const unit = (payload & 128) !== 0;
-      const count = payload & 63;
+      const numbers = (payload & SET_NUMBERS) !== 0;
+      const unit = (payload & SET_UNIT) !== 0;
       const surplus = current.glyphStart === true && count > current.components && count <= GLYPH_START_OPERANDS;
       if (!numbers || (count !== current.components && !surplus) || (current.tint && !unit)) return 'colour_operands';
-      const index = (payload >> 8) - 1;
+      const index = ((payload >> INDEX_SHIFT) & INDEX_MASK) - 1;
       if (current.high !== undefined && (index < 0 || index > current.high)) return 'colour_operands';
       continue;
     } else if (code === COLOUR_DEVICE) {
