@@ -557,6 +557,12 @@ export interface InlineImageRead {
   space?: string;
 }
 
+/** Whether an inline image's colour space is a device space, by name or as a one-element array. */
+function inlineDeviceSpace(space: Value | undefined): boolean {
+  const family = Array.isArray(space) ? space[0] : space;
+  return family instanceof Name && INLINE_DEVICE_COMPONENTS.has(family.name) && (!Array.isArray(space) || space.length === 1);
+}
+
 /**
  * The number of components of an inline image's colour space, as pdf.js
  * and PDFium both count them, or undefined (a named resource, which this
@@ -675,6 +681,11 @@ function checkInlineImageDictionary(dict: Map<string, Value>): void {
       if (indexed) {
         if (bits === undefined || values[0] !== 0 || values[1] !== 2 ** bits - 1) bad('a /Decode');
       } else if (bits === 1 && !invertsOrNot(values)) {
+        bad('a /Decode');
+      } else if (!inlineDeviceSpace(space) && values.some((value) => !(value >= 0 && value <= 1))) {
+        // Outside 0 to 1, in a space that computes with the decoded value:
+        // pdf.js bounds the value first, PDFium leaves it to the space
+        // (colour-check.ts holds an Image XObject to the same).
         bad('a /Decode');
       }
     }

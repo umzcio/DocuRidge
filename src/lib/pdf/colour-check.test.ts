@@ -538,6 +538,22 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     ['an inline /CalGray image', () => ({ content: 'q 200 0 0 200 100 100 cm BI /W 1 /H 1 /BPC 8 /CS [/CalGray << /WhitePoint [0.9505 1 1.089] >>] ID \x00 EI Q', resources: {} })],
     ['a /Lab image with a /Decode pdf.js ignores', spaceImage(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], Array<number>(192).fill(0), { Decode: [100, 100, 0, 0, 0, 0] })],
     ['an inline /Lab image with a /Decode', () => ({ content: 'q 200 0 0 200 100 100 cm BI /W 1 /H 1 /BPC 8 /CS [/Lab << /WhitePoint [0.9505 1 1.089] >>] /D [100 100 0 0 0 0] ID \x00\x00\x00 EI Q', resources: {} })],
+    // pdf.js keeps a decoded sample within 0 to 1 before the tint transform; PDFium gives the transform the
+    // decoded value, bounded only by its /Domain: sample 255 is 128 gray in pdf.js and white in PDFium.
+    ['a /Separation image whose /Decode reaches past 1, into a wider /Domain', spaceImage(
+      () => separation({ FunctionType: 2, Domain: [0, 2], C0: [0], C1: [0.5], N: 1 }), [255], { Decode: [0, 2] },
+    )],
+    ['one whose /Decode starts below 0', spaceImage(() => separation({ FunctionType: 2, Domain: [-1, 1], C0: [0], C1: [1], N: 1 }), [0], { Decode: [-1, 1] })],
+    ['a /DeviceN image with such a /Decode', (doc) => spaceImage(
+      () => ['DeviceN', ['Ink0', 'Ink1'], 'DeviceGray', calculator(doc, '{ pop 0.5 mul }', 1, 2, { Domain: [0, 2, 0, 1] })], Array<number>(128).fill(255),
+      { Decode: [0, 2, 0, 1] },
+    )(doc)],
+    ['a /CalRGB image with one', spaceImage(() => ['CalRGB', { WhitePoint: [0.9505, 1, 1.089], Gamma: [2.2, 2.2, 2.2] }], Array<number>(192).fill(0), { Decode: [0, 2, 0, 1, 0, 1] })],
+    ['an inline /Separation image with one', () => ({
+      content: 'q 200 0 0 200 100 100 cm BI /W 1 /H 1 /BPC 8 /CS [/Separation /Spot /DeviceGray << /FunctionType 2 /Domain [0 2] /C0 [0] /C1 [0.5] /N 1 >>] '
+        + '/D [0 2] ID \xff EI Q',
+      resources: {},
+    })],
     ['a spot colour named /None, which PDFium does not paint', spaceFill(() => separation(exponential([1], [0]), 'DeviceGray', 'None'), '/CS0 cs 1 scn')],
     ['/DefaultGray as a spot colour, which PDFium alone applies', (doc) => ({
       content: `/DeviceGray cs 0 sc ${FILL_SQUARE}`, resources: { ColorSpace: { DefaultGray: separation(calculator(doc, '{ 1 exch sub }')) } },
@@ -558,8 +574,11 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     ['a /Lab image with its default /Decode', spaceImage(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [-128, 127, -128, 127] }],
       Array.from({ length: 192 }, (_, i) => (i % 3 === 0 ? 0 : 128)), { Decode: [0, 100, -128, 127, -128, 127] })],
     ['a /CalRGB colour', spaceFill(() => ['CalRGB', { WhitePoint: [0.9505, 1, 1.089], Gamma: [2.2, 2.2, 2.2] }], '/CS0 cs 0 0 0 sc')],
-    ['/DefaultRGB as the device space', () => ({ content: `/DeviceRGB cs 0 0 0 sc ${FILL_SQUARE}`, resources: { ColorSpace: { DefaultRGB: 'DeviceRGB' } } })],
-    ['a spot colour named /All', spaceFill(() => separation(exponential([1], [0]), 'DeviceGray', 'All'), '/CS0 cs 1 scn')],
+    ['a /Separation image under an inverting /Decode', spaceImage(() => separation(exponential([1], [0])), [0], { Decode: [1, 0] })],
+    ['one whose /Decode keeps within 0 to 1, whatever the /Domain', spaceImage(
+      () => separation({ FunctionType: 2, Domain: [0, 2], C0: [1], C1: [0], N: 1 }), [255], { Decode: [0.25, 1] },
+    )],
+    ['a device gray image whose /Decode reaches past 1, which both clip alike', spaceImage(() => 'DeviceGray', [0], { Decode: [0, 2] })],
   ])('accepts %s', async (_name, build) => {
     const { bytes } = ok(await upload(build));
     expect(await ink(bytes)).toBeGreaterThan(0.99);

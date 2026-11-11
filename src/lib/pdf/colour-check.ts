@@ -29,6 +29,10 @@
  *     components;
  *   - a /Lab image only with no /Decode, or its default (pdf.js ignores
  *     the map of a Lab image, PDFium applies it);
+ *   - an image in a /Separation, /DeviceN or /CalRGB space, or a profile's,
+ *     only with a /Decode whose values lie within 0 to 1 (pdf.js bounds a
+ *     decoded sample to that before the space computes with it, PDFium
+ *     leaves the bounding to a tint transform's /Domain);
  *   - no /Separation space for the colorant /None, which PDFium does not
  *     paint and pdf.js paints through the tint transform;
  *   - an /Indexed space only as both build it (`colourSpaceShape`), with a
@@ -393,6 +397,18 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     const space = resolve(dict.get(N('ColorSpace')));
     const family = space instanceof PDFArray && space.size() > 0 ? nameOf(resolve(space.get(0))) : undefined;
     if (dict.get(N('Decode'), true) === undefined) return;
+    // A decoded sample outside 0 to 1, in a space that computes with it.
+    // pdf.js brings it back within 0 to 1 first; PDFium hands the decoded
+    // value to the space, where a tint transform bounds it only by its
+    // /Domain: under /Decode [0 2] and /Domain [0 2] every sample above
+    // half is one tint to pdf.js and its own to PDFium. In a device space
+    // both clip the result alike; /Indexed and /Lab have rules of their own.
+    if (space instanceof PDFArray && family !== undefined && family !== 'Indexed' && family !== 'Lab' && !DEVICE_COMPONENTS.has(family)) {
+      const decode = directNumbers(resolve(dict.get(N('Decode'))));
+      if (!decode || decode.some((value) => !(value >= 0 && value <= 1))) {
+        refuse(`A /${family} image has a /Decode outside 0 to 1, which viewers bound differently`);
+      }
+    }
     if (family === 'Lab') {
       const decode = directNumbers(resolve(dict.get(N('Decode'))));
       const parameters = dictionaryOf(resolve((space as PDFArray).get(1)));
