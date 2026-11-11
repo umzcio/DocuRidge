@@ -15,7 +15,12 @@
  * content-lexer.ts rules model where pdf.js's tokenizer stops; this models
  * the evaluator by running it, on the bytes signers are served.
  *
- * What is refused is exactly those two warnings. pdf.js warns about many
+ * What is refused is exactly those two warnings, and a third of the same
+ * kind: "handleTilingType - ignoring pattern", given when pdf.js cannot
+ * build a tiling pattern and paints with the colour set before it, where
+ * other viewers paint the pattern they read (resource-check.ts refuses the
+ * dictionaries known to cause it; the warning catches any other). pdf.js
+ * warns about many
  * things honest files do (unsupported shading types, TrueType fonts it
  * repairs, missing standard font data) without dropping content after them,
  * so the rest are ignored. One more thing is refused from the operator
@@ -71,6 +76,12 @@ import { PdfDecodeLimitError, withPdfDecodeBudget } from './decode-limits';
 export const PDFJS_STREAM_CUT_SHORT = /^getOperatorList - ignoring errors during "/;
 /** pdf.js 4.10's warning when a Type3 glyph's procedure throws and the whole glyph is drawn empty. */
 export const PDFJS_TYPE3_GLYPH_DROPPED = /^Type3 font resource "[^]*" is not available\.$/;
+/**
+ * pdf.js 4.10's warning when it cannot build a tiling pattern (a /BBox,
+ * /XStep, /YStep, /PaintType or /TilingType it refuses) and paints with the
+ * colour set before it, where other viewers paint the pattern they read.
+ */
+export const PDFJS_TILING_PATTERN_DROPPED = /^handleTilingType - ignoring pattern: "/;
 
 /**
  * pdf.js 4.10's warnings when an image's data fails to decode and the image
@@ -89,7 +100,9 @@ export const PDFJS_CONTENT_SEAL_MESSAGE =
 export class PdfjsContentError extends Error {
   readonly code = 'pdf_pdfjs_content';
   constructor(
-    readonly kind: 'stream_cut_short' | 'type3_glyph_dropped' | 'uncoloured_pattern_without_colour' | 'inline_image_dropped',
+    readonly kind:
+      | 'stream_cut_short' | 'type3_glyph_dropped' | 'uncoloured_pattern_without_colour'
+      | 'inline_image_dropped' | 'tiling_pattern_dropped',
     /**
      * pdf.js's own warning, without its "Warning: " prefix, or what was
      * found in its operator list. For logs and tests; never shown to users.
@@ -102,7 +115,9 @@ export class PdfjsContentError extends Error {
         ? 'pdf.js draws a Type3 glyph empty'
         : kind === 'inline_image_dropped'
           ? 'pdf.js drops an inline image it cannot decode'
-          : 'pdf.js cannot paint an uncoloured tiling pattern given no colour');
+          : kind === 'tiling_pattern_dropped'
+            ? 'pdf.js drops a tiling pattern it cannot build'
+            : 'pdf.js cannot paint an uncoloured tiling pattern given no colour');
     this.name = 'PdfjsContentError';
   }
 }
@@ -139,6 +154,7 @@ export async function assertPdfjsDrawsAllContent(bytes: Uint8Array, doc: PDFDocu
     }
     if (PDFJS_STREAM_CUT_SHORT.test(warning)) throw new PdfjsContentError('stream_cut_short', warning);
     if (PDFJS_TYPE3_GLYPH_DROPPED.test(warning)) throw new PdfjsContentError('type3_glyph_dropped', warning);
+    if (PDFJS_TILING_PATTERN_DROPPED.test(warning)) throw new PdfjsContentError('tiling_pattern_dropped', warning);
   }
   if (uncolouredWithoutColour) {
     throw new PdfjsContentError('uncoloured_pattern_without_colour', PDFJS_UNCOLOURED_PATTERN_WITHOUT_COLOUR);

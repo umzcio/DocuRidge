@@ -12,6 +12,9 @@ import { describe, expect, it } from 'vitest';
 import { PDFDocument } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import { isolatePageContents } from './page-content';
+import {
+  PDFJS_TILING_PATTERN_DROPPED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings,
+} from './pdfjs-content-check';
 import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
 import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
 import { appendUprightPages } from './upright-page';
@@ -123,6 +126,19 @@ describe('a pattern\'s numbers pdf.js and PDFium read differently are refused (g
 
     const { bytes } = ok(await upload((doc) => blackTile(doc, {})));
     expect(await squareInk(bytes)).toBeGreaterThan(0.99);
+  });
+
+  it('refuses the warning pdf.js gives when it drops a tiling pattern, whatever made it (pdfjs-content-check.ts)', async () => {
+    const dropped = await scenePdf((doc) => blackTile(doc, { XStep: 'a' }));
+    const doc = await PDFDocument.load(dropped);
+    const warnings = await pdfjsEvaluatorWarnings(dropped, doc);
+    expect(warnings.filter((warning) => PDFJS_TILING_PATTERN_DROPPED.test(warning))).toHaveLength(1);
+    const err = await assertPdfjsDrawsAllContent(dropped, doc).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PdfjsContentError);
+    expect((err as PdfjsContentError).kind).toBe('tiling_pattern_dropped');
+
+    const drawn = await scenePdf((doc2) => blackTile(doc2, {}));
+    await assertPdfjsDrawsAllContent(drawn, await PDFDocument.load(drawn));
   });
 
   it('accepts a shading pattern with six numbers for its /Matrix, and a tiling pattern with none', async () => {
