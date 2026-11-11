@@ -11,7 +11,8 @@
  *     build the same segments from a charstring or a `glyf` entry they read
  *     alike, so the two lists are the same edges, point for point;
  *   - `coverageDifference` measures any other pair exactly: the area inside
- *     one outline and not the other.
+ *     one outline and not the other, and how much of it is more than a
+ *     sliver along an edge.
  *
  * The measure is exact for the edges it is given, not an estimate over
  * sample lines. Sampling can be steered: a scanline that lands on a level
@@ -205,19 +206,44 @@ const crossing = (edge: Edge, y: number): number =>
 /**
  * The length of the line through `active` (each edge's `at` set, the list
  * sorted by it) that is inside one outline and not the other, by nonzero
- * winding.
+ * winding: all of it, and the part of it in unbroken runs longer than
+ * `wide`.
  */
-function differingLength(active: Edge[]): number {
-  let length = 0;
+function differingLength(active: Edge[], wide: number, into: { all: number; wide: number }): void {
   let first = 0;
   let second = 0;
+  let run = 0;
   for (let i = 0; i + 1 < active.length; i++) {
     const edge = active[i]!;
     if (edge.outline === 0) first += edge.winding;
     else second += edge.winding;
-    if ((first !== 0) !== (second !== 0)) length += active[i + 1]!.at - edge.at;
+    // Edges met at one place are taken together: between them is no length, and no end of a run.
+    if (active[i + 1]!.at === edge.at) continue;
+    if ((first !== 0) !== (second !== 0)) {
+      run += active[i + 1]!.at - edge.at;
+    } else {
+      into.all += run;
+      if (run > wide) into.wide += run;
+      run = 0;
+    }
   }
-  return length;
+  into.all += run;
+  if (run > wide) into.wide += run;
+}
+
+/** What `coverageDifference` measured. */
+export interface FillDifference {
+  /** The area inside one outline and not the other. */
+  area: number;
+  /** The part of it that level lines cross in unbroken runs longer than the width asked about. */
+  wide: number;
+}
+
+/** `edges` with x and y exchanged: what is tall becomes wide. */
+export function transposed(edges: OutlineEdges): OutlineEdges {
+  const out = edges.slice();
+  for (let i = 0; i < out.length; i += 2) [out[i], out[i + 1]] = [edges[i + 1]!, edges[i]!];
+  return out;
 }
 
 /**
@@ -231,15 +257,23 @@ function differingLength(active: Edge[]): number {
  * fixed, the length that differs is a linear function of the height, and
  * its value halfway up times the height of the strip is the strip's area.
  *
+ * `wide` asks one thing more: how much of that area lies where a level line
+ * crosses it in an unbroken run longer than `wide`. A difference that is a
+ * sliver along an upright edge has none; a hole has all of its area. Asked
+ * again of the outlines `transposed`, it tells a sliver along a level edge
+ * from a hole the same way, so the smaller of the two answers bounds what
+ * is neither.
+ *
  * `budget` is charged an edge for every one a strip is measured through and
  * for every crossing: an outline can be written to cross itself a great
  * many times, and no real glyph does.
  */
-export function coverageDifference(p: OutlineEdges, q: OutlineEdges, budget?: FontReadBudget): number {
+export function coverageDifference(p: OutlineEdges, q: OutlineEdges, budget?: FontReadBudget, wide = Infinity): FillDifference {
   const edges: Edge[] = [];
   risingEdges(p, 0, edges);
   risingEdges(q, 1, edges);
-  if (edges.length === 0) return 0;
+  const total: FillDifference = { area: 0, wide: 0 };
+  if (edges.length === 0) return total;
   edges.sort((a, b) => a.y0 - b.y0);
   const heights = new Float64Array(2 * edges.length);
   edges.forEach((edge, i) => {
@@ -248,7 +282,7 @@ export function coverageDifference(p: OutlineEdges, q: OutlineEdges, budget?: Fo
   });
   heights.sort();
 
-  let area = 0;
+  const length = { all: 0, wide: 0 };
   let next = 0;
   let active: Edge[] = [];
   const cuts: number[] = [];
@@ -294,9 +328,13 @@ export function coverageDifference(p: OutlineEdges, q: OutlineEdges, budget?: Fo
       for (const edge of active) edge.at = crossing(edge, middle);
       active.sort((a, b) => a.at - b.at);
       if (budget && c > 0) spendSteps(budget, active.length);
-      area += differingLength(active) * (to - from);
+      length.all = 0;
+      length.wide = 0;
+      differingLength(active, wide, length);
+      total.area += length.all * (to - from);
+      total.wide += length.wide * (to - from);
       from = to;
     }
   }
-  return area;
+  return total;
 }

@@ -2,7 +2,7 @@
  * The comparison of what two outlines fill (font-coverage.ts).
  */
 import { describe, expect, it } from 'vitest';
-import { coverageDifference, outlineEdges, sameEdges, samePath } from './font-coverage';
+import { coverageDifference, outlineEdges, sameEdges, samePath, transposed } from './font-coverage';
 import { FontProgramError, OP_CUBIC, OP_LINE, OP_MOVE, OP_QUAD, type GlyphPath, type Matrix } from './font-outline';
 
 const UNIT: Matrix = [1, 0, 0, 1, 0, 0];
@@ -10,7 +10,7 @@ const UNIT: Matrix = [1, 0, 0, 1, 0, 0];
 const rect = (x0: number, y0: number, x1: number, y1: number, hole = false): GlyphPath => (hole
   ? [OP_MOVE, x0, y0, OP_LINE, x0, y1, OP_LINE, x1, y1, OP_LINE, x1, y0]
   : [OP_MOVE, x0, y0, OP_LINE, x1, y0, OP_LINE, x1, y1, OP_LINE, x0, y1]);
-const difference = (p: GlyphPath, q: GlyphPath) => coverageDifference(outlineEdges(p, UNIT), outlineEdges(q, UNIT));
+const difference = (p: GlyphPath, q: GlyphPath) => coverageDifference(outlineEdges(p, UNIT), outlineEdges(q, UNIT)).area;
 
 describe('outlines are cut into closed, straight edges', () => {
   it('closes each contour and drops edges of no length', () => {
@@ -68,7 +68,7 @@ describe('the difference is the area one outline fills and the other does not', 
     // top edge exactly where a 48th of the glyph's height used to put a scanline.
     const sign = [...rect(455, 716, 656, 917), ...rect(77, 591, 1035, 792), ...rect(455, 317, 656, 518)];
     const [exact, written] = [1 / 2048, 0.000488281];
-    const apart = coverageDifference(outlineEdges(sign, [exact, 0, 0, exact, 0, 0]), outlineEdges(sign, [written, 0, 0, written, 0, 0]));
+    const apart = coverageDifference(outlineEdges(sign, [exact, 0, 0, exact, 0, 0]), outlineEdges(sign, [written, 0, 0, written, 0, 0])).area;
     expect(apart).toBeLessThan(1e-6);
     expect(sameEdges(outlineEdges(sign, [exact, 0, 0, exact, 0, 0]), outlineEdges(sign, [written, 0, 0, written, 0, 0]), exact)).toBe(true);
   });
@@ -102,6 +102,37 @@ describe('the difference is the area one outline fills and the other does not', 
     coverageDifference(outlineEdges(bars, UNIT), [], budget);
     expect(budget.steps).toBeLessThan(900_000);
     expect(() => coverageDifference(outlineEdges(bars, UNIT), [], { steps: 1000 })).toThrow(FontProgramError);
+  });
+});
+
+describe('a sliver along an edge is told from a hole', () => {
+  const wideOf = (p: GlyphPath, q: GlyphPath, width: number, turn = false) => {
+    const [a, b] = [outlineEdges(p, UNIT), outlineEdges(q, UNIT)];
+    return coverageDifference(turn ? transposed(a) : a, turn ? transposed(b) : b, undefined, width).wide;
+  };
+  const box = rect(0, 0, 1, 1);
+
+  it('by how long the runs are that level lines, or upright ones, cross it in', () => {
+    // One side moved out by 0.003: a sliver 1 tall and 0.003 across.
+    const moved = rect(0, 0, 1.003, 1);
+    expect(difference(moved, box)).toBeCloseTo(0.003, 9);
+    expect(wideOf(moved, box, 0.005)).toBe(0);
+    expect(wideOf(moved, box, 0.005, true)).toBeCloseTo(0.003, 9);
+    // The top moved up instead: thin the other way.
+    const raised = rect(0, 0, 1, 1.003);
+    expect(wideOf(raised, box, 0.005)).toBeCloseTo(0.003, 9);
+    expect(wideOf(raised, box, 0.005, true)).toBe(0);
+    // A hole of the same area is wide both ways.
+    const holed = [...box, ...rect(0.4, 0.4, 0.46, 0.45, true)];
+    expect(difference(holed, box)).toBeCloseTo(0.003, 9);
+    expect(wideOf(holed, box, 0.005)).toBeCloseTo(0.003, 9);
+    expect(wideOf(holed, box, 0.005, true)).toBeCloseTo(0.003, 9);
+  });
+
+  it('counting a run that a coinciding edge divides as one run', () => {
+    // Two holes side by side, each 0.004 across: one run of 0.008.
+    const holed = [...box, ...rect(0.4, 0.4, 0.404, 0.5, true), ...rect(0.404, 0.4, 0.408, 0.5, true)];
+    expect(wideOf(holed, box, 0.005)).toBeCloseTo(0.0008, 9);
   });
 });
 

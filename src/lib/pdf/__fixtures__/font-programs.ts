@@ -129,6 +129,7 @@ const TYPE2_OPS: Record<string, number[]> = {
   endchar: [14], hstemhm: [18], hintmask: [19], cntrmask: [20], rmoveto: [21], hmoveto: [22], vstemhm: [23], rcurveline: [24],
   rlinecurve: [25], vvcurveto: [26], hhcurveto: [27], callgsubr: [29], vhcurveto: [30], hvcurveto: [31],
   dup: [12, 27], exch: [12, 28], drop: [12, 18], roll: [12, 30], random: [12, 23],
+  hflex: [12, 34], flex: [12, 35], hflex1: [12, 36], flex1: [12, 37],
 };
 const TYPE1_OPS: Record<string, number[]> = {
   hstem: [1], vstem: [3], vmoveto: [4], rlineto: [5], hlineto: [6], vlineto: [7], rrcurveto: [8], closepath: [9], callsubr: [10],

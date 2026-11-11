@@ -169,6 +169,28 @@ describe('a glyph the two fill differently inside one control box is refused', (
     expect(await verdict(content, cff(padded('hintmask', Uint8Array.of(0xff))))).toMatchObject(accepted);
   });
 
+  // pdf.js's outline ends a `flex1` curve level with its fifth point,
+  // FreeType level with its start: the rest of the contour is 6 units to
+  // one side, a sliver 0.006 em across down the glyph's right side.
+  // FontAwesome's icons hold such curves, and their slivers are accepted.
+  it('accepts a sliver along an edge, as pdf.js\'s reading of `flex1` leaves one', async () => {
+    const flexed: Charstring = [100, 0, 'rmoveto', 800, 0, 'rlineto', 0, 100, 1, 100, 1, 100, 1, 100, 1, 100, 100, 'flex1', -800, 0, 'rlineto', 'endchar'];
+    const result = await verdict(show('(B)'), cff(flexed));
+    expect(result).toMatchObject(accepted);
+    // The same curve with a fifth point 60 units out is no sliver.
+    const far: Charstring = [100, 0, 'rmoveto', 800, 0, 'rlineto', 0, 100, 15, 100, 15, 100, 15, 100, 15, 100, 100, 'flex1', -800, 0, 'rlineto', 'endchar'];
+    expect(await verdict(show('(B)'), cff(far))).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+  });
+
+  it('but not thin slats that add up to more than a sliver', async () => {
+    // Twelve slats 0.004 em high across the rectangle, cut by pdf.js alone: 0.0384 of an em square.
+    const slats: Charstring = [];
+    for (let i = 0; i < 12; i++) slats.push(i === 0 ? 0 : 0, i === 0 ? -600 : 46, 'rmoveto', 0, 4, 'rlineto', 800, 0, 'rlineto', 0, -4, 'rlineto', -800, 0, 'rlineto');
+    const blinds: Charstring = [...stems, 'hstemhm', ...stems, 'hintmask', Uint8Array.of(0xff), ...type2Box(), 1, 2, 'hintmask', Uint8Array.of(14, 14), ...slats, 'endchar'];
+    const result = await verdict(show('(B)'), cff(blinds));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+  });
+
   // Nor does it depend on where the difference lies: a glyph 8 ems tall
   // with a hole 0.15 em high, which 48 lines through the glyph passed over.
   it('wherever in a tall glyph the difference lies', async () => {

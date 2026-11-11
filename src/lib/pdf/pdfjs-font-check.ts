@@ -32,7 +32,8 @@
  *   reaches, inside one box. On real fonts the two outlines are the same
  *   segments, point for point, which is told first and is all most glyphs
  *   cost; any other pair may differ by GLYPH_AREA_TOLERANCE of an em
- *   square, measured exactly, and by no more however long the outline is;
+ *   square, measured exactly, and past that only by a sliver along its
+ *   edges (GLYPH_SLIVER_WIDTH), never by more for a longer outline;
  * - a shown glyph that cannot be compared refuses it too
  *   (`font_glyph_unreadable`): its program is one the readers do not read
  *   as FreeType does, pdf.js built no outline for it, or the font cannot be
@@ -99,7 +100,7 @@ import {
 } from 'pdf-lib';
 import { withPdfDecodeBudget } from './decode-limits';
 import { CffProgram } from './font-cff';
-import { coverageDifference, outlineEdges, sameEdges, samePath } from './font-coverage';
+import { coverageDifference, outlineEdges, sameEdges, samePath, transposed } from './font-coverage';
 import {
   FONT_READ_STEP_BUDGET, FontProgramError, OP_CUBIC, OP_LINE, OP_MOVE, OP_QUAD, pathBox, type FontReadBudget, type GlyphBox,
   type GlyphPath, type Matrix,
@@ -120,12 +121,28 @@ export const GLYPH_BOX_TOLERANCE = 0.02;
 export const GLYPH_AREA_TOLERANCE = 0.001;
 /**
  * How far apart, in ems, the matching points of two outlines made of the
- * same segments may be: a font unit (FreeType keeps a CFF or Type 1 outline
- * in whole units where pdf.js keeps it as written, and the two scale by
- * differently rounded matrices), and never more than this, a fiftieth of a
- * point at 10 points, whatever a font calls its unit.
+ * same segments may be: a fiftieth of a point at 10 points. It covers what
+ * the two legitimately part by: FreeType keeps a CFF or Type 1 outline in
+ * whole units where pdf.js keeps it as written, the two scale by
+ * differently rounded matrices, and Ghostscript writes TrueType subsets
+ * whose left side bearing is a unit off the glyph's own. It is not a font
+ * unit, which a font could call anything.
  */
 export const GLYPH_POINT_TOLERANCE = 0.002;
+/**
+ * A difference that is a sliver: no wider than GLYPH_SLIVER_WIDTH of an em
+ * across (level lines, or upright ones, cross it in runs no longer than
+ * that), and GLYPH_SLIVER_AREA of an em square in all. pdf.js's own outline
+ * of a real glyph can part from FreeType's by one: it ends a `flex1` curve
+ * level with its fifth point where FreeType, and the browser drawing the
+ * font pdf.js rewrote, end it level with its start, and what follows in the
+ * contour is then a few units to one side (two of FontAwesome's 705 icons:
+ * 6 and 8 units of 1792 along a whole contour, 0.014 of an em square at
+ * most). A hole is not a sliver, however small its area is made, and thin
+ * slats that add up to more than this are refused for their sum.
+ */
+export const GLYPH_SLIVER_WIDTH = 0.005;
+export const GLYPH_SLIVER_AREA = 0.02;
 
 /** What a font rule found. */
 export interface FontFinding {
@@ -701,15 +718,17 @@ export class PdfjsFontCheck {
         // The boxes agree; what the outlines fill must too. Nearly always
         // they are the same segments, each point within a font unit of its
         // twin; when they are not, the area between them is measured.
-        const unit = Math.max(Math.abs(matrix[0]), Math.abs(matrix[1]), Math.abs(matrix[2]), Math.abs(matrix[3]));
-        const tolerance = Math.min(unit, GLYPH_POINT_TOLERANCE);
-        if (samePath(drawn, shift, outline, matrix, tolerance)) continue;
+        if (samePath(drawn, shift, outline, matrix, GLYPH_POINT_TOLERANCE)) continue;
         const edges = outlineEdges(outline, matrix);
         const drawnEdges = outlineEdges(drawn, IDENTITY, shift);
-        if (sameEdges(drawnEdges, edges, tolerance)) continue;
-        const difference = coverageDifference(drawnEdges, edges, this.budget);
+        if (sameEdges(drawnEdges, edges, GLYPH_POINT_TOLERANCE)) continue;
+        const { area: difference, wide } = coverageDifference(drawnEdges, edges, this.budget, GLYPH_SLIVER_WIDTH);
         if (difference > this.compared.largestDifference) this.compared.largestDifference = difference;
-        if (difference > GLYPH_AREA_TOLERANCE) {
+        // Past the plain allowance, only a sliver passes: thin across, one way or the other, and small in all.
+        const sliver = difference <= GLYPH_SLIVER_AREA && Math.min(
+          wide, wide <= GLYPH_AREA_TOLERANCE ? 0 : coverageDifference(transposed(drawnEdges), transposed(edges), this.budget, GLYPH_SLIVER_WIDTH).wide,
+        ) <= GLYPH_AREA_TOLERANCE;
+        if (difference > GLYPH_AREA_TOLERANCE && !sliver) {
           this.find(
             'font_glyph_differs',
             `glyph ${glyphId} of a ${original.kind} font: pdf.js and the font program fill different shapes, ${difference.toFixed(4)} of an em square apart`,
