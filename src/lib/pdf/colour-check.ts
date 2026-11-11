@@ -121,7 +121,9 @@ export type ColourSpaceShape = { components: number; tint: boolean; high?: numbe
  * resolves any other against the resources of whatever content is running,
  * PDFium does not), an abbreviation, a device space with parameters, an
  * /Indexed space over another (pdf.js looks a colour up twice, PDFium
- * paints black), an unknown family, anything malformed.
+ * paints black), a /Separation or /DeviceN space whose alternate is itself
+ * one, or an /Indexed space (pdf.js builds it; PDFium does not, and keeps
+ * the space and the colour it had), an unknown family, anything malformed.
  */
 export function colourSpaceShape(doc: PDFDocument, value: PDFObject | undefined, depth = 0): ColourSpaceShape | undefined {
   if (depth > MAX_SPACE_DEPTH) return undefined;
@@ -165,7 +167,9 @@ export function colourSpaceShape(doc: PDFDocument, value: PDFObject | undefined,
     }
     case 'Separation':
     case 'DeviceN': {
-      if (space.size() < 4 || !base(2) || !dictionaryOf(resolve(space.get(3)))) return undefined;
+      const alternate = space.size() < 4 ? undefined : base(2);
+      // An alternate that takes tints or an index: what PDFium calls a special space, and does not build under another.
+      if (!alternate || alternate.tint || alternate.high !== undefined || !dictionaryOf(resolve(space.get(3)))) return undefined;
       const names = resolve(space.get(1));
       if (family === 'Separation') return names instanceof PDFName ? { components: 1, tint: true } : undefined;
       const inks = names instanceof PDFArray ? names.asArray().map(resolve) : [];
@@ -483,6 +487,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
             if (fault !== undefined) refuse(fault);
           }
         }
+        if (!shape) refuse(`A /${family} colour space is not one viewers build alike`);
       }
       continue;
     }

@@ -632,6 +632,20 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     expect(await upload(build)).toEqual(REFUSED);
   });
 
+  // PDFium does not build a /Separation or /DeviceN space over an alternate
+  // that is itself one, or an /Indexed space, and keeps the colour it had:
+  // pdf.js (0, 0, 0), PDFium (255, 255, 255).
+  it.each<[string, ColourCase]>([
+    ['a /Separation space', spaceFill(() => separation(exponential([1], [1]), separation(exponential([0], [0]), 'DeviceGray', 'Other')), '1 g /CS0 cs 1 scn')],
+    ['an /Indexed space', spaceFill(() => separation(exponential([1], [1]), ['Indexed', 'DeviceGray', 1, PDFHexString.of('0000')]), '1 g /CS0 cs 1 scn')],
+    ['a /DeviceN space, under a /DeviceN space', spaceFill(() => ['DeviceN', ['A'], ['DeviceN', ['B'], 'DeviceGray', exponential([0], [0])], exponential([1], [1])], '1 g /CS0 cs 1 scn')],
+    ['a /Separation space, for an image', spaceImage(() => separation(exponential([1], [1]), separation(exponential([0], [0]), 'DeviceGray', 'Other')), [255])],
+  ])('refuses a spot colour whose alternate is %s', async (_name, build) => {
+    expect(await upload(build)).toEqual(REFUSED);
+    expect(await drawsAlike(build)).toMatch(/not one viewers build alike|tint transform/);
+    expect(await sealRefused(await colourPdf(build))).toBe(true);
+  });
+
   // pdf.js paints with the results a function has, zeros for the rest, and
   // reads the inputs it expects; PDFium sets no colour unless the function
   // takes a number for each colorant and gives one for each component.
