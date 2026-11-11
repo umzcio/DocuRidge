@@ -42,7 +42,9 @@
  *     has rules in colour-check.ts;
  *   - a function (`/FunctionType` 0, 2 or 3; Type 4 has rules of its own):
  *     its `/Domain` and `/Range` pairs of numbers, each pair in order; and
- *     by type what `functionFault` lists;
+ *     by type what `sampledFault`, `exponentialFault` and `stitchingFault`
+ *     list. How many values a function takes and gives where it is used
+ *     (`functionCounts`) is colour-check.ts's;
  *   - a Type3 font's `/FontMatrix`: six numbers (pdf.js falls back to
  *     thousandths, PDFium to whatever it read).
  *
@@ -111,8 +113,92 @@ function unclampedDomain(doc: PDFDocument, fn: PDFDict | undefined): [number, nu
   return type === 4 ? 'unfit' : undefined;
 }
 
-/** Bits per sample both viewers read a sampled function at. */
-const SAMPLE_BITS = new Set([1, 2, 4, 8, 12, 16, 24, 32]);
+/**
+ * Bits per sample both viewers read a sampled function at. Not 32: pdf.js
+ * gathers a sample in a 32-bit signed integer, so one of 2^31 or more is a
+ * negative number to it (black, where PDFium reads white).
+ */
+const SAMPLE_BITS = new Set([1, 2, 4, 8, 12, 16, 24]);
+/**
+ * How far apart, in the function's result, pdf.js's and PDFium's readings
+ * of a sampled function of several inputs may be between its samples
+ * (`readingsApart`): three steps of 255, what a tone may be off by at black
+ * and white elsewhere (icc-profile.ts).
+ */
+const SAMPLED_READING_TOLERANCE = 3 / 255;
+/** The most corner comparisons `readingsApart` makes for one function; a table that needs more is refused. */
+const MAX_SAMPLED_COMPARISONS = 4_000_000;
+
+/**
+ * Whether pdf.js and PDFium read a sampled function of two or more inputs
+ * more than SAMPLED_READING_TOLERANCE apart somewhere between its samples;
+ * `'too_many'` for a table too large to say.
+ *
+ * At a sample both read the same number. Between samples pdf.js
+ * interpolates over all the corners of the cell an input falls in (the
+ * product of the inputs, for a table that mixes two inks), and PDFium adds
+ * to the cell's first corner one difference along each input, as if the
+ * function were flat across the cell. The two agree along the cell's edges
+ * from that corner and part most at a far corner, where PDFium is short of
+ * the sample there by what the inputs do together. For a table that says
+ * "ink only where both inputs are full" (0 0 0 1) pdf.js paints 0.96 at
+ * 0.98 of each and PDFium nothing: a page of black to one is white to the
+ * other. Ghostscript samples the tint transform of a /DeviceN space into
+ * such a table, two samples an input, when it converts a page's colours;
+ * the ones whose inks do not mix read alike and pass, the others are drawn
+ * visibly lighter or darker by PDFium wherever two inks overlap, and are
+ * refused.
+ *
+ * The difference between the two readings is linear in each input, so its
+ * largest value in a cell is at one of the cell's corners: each corner is
+ * compared with what PDFium's sum comes to there, in the units of the
+ * result (`decode`, a low and a high end for each output).
+ */
+function readingsApart(
+  sample: (index: number) => number, size: readonly number[], outputs: number, decode: readonly number[],
+): boolean | 'too_many' {
+  const inputs = size.length;
+  const block: number[] = [1];
+  for (let i = 1; i < inputs; i++) block.push(block[i - 1]! * size[i - 1]!);
+  const cells = size.reduce((product, n) => product * (n - 1), 1);
+  if (inputs > 24 || cells * 2 ** inputs * outputs > MAX_SAMPLED_COMPARISONS) return 'too_many';
+  const at = new Array<number>(inputs).fill(0);
+  for (let cell = 0; cell < cells; cell++) {
+    let first = 0;
+    for (let i = 0; i < inputs; i++) first += at[i]! * block[i]!;
+    for (let corner = 3; corner < 2 ** inputs; corner++) {
+      // A corner one step along a single input is a sample both read.
+      if ((corner & (corner - 1)) === 0) continue;
+      let far = first;
+      for (let i = 0; i < inputs; i++) if ((corner >> i) & 1) far += block[i]!;
+      for (let j = 0; j < outputs; j++) {
+        const base = sample(first * outputs + j);
+        let summed = base;
+        for (let i = 0; i < inputs; i++) if ((corner >> i) & 1) summed += sample((first + block[i]!) * outputs + j) - base;
+        const apart = Math.abs((sample(far * outputs + j) - summed) * (decode[2 * j + 1]! - decode[2 * j]!));
+        if (!(apart <= SAMPLED_READING_TOLERANCE)) return true;
+      }
+    }
+    // The next cell: every input stops one short of its last sample.
+    for (let i = 0; i < inputs; i++) {
+      at[i] = at[i]! + 1;
+      if (at[i]! < size[i]! - 1) break;
+      at[i] = 0;
+    }
+  }
+  return false;
+}
+
+/** The samples of a sampled function, each from 0 to 1, read from `data` at `bits` bits each, high bit first. */
+function sampleReader(data: Uint8Array, bits: number): (index: number) => number {
+  const highest = 2 ** bits - 1;
+  if (bits === 8) return (index) => data[index]! / highest;
+  return (index) => {
+    let value = 0;
+    for (let bit = index * bits, end = bit + bits; bit < end; bit++) value = value * 2 + ((data[bit >> 3]! >> (7 - (bit & 7))) & 1);
+    return value / highest;
+  };
+}
 
 /**
  * What is wrong with a sampled (Type 0) function, or undefined. pdf.js sizes
@@ -121,8 +207,19 @@ const SAMPLE_BITS = new Set([1, 2, 4, 8, 12, 16, 24, 32]);
  * when a size is not a positive integer, when the bits are not ones it
  * reads, or when the data is shorter than the table. pdf.js clamps an input
  * to a `/Domain` pair and an output to a `/Range` pair low end first, PDFium
- * high end first, so a pair out of order is two different values. Decodes
- * the samples: run it under a decode budget.
+ * high end first, so a pair out of order is two different values. Beyond
+ * that, each seen with pdf.js 4.10.38 and PDFium:
+ *
+ *   - a `/Domain` pair has some width (pdf.js divides by it and paints
+ *     black for the result, PDFium reads the first sample);
+ *   - a `/Size` is 2 or more (for a single sample pdf.js reads the one
+ *     before the table, which is no number, PDFium the sample);
+ *   - an `/Encode` value is 0 or more (pdf.js brings a position below the
+ *     table back to its first sample, PDFium to its last).
+ *
+ * A function of two or more inputs has one rule more, where it is used
+ * (`sampledReadingsFault`). Decodes the samples: run it under a decode
+ * budget.
  */
 function sampledFault(doc: PDFDocument, dict: PDFDict, stream: PDFStream | undefined): string | undefined {
   const domain = numbersOf(doc, dict, 'Domain');
@@ -130,15 +227,18 @@ function sampledFault(doc: PDFDocument, dict: PDFDict, stream: PDFStream | undef
   if (domain === 'absent' || range === 'absent' || !domain?.length || !range?.length || !orderedPairs(domain) || !orderedPairs(range)) {
     return 'A sampled function\'s /Domain or /Range is not pairs of numbers, each in order';
   }
+  if (domain.some((value, i) => i % 2 === 1 && !(domain[i - 1]! < value))) return 'A sampled function\'s /Domain has a pair of no width';
   const inputs = domain.length / 2;
   const outputs = range.length / 2;
   const size = numbersOf(doc, dict, 'Size');
-  if (size === 'absent' || size?.length !== inputs || !size.every((n) => Number.isInteger(n) && n > 0)) {
-    return 'A sampled function\'s /Size is not one positive integer for each input';
+  if (size === 'absent' || size?.length !== inputs || !size.every((n) => Number.isInteger(n) && n > 1)) {
+    return 'A sampled function\'s /Size is not one integer of 2 or more for each input';
   }
   if (!absentOrCount(doc, dict, 'Encode', 2 * inputs) || !absentOrCount(doc, dict, 'Decode', 2 * outputs)) {
     return 'A sampled function\'s /Encode or /Decode is not two numbers for each input or output';
   }
+  const encode = numbersOf(doc, dict, 'Encode');
+  if (encode !== 'absent' && encode!.some((value) => !(value >= 0))) return 'A sampled function\'s /Encode reaches below its first sample';
   const bits = directNumber(dict, 'BitsPerSample');
   if (bits === undefined || !SAMPLE_BITS.has(bits)) return 'A sampled function\'s /BitsPerSample is not one viewers read alike';
   const needed = Math.ceil((size.reduce((product, n) => product * n, outputs) * bits) / 8);
@@ -146,6 +246,70 @@ function sampledFault(doc: PDFDocument, dict: PDFDict, stream: PDFStream | undef
   const samples = decodedAsPdfjs(doc, stream);
   if (!samples) return 'A sampled function\'s data cannot be decoded as pdf.js decodes it';
   return samples.length < needed ? 'A sampled function has fewer samples than its /Size says' : undefined;
+}
+
+/**
+ * What is wrong with the function `value` as one both viewers evaluate
+ * with two or more inputs, the tint transform of a /DeviceN space, or
+ * undefined: a sampled function they read differently between its samples
+ * (`readingsApart`). Asked where the function is used (colour-check.ts),
+ * not of every sampled function: the one of a function-based shading takes
+ * two inputs as well, and pdf.js never evaluates it. Undefined, too, for a
+ * function `sampledFault` refuses. Decodes the samples: run it under a
+ * decode budget.
+ */
+export function sampledReadingsFault(doc: PDFDocument, value: PDFObject | undefined): string | undefined {
+  const stream = value instanceof PDFRef ? doc.context.lookup(value) : value;
+  if (!(stream instanceof PDFStream) || kindNumber(doc, stream.dict, 'FunctionType') !== 0) return undefined;
+  const dict = stream.dict;
+  const size = numbersOf(doc, dict, 'Size');
+  const range = numbersOf(doc, dict, 'Range');
+  if (size === 'absent' || !size || size.length < 2 || sampledFault(doc, dict, stream) !== undefined) return undefined;
+  const decode = numbersOf(doc, dict, 'Decode');
+  const samples = decodedAsPdfjs(doc, stream)!;
+  const apart = readingsApart(sampleReader(samples, directNumber(dict, 'BitsPerSample')!), size, (range as number[]).length / 2, decode === 'absent' ? (range as number[]) : decode!);
+  if (apart === 'too_many') return 'A sampled function of several inputs has more samples than can be compared';
+  return apart ? 'A sampled function of several inputs is one viewers interpolate differently between its samples' : undefined;
+}
+
+/**
+ * How far outside its `/Range` pair a value of a Type 2 function may lie
+ * and count as inside: half a step of 255. Ghostscript writes 1.00021 for
+ * the black of a /Separation it converts, beside a `/Range` of 0 to 1.
+ */
+const RANGE_SLACK = 0.002;
+/** Functions inside stitching functions this check follows. */
+const MAX_FUNCTION_DEPTH = 8;
+
+/**
+ * The values a Type 2 function gives at the two ends of what it can be run
+ * over, one for each result, and its `/Range` when it has one; undefined
+ * when the function is not well formed without regard to `/Range`
+ * (`exponentialFault` says how). It is run over its `/Domain`, which takes
+ * in 0 to 1 and may reach further (a stitching function's `/Encode` or a
+ * shading's `/Domain` may run it to 5, as a repeating gradient does), so
+ * the power it raises its input to runs from 0, or from 1 when `/N` is 0,
+ * to that of the top of the `/Domain`.
+ */
+function exponentialSpan(doc: PDFDocument, dict: PDFDict): { from: number[]; to: number[]; range?: number[] | undefined } | undefined {
+  const domain = numbersOf(doc, dict, 'Domain');
+  const exponent = directNumber(dict, 'N');
+  const first = numbersOf(doc, dict, 'C0');
+  const second = numbersOf(doc, dict, 'C1');
+  const c0 = first === 'absent' ? [0] : first;
+  const c1 = second === 'absent' ? [1] : second;
+  if (domain === 'absent' || domain?.length !== 2 || !(domain[0]! <= 0 && domain[1]! >= 1)) return undefined;
+  if (exponent === undefined || !(exponent >= 0) || !c0?.length || c1?.length !== c0.length) return undefined;
+  const powers = [exponent === 0 ? 1 : 0, 1, domain[1]! ** exponent];
+  // Below 0 only a whole power is a number.
+  if (domain[0]! < 0 && Number.isInteger(exponent)) powers.push(domain[0]! ** exponent);
+  const [low, high] = [Math.min(...powers), Math.max(...powers)];
+  const range = numbersOf(doc, dict, 'Range');
+  return {
+    from: c0.map((value, i) => value + low * (c1[i]! - value)),
+    to: c0.map((value, i) => value + high * (c1[i]! - value)),
+    range: range === 'absent' ? undefined : range ?? [],
+  };
 }
 
 /**
@@ -164,8 +328,16 @@ function sampledFault(doc: PDFDocument, dict: PDFDict, stream: PDFStream | undef
  *     that domain holds, is no number);
  *   - `/C0` and `/C1`, where present, are numbers, at least one and as many
  *     in each (an absent one counts as its default, a single number);
- *   - `/Range`, if present, is a pair for each of them that holds both, so
- *     clamping to it changes nothing.
+ *   - `/Range`, if present, is a pair for each of them, in order, that
+ *     holds every value the function gives over its `/Domain`
+ *     (`exponentialSpan`), to within RANGE_SLACK, so clamping to it changes
+ *     nothing. Ghostscript also writes values far outside (`/C0 [0 -0.666
+ *     0.678 0]` beside `/Range [0 1 0 1 0 1 0 1]`, for a spot colour it
+ *     converts to CMYK whose conversion came to a negative amount of an
+ *     ink): pdf.js computes a /DeviceCMYK colour with the negative amount,
+ *     PDFium with the 0 the clamp leaves, and the paper of such a
+ *     separation is (255, 255, 164) to one and (255, 239, 115) to the
+ *     other. That is refused.
  */
 function exponentialFault(doc: PDFDocument, dict: PDFDict): string | undefined {
   const domain = numbersOf(doc, dict, 'Domain');
@@ -174,16 +346,105 @@ function exponentialFault(doc: PDFDocument, dict: PDFDict): string | undefined {
   }
   const exponent = directNumber(dict, 'N');
   if (exponent === undefined || !(exponent >= 0)) return 'A Type 2 function\'s /N is not a direct number of 0 or more';
-  const from = numbersOf(doc, dict, 'C0');
-  const to = numbersOf(doc, dict, 'C1');
-  const c0 = from === 'absent' ? [0] : from;
-  const c1 = to === 'absent' ? [1] : to;
-  if (!c0?.length || c1?.length !== c0.length) return 'A Type 2 function\'s /C0 and /C1 are not numbers, as many in each';
-  const range = numbersOf(doc, dict, 'Range');
-  if (range === 'absent') return undefined;
-  const holds = range?.length === 2 * c0.length
-    && c0.every((value, i) => range[2 * i]! <= Math.min(value, c1[i]!) && Math.max(value, c1[i]!) <= range[2 * i + 1]!);
-  return holds ? undefined : 'A Type 2 function\'s /Range is not a pair of numbers around each of its /C0 and /C1';
+  const span = exponentialSpan(doc, dict);
+  if (!span) return 'A Type 2 function\'s /C0 and /C1 are not numbers, as many in each';
+  const { from, to, range } = span;
+  if (range === undefined) return undefined;
+  if (range.length !== 2 * from.length || !orderedPairs(range)) return 'A Type 2 function\'s /Range is not a pair of numbers, in order, for each of its /C0 and /C1';
+  const holds = from.every((value, i) =>
+    range[2 * i]! - RANGE_SLACK <= Math.min(value, to[i]!) && Math.max(value, to[i]!) <= range[2 * i + 1]! + RANGE_SLACK);
+  return holds ? undefined : 'A Type 2 function\'s /Range does not hold the values it gives between its /C0 and /C1';
+}
+
+/** How many values a function takes and gives. */
+export interface FunctionCounts {
+  inputs: number;
+  outputs: number;
+}
+
+// What `functionCounts` and `outputBounds` found for a function's
+// dictionary; null while one is being worked out (a function that runs
+// itself) and for one that has none. A stitching function can name the same
+// parts again at every level, so each is worked out once.
+const countsFound = new WeakMap<PDFDict, FunctionCounts | null>();
+const boundsFound = new WeakMap<PDFDict, number[] | null>();
+
+/**
+ * How many values the function `value` (a dictionary, a stream, or a
+ * reference to one) takes and gives, as both viewers count them; undefined
+ * for what is no function of type 0, 2, 3 or 4, or is a stitching function
+ * whose parts do not each take one value and give as many as each other.
+ * pdf.js never counts: it reads the inputs it expects and writes the
+ * results the function has, into the colour it is building. PDFium refuses
+ * a function given another number of inputs than its `/Domain` has pairs,
+ * and sets no colour from one whose results are fewer than the colour's
+ * components.
+ */
+export function functionCounts(doc: PDFDocument, value: PDFObject | undefined, depth = 0): FunctionCounts | undefined {
+  const fn = functionDict(doc, value);
+  if (!fn || depth > MAX_FUNCTION_DEPTH) return undefined;
+  const known = countsFound.get(fn);
+  if (known !== undefined) return known ?? undefined;
+  countsFound.set(fn, null);
+  const pairs = (key: string): number | undefined => {
+    const numbers = numbersOf(doc, fn, key);
+    return numbers !== 'absent' && numbers?.length && numbers.length % 2 === 0 ? numbers.length / 2 : undefined;
+  };
+  const type = kindNumber(doc, fn, 'FunctionType');
+  let counts: FunctionCounts | undefined;
+  if (type === 0 || type === 4) {
+    const [inputs, outputs] = [pairs('Domain'), pairs('Range')];
+    if (inputs !== undefined && outputs !== undefined) counts = { inputs, outputs };
+  } else if (type === 2) {
+    const c0 = numbersOf(doc, fn, 'C0');
+    const outputs = c0 === 'absent' ? 1 : c0?.length;
+    if (outputs) counts = { inputs: 1, outputs };
+  } else if (type === 3) {
+    const raw = fn.get(N('Functions'));
+    const functions = raw instanceof PDFRef ? doc.context.lookup(raw) : raw;
+    const parts = functions instanceof PDFArray ? functions.asArray().map((part) => functionCounts(doc, part, depth + 1)) : [];
+    const outputs = parts[0]?.outputs;
+    if (outputs !== undefined && parts.every((part) => part?.inputs === 1 && part.outputs === outputs)) counts = { inputs: 1, outputs };
+  }
+  // A function too deep to follow may be one when it is reached from nearer.
+  if (counts || depth === 0) countsFound.set(fn, counts ?? null);
+  else countsFound.delete(fn);
+  return counts;
+}
+
+/**
+ * A low and a high end for each result of the function `value`, which no
+ * value either viewer computes from it lies outside; undefined when that
+ * cannot be said. A sampled and a calculator function are held to their
+ * `/Range` by both viewers; an exponential one runs between the values
+ * `exponentialSpan` gives; a stitching one gives what its parts give.
+ */
+function outputBounds(doc: PDFDocument, value: PDFObject | undefined, depth = 0): number[] | undefined {
+  const fn = functionDict(doc, value);
+  if (!fn || depth > MAX_FUNCTION_DEPTH) return undefined;
+  const known = boundsFound.get(fn);
+  if (known !== undefined) return known ?? undefined;
+  boundsFound.set(fn, null);
+  const type = kindNumber(doc, fn, 'FunctionType');
+  let bounds: number[] | undefined;
+  if (type === 0 || type === 4) {
+    const range = numbersOf(doc, fn, 'Range');
+    if (range !== 'absent' && range?.length && orderedPairs(range)) bounds = range;
+  } else if (type === 2) {
+    const span = exponentialSpan(doc, fn);
+    if (span) bounds = span.from.flatMap((low, i) => [Math.min(low, span.to[i]!), Math.max(low, span.to[i]!)]);
+  } else if (type === 3) {
+    const raw = fn.get(N('Functions'));
+    const functions = raw instanceof PDFRef ? doc.context.lookup(raw) : raw;
+    const parts = functions instanceof PDFArray ? functions.asArray().map((part) => outputBounds(doc, part, depth + 1)) : [];
+    const first = parts[0];
+    if (first && parts.every((part) => part?.length === first.length)) {
+      bounds = first.map((_end, i) => (i % 2 === 0 ? Math.min : Math.max)(...parts.map((part) => part![i]!)));
+    }
+  }
+  if (bounds || depth === 0) boundsFound.set(fn, bounds ?? null);
+  else boundsFound.delete(fn);
+  return bounds;
 }
 
 /**
@@ -191,13 +452,17 @@ function exponentialFault(doc: PDFDocument, dict: PDFDict): string | undefined {
  * runs `/Functions[i]` for the i-th interval `/Bounds` cuts and throws when
  * there is none, or reads a missing `/Encode` entry as undefined; PDFium
  * refuses the function unless `/Bounds` is one number short of `/Functions`
- * and `/Encode` has a pair for each. `/Encode` may not send a Type 2 or a
- * Type 4 function outside its own `/Domain`, to which PDFium alone clamps:
- * pdf.js evaluates either with the input as it comes (a calculator function
- * run through `/Encode [0 2]` gives the signer one colour and Chrome
- * another).
+ * and `/Encode` has a pair for each, and unless each part takes one value
+ * and all give as many (`functionCounts`). `/Encode` may not send a Type 2
+ * or a Type 4 function outside its own `/Domain`, to which PDFium alone
+ * clamps: pdf.js evaluates either with the input as it comes (a calculator
+ * function run through `/Encode [0 2]` gives the signer one colour and
+ * Chrome another). And a `/Range`, to which again only PDFium clamps the
+ * result (pdf.js paints a part's 1 where PDFium paints the 0.2 that
+ * `/Range [0 0.2]` leaves of it), must hold whatever the parts give
+ * (`outputBounds`).
  */
-function stitchingFault(doc: PDFDocument, dict: PDFDict): string | undefined {
+function stitchingFault(doc: PDFDocument, dict: PDFDict, depth = 0): string | undefined {
   const domain = numbersOf(doc, dict, 'Domain');
   if (domain === 'absent' || domain?.length !== 2 || !orderedPairs(domain)) {
     return 'A Type 3 function\'s /Domain is not two numbers in order';
@@ -218,7 +483,31 @@ function stitchingFault(doc: PDFDocument, dict: PDFDict): string | undefined {
       return 'A Type 3 function\'s /Encode reaches outside the /Domain of a function it runs';
     }
   }
-  return undefined;
+  const counts = functionCounts(doc, dict);
+  if (!counts) {
+    // A part that is at fault itself says more than that the parts do not fit.
+    for (const part of depth < MAX_FUNCTION_DEPTH ? (functions as PDFArray).asArray() : []) {
+      const target = part instanceof PDFRef ? doc.context.lookup(part) : part;
+      const partDict = dictionaryOf(target);
+      const fault = partDict ? functionFault(doc, partDict, target instanceof PDFStream ? target : undefined, depth + 1) : undefined;
+      if (fault) return fault;
+    }
+    return 'A Type 3 function runs functions that do not each take one value and give as many as each other';
+  }
+  const range = numbersOf(doc, dict, 'Range');
+  if (range === 'absent') return undefined;
+  const given = outputBounds(doc, dict);
+  const holds = range?.length === 2 * counts.outputs && orderedPairs(range) && given?.length === range.length
+    && range.every((end, i) => (i % 2 === 0 ? end - RANGE_SLACK <= given[i]! : given[i]! <= end + RANGE_SLACK));
+  return holds ? undefined : 'A Type 3 function\'s /Range does not hold the values its functions give';
+}
+
+/** What is wrong with a function of type 0, 2 or 3 by its own dictionary (`stream` when it is a stream's), or undefined. `depth` counts the stitching functions it was reached through. */
+function functionFault(doc: PDFDocument, dict: PDFDict, stream?: PDFStream, depth = 0): string | undefined {
+  const functionType = kindNumber(doc, dict, 'FunctionType');
+  return functionType === 0 ? sampledFault(doc, dict, stream)
+    : functionType === 2 ? exponentialFault(doc, dict)
+      : functionType === 3 ? stitchingFault(doc, dict, depth) : undefined;
 }
 
 /**
@@ -283,10 +572,7 @@ export function geometryFault(doc: PDFDocument, dict: PDFDict, stream?: PDFStrea
     const fault = shadingFault(doc, dict);
     if (fault) return fault;
   }
-  const functionType = kindNumber(doc, dict, 'FunctionType');
-  const fault = functionType === 0 ? sampledFault(doc, dict, stream)
-    : functionType === 2 ? exponentialFault(doc, dict)
-      : functionType === 3 ? stitchingFault(doc, dict) : undefined;
+  const fault = functionFault(doc, dict, stream);
   if (fault) return fault;
   if (subtype === N('Type3') || isPlainDict(resolve(dict.get(N('CharProcs'))))) {
     const matrix = numbersOf(doc, dict, 'FontMatrix');

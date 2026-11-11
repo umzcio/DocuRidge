@@ -91,6 +91,7 @@
 import {
   PDFArray, PDFBool, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRef, PDFStream, PDFString, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
+import { functionCounts, sampledReadingsFault } from './geometry-check';
 import { iccProfileFault } from './icc-profile';
 import { ResourceDrawError, decodedAsPdfjs, dictionaryOf, directNumbers, everyContainer, isPlainDict } from './pdf-values';
 import { postScriptFunctionFault } from './ps-function';
@@ -332,15 +333,31 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     const raw = resolve(dict.get(N('Function')));
     const functions = raw instanceof PDFArray ? raw.asArray().map(resolve) : [raw];
     const space = colourSpaceShape(doc, dict.get(N('ColorSpace')));
-    const outputs = raw instanceof PDFArray ? 1 : space && space !== 'pattern' ? space.components : undefined;
+    const components = space && space !== 'pattern' ? space.components : undefined;
+    const outputs = raw instanceof PDFArray ? 1 : components;
+    // One function of a result for each component, or an array of as many
+    // functions of one: pdf.js paints with whatever numbers it is given
+    // (black, for the components a function leaves out), PDFium nothing
+    // unless they are as many as the space takes.
+    const unfit = (): never => refuse('A shading\'s function does not take one number and give one for each component of its colour space');
     for (const fn of functions) {
       const domain = directNumbers(resolve(dictionaryOf(fn)?.get(N('Domain'))));
       if (domain && domain.length >= 2 && !(domain[0]! <= t0 && t1 <= domain[1]!)) {
         refuse('A shading\'s /Domain runs past its function\'s');
       }
-      checkCalculatorUse(fn, 1, outputs, t0, t1);
+      if (isType4(fn)) {
+        checkCalculatorUse(fn, 1, outputs, t0, t1);
+      } else if (fn !== undefined && outputs !== undefined) {
+        // Results past the last component are read by neither.
+        const counts = functionCounts(doc, fn);
+        if (counts?.inputs !== 1 || counts.outputs < outputs) unfit();
+      }
     }
+    if (raw instanceof PDFArray && components !== undefined && functions.length !== components) unfit();
   };
+
+  // What `sampledReadingsFault` found for each tint transform of several inputs.
+  const readings = new Map<PDFStream, string | undefined>();
 
   // An /Indexed space (see the module comment). Its lookup table is a
   // string, or a stream, which is decoded once.
@@ -446,7 +463,26 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
         const outputs = alternate && alternate !== 'pattern' ? alternate.components : undefined;
         const inks = resolve(array.get(1));
         const inputs = shape && shape !== 'pattern' ? shape.components : inks instanceof PDFArray ? inks.size() : 1;
-        checkCalculatorUse(resolve(array.get(3)), inputs, outputs, 0, 1);
+        const transform = resolve(array.get(3));
+        if (isType4(transform)) {
+          checkCalculatorUse(transform, inputs, outputs, 0, 1);
+        } else {
+          // A number in for each colorant and one out for each component of
+          // the alternate: with other counts pdf.js paints all the same
+          // (missing results are 0) and PDFium sets no colour. Results past
+          // the last component are read by neither.
+          const counts = functionCounts(doc, transform);
+          if (counts?.inputs !== inputs || outputs === undefined || counts.outputs < outputs) {
+            refuse('A tint transform does not take a number for each colorant and give one for each component of its alternate space');
+          }
+          // The one use in which both viewers evaluate a function of several
+          // inputs: a sampled one must then read alike in both between its samples.
+          if (inputs > 1 && transform instanceof PDFStream) {
+            if (!readings.has(transform)) readings.set(transform, sampledReadingsFault(doc, transform));
+            const fault = readings.get(transform);
+            if (fault !== undefined) refuse(fault);
+          }
+        }
       }
       continue;
     }

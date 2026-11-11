@@ -263,18 +263,30 @@ describe('geometry arrays: functions', () => {
   });
 
   // PDFium clamps a Type 2 function's results to /Range, and counts them by it; pdf.js never reads it.
-  it.each<[string, Record<string, unknown>, boolean]>([
-    ['0 to 1 around 0 and 1', { Range: [0, 1] }, true],
-    ['-1 to 2', { Range: [-1, 2] }, true],
-    ['a pair for each of three results', { C0: [0, 0, 0], C1: [1, 0.5, 0], Range: [0, 1, 0, 1, 0, 1] }, true],
-    ['0 to 0.2, which PDFium clamps to', { Range: [0, 0.2] }, false],
-    ['reversed', { Range: [1, 0] }, false],
-    ['two pairs for one result', { Range: [0, 1, 0, 1] }, false],
-    ['a name for a number', { Range: [0, 'x'] }, false],
-    ['empty', { Range: [] }, false],
-  ])('a Type 2 function\'s /Range: %s', async (_name, over, accepted) => {
-    const result = await verdict(tinting(() => exponential(over)));
-    expect(result).toBe(accepted ? 'ok' : 'A Type 2 function\'s /Range is not a pair of numbers around each of its /C0 and /C1');
+  it.each<[string, Record<string, unknown>, 'ok' | 'pairs' | 'holds']>([
+    ['0 to 1 around 0 and 1', { Range: [0, 1] }, 'ok'],
+    ['-1 to 2', { Range: [-1, 2] }, 'ok'],
+    ['a pair for each of three results', { C0: [0, 0, 0], C1: [1, 0.5, 0], Range: [0, 1, 0, 1, 0, 1] }, 'ok'],
+    // Ghostscript writes the black of a /Separation it converts to PDF/X so: [0 0.957051 1.00021 0], beside 0 to 1.
+    ['0 to 1 around a /C0 a rounding past it, as Ghostscript writes one', { C0: [1.00021], C1: [0], Range: [0, 1] }, 'ok'],
+    ['0 to 1 around a /C1 a hundredth past it', { C1: [1.01], Range: [0, 1] }, 'holds'],
+    // And a negative amount of an ink for a spot colour it converts to CMYK, which only PDFium clamps away.
+    ['0 to 1 around a /C0 far below it, as Ghostscript also writes one', { C0: [-0.666056], C1: [0], Range: [0, 1] }, 'holds'],
+    ['0 to 0.2, which PDFium clamps to', { Range: [0, 0.2] }, 'holds'],
+    // Run to 5 by a stitching function or a shading, it gives 1 where the clamp leaves 0.2 (pdf.js white, PDFium dark).
+    ['0 to 0.2 around both, under a /Domain that runs the function to 5', { Domain: [0, 5], C0: [0], C1: [0.2], Range: [0, 0.2] }, 'holds'],
+    ['0 to 1 around all a /Domain of 0 to 5 gives', { Domain: [0, 5], C0: [0], C1: [0.2], Range: [0, 1] }, 'ok'],
+    ['reversed', { Range: [1, 0] }, 'pairs'],
+    ['two pairs for one result', { Range: [0, 1, 0, 1] }, 'pairs'],
+    ['a name for a number', { Range: [0, 'x'] }, 'pairs'],
+    ['empty', { Range: [] }, 'pairs'],
+  ])('a Type 2 function\'s /Range: %s', async (_name, over, expected) => {
+    const messages = {
+      ok: 'ok',
+      pairs: 'A Type 2 function\'s /Range is not a pair of numbers, in order, for each of its /C0 and /C1',
+      holds: 'A Type 2 function\'s /Range does not hold the values it gives between its /C0 and /C1',
+    };
+    expect(await verdict(tinting(() => exponential(over)))).toBe(messages[expected]);
   });
 
   const stitching = (over: Record<string, unknown> = {}) => {
@@ -303,14 +315,39 @@ describe('geometry arrays: functions', () => {
     ['a /Domain reversed', { Domain: [1, 0] }, 'domain'],
     ['no /Domain', { Domain: undefined }, 'domain'],
     ['an /Encode that runs a Type 2 function past its /Domain, where PDFium alone clamps', { Encode: [0, 9, 0, 1] }, 'encode'],
+    ['a /Range that holds what its functions give', { Range: [0, 1] }, 'ok'],
+    ['a /Range a rounding short of it', { Range: [0, 0.9999] }, 'ok'],
+    // pdf.js (255, 255, 255), PDFium (51, 51, 51): only PDFium clamps a stitching function's result.
+    ['a /Range of 0 to 0.2, which PDFium clamps to', { Range: [0, 0.2] }, 'range'],
+    ['a /Range of two pairs for one result', { Range: [0, 1, 0, 1] }, 'range'],
+    ['a /Range reversed', { Range: [1, 0] }, 'range'],
+    ['a /Range short of what a function it runs to 5 gives', {
+      Functions: [exponential({ Domain: [0, 5], C1: [0.5] })], Bounds: [], Encode: [0, 5], Range: [0, 1],
+    }, 'range'],
+    ['functions of one result and of three', { Functions: [exponential(), exponential({ C0: [0, 0, 0], C1: [1, 1, 1] })] }, 'parts'],
   ])('a Type 3 function with %s', async (_name, over, expected) => {
     const messages: Record<string, string> = {
       ok: 'ok',
       fit: 'A Type 3 function\'s /Bounds and /Encode do not fit its /Functions',
       domain: 'A Type 3 function\'s /Domain is not two numbers in order',
       encode: 'A Type 3 function\'s /Encode reaches outside the /Domain of a function it runs',
+      range: 'A Type 3 function\'s /Range does not hold the values its functions give',
+      parts: 'A Type 3 function runs functions that do not each take one value and give as many as each other',
     };
     expect(await verdict(tinting(() => stitching(over)))).toBe(messages[expected]);
+  });
+
+  it('refuses a stitching function that runs one of two inputs, and one that runs itself', async () => {
+    const twoInputs: Build = (doc) => ({
+      ColorSpace: { CS0: ['Separation', 'Spot', 'DeviceGray', stitching({ Functions: [sampled(doc, { Domain: [0, 1, 0, 1], Size: [2, 2] }, new Uint8Array(4))], Bounds: [], Encode: [0, 1] })] },
+    });
+    expect(await verdict(twoInputs)).toMatch(/Type 3 function runs functions that do not each take one value/);
+    const itself: Build = (doc) => {
+      const ref = doc.context.nextRef();
+      doc.context.assign(ref, doc.context.obj({ FunctionType: 3, Domain: [0, 1], Functions: [ref], Bounds: [], Encode: [0, 1] }));
+      return { ColorSpace: { CS0: ['Separation', 'Spot', 'DeviceGray', ref] } };
+    };
+    expect(await verdict(itself)).toMatch(/Type 3 function runs functions that do not each take one value/);
   });
 
   /** A sampled function of two 8-bit samples, black then white. */
@@ -334,25 +371,83 @@ describe('geometry arrays: functions', () => {
     ['no /Size', { Size: undefined }, 'size'],
     ['a /Size of 2.5, which PDFium reads as 2', { Size: [2.5] }, 'size'],
     ['a /Size of 0', { Size: [0] }, 'size'],
+    // pdf.js (0, 0, 0), PDFium (255, 255, 255) or (128, 128, 128): pdf.js reads the sample before the only one.
+    ['a /Size of 1, for which pdf.js reads no number', { Size: [1] }, 'size'],
     ['two sizes for one input', { Size: [2, 1] }, 'size'],
     ['a string in /Size', { Size: [PDFString.of('2')] }, 'size'],
+    // pdf.js (0, 0, 0), PDFium (255, 255, 255): pdf.js divides by the width.
+    ['a /Domain pair of no width', { Domain: [0, 0] }, 'width'],
     ['an empty /Encode', { Encode: [] }, 'coding'],
     ['a name in /Decode', { Decode: ['x', 1] }, 'coding'],
     ['a /Decode of two pairs for one result', { Decode: [0, 1, 0, 1] }, 'coding'],
+    // pdf.js (255, 255, 255), PDFium (0, 0, 0): below the table pdf.js reads the first sample and PDFium the last.
+    ['an /Encode that reaches below the first sample', { Encode: [-5, 0] }, 'encode'],
+    ['an /Encode that reaches past the last sample, which both bring back to it', { Encode: [0, 10] }, 'ok'],
     ['no /BitsPerSample', { BitsPerSample: undefined }, 'bits'],
     ['3 bits a sample, which PDFium refuses', { BitsPerSample: 3 }, 'bits'],
+    // pdf.js (0, 0, 0), PDFium (255, 255, 255): a sample of 2^31 or more is a negative number to pdf.js.
+    ['32 bits a sample', { BitsPerSample: 32 }, 'bits'],
     ['more samples than its data holds, which pdf.js reads as 0', { Size: [3] }, 'short'],
     ['16 bits a sample over two bytes', { BitsPerSample: 16 }, 'short'],
   ])('a sampled function with %s', async (_name, over, expected) => {
     const messages: Record<string, string> = {
       ok: 'ok',
       pairs: 'A sampled function\'s /Domain or /Range is not pairs of numbers, each in order',
-      size: 'A sampled function\'s /Size is not one positive integer for each input',
+      size: 'A sampled function\'s /Size is not one integer of 2 or more for each input',
+      width: 'A sampled function\'s /Domain has a pair of no width',
       coding: 'A sampled function\'s /Encode or /Decode is not two numbers for each input or output',
+      encode: 'A sampled function\'s /Encode reaches below its first sample',
       bits: 'A sampled function\'s /BitsPerSample is not one viewers read alike',
       short: 'A sampled function has fewer samples than its /Size says',
     };
     expect(await verdict(tinting((doc) => sampled(doc, over)))).toBe(messages[expected]);
+  });
+
+  // Between its samples pdf.js interpolates a function of several inputs over
+  // all the corners of a cell, and PDFium adds one difference an input to the
+  // cell's first corner. Ink only where both are full (0 0 0 1): at 0.98 of
+  // each pdf.js paints (5, 5, 5) and PDFium (255, 255, 255).
+  describe('a sampled function of two inputs', () => {
+    const mixing = (samples: number[], over: Record<string, unknown> = {}): Build => (doc) => ({
+      ColorSpace: { CS0: ['DeviceN', ['InkA', 'InkB'], 'DeviceGray', sampled(doc, { Domain: [0, 1, 0, 1], Size: [2, 2], ...over }, new Uint8Array(samples))] },
+    });
+    const apart = 'A sampled function of several inputs is one viewers interpolate differently between its samples';
+    it.each<[string, number[], Record<string, unknown>, string]>([
+      ['ink only where both inputs are full', [255, 255, 255, 0], {}, apart],
+      ['paper only where both are full', [0, 0, 0, 255], {}, apart],
+      // What Ghostscript samples the tint transform of two inks that multiply into.
+      ['the product of two inks', [255, 128, 128, 64], {}, apart],
+      ['one input alone, the other ignored', [255, 0, 255, 0], {}, 'ok'],
+      ['the sum of two inks, which is flat across the cell', [0, 100, 100, 200], {}, 'ok'],
+      ['a table a rounding off flat, as Ghostscript writes one', [0, 100, 100, 202], {}, 'ok'],
+      ['one off flat by more', [0, 100, 100, 204], {}, apart],
+      ['a /Decode that stretches a rounding into more', [0, 100, 100, 202], { Decode: [0, 4], Range: [0, 4] }, apart],
+      ['three samples an input, flat in one cell and not in another', [0, 50, 100, 50, 100, 150, 100, 150, 255], { Size: [3, 3] }, apart],
+      ['three samples an input, flat throughout', [0, 50, 100, 50, 100, 150, 100, 150, 200], { Size: [3, 3] }, 'ok'],
+      ['4 bits a sample', [0x07, 0x7e], { BitsPerSample: 4 }, 'ok'],
+      ['4 bits a sample, not flat', [0x08, 0x80], { BitsPerSample: 4 }, apart],
+    ])('%s', async (_name, samples, over, expected) => {
+      expect(await verdict(mixing(samples, over))).toBe(expected);
+    });
+
+    it('leaves alone one that is the function of a function-based shading, which pdf.js never evaluates', async () => {
+      // Ghostscript writes a sampled function of two inputs for a PostScript shading of type 1.
+      const shading: Build = (doc) => ({
+        Shading: { Sh0: { ShadingType: 1, ColorSpace: 'DeviceGray', Function: sampled(doc, { Domain: [0, 1, 0, 1], Size: [2, 2] }, new Uint8Array([255, 255, 255, 0])) } },
+      });
+      expect(await verdict(shading)).toBe('ok');
+    });
+
+    it('refuses a table of more cells than it compares', async () => {
+      const inputs = 12;
+      const wide: Build = (doc) => ({
+        ColorSpace: {
+          CS0: ['DeviceN', Array.from({ length: inputs }, (_, i) => `Ink${i}`), 'DeviceGray',
+            sampled(doc, { Domain: Array.from({ length: inputs }, () => [0, 1]).flat(), Size: Array<number>(inputs).fill(3) }, new Uint8Array(3 ** inputs))],
+        },
+      });
+      expect(await verdict(wide)).toBe('A sampled function of several inputs has more samples than can be compared');
+    });
   });
 
   it('refuses a sampled function whose data pdf-lib cannot decode as pdf.js does', async () => {

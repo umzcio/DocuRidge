@@ -574,6 +574,47 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     expect(await upload(build)).toEqual(REFUSED);
   });
 
+  // pdf.js paints with the results a function has, zeros for the rest, and
+  // reads the inputs it expects; PDFium sets no colour unless the function
+  // takes a number for each colorant and gives one for each component.
+  describe('a function is held to the inputs and outputs of its use, whatever its type', () => {
+    const sampled = (doc: PDFDocument, samples: number[], dict: Record<string, unknown>) =>
+      stream(doc, new Uint8Array(samples), { FunctionType: 0, BitsPerSample: 8, ...dict });
+    it.each<[string, ColourCase, RegExp]>([
+      // Each: pdf.js (0, 0, 0) or (255, 0, 0), PDFium (255, 255, 255).
+      ['an exponential tint transform of one result over /DeviceRGB', spaceFill(() => separation(exponential([0], [0]), 'DeviceRGB'), '1 g /CS0 cs 1 scn'), /tint transform/],
+      ['a sampled one of one result over /DeviceRGB', spaceFill((doc) => separation(sampled(doc, [0, 0], { Domain: [0, 1], Range: [0, 1], Size: [2] }), 'DeviceRGB'), '1 g /CS0 cs 1 scn'), /tint transform/],
+      ['a sampled one of two inputs for one colorant', spaceFill((doc) => separation(sampled(doc, [255, 0, 255, 0], { Domain: [0, 1, 0, 1], Range: [0, 1], Size: [2, 2] })), '1 g /CS0 cs 1 scn'), /tint transform/],
+      ['an exponential one, of one input, for two colorants', spaceFill(() => ['DeviceN', ['A', 'B'], 'DeviceGray', exponential([1], [0])], '1 g /CS0 cs 1 1 scn'), /tint transform/],
+      ['a stitching one whose parts give one result, over /DeviceRGB', spaceFill(() => separation({
+        FunctionType: 3, Domain: [0, 1], Functions: [exponential([0], [0])], Bounds: [], Encode: [0, 1],
+      }, 'DeviceRGB'), '1 g /CS0 cs 1 scn'), /tint transform/],
+      ['a tint transform that is no function', spaceFill(() => separation({ FunctionType: 7 }), '1 g /CS0 cs 1 scn'), /tint transform/],
+      ['an axial shading in /DeviceRGB whose function gives one result', shadingCase(axialShading({ ColorSpace: 'DeviceRGB' })), /shading's function/],
+      ['a radial one', shadingCase(axialShading({ ShadingType: 3, Coords: [200, 200, 0, 200, 200, 150], ColorSpace: 'DeviceRGB' })), /shading's function/],
+      ['a shading whose sampled function takes two numbers', shadingCase((doc) => axialShading({
+        Function: sampled(doc, [0, 0, 0, 0], { Domain: [0, 1, 0, 1], Range: [0, 1], Size: [2, 2] }),
+      })(doc)), /shading's function/],
+      ['a shading in /DeviceRGB with an array of two functions', shadingCase(axialShading({ ColorSpace: 'DeviceRGB', Function: [exponential([0], [0]), exponential([0], [0])] })), /shading's function/],
+    ])('refuses %s', async (_name, build, message) => {
+      expect(await upload(build)).toEqual(REFUSED);
+      expect(await drawsAlike(build)).toMatch(message);
+      expect(await sealRefused(await colourPdf(build))).toBe(true);
+    });
+
+    it.each<[string, ColourCase]>([
+      ['a tint transform of three results over /DeviceRGB', spaceFill(() => separation(exponential([1, 1, 1], [0, 0, 0]), 'DeviceRGB'), '/CS0 cs 1 scn')],
+      ['a sampled one, as Ghostscript writes a spot colour it converts', spaceFill((doc) => separation(sampled(doc, [255, 255, 255, 0, 0, 0], { Domain: [0, 1], Range: [0, 1, 0, 1, 0, 1], Size: [2] }), 'DeviceRGB'), '/CS0 cs 1 scn')],
+      // Results past the last component: both viewers take the first ones. pdf.js and PDFium (0, 0, 0).
+      ['a tint transform of three results over /DeviceGray', spaceFill(() => separation(exponential([1, 1, 1], [0, 0, 0])), '/CS0 cs 1 scn')],
+      ['a shading in /DeviceGray whose function gives three', shadingCase(axialShading({ Function: exponential([0, 1, 1], [0, 1, 1]) }))],
+      ['a shading in /DeviceRGB with a function for each component', shadingCase(axialShading({ ColorSpace: 'DeviceRGB', Function: [exponential([0], [0]), exponential([0], [0]), exponential([0], [0])] }))],
+      ['a shading in a spot colour, as Ghostscript writes one', shadingCase(axialShading({ ColorSpace: separation(exponential([1], [0])), Function: exponential([1], [1]) }))],
+    ])('accepts %s', async (_name, build) => {
+      expect(await ink(ok(await upload(build)).bytes)).toBeGreaterThan(0.99);
+    });
+  });
+
   it.each<[string, ColourCase]>([
     ['a /Lab colour', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 5 0 0 sc')],
     ['a /Lab image with no /Decode', spaceImage(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], Array.from({ length: 192 }, (_, i) => (i % 3 === 0 ? 0 : 128)))],
@@ -629,7 +670,7 @@ describe('an ExtGState transfer function only one viewer applies is refused', ()
     }, hidden)],
   ])('%s', async (_name, build) => {
     expect(await upload(build)).toEqual(REFUSED);
-    expect(await drawsAlike(build)).toMatch(/ExtGState|PostScript calculator function/);
+    expect(await drawsAlike(build)).toMatch(/ExtGState|PostScript calculator function|Type 3 function/);
   });
 
   // A function every viewer builds is still drawn three ways. pdf.js applies
