@@ -26,12 +26,13 @@
  * - one drawn and the other empty, or control boxes more than
  *   GLYPH_BOX_TOLERANCE of an em apart on any side, refuses the copy
  *   (`font_glyph_differs`);
- * - so does a difference in what the two outlines fill (font-coverage.ts)
- *   of more than GLYPH_AREA_TOLERANCE of an em square, past what whole
- *   font units allow. A control box says where a glyph is, not which glyph
- *   it is: a charstring can be written so that pdf.js cuts a hole FreeType
- *   never reaches, inside one box. On real fonts the two outlines are the
- *   same segments, and the difference is nothing;
+ * - so does a difference in what the two outlines fill (font-coverage.ts).
+ *   A control box says where a glyph is, not which glyph it is: a
+ *   charstring can be written so that pdf.js cuts a hole FreeType never
+ *   reaches, inside one box. On real fonts the two outlines are the same
+ *   segments, point for point, which is told first and is all most glyphs
+ *   cost; any other pair may differ by GLYPH_AREA_TOLERANCE of an em
+ *   square, measured exactly, and by no more however long the outline is;
  * - a shown glyph that cannot be compared refuses it too
  *   (`font_glyph_unreadable`): its program is one the readers do not read
  *   as FreeType does, pdf.js built no outline for it, or the font cannot be
@@ -69,10 +70,16 @@
  * a font whose embedded program it loaded. For one that is not embedded,
  * or that it fell back from, the signing page clips to nothing, where
  * PDFium, poppler and Ghostscript clip to a substitute font's glyphs: what
- * follows, up to the next `Q`, shows in one viewer only. For a Type3 font
- * the viewers part among themselves (pdf.js, PDFium and poppler paint the
- * glyphs and do not clip; Ghostscript clips everything away). Such text
- * refuses the copy (`clip_text_without_outlines`), wherever it is shown:
+ * is painted next, up to the `Q` that drops the clip, shows in one viewer
+ * only. So the copy is refused (`clip_text_without_outlines`) when anything
+ * is painted while such a clip is in force: from the `ET` that closes the
+ * text object to the restore of the graphics state it closed in. A clip
+ * nothing is painted under changes no viewer's page, and is accepted:
+ * fpdf2 and PyMuPDF write `q BT 7 Tr (...) Tj ET Q` for text asked for in
+ * a clipping mode and never used as a clip. For a Type3 font the viewers
+ * part among themselves at the text itself (pdf.js, PDFium and poppler
+ * paint the glyphs and do not clip; Ghostscript clips everything away), so
+ * such text is refused where it is shown. Both hold wherever the text is:
  * page content, forms, Type3 glyphs, pattern cells, with the font set by
  * `Tf` or by an ExtGState.
  *
@@ -92,7 +99,7 @@ import {
 } from 'pdf-lib';
 import { withPdfDecodeBudget } from './decode-limits';
 import { CffProgram } from './font-cff';
-import { coverageDifference, outlineEdges, outlineLength } from './font-coverage';
+import { coverageDifference, outlineEdges, sameEdges, samePath } from './font-coverage';
 import {
   FONT_READ_STEP_BUDGET, FontProgramError, OP_CUBIC, OP_LINE, OP_MOVE, OP_QUAD, pathBox, type FontReadBudget, type GlyphBox,
   type GlyphPath, type Matrix,
@@ -104,12 +111,21 @@ import { latin1, withIncrementalUpdate, type UpdateObject } from './pdf-update';
 /** How far apart, in ems, a side of two control boxes may be. */
 export const GLYPH_BOX_TOLERANCE = 0.02;
 /**
- * How much of an em square two outlines may fill differently, before what
- * FreeType's whole units allow. A full stop fills about ten times this;
- * over 10,959 glyphs of fonts from real tools the largest difference
- * measured was 2e-16.
+ * How much of an em square two outlines that are not the same segments may
+ * fill differently. A full stop fills about ten times this; over 10,959
+ * glyphs of fonts from real tools the largest difference measured was
+ * 2e-16. It is a fixed allowance: one that grew with the outline's length
+ * could be bought with outline that encloses nothing.
  */
 export const GLYPH_AREA_TOLERANCE = 0.001;
+/**
+ * How far apart, in ems, the matching points of two outlines made of the
+ * same segments may be: a font unit (FreeType keeps a CFF or Type 1 outline
+ * in whole units where pdf.js keeps it as written, and the two scale by
+ * differently rounded matrices), and never more than this, a fiftieth of a
+ * point at 10 points, whatever a font calls its unit.
+ */
+export const GLYPH_POINT_TOLERANCE = 0.002;
 
 /** What a font rule found. */
 export interface FontFinding {
@@ -185,7 +201,22 @@ interface TextState {
   mode: unknown;
   patternFill: boolean;
   patternStroke: boolean;
+  /** A clip of text pdf.js had no outlines for is in force: it clips to nothing, other viewers to glyphs. */
+  emptyClip: boolean;
 }
+
+/**
+ * Operators of pdf.js that put nothing on the canvas (those that set
+ * state, by their name, aside): building a path, clipping, moving text,
+ * marked content, the bounds of a form or a group. Any other paints, or is
+ * taken to.
+ */
+const NOT_PAINTING = [
+  'dependency', 'save', 'restore', 'transform', 'moveTo', 'lineTo', 'curveTo', 'curveTo2', 'curveTo3', 'closePath', 'rectangle',
+  'constructPath', 'endPath', 'clip', 'eoClip', 'beginText', 'endText', 'moveText', 'setLeadingMoveText', 'nextLine', 'markPoint',
+  'markPointProps', 'beginMarkedContent', 'beginMarkedContentProps', 'endMarkedContent', 'beginCompat', 'endCompat',
+  'paintFormXObjectBegin', 'paintFormXObjectEnd', 'beginGroup', 'endGroup',
+];
 
 const N = (name: string) => PDFName.of(name);
 const FONT_FILE_KEYS = ['FontFile', 'FontFile2', 'FontFile3'];
@@ -226,29 +257,47 @@ function readOriginal(data: Uint8Array): Original {
  */
 export function pdfjsGlyphPath(path: string): GlyphPath | undefined {
   const out: GlyphPath = [];
-  const token = /([MLQCZ])|(-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)|(\s+)|(.)/g;
-  let command = '';
-  let numbers: number[] = [];
-  const flush = (): boolean => {
-    const wanted = command === 'M' || command === 'L' ? 2 : command === 'Q' ? 4 : command === 'C' ? 6 : 0;
-    if (numbers.length !== wanted) return false;
-    if (wanted > 0) out.push(command === 'M' ? OP_MOVE : command === 'L' ? OP_LINE : command === 'Q' ? OP_QUAD : OP_CUBIC, ...numbers);
-    return true;
-  };
-  for (let match = token.exec(path); match; match = token.exec(path)) {
-    if (match[1]) {
-      if (!flush()) return undefined;
-      command = match[1];
-      numbers = [];
-    } else if (match[2]) {
-      const value = Number(match[2]);
-      if (!Number.isFinite(value) || command === '' || command === 'Z') return undefined;
-      numbers.push(value);
-    } else if (match[4]) {
-      return undefined;
+  const length = path.length;
+  // The command being read, and how many of its numbers are still to come.
+  let wanted = 0;
+  let i = 0;
+  while (i < length) {
+    const c = path.charCodeAt(i);
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c) {
+      i++;
+    } else if (c === 0x4d || c === 0x4c || c === 0x51 || c === 0x43 || c === 0x5a) {
+      // M, L, Q, C or Z: the command before it must have had all its numbers.
+      if (wanted !== 0) return undefined;
+      if (c !== 0x5a) {
+        out.push(c === 0x4d ? OP_MOVE : c === 0x4c ? OP_LINE : c === 0x51 ? OP_QUAD : OP_CUBIC);
+        wanted = c === 0x51 ? 4 : c === 0x43 ? 6 : 2;
+      }
+      i++;
+    } else {
+      // A number: an optional minus, digits with at most one point, an optional exponent.
+      const start = i;
+      if (c === 0x2d) i++;
+      let digits = 0;
+      while (i < length && path.charCodeAt(i) >= 0x30 && path.charCodeAt(i) <= 0x39) (i++, digits++);
+      if (i < length && path.charCodeAt(i) === 0x2e) {
+        i++;
+        while (i < length && path.charCodeAt(i) >= 0x30 && path.charCodeAt(i) <= 0x39) (i++, digits++);
+      }
+      if (digits === 0) return undefined;
+      if (i < length && path.charCodeAt(i) === 0x65) {
+        i++;
+        if (i < length && (path.charCodeAt(i) === 0x2d || path.charCodeAt(i) === 0x2b)) i++;
+        const exponent = i;
+        while (i < length && path.charCodeAt(i) >= 0x30 && path.charCodeAt(i) <= 0x39) i++;
+        if (i === exponent) return undefined;
+      }
+      const value = Number(path.slice(start, i));
+      if (wanted === 0 || !Number.isFinite(value)) return undefined;
+      out.push(value);
+      wanted--;
     }
   }
-  return flush() ? out : undefined;
+  return wanted === 0 ? out : undefined;
 }
 
 const IDENTITY: Matrix = [1, 0, 0, 1, 0, 0];
@@ -349,6 +398,7 @@ export class PdfjsFontCheck {
   readonly compared = { fonts: 0, glyphs: 0, largestDifference: 0 };
 
   private readonly showOps: Set<number>;
+  private readonly notPainting: Set<number>;
   private readonly used = new Map<string, FontUse>();
   private probes: Probe[] = [];
   private realPages: number | null = null;
@@ -357,6 +407,7 @@ export class PdfjsFontCheck {
   /** `ops` is pdf.js's `OPS` table; `doc` the document as pdf-lib loaded it, which is read, never changed. */
   constructor(private readonly ops: Record<string, number>, private readonly doc: PDFDocument) {
     this.showOps = new Set([ops.showText!, ops.showSpacedText!, ops.nextLineShowText!, ops.nextLineSetSpacingShowText!]);
+    this.notPainting = new Set(Object.entries(ops).filter(([name]) => name.startsWith('set') || NOT_PAINTING.includes(name)).map(([, fn]) => fn));
   }
 
   private find(kind: FontFinding['kind'], detail: string): void {
@@ -443,12 +494,23 @@ export class PdfjsFontCheck {
    */
   private readList(objs: CommonObjs, list: OperatorListIR, patterned: boolean): void {
     const { ops } = this;
-    let state: TextState = { font: null, mode: 0, patternFill: patterned, patternStroke: patterned };
+    let state: TextState = { font: null, mode: 0, patternFill: patterned, patternStroke: patterned, emptyClip: false };
     const stack: TextState[] = [];
+    // Text shown as a clip in a font without outlines, in a text object
+    // still open. pdf.js holds such text for the whole canvas, not in the
+    // graphics state, and clips to it at the next `ET`.
+    const pending = { emptyClip: false };
     for (let i = 0; i < list.fnArray.length; i++) {
       const fn = list.fnArray[i]!;
       const args = list.argsArray[i] as unknown[] | null;
-      if (fn === ops.save || fn === ops.paintFormXObjectBegin) {
+      if (state.emptyClip && !this.notPainting.has(fn) && !(this.showOps.has(fn) && (state.mode === 3 || state.mode === 7))) {
+        this.find('clip_text_without_outlines', 'content painted under a clip of text shown in a font pdf.js has no outlines for');
+        return;
+      }
+      if (fn === ops.endText) {
+        if (pending.emptyClip) state.emptyClip = true;
+        pending.emptyClip = false;
+      } else if (fn === ops.save || fn === ops.paintFormXObjectBegin) {
         stack.push({ ...state });
       } else if (fn === ops.restore || fn === ops.paintFormXObjectEnd) {
         state = stack.pop() ?? state;
@@ -473,12 +535,13 @@ export class PdfjsFontCheck {
       } else if (fn === ops.setStrokeRGBColor || fn === ops.setStrokeTransparent) {
         state.patternStroke = false;
       } else if (this.showOps.has(fn)) {
-        this.readText(objs, state, Array.isArray(args?.[0]) ? args[0] as unknown[] : []);
+        if (this.readText(objs, state, Array.isArray(args?.[0]) ? args[0] as unknown[] : [])) pending.emptyClip = true;
       }
     }
   }
 
-  private readText(objs: CommonObjs, state: TextState, shown: unknown[]): void {
+  /** Note the glyphs one text operator shows; true when they are a clip pdf.js has no outlines for. */
+  private readText(objs: CommonObjs, state: TextState, shown: unknown[]): boolean {
     const name = state.font;
     const value = name !== null && objs.has(name) ? objs.get(name) : null;
     const font = value !== null && typeof value === 'object' ? value as PdfjsFont : null;
@@ -486,11 +549,11 @@ export class PdfjsFontCheck {
     // Any mode but fill, stroke, both or neither adds the text to the clip in pdf.js.
     const { mode } = state;
     const clips = !(mode === 0 || mode === 1 || mode === 2 || mode === 3);
-    if (clips && !hasOutlines) {
-      this.find('clip_text_without_outlines', `text shown in clipping mode ${String(mode)} in a font pdf.js has no outlines for`);
-      return;
+    if (clips && font?.isType3Font) {
+      this.find('clip_text_without_outlines', `text shown in clipping mode ${String(mode)} in a Type3 font`);
+      return false;
     }
-    if (!hasOutlines || name === null) return;
+    if (!hasOutlines || name === null) return clips;
     const asPath = clips || state.patternFill || state.patternStroke;
     let use = this.used.get(name);
     if (!use) this.used.set(name, (use = { font: font!, glyphs: new Map() }));
@@ -516,6 +579,7 @@ export class PdfjsFontCheck {
       if (asPath) noted.asPath = true;
       else noted.asText = true;
     }
+    return false;
   }
 
   // ----- comparing -----
@@ -634,14 +698,18 @@ export class PdfjsFontCheck {
           );
           return;
         }
-        // The boxes agree; what the outlines fill must too. FreeType keeps a
-        // CFF or Type 1 outline in whole font units where pdf.js keeps it as
-        // written, so each point may sit up to a unit apart.
-        const edges = outlineEdges(outline, matrix);
-        const difference = coverageDifference(outlineEdges(drawn, IDENTITY, shift), edges);
-        if (difference > this.compared.largestDifference) this.compared.largestDifference = difference;
+        // The boxes agree; what the outlines fill must too. Nearly always
+        // they are the same segments, each point within a font unit of its
+        // twin; when they are not, the area between them is measured.
         const unit = Math.max(Math.abs(matrix[0]), Math.abs(matrix[1]), Math.abs(matrix[2]), Math.abs(matrix[3]));
-        if (difference > GLYPH_AREA_TOLERANCE + 2 * unit * outlineLength(edges)) {
+        const tolerance = Math.min(unit, GLYPH_POINT_TOLERANCE);
+        if (samePath(drawn, shift, outline, matrix, tolerance)) continue;
+        const edges = outlineEdges(outline, matrix);
+        const drawnEdges = outlineEdges(drawn, IDENTITY, shift);
+        if (sameEdges(drawnEdges, edges, tolerance)) continue;
+        const difference = coverageDifference(drawnEdges, edges, this.budget);
+        if (difference > this.compared.largestDifference) this.compared.largestDifference = difference;
+        if (difference > GLYPH_AREA_TOLERANCE) {
           this.find(
             'font_glyph_differs',
             `glyph ${glyphId} of a ${original.kind} font: pdf.js and the font program fill different shapes, ${difference.toFixed(4)} of an em square apart`,

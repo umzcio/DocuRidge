@@ -144,6 +144,45 @@ describe('a glyph the two fill differently inside one control box is refused', (
   it('accepts the same glyph when both read the mask, and both cut the hole', async () => {
     expect(await verdict(show('(B)'), cff(hinted('hintmask', Uint8Array.of(0xff))))).toMatchObject(accepted);
   });
+
+  // The allowance does not grow with the outline: 96 runs along the
+  // rectangle's top edge and back add 154 ems of outline and no area.
+  // pdf.js 0.00 in the hole, PDFium 1.00, for text that fills and text that clips.
+  const runs = (trips: number): Charstring => {
+    const out: Charstring = [];
+    for (let done = 0; done < trips; done += 12) {
+      for (let i = 0; i < Math.min(12, trips - done); i++) out.push(800, 0, -800, 0);
+      out.push('rlineto');
+    }
+    return out;
+  };
+  const padded = (...second: Charstring): Charstring =>
+    [...stems, 'hstemhm', ...stems, 'hintmask', Uint8Array.of(0xff), ...type2Box(), ...runs(96), ...second, ...hole];
+
+  it.each([
+    ['filled', show('(B)')],
+    ['shown as a clip', 'q BT 7 Tr /F1 100 Tf 1 0 0 1 100 500 Tm (B) Tj ET 0 g 0 0 600 800 re f Q'],
+  ])('however much outline that encloses nothing the glyph carries, %s', async (_name, content) => {
+    const result = await verdict(content, cff(padded(1, 2, 'hintmask', Uint8Array.of(14, 14))));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/fill different shapes, 0\.1\d+ of an em square apart/);
+    expect(await verdict(content, cff(padded('hintmask', Uint8Array.of(0xff))))).toMatchObject(accepted);
+  });
+
+  // Nor does it depend on where the difference lies: a glyph 8 ems tall
+  // with a hole 0.15 em high, which 48 lines through the glyph passed over.
+  it('wherever in a tall glyph the difference lies', async () => {
+    const TALL = [100, 0, 900, 8000] as const;
+    const low: Charstring = [100, 260 - 8000, 'rmoveto', 0, 150, 'rlineto', 600, 0, 'rlineto', 0, -150, 'rlineto', 'endchar'];
+    const tall = (...second: Charstring): Charstring =>
+      [...stems, 'hstemhm', ...stems, 'hintmask', Uint8Array.of(0xff), ...type2Box(TALL), ...second, ...low];
+    const content = '0 g BT /F1 60 Tf 1 0 0 1 100 100 Tm (B) Tj ET';
+    const result = await verdict(content, cff(tall(1, 2, 'hintmask', Uint8Array.of(14, 14))));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/fill different shapes, 0\.09\d* of an em square apart/);
+    expect(await verdict(content, cff(tall('hintmask', Uint8Array.of(0xff))))).toMatchObject(accepted);
+    expect(await verdict(content, cff([...type2Box(TALL), 'endchar']))).toMatchObject(accepted);
+  });
 });
 
 describe('a TrueType glyph pdf.js\'s repair empties where FreeType draws it is refused', () => {
@@ -173,7 +212,7 @@ describe('a TrueType glyph pdf.js\'s repair empties where FreeType draws it is r
   });
 });
 
-describe('text that clips in a font pdf.js has no outlines for is refused', () => {
+describe('painting under a clip of text in a font pdf.js has no outlines for is refused', () => {
   /** Clip to a large glyph, then fill the page: pdf.js clips everything away, PDFium fills the glyph. */
   const CLIP = 'q BT 7 Tr /F1 600 Tf 1 0 0 1 20 200 Tm (W) Tj ET 0 g 0 0 600 800 re f Q';
   const junk = (doc: PDFDocument): PDFRef => doc.context.register(doc.context.obj({
@@ -192,12 +231,39 @@ describe('text that clips in a font pdf.js has no outlines for is refused', () =
   });
 
   it.each(['4', '5', '6', '7'])('in mode %s', async (mode) => {
-    const result = await verdict(`BT ${mode} Tr /F1 10 Tf (W) Tj ET`, (doc) => ({ Font: { F1: helveticaFont(doc) } }));
+    const result = await verdict(`BT ${mode} Tr /F1 10 Tf (W) Tj ET 0 0 10 10 re f`, (doc) => ({ Font: { F1: helveticaFont(doc) } }));
     expect(result).toMatchObject({ kind: 'clip_text_without_outlines', ...refused });
   });
 
+  it.each([
+    ['a fill', '0 0 600 800 re f'],
+    ['a stroke', '0 0 600 800 re S'],
+    ['text', 'BT 0 Tr /F1 10 Tf (W) Tj ET'],
+    ['a shading', '/Sh0 sh'],
+    ['a fill inside a nested state', 'q 0 0 600 800 re f Q'],
+  ])('by %s', async (_name, painted) => {
+    const result = await verdict(`q BT 7 Tr /F1 600 Tf 1 0 0 1 20 200 Tm (W) Tj ET 0 g ${painted} Q`, (doc) => ({
+      Font: { F1: helveticaFont(doc) },
+      Shading: { Sh0: { ShadingType: 2, ColorSpace: 'DeviceGray', Coords: [0, 0, 600, 0], Function: { FunctionType: 2, Domain: [0, 1], C0: [0], C1: [0], N: 1 } } },
+    }));
+    expect(result).toMatchObject({ kind: 'clip_text_without_outlines', ...refused });
+  });
+
+  // fpdf2 (`text_mode = 'CLIP'`) and PyMuPDF (`render_mode` 4 to 7) write
+  // the text between `q` and `Q` with nothing after it: the clip is dropped
+  // before anything is painted, and every viewer draws the same page.
+  it.each([
+    ['text shown as a clip and dropped at once', 'q BT 7 Tr /F1 12 Tf 30 700 Td (Clip mode text) Tj ET Q 0 g 100 100 200 200 re f'],
+    ['with a state saved and restored under the clip', 'q BT 7 Tr /F1 12 Tf 30 700 Td (W) Tj ET q 1 0 0 1 5 5 cm 0 0 10 10 re W n Q Q 0 g 100 100 200 200 re f'],
+    ['text that fills and clips, painted before the clip takes hold', 'q BT 4 Tr /F1 12 Tf 30 700 Td (W) Tj 0 Tr (W) Tj ET Q 0 g 100 100 200 200 re f'],
+    ['text shown invisibly under the clip', 'q BT 7 Tr /F1 12 Tf 30 700 Td (W) Tj ET BT 3 Tr (W) Tj ET Q 0 g 100 100 200 200 re f'],
+  ])('accepts %s', async (_name, content) => {
+    const result = await verdict(content, (doc) => ({ Font: { F1: helveticaFont(doc) } }));
+    expect(result).toMatchObject(accepted);
+  });
+
   it('with the font set by an ExtGState', async () => {
-    const result = await verdict('q /G1 gs BT 7 Tr 1 0 0 1 20 200 Tm (W) Tj ET Q', (doc) => ({
+    const result = await verdict('q /G1 gs BT 7 Tr 1 0 0 1 20 200 Tm (W) Tj ET 0 0 600 800 re f Q', (doc) => ({
       ExtGState: { G1: { Type: 'ExtGState', Font: [helveticaFont(doc), 600] } },
     }));
     expect(result).toMatchObject({ kind: 'clip_text_without_outlines', ...refused });
@@ -207,7 +273,7 @@ describe('text that clips in a font pdf.js has no outlines for is refused', () =
     const result = await verdict('BT 7 Tr /F1 10 Tf ET /Fm Do', (doc) => ({
       Font: { F1: helveticaFont(doc) },
       XObject: {
-        Fm: fontPageStream(doc, 'q BT 1 0 0 1 20 200 Tm (W) Tj ET Q', {
+        Fm: fontPageStream(doc, 'q BT 1 0 0 1 20 200 Tm (W) Tj ET 0 0 600 800 re f Q', {
           Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Resources: {},
         }),
       },
@@ -220,7 +286,7 @@ describe('text that clips in a font pdf.js has no outlines for is refused', () =
       Font: {
         T3: doc.context.obj({
           Type: 'Font', Subtype: 'Type3', FontBBox: [0, 0, 1000, 1000], FontMatrix: [0.001, 0, 0, 0.001, 0, 0],
-          CharProcs: { a: fontPageStream(doc, '1000 0 d0 q BT 7 Tr /H 100 Tf (W) Tj ET Q') },
+          CharProcs: { a: fontPageStream(doc, '1000 0 d0 q BT 7 Tr /H 100 Tf (W) Tj ET 0 0 500 500 re f Q') },
           Encoding: { Type: 'Encoding', Differences: [97, 'a'] }, FirstChar: 97, LastChar: 97, Widths: [1000],
           Resources: { Font: { H: helveticaFont(doc) } },
         } as never),
@@ -229,7 +295,7 @@ describe('text that clips in a font pdf.js has no outlines for is refused', () =
     expect((await checked(inGlyph))?.kind).toBe('clip_text_without_outlines');
     const inCell = await fontPagePdf('/Pattern cs /P1 scn 0 0 600 800 re f', (doc) => ({
       Pattern: {
-        P1: fontPageStream(doc, 'q BT 7 Tr /H 100 Tf (W) Tj ET Q', {
+        P1: fontPageStream(doc, 'q BT 7 Tr /H 100 Tf (W) Tj ET 0 0 500 500 re f Q', {
           Type: 'Pattern', PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 600, 800], XStep: 600, YStep: 800,
           Resources: { Font: { H: helveticaFont(doc) } },
         }),

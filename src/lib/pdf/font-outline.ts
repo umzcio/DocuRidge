@@ -71,8 +71,15 @@ export interface FontReadBudget {
   steps: number;
 }
 
-/** Enough for some 30,000 ordinary glyphs; a document whose fonts spend it is not read. */
-export const FONT_READ_STEP_BUDGET = 20_000_000;
+/**
+ * A document whose fonts spend this is not read. A Han glyph of a CFF font
+ * costs some 220 steps (measured over 178,000 glyphs of Noto CJK faces in
+ * WeasyPrint's output), a Latin one a third of that, so this is some
+ * 270,000 Han glyphs, each distinct glyph of each face counted once: a
+ * character chart of 36 pages in seven faces spends 24 million. A step is
+ * about 80 ns, so the whole budget is 5 s of the upload job's 30 s.
+ */
+export const FONT_READ_STEP_BUDGET = 60_000_000;
 
 /** Charge `budget`, or throw `FontProgramError` once it is spent. */
 export function spendSteps(budget: FontReadBudget, steps: number): void {

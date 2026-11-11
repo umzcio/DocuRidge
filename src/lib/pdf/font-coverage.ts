@@ -3,27 +3,33 @@
  *
  * A control box says where a glyph is, not what it is: two outlines can
  * share one and still be different letters. So the font rules
- * (pdfjs-font-check.ts) also compare what the outlines fill. Each is cut
- * into straight edges, and along a set of scanlines through both the spans
- * inside each (by the nonzero winding rule a text fill uses) are laid side
- * by side; the lengths where one is inside and the other is not, times the
- * distance between scanlines, estimate the area of the difference.
+ * (pdfjs-font-check.ts) also compare what the outlines fill, by the nonzero
+ * winding rule a text fill uses. Each outline is cut into straight edges
+ * (`outlineEdges`), and then:
  *
- * It is an estimate for telling glyphs apart, not a rasterizer: curves are
- * cut into a fixed number of chords and nothing is anti-aliased. Two
- * outlines made of the same segments give exactly 0, which is the case
- * that matters: pdf.js and FreeType build the same segments from a
- * charstring or a `glyf` entry they read alike.
+ *   - `sameEdges` tells the usual case in one pass: pdf.js and FreeType
+ *     build the same segments from a charstring or a `glyf` entry they read
+ *     alike, so the two lists are the same edges, point for point;
+ *   - `coverageDifference` measures any other pair exactly: the area inside
+ *     one outline and not the other.
+ *
+ * The measure is exact for the edges it is given, not an estimate over
+ * sample lines. Sampling can be steered: a scanline that lands on a level
+ * edge counts a whole line of one outline against the other when the two
+ * differ there by a rounding, and a difference that lies between two
+ * scanlines, or pinches to nothing at each, is not seen at all. Curves are
+ * still cut into a fixed number of chords, the same in both outlines.
+ *
+ * Worker-side like the readers: no imports beyond this folder.
  */
 
-import { FontProgramError, OP_CUBIC, OP_LINE, OP_MOVE, OP_QUAD, type GlyphPath, type Matrix } from './font-outline';
+import {
+  FontProgramError, OP_CUBIC, OP_LINE, OP_MOVE, OP_QUAD, spendSteps, type FontReadBudget, type GlyphPath, type Matrix,
+} from './font-outline';
 
 /** Chords a quadratic and a cubic curve are cut into. */
 const QUAD_CHORDS = 4;
 const CUBIC_CHORDS = 6;
-/** Scanlines laid through the two outlines. */
-const SCANLINES = 48;
-
 /** The edges of an outline: `x0, y0, x1, y1` for each, every contour closed. */
 export type OutlineEdges = number[];
 
@@ -99,77 +105,198 @@ export function outlineEdges(path: GlyphPath, matrix: Matrix, dx = 0): OutlineEd
   return edges;
 }
 
-/** The spans of scanline `y` inside the outline, by nonzero winding: `from, to` pairs in order. */
-function spans(edges: OutlineEdges, y: number): number[] {
-  const crossings: Array<[number, number]> = [];
-  for (let i = 0; i < edges.length; i += 4) {
-    const y0 = edges[i + 1]!;
-    const y1 = edges[i + 3]!;
-    if ((y0 <= y) === (y1 <= y)) continue;
-    const x0 = edges[i]!;
-    crossings.push([x0 + ((y - y0) * (edges[i + 2]! - x0)) / (y1 - y0), y1 > y0 ? 1 : -1]);
-  }
-  crossings.sort((p, q) => p[0] - q[0]);
-  const out: number[] = [];
-  let winding = 0;
-  for (const [x, direction] of crossings) {
-    const before = winding;
-    winding += direction;
-    if (before === 0 && winding !== 0) out.push(x);
-    else if (before !== 0 && winding === 0) out.push(x);
-  }
-  return out;
-}
+/** Coordinates each operator of a `GlyphPath` carries; -1 for anything else. */
+const coordinates = (op: number | undefined): number => (op === OP_MOVE || op === OP_LINE ? 2 : op === OP_QUAD ? 4 : op === OP_CUBIC ? 6 : -1);
 
-const length = (list: number[]) => {
-  let total = 0;
-  for (let i = 0; i + 1 < list.length; i += 2) total += list[i + 1]! - list[i]!;
-  return total;
-};
-
-/** The length two span lists share. */
-function shared(p: number[], q: number[]): number {
-  let total = 0;
+/**
+ * Whether `path` under `matrix` is `drawn` moved by `dx`, operator for
+ * operator, each coordinate within `tolerance`: the same segments, told
+ * without cutting either into edges. A line back to where its contour
+ * started may stand in one and not the other, since a fill closes every
+ * contour (the readers write that line, pdf.js leaves it to the fill).
+ * Outlines that fail this may still be the same edges, which `sameEdges`
+ * tells.
+ */
+export function samePath(drawn: GlyphPath, dx: number, path: GlyphPath, matrix: Matrix, tolerance: number): boolean {
+  const [a, b, c, d, e, f] = matrix;
+  /** Whether the operator at `at` of `p` is a line to the point its contour, begun at `start`, moved to. */
+  const closes = (p: GlyphPath, at: number, start: number) =>
+    p[at] === OP_LINE && start >= 0 && p[at + 1] === p[start + 1] && p[at + 2] === p[start + 2];
   let i = 0;
   let j = 0;
-  while (i + 1 < p.length && j + 1 < q.length) {
-    const from = Math.max(p[i]!, q[j]!);
-    const to = Math.min(p[i + 1]!, q[j + 1]!);
-    if (to > from) total += to - from;
-    if (p[i + 1]! < q[j + 1]!) i += 2;
-    else j += 2;
+  let drawnStart = -1;
+  let pathStart = -1;
+  while (i < drawn.length || j < path.length) {
+    const drawnOp = i < drawn.length ? drawn[i]! : -1;
+    const pathOp = j < path.length ? path[j]! : -1;
+    const contourEnds = (op: number) => op === OP_MOVE || op === -1;
+    if (drawnOp === pathOp) {
+      const count = coordinates(pathOp);
+      if (count < 0 || i + count >= drawn.length || j + count >= path.length) return false;
+      for (let k = 1; k <= count; k += 2) {
+        const x = path[j + k]!;
+        const y = path[j + k + 1]!;
+        if (!(Math.abs(a * x + c * y + e - (drawn[i + k]! + dx)) <= tolerance)) return false;
+        if (!(Math.abs(b * x + d * y + f - drawn[i + k + 1]!) <= tolerance)) return false;
+      }
+      if (pathOp === OP_MOVE) [drawnStart, pathStart] = [i, j];
+      i += count + 1;
+      j += count + 1;
+    } else if (closes(path, j, pathStart) && contourEnds(drawnOp)) {
+      j += 3;
+    } else if (closes(drawn, i, drawnStart) && contourEnds(pathOp)) {
+      i += 3;
+    } else {
+      return false;
+    }
   }
-  return total;
-}
-
-/** The summed length of an outline's edges. */
-export function outlineLength(edges: OutlineEdges): number {
-  let total = 0;
-  for (let i = 0; i < edges.length; i += 4) total += Math.hypot(edges[i + 2]! - edges[i]!, edges[i + 3]! - edges[i + 1]!);
-  return total;
+  return true;
 }
 
 /**
- * The area inside one outline and not the other, estimated over scanlines
- * through both (in the square of the outlines' unit).
+ * Whether two outlines are the same edges in the same order, each end
+ * within `tolerance` of the other's. Such outlines fill the same shape but
+ * for a margin `tolerance` wide along their edges, so the caller keeps
+ * `tolerance` far below anything a reader could see.
  */
-export function coverageDifference(p: OutlineEdges, q: OutlineEdges): number {
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const edges of [p, q]) {
-    for (let i = 1; i < edges.length; i += 2) {
-      if (edges[i]! < minY) minY = edges[i]!;
-      if (edges[i]! > maxY) maxY = edges[i]!;
+export function sameEdges(p: OutlineEdges, q: OutlineEdges, tolerance: number): boolean {
+  if (p.length !== q.length) return false;
+  for (let i = 0; i < p.length; i++) {
+    if (!(Math.abs(p[i]! - q[i]!) <= tolerance)) return false;
+  }
+  return true;
+}
+
+/** An edge that is not level, from its lower end to its upper, and which outline it winds for. */
+interface Edge {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  /** +1 when the outline runs it upward, -1 downward. */
+  winding: number;
+  /** 0 for the first outline, 1 for the second. */
+  outline: number;
+  /** Where it crosses the lower and the upper line of the band being measured. */
+  low: number;
+  high: number;
+  /** Where it crosses the line being measured. */
+  at: number;
+}
+
+function risingEdges(edges: OutlineEdges, outline: number, into: Edge[]): void {
+  for (let i = 0; i < edges.length; i += 4) {
+    const [x0, y0, x1, y1] = [edges[i]!, edges[i + 1]!, edges[i + 2]!, edges[i + 3]!];
+    if (!(Number.isFinite(x0) && Number.isFinite(y0) && Number.isFinite(x1) && Number.isFinite(y1))) {
+      throw new FontProgramError('an outline with a point that is not a number');
+    }
+    // A level edge bounds no area between two lines.
+    if (y0 === y1) continue;
+    into.push(y0 < y1
+      ? { x0, y0, x1, y1, winding: 1, outline, low: 0, high: 0, at: 0 }
+      : { x0: x1, y0: y1, x1: x0, y1: y0, winding: -1, outline, low: 0, high: 0, at: 0 });
+  }
+}
+
+/** Where `edge` crosses the level line `y`, which lies within its span. */
+const crossing = (edge: Edge, y: number): number =>
+  (y <= edge.y0 ? edge.x0 : y >= edge.y1 ? edge.x1 : edge.x0 + ((y - edge.y0) * (edge.x1 - edge.x0)) / (edge.y1 - edge.y0));
+
+/**
+ * The length of the line through `active` (each edge's `at` set, the list
+ * sorted by it) that is inside one outline and not the other, by nonzero
+ * winding.
+ */
+function differingLength(active: Edge[]): number {
+  let length = 0;
+  let first = 0;
+  let second = 0;
+  for (let i = 0; i + 1 < active.length; i++) {
+    const edge = active[i]!;
+    if (edge.outline === 0) first += edge.winding;
+    else second += edge.winding;
+    if ((first !== 0) !== (second !== 0)) length += active[i + 1]!.at - edge.at;
+  }
+  return length;
+}
+
+/**
+ * The area inside one outline and not the other (in the square of the
+ * outlines' unit), exactly, for outlines given as straight edges.
+ *
+ * The plane is cut into bands at the height of every end of an edge, so
+ * within a band every edge that reaches it runs straight across. Edges can
+ * still cross inside a band, where the order they are met in changes; the
+ * band is cut again at each such height. Between two cuts the order is
+ * fixed, the length that differs is a linear function of the height, and
+ * its value halfway up times the height of the strip is the strip's area.
+ *
+ * `budget` is charged an edge for every one a strip is measured through and
+ * for every crossing: an outline can be written to cross itself a great
+ * many times, and no real glyph does.
+ */
+export function coverageDifference(p: OutlineEdges, q: OutlineEdges, budget?: FontReadBudget): number {
+  const edges: Edge[] = [];
+  risingEdges(p, 0, edges);
+  risingEdges(q, 1, edges);
+  if (edges.length === 0) return 0;
+  edges.sort((a, b) => a.y0 - b.y0);
+  const heights = new Float64Array(2 * edges.length);
+  edges.forEach((edge, i) => {
+    heights[2 * i] = edge.y0;
+    heights[2 * i + 1] = edge.y1;
+  });
+  heights.sort();
+
+  let area = 0;
+  let next = 0;
+  let active: Edge[] = [];
+  const cuts: number[] = [];
+  for (let h = 0; h + 1 < heights.length; h++) {
+    const bottom = heights[h]!;
+    const top = heights[h + 1]!;
+    if (!(top > bottom)) continue;
+    // The edges that span this band: those kept that reach its top, and those that start at its bottom.
+    active = active.filter((edge) => edge.y1 >= top);
+    for (; next < edges.length && edges[next]!.y0 <= bottom; next++) active.push(edges[next]!);
+    if (active.length === 0) continue;
+    if (budget) spendSteps(budget, active.length);
+    for (const edge of active) {
+      edge.low = crossing(edge, bottom);
+      edge.high = crossing(edge, top);
+    }
+    // Two edges cross inside the band when the lower line meets them in one
+    // order and the upper line in the other: every such pair, found by
+    // sorting on one line and then, by insertion, on the other.
+    active.sort((a, b) => a.low - b.low || a.high - b.high);
+    cuts.length = 0;
+    const order = active.slice();
+    for (let i = 1; i < order.length; i++) {
+      const edge = order[i]!;
+      let j = i - 1;
+      for (; j >= 0 && order[j]!.high > edge.high; j--) {
+        const other = order[j]!;
+        if (budget) spendSteps(budget, 1);
+        // `other` is left of `edge` on the lower line and right of it on the upper.
+        const below = edge.low - other.low;
+        const above = other.high - edge.high;
+        if (below > 0) cuts.push(bottom + ((top - bottom) * below) / (below + above));
+        order[j + 1] = other;
+      }
+      order[j + 1] = edge;
+    }
+    cuts.sort((a, b) => a - b);
+    let from = bottom;
+    for (let c = 0; c <= cuts.length; c++) {
+      const to = c < cuts.length ? cuts[c]! : top;
+      if (!(to > from)) continue;
+      const middle = from + (to - from) / 2;
+      for (const edge of active) edge.at = crossing(edge, middle);
+      active.sort((a, b) => a.at - b.at);
+      if (budget && c > 0) spendSteps(budget, active.length);
+      area += differingLength(active) * (to - from);
+      from = to;
     }
   }
-  if (!(maxY > minY)) return 0;
-  const step = (maxY - minY) / SCANLINES;
-  let difference = 0;
-  for (let k = 0; k < SCANLINES; k++) {
-    const y = minY + (k + 0.5) * step;
-    const sp = spans(p, y);
-    const sq = spans(q, y);
-    difference += length(sp) + length(sq) - 2 * shared(sp, sq);
-  }
-  return difference * step;
+  return area;
 }
