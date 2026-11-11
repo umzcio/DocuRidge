@@ -190,9 +190,12 @@ Flags:
   as, so a version 6 copy holds no ICC profile: a file with an honest
   profile (Adobe RGB, a press CMYK profile) is sealed in the device colours
   the signing page always showed. A version 1 to 5 copy is run through all
-  of these checks when it is sealed, and refused in the same way; it keeps
-  its profiles, which must be ones that can shift colours but neither show
-  nor hide content. Rules that read dictionaries alone run at every seal on
+  of these checks before it is sent or sealed, and refused in the same way;
+  it keeps its profiles, each of which must be a gray or RGB profile that
+  PDFium converts close to the device colours the signing page shows (a
+  CMYK profile, a lookup-table profile and a linear or otherwise far-off
+  tone curve are refused: such a document is uploaded again, and the new
+  copy holds the device space). Rules that read dictionaries alone run at every seal on
   copies of any version: `/F`, `/DP`, `/FFilter` or `/FDecodeParms` on a
   stream, an LZW `/EarlyChange` other than 0 or 1, a `/BitsPerComponent`
   other than 1, 2, 4, 8 or 16, the numbers of patterns, forms, shadings,

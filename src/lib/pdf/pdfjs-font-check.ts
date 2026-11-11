@@ -137,11 +137,12 @@ export const GLYPH_POINT_TOLERANCE = 0.002;
  * level with its fifth point where FreeType, and the browser drawing the
  * font pdf.js rewrote, end it level with its start, and what follows in the
  * contour is then a few units to one side (two of FontAwesome's 705 icons:
- * 6 and 8 units of 1792 along a whole contour, 0.014 of an em square at
- * most). A hole is not a sliver, however small its area is made, and thin
- * slats that add up to more than this are refused for their sum.
+ * up to 0.0034 em along a whole contour as WeasyPrint and cairo embed the
+ * font, up to 0.008 em as Ghostscript rewrites it, 0.014 of an em square
+ * at most). A hole is not a sliver, however small its area is made, and
+ * thin slats that add up to more than this are refused for their sum.
  */
-export const GLYPH_SLIVER_WIDTH = 0.005;
+export const GLYPH_SLIVER_WIDTH = 0.01;
 export const GLYPH_SLIVER_AREA = 0.02;
 
 /** What a font rule found. */
