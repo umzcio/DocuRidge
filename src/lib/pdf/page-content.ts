@@ -40,7 +40,11 @@ import {
   PDFArray, PDFContentStream, PDFDict, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, decodePDFRawStream,
   drawObject, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
-import { extGStatesSetInText, graphicsStateBalance, runsOperator, runsXObject, type GraphicsStateBalance } from './content-lexer';
+import { colourSpaceShape } from './colour-check';
+import {
+  colourOperandFault, colourProgram, extGStatesSetInText, graphicsStateBalance, runsOperator, runsXObject,
+  type ColourProgram, type GraphicsStateBalance, type OperandSpace,
+} from './content-lexer';
 import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { inheritedPageValues } from './source-policy';
@@ -632,4 +636,140 @@ export function* contentStreamsOf(doc: PDFDocument): Generator<RunContentStream>
     if (object instanceof PDFStream && (object.dict.lookup(SUBTYPE) === PDFName.of('Form') || isTilingPattern(object))) streams.add(object);
   }
   for (const stream of streams) yield withResources(decoded(stream)!, stream.dict);
+}
+
+/** The colour space both viewers start a page, a pattern cell and a glyph in. */
+const INITIAL_SPACE: OperandSpace = { components: 1, tint: false };
+/** Forms nested past this many `Do`s are not followed (`assertSealCost` refuses a copy long before). */
+const MAX_COLOUR_DEPTH = 256;
+
+/**
+ * Throws `GraphicsStateError` when a content stream of `doc` sets a colour
+ * space, or gives a colour operands, that pdf.js and PDFium read
+ * differently (content-lexer.ts, `colourOperandFault`): `cs` naming a space
+ * its resources do not hold as one both build, `sc` or `scn` with another
+ * number of operands than the current space has components, a tint outside
+ * 0 to 1.
+ *
+ * The current colour space is part of the graphics state, and a form runs
+ * in its caller's: `/DeviceRGB cs /F Do` followed, in the form, by `1 sc`
+ * is the same mismatch as in one stream. So each stream is followed from
+ * where it is run: a page's content from the initial space (/DeviceGray),
+ * then every form it runs with `Do`, in the spaces current at that `Do`,
+ * against its own /Resources or, when it has none, its caller's. A soft
+ * mask's /G is followed from each `gs` that sets it, both in the spaces
+ * current there (pdf.js) and in the initial ones (PDFium). Tiling pattern
+ * cells and Type3 glyphs start from the initial space in both viewers, and
+ * are followed against their own /Resources (a glyph whose font has none
+ * runs against resources this check does not know: the spaces it names
+ * are then unknown and their operands unchecked).
+ *
+ * A stream is read once however often it is run, and followed once for
+ * each pair of colour spaces it is run in. Decodes every stream it
+ * follows: bound it with `withPdfDecodeBudget`. A stream that cannot be
+ * decoded or read to its end is skipped: `assertGraphicsStateBalanced`
+ * refuses it.
+ */
+export function assertColourOperandsAgree(doc: PDFDocument): void {
+  const maxObjects = getPdfSealLimits().maxSealObjects;
+  const programs = new Map<PDFStream | PDFDict, ColourProgram | undefined>();
+  const programOf = (target: PDFStream | PDFDict): ColourProgram | undefined => {
+    if (programs.has(target)) return programs.get(target);
+    let bytes: Uint8Array | undefined;
+    try {
+      bytes = target instanceof PDFStream ? decodedBytes(doc, target) : joinedPageContents(doc, target);
+    } catch (err) {
+      if (err instanceof PdfDecodeLimitError) throw err;
+    }
+    const program = bytes && colourProgram(bytes);
+    programs.set(target, program);
+    return program;
+  };
+  const ids = new Map<unknown, number>();
+  const id = (value: unknown): number => {
+    let n = ids.get(value);
+    if (n === undefined) ids.set(value, (n = ids.size));
+    return n;
+  };
+  const spaceKey = (space: OperandSpace) => (typeof space === 'string' ? space : `${space.components}${space.tint ? 't' : ''}${space.high ?? ''}`);
+  const followed = new Set<string>();
+  let visits = 0;
+
+  const follow = (
+    target: PDFStream | PDFDict, resources: PDFDict | undefined, fill: OperandSpace, stroke: OperandSpace, what: string, depth: number,
+  ): void => {
+    const key = `${id(target)}|${id(resources)}|${spaceKey(fill)}|${spaceKey(stroke)}`;
+    // Also ends a form that runs itself.
+    if (followed.has(key) || depth > MAX_COLOUR_DEPTH) return;
+    followed.add(key);
+    if (++visits > maxObjects) throw new PdfComplexityError('seal_objects', `PDF pages run forms in more than ${maxObjects} colour states`);
+    const program = programOf(target);
+    if (!program) return;
+    const entry = (category: string, name: string): PDFObject | undefined => {
+      const dict = resources?.lookup(PDFName.of(category));
+      return isPlainDict(dict) ? doc.context.lookup(dict.get(PDFName.of(name))) : undefined;
+    };
+    const own = (form: PDFStream): PDFDict | undefined => {
+      const value = form.dict.lookup(RESOURCES);
+      return value === undefined ? resources : isPlainDict(value) ? value : undefined;
+    };
+    const fault = colourOperandFault(program, {
+      fill,
+      stroke,
+      space: (name) => {
+        if (!resources) return 'unknown';
+        const spaces = resources.lookup(PDFName.of('ColorSpace'));
+        return isPlainDict(spaces) ? colourSpaceShape(doc, spaces.get(PDFName.of(name))) : undefined;
+      },
+      xobject: (name, currentFill, currentStroke) => {
+        const form = entry('XObject', name);
+        if (form instanceof PDFStream && form.dict.lookup(SUBTYPE) === PDFName.of('Form')) {
+          follow(form, own(form), currentFill, currentStroke, 'Form XObject', depth + 1);
+        }
+      },
+      graphicsState: (name, currentFill, currentStroke) => {
+        const state = entry('ExtGState', name);
+        const mask = isPlainDict(state) ? state.lookup(PDFName.of('SMask')) : undefined;
+        const group = isPlainDict(mask) ? mask.lookup(PDFName.of('G')) : undefined;
+        if (!(group instanceof PDFStream)) return;
+        follow(group, own(group), currentFill, currentStroke, 'soft mask', depth + 1);
+        follow(group, own(group), INITIAL_SPACE, INITIAL_SPACE, 'soft mask', depth + 1);
+      },
+    });
+    if (fault === 'colour_space_unresolved') throw new GraphicsStateError(`A ${what} sets a colour space its resources do not hold as one viewers build alike`);
+    if (fault === 'colour_operands') throw new GraphicsStateError(`A ${what} gives a colour operands its colour space does not take`);
+  };
+
+  for (const page of doc.getPages()) {
+    const resources = page.node.lookup(RESOURCES);
+    follow(page.node, isPlainDict(resources) ? resources : undefined, INITIAL_SPACE, INITIAL_SPACE, 'page content stream', 0);
+  }
+  // Pattern cells and glyphs, wherever they are: a bounded walk over each
+  // object and the dictionaries and arrays nested in it.
+  const seen = new Set<PDFObject>();
+  const pending: PDFObject[] = doc.context.enumerateIndirectObjects().map(([, object]) => object);
+  let walked = 0;
+  while (pending.length) {
+    const object = pending.pop()!;
+    const dict = object instanceof PDFStream ? object.dict : object instanceof PDFDict ? object : undefined;
+    if (!dict && !(object instanceof PDFArray)) continue;
+    if (seen.has(object)) continue;
+    seen.add(object);
+    if (++walked > maxObjects) throw new PdfComplexityError('seal_objects', `PDF pages reach more than ${maxObjects} objects`);
+    if (object instanceof PDFStream && isTilingPattern(object)) {
+      const resources = object.dict.lookup(RESOURCES);
+      follow(object, isPlainDict(resources) ? resources : undefined, INITIAL_SPACE, INITIAL_SPACE, 'tiling pattern', 0);
+    }
+    const procs = dict?.lookup(PDFName.of('CharProcs'));
+    if (isPlainDict(procs)) {
+      const resources = dict!.lookup(RESOURCES);
+      for (const value of procs.values()) {
+        const glyph = doc.context.lookup(value);
+        if (glyph instanceof PDFStream) follow(glyph, isPlainDict(resources) ? resources : undefined, INITIAL_SPACE, INITIAL_SPACE, 'Type3 glyph', 0);
+      }
+    }
+    for (const child of dict ? dict.values() : (object as PDFArray).asArray()) {
+      if (child instanceof PDFDict || child instanceof PDFArray) pending.push(child);
+    }
+  }
 }

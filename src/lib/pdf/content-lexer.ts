@@ -1634,3 +1634,174 @@ export function extGStatesSetInText(bytes: Uint8Array, options: { always?: boole
   }
   return names;
 }
+
+/**
+ * A colour space as a colour operator's operands are checked against it:
+ * how many it takes, whether they feed a tint transform (a /Separation or
+ * /DeviceN space, where each must lie in 0 to 1) and, for an /Indexed
+ * space, its highest index (the operand must be an integer up to it);
+ * `'pattern'` (operands are a pattern's, checked elsewhere) or `'unknown'`
+ * (not checked).
+ */
+export type OperandSpace = { components: number; tint: boolean; high?: number } | 'pattern' | 'unknown';
+
+/** What one content stream does to colour spaces and colours, in order (`colourProgram`); opaque outside this module. */
+export interface ColourProgram {
+  readonly codes: number[];
+  readonly names: string[];
+}
+
+const COLOUR_SAVE = 0;
+const COLOUR_RESTORE = 1;
+const COLOUR_DEVICE = 2;
+const COLOUR_SPACE = 3;
+const COLOUR_SET = 4;
+const COLOUR_XOBJECT = 5;
+const COLOUR_STATE = 6;
+/** Colour operators by what they set: [stroke, components]; 0 components for `sc` and `scn`. */
+const COLOUR_OPERATORS: Record<string, readonly [boolean, number]> = Object.assign(Object.create(null) as Record<string, readonly [boolean, number]>, {
+  g: [false, 1], rg: [false, 3], k: [false, 4], G: [true, 1], RG: [true, 3], K: [true, 4],
+  sc: [false, 0], scn: [false, 0], SC: [true, 0], SCN: [true, 0],
+});
+/** Names pdf.js reads as a device space in `cs` without looking at the resources, where PDFium looks there. */
+const PDFJS_ONLY_SPACE_NAMES = new Set(['G', 'RGB', 'CMYK', 'DeviceRGBA']);
+const DEVICE_SPACE_NAMES: Record<string, number> = Object.assign(Object.create(null) as Record<string, number>, {
+  DeviceGray: 1, DeviceRGB: 3, DeviceCMYK: 4,
+});
+
+/**
+ * The operators of a content stream that bear on colour, as pdf.js runs
+ * them: `q` and `Q`, the device colour operators, `cs` and `CS` with the
+ * name they give, `sc`, `SC`, `scn` and `SCN` with what their operands are,
+ * and `Do` and `gs` with their names (a form runs in the caller's colour
+ * state). Undefined when the stream cannot be read to its end (it is
+ * refused as unreadable on its own). Kept packed, an integer an operator:
+ * a page of a million coloured paths is a few megabytes.
+ */
+export function colourProgram(bytes: Uint8Array): ColourProgram | undefined {
+  const codes: number[] = [];
+  const names: string[] = [];
+  const indexes = new Map<string, number>();
+  const nameIndex = (name: string): number => {
+    let index = indexes.get(name);
+    if (index === undefined) {
+      index = names.push(name) - 1;
+      indexes.set(name, index);
+    }
+    return index;
+  };
+  const emit = (code: number, stroke: boolean, payload: number) => codes.push(code | (stroke ? 8 : 0) | (payload << 4));
+  try {
+    const preprocessor = new Preprocessor(bytes);
+    for (let operation = preprocessor.read(); operation !== undefined; operation = preprocessor.read()) {
+      const { operator, operands } = operation;
+      const first = operands[0];
+      if (operator === 'q') emit(COLOUR_SAVE, false, 0);
+      else if (operator === 'Q') emit(COLOUR_RESTORE, false, 0);
+      else if (operator === 'cs' || operator === 'CS') emit(COLOUR_SPACE, operator === 'CS', first instanceof Name ? nameIndex(first.name) + 1 : 0);
+      else if (operator === 'Do' && first instanceof Name) emit(COLOUR_XOBJECT, false, nameIndex(first.name));
+      else if (operator === 'gs' && first instanceof Name) emit(COLOUR_STATE, false, nameIndex(first.name));
+      else {
+        const colour = COLOUR_OPERATORS[operator];
+        if (!colour) continue;
+        if (colour[1] > 0) {
+          emit(COLOUR_DEVICE, colour[0], colour[1]);
+        } else {
+          const numbers = operands.every((value) => typeof value === 'number' && Number.isFinite(value));
+          const unit = numbers && operands.every((value) => (value as number) >= 0 && (value as number) <= 1);
+          // A lone integer from 0 to 255, as an /Indexed space takes: kept, plus one.
+          const index = operands.length === 1 && numbers && Number.isInteger(first) && (first as number) >= 0 && (first as number) <= 255
+            ? (first as number) + 1 : 0;
+          emit(COLOUR_SET, colour[0], operands.length | (numbers ? 64 : 0) | (unit ? 128 : 0) | (index << 8));
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof Stop || err instanceof RangeError) return undefined;
+    throw err;
+  }
+  return { codes, names };
+}
+
+/** Where a stream's colour operators run: the colour spaces it starts in, and what its resources hold. */
+export interface ColourContext {
+  fill: OperandSpace;
+  stroke: OperandSpace;
+  /** The colour space the stream's resources give `name`, or undefined when pdf.js and PDFium would not both build one from it. */
+  space(name: string): OperandSpace | undefined;
+  /** Called at each `Do`, with the colour spaces then current. */
+  xobject?(name: string, fill: OperandSpace, stroke: OperandSpace): void;
+  /** Called at each `gs`, likewise. */
+  graphicsState?(name: string, fill: OperandSpace, stroke: OperandSpace): void;
+}
+
+export type ColourFault = 'colour_space_unresolved' | 'colour_operands';
+
+/**
+ * Follows the current fill and stroke colour spaces through a stream's
+ * colour operators (`program`), across `q` and `Q`, and tells where pdf.js
+ * and PDFium would part ways:
+ *
+ *   - `'colour_space_unresolved'`: `cs` or `CS` names a space the stream's
+ *     resources do not hold as one both viewers build (pdf.js then paints
+ *     in /DeviceGray, PDFium keeps the space it had), is given something
+ *     other than a name, or names /G, /RGB, /CMYK or /DeviceRGBA, which
+ *     pdf.js reads as device spaces without looking at the resources;
+ *   - `'colour_operands'`: `sc`, `SC`, `scn` or `SCN` in a space that is
+ *     not a pattern space comes with operands that are not numbers, one for
+ *     each component of the space (`/DeviceRGB cs 1 sc` is red to pdf.js,
+ *     which reads the missing components as zero, and no change to PDFium),
+ *     or, for a /Separation or /DeviceN space, with a tint outside 0 to 1
+ *     (pdf.js runs the tint transform on it, PDFium clamps it first), or,
+ *     for an /Indexed space, with anything but an integer up to its highest
+ *     index (pdf.js rounds 0.6 to 1 and reads past the table, PDFium
+ *     truncates and clamps).
+ *
+ * Operands in an `'unknown'` space (one the caller could not resolve, in a
+ * stream whose resources it does not know) are not checked.
+ */
+export function colourOperandFault(program: ColourProgram, context: ColourContext): ColourFault | undefined {
+  let fill = context.fill;
+  let stroke = context.stroke;
+  const saved: Array<[OperandSpace, OperandSpace]> = [];
+  for (const packed of program.codes) {
+    const code = packed & 7;
+    const forStroke = (packed & 8) !== 0;
+    const payload = packed >> 4;
+    let space: OperandSpace | undefined;
+    if (code === COLOUR_SAVE) {
+      saved.push([fill, stroke]);
+      continue;
+    } else if (code === COLOUR_RESTORE) {
+      // A `Q` with no `q` of its own is refused on its own.
+      [fill, stroke] = saved.pop() ?? [fill, stroke];
+      continue;
+    } else if (code === COLOUR_XOBJECT) {
+      context.xobject?.(program.names[payload]!, fill, stroke);
+      continue;
+    } else if (code === COLOUR_STATE) {
+      context.graphicsState?.(program.names[payload]!, fill, stroke);
+      continue;
+    } else if (code === COLOUR_SET) {
+      const current = forStroke ? stroke : fill;
+      if (current === 'pattern' || current === 'unknown') continue;
+      const numbers = (payload & 64) !== 0;
+      const unit = (payload & 128) !== 0;
+      if (!numbers || (payload & 63) !== current.components || (current.tint && !unit)) return 'colour_operands';
+      const index = (payload >> 8) - 1;
+      if (current.high !== undefined && (index < 0 || index > current.high)) return 'colour_operands';
+      continue;
+    } else if (code === COLOUR_DEVICE) {
+      space = { components: payload, tint: false };
+    } else {
+      const name = payload === 0 ? undefined : program.names[payload - 1]!;
+      if (name === undefined || PDFJS_ONLY_SPACE_NAMES.has(name)) return 'colour_space_unresolved';
+      const device = DEVICE_SPACE_NAMES[name];
+      space = device !== undefined ? { components: device, tint: false } : name === 'Pattern' ? 'pattern' : context.space(name);
+      if (space === undefined) return 'colour_space_unresolved';
+    }
+    if (forStroke) stroke = space;
+    else fill = space;
+  }
+  return undefined;
+}

@@ -30,7 +30,7 @@ import {
 } from './content-digest';
 import { uiToPdf } from './coords';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
-import { assertGraphicsStateBalanced } from './page-content';
+import { assertColourOperandsAgree, assertGraphicsStateBalanced } from './page-content';
 import {
   ImageDecodeBudgetError, SEAL_IMAGE_DECODE_TOTAL_BYTES, assertImagesDecodeAlike, assertResourcesDrawAlike, type ImageDecodeBudget,
 } from './resource-check';
@@ -217,6 +217,13 @@ export async function renderSealedEnvelope(
       await sourceStep(
         () => withPdfDecodeBudget(async () => assertGraphicsStateBalanced(source)),
         CANONICAL_GRAPHICS_STATE_MESSAGE,
+      );
+      // And that every colour operator has the operands its colour space
+      // takes, in every viewer (page-content.ts); a budget of its own, as
+      // it decodes the content again.
+      await sourceStep(
+        () => withPdfDecodeBudget(async () => assertColourOperandsAgree(source)),
+        CANONICAL_RESOURCES_MESSAGE,
       );
       // And that pdf.js draws all of it, as canonicalization now requires.
       await sourceStep(() => assertPdfjsDrawsAllContent(item.bytes, source), PDFJS_CONTENT_SEAL_MESSAGE);

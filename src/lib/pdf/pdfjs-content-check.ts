@@ -19,8 +19,10 @@
  * kind: "handleTilingType - ignoring pattern", given when pdf.js cannot
  * build a tiling pattern and paints with the colour set before it, where
  * other viewers paint the pattern they read (resource-check.ts refuses the
- * dictionaries known to cause it; the warning catches any other). pdf.js
- * warns about many
+ * dictionaries known to cause it; the warning catches any other); and one
+ * that means pdf.js went on with something else than the file says: a
+ * colour space it could not build and replaced with gray
+ * (PDFJS_COLOUR_SPACE_REPLACED). pdf.js warns about many
  * things honest files do (unsupported shading types, TrueType fonts it
  * repairs, missing standard font data) without dropping content after them,
  * so the rest are ignored. One more thing is refused from the operator
@@ -92,6 +94,18 @@ export const PDFJS_TILING_PATTERN_DROPPED = /^handleTilingType - ignoring patter
 export const PDFJS_INLINE_IMAGE_DROPPED = /^Unable to decode inline image: "/;
 export const PDFJS_IMAGE_DROPPED = /^Unable to decode image "([^"]*)": "/;
 
+/**
+ * pdf.js 4.10's warnings when it cannot build a colour space and uses
+ * /DeviceGray in its place: a `cs` naming no space of the resources
+ * ("Unrecognized ColorSpace: Name"), an array of an unknown family
+ * ("Unimplemented ColorSpace object: Family"), an /ICCBased space whose /N
+ * is not 1, 3 or 4 or any other object ("Unrecognized ColorSpace object:
+ * ..."), or a space whose parsing throws ("parseColorSpace - ignoring
+ * ColorSpace"). PDFium keeps the colour space it had, or builds the space,
+ * so the colour operators that follow paint another colour.
+ */
+export const PDFJS_COLOUR_SPACE_REPLACED =
+  /^(?:Unrecognized ColorSpace: |Unrecognized ColorSpace object: |Unimplemented ColorSpace object: |parseColorSpace - ignoring ColorSpace: ")/;
 /** The seal's text for a canonical copy this check refuses. */
 export const PDFJS_CONTENT_SEAL_MESSAGE =
   "A document's canonical copy has content that the signing page stops drawing partway, so it cannot be sealed.";
@@ -102,14 +116,16 @@ export class PdfjsContentError extends Error {
   constructor(
     readonly kind:
       | 'stream_cut_short' | 'type3_glyph_dropped' | 'uncoloured_pattern_without_colour'
-      | 'inline_image_dropped' | 'tiling_pattern_dropped',
+      | 'inline_image_dropped' | 'tiling_pattern_dropped' | 'colour_space_replaced',
     /**
      * pdf.js's own warning, without its "Warning: " prefix, or what was
      * found in its operator list. For logs and tests; never shown to users.
      */
     readonly warning: string,
   ) {
-    super(kind === 'stream_cut_short'
+    super(kind === 'colour_space_replaced'
+      ? 'pdf.js cannot build a colour space and paints in gray'
+      : kind === 'stream_cut_short'
       ? 'pdf.js stops drawing a content stream partway'
       : kind === 'type3_glyph_dropped'
         ? 'pdf.js draws a Type3 glyph empty'
@@ -155,6 +171,7 @@ export async function assertPdfjsDrawsAllContent(bytes: Uint8Array, doc: PDFDocu
     if (PDFJS_STREAM_CUT_SHORT.test(warning)) throw new PdfjsContentError('stream_cut_short', warning);
     if (PDFJS_TYPE3_GLYPH_DROPPED.test(warning)) throw new PdfjsContentError('type3_glyph_dropped', warning);
     if (PDFJS_TILING_PATTERN_DROPPED.test(warning)) throw new PdfjsContentError('tiling_pattern_dropped', warning);
+    if (PDFJS_COLOUR_SPACE_REPLACED.test(warning)) throw new PdfjsContentError('colour_space_replaced', warning);
   }
   if (uncolouredWithoutColour) {
     throw new PdfjsContentError('uncoloured_pattern_without_colour', PDFJS_UNCOLOURED_PATTERN_WITHOUT_COLOUR);

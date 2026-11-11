@@ -9,9 +9,10 @@
 import { describe, expect, it } from 'vitest';
 import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
-import { isolatePageContents } from './page-content';
+import { colourOperandFault, colourProgram, type OperandSpace } from './content-lexer';
+import { GraphicsStateError, assertColourOperandsAgree, isolatePageContents } from './page-content';
 import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
-import { PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
+import { PDFJS_COLOUR_SPACE_REPLACED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
 import { ResourceDrawError, assertResourcesDrawAlike } from './resource-check';
 import { renderSealedEnvelope, type SealRenderInput } from './seal-render';
 import { appendUprightPages } from './upright-page';
@@ -179,5 +180,131 @@ describe('axial and radial shadings whose /Domain or /Background viewers read di
   it('refuses a copy made before the rule at the seal', async () => {
     expect(await sealRefused(await colourPdf(shadingCase(axialShading({ Domain: [1, 0] }))))).toBe(true);
     expect(await sealRefused(await colourPdf(shadingCase(axialShading({ Domain: [0, 1] }))))).toBe(false);
+  });
+});
+
+describe('a colour space pdf.js cannot resolve, or operands it does not take, is refused', () => {
+  it.each<[string, ColourCase]>([
+    ['`cs` naming no space, then `1 sc`: gray in pdf.js, no change in PDFium', () => ({ content: `0 0 0 rg /Nope cs 1 sc ${FILL_SQUARE}`, resources: {} })],
+    ['`cs` naming no space, then `1 0 0 sc`', () => ({ content: `0 0 0 rg /Nope cs 1 0 0 sc ${FILL_SQUARE}`, resources: {} })],
+    ['`CS` naming no space', () => ({ content: `0 0 0 RG /Nope CS 1 SC 100 100 200 200 re S`, resources: {} })],
+    ['an /ICCBased space with /N 5', (doc) => ({ content: `0 0 0 rg /CS0 cs 1 sc ${FILL_SQUARE}`, resources: { ColorSpace: { CS0: iccBased(doc, rgbProfile(), 5) } } })],
+    ['a space of an unknown family', () => ({ content: `0 0 0 rg /CS0 cs 1 sc ${FILL_SQUARE}`, resources: { ColorSpace: { CS0: ['Foo'] } } })],
+    ['`/DeviceRGB cs 1 sc`: red in pdf.js, black in PDFium', () => ({ content: `0 0 0 rg /DeviceRGB cs 1 sc ${FILL_SQUARE}`, resources: {} })],
+    ['`/DeviceGray cs 1 0 0 sc`', () => ({ content: `0 g /DeviceGray cs 1 0 0 sc ${FILL_SQUARE}`, resources: {} })],
+    ['`1 0 0 sc` in the initial space', () => ({ content: `1 0 0 sc ${FILL_SQUARE}`, resources: {} })],
+    ['`/G cs`, a device space to pdf.js alone', () => ({ content: `1 g /G cs 0 sc ${FILL_SQUARE}`, resources: {} })],
+    ['a pattern name as a gray colour', () => ({ content: `0 g /P0 scn ${FILL_SQUARE}`, resources: {} })],
+    ['a short `sc` in a form that inherits /DeviceRGB', (doc) => ({
+      content: '0 0 0 rg /DeviceRGB cs /F0 Do',
+      resources: { XObject: { F0: stream(doc, `1 sc ${FILL_SQUARE}`, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800] }) } },
+    })],
+    ['a named space only the caller\'s resources hold, in a form with its own', (doc) => ({
+      content: '/F0 Do',
+      resources: {
+        ColorSpace: { CS0: ['DeviceRGB'] },
+        XObject: { F0: stream(doc, `/CS0 cs 0 0 0 sc ${FILL_SQUARE}`, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Resources: {} }) },
+      },
+    })],
+    ['a tint of 2 in a /Separation space, which only PDFium clamps', spaceFill(() => separation(exponential([1], [0.5])), '/CS0 cs 2 scn')],
+    ['an index past an /Indexed space\'s highest', spaceFill(() => ['Indexed', 'DeviceGray', 1, PDFHexString.of('FF00')], '/CS0 cs 5 sc')],
+    ['a fractional index, which pdf.js rounds and PDFium truncates', spaceFill(() => ['Indexed', 'DeviceGray', 1, PDFHexString.of('FF00')], '/CS0 cs 0.6 sc')],
+    ['a short `sc` in a tiling pattern\'s cell', (doc) => ({
+      content: `/Pattern cs /P0 scn ${FILL_SQUARE}`,
+      resources: { Pattern: { P0: stream(doc, '/DeviceRGB cs 1 sc 0 0 10 10 re f', { PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 10, 10], XStep: 10, YStep: 10, Resources: {} }) } },
+    })],
+  ])('%s', async (_name, build) => {
+    expect(await upload(build)).toEqual(REFUSED);
+    expect(await sealRefused(await colourPdf(build))).toBe(true);
+  });
+
+  it.each<[string, ColourCase]>([
+    ['`/DeviceGray cs 0 sc`', () => ({ content: `1 1 1 rg /DeviceGray cs 0 sc ${FILL_SQUARE}`, resources: {} })],
+    ['`0 sc` in the initial space', () => ({ content: `0 sc ${FILL_SQUARE}`, resources: {} })],
+    ['a one-element device array, `0 0 0 scn`', spaceFill(() => ['DeviceRGB'], '/CS0 cs 0 0 0 scn')],
+    ['a device space under a resource name', () => ({ content: `/CS0 cs 0 0 0 sc ${FILL_SQUARE}`, resources: { ColorSpace: { CS0: 'DeviceRGB' } } })],
+    ['an /Indexed colour by its index', spaceFill(() => ['Indexed', ['DeviceRGB'], 1, PDFHexString.of('FFFFFF000000')], '/CS0 cs 1 sc')],
+    ['a /CalRGB colour', spaceFill(() => ['CalRGB', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 0 0 0 sc')],
+    ['a spot colour at full tint', spaceFill(() => separation(exponential([1], [0])), '/CS0 cs 1 scn')],
+    ['a form that sets its own space, against its own resources', (doc) => ({
+      content: '1 0 0 rg /F0 Do',
+      resources: { XObject: { F0: stream(doc, `/CS0 cs 0 0 0 sc ${FILL_SQUARE}`, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Resources: { ColorSpace: { CS0: ['DeviceRGB'] } } }) } },
+    })],
+    ['a form with no /Resources, against its caller\'s', (doc) => ({
+      content: '/F0 Do',
+      resources: { ColorSpace: { CS0: ['DeviceRGB'] }, XObject: { F0: stream(doc, `/CS0 cs 0 0 0 sc ${FILL_SQUARE}`, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800] }) } },
+    })],
+    ['colours restored by `Q`', () => ({ content: `/DeviceRGB cs q /DeviceGray cs 1 sc Q 0 0 0 sc ${FILL_SQUARE}`, resources: {} })],
+    ['stroke and fill spaces kept apart', () => ({ content: `/DeviceRGB CS 1 0 0 SC /DeviceGray cs 0 sc ${FILL_SQUARE}`, resources: {} })],
+  ])('accepts %s', async (_name, build) => {
+    const { bytes } = ok(await upload(build));
+    expect(await ink(bytes)).toBeGreaterThan(0.99);
+  });
+
+  it('pins pdf.js\'s warnings for a colour space it replaces with gray', async () => {
+    const warning = async (build: ColourCase) => {
+      const bytes = await colourPdf(build);
+      const err = await assertPdfjsDrawsAllContent(bytes, await PDFDocument.load(bytes)).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PdfjsContentError);
+      expect((err as PdfjsContentError).kind).toBe('colour_space_replaced');
+      expect((err as PdfjsContentError).warning).toMatch(PDFJS_COLOUR_SPACE_REPLACED);
+      return (err as PdfjsContentError).warning;
+    };
+    expect(await warning(() => ({ content: `/Nope cs 1 sc ${FILL_SQUARE}`, resources: {} }))).toBe('Unrecognized ColorSpace: Nope');
+    expect(await warning(() => ({ content: `/CS0 cs 1 sc ${FILL_SQUARE}`, resources: { ColorSpace: { CS0: ['Foo'] } } }))).toBe('Unimplemented ColorSpace object: Foo');
+    expect(await warning((doc) => ({ content: `/CS0 cs 1 sc ${FILL_SQUARE}`, resources: { ColorSpace: { CS0: iccBased(doc, rgbProfile(), 5) } } })))
+      .toMatch(/^Unrecognized ColorSpace object: /);
+    expect(await warning(() => ({ content: `/CS0 cs 1 scn ${FILL_SQUARE}`, resources: { ColorSpace: { CS0: separation({ FunctionType: 7 }) } } })))
+      .toMatch(/^parseColorSpace - ignoring ColorSpace: "/);
+  });
+
+  describe('colourOperandFault follows the colour spaces through one stream', () => {
+    const fault = (content: string, spaces: Record<string, OperandSpace | undefined> = {}, initial: OperandSpace = { components: 1, tint: false }) =>
+      colourOperandFault(colourProgram(new TextEncoder().encode(content))!, { fill: initial, stroke: initial, space: (name) => spaces[name] });
+    it.each<[string, string, ReturnType<typeof fault>]>([
+      ['gray, one operand', '0.5 sc', undefined],
+      ['rg then three', '0 0 0 rg 1 0 0 sc', undefined],
+      ['rg then one', '0 0 0 rg 1 sc', 'colour_operands'],
+      ['k then four, for stroke', '0 0 0 1 K 0 0 0 0 SC', undefined],
+      ['no operands', 'sc', 'colour_operands'],
+      ['a name operand', '/P0 scn', 'colour_operands'],
+      ['a pattern space takes anything', '/Pattern cs /P0 scn 1 0 0 /P1 scn', undefined],
+      ['restored by Q', 'q 0 0 0 rg Q 1 sc', undefined],
+      ['an unresolved name', '/Nope cs', 'colour_space_unresolved'],
+      ['a non-name operand', '5 cs', 'colour_space_unresolved'],
+      ['/RGB', '/RGB cs 0 0 0 sc', 'colour_space_unresolved'],
+      ['/DeviceRGBA', '/DeviceRGBA cs', 'colour_space_unresolved'],
+      ['a resolved four-component space', '/CS0 cs 0 0 0 1 scn', undefined],
+      ['a resolved space, short', '/CS0 cs 0 0 0 scn', 'colour_operands'],
+      ['a tint above 1', '/T0 cs 1.5 scn', 'colour_operands'],
+      ['a tint of 1', '/T0 cs 1 scn', undefined],
+      ['an index in range', '/I0 cs 3 sc', undefined],
+      ['an index out of range', '/I0 cs 4 sc', 'colour_operands'],
+      ['an unknown space is not checked', '/U0 cs 1 2 3 4 5 scn', undefined],
+    ])('%s', (_name, content, expected) => {
+      expect(fault(content, {
+        CS0: { components: 4, tint: false }, T0: { components: 1, tint: true }, I0: { components: 1, tint: false, high: 3 }, U0: 'unknown',
+      })).toBe(expected);
+    });
+
+    it('hands the current spaces to each Do and gs', () => {
+      const seen: string[] = [];
+      const note = (kind: string) => (name: string, fill: OperandSpace, stroke: OperandSpace) =>
+        seen.push(`${kind} ${name} ${typeof fill === 'string' ? fill : fill.components}/${typeof stroke === 'string' ? stroke : stroke.components}`);
+      colourOperandFault(colourProgram(new TextEncoder().encode('/F0 Do 0 0 0 rg q 0 0 0 1 K /F1 Do /GS0 gs Q /F2 Do'))!, {
+        fill: { components: 1, tint: false }, stroke: { components: 1, tint: false }, space: () => undefined, xobject: note('Do'), graphicsState: note('gs'),
+      });
+      expect(seen).toEqual(['Do F0 1/1', 'Do F1 3/4', 'gs GS0 3/4', 'Do F2 3/1']);
+    });
+  });
+
+  it('follows a soft mask\'s /G from the `gs` that sets it, in both viewers\' starting spaces', async () => {
+    const masked = (group: string): ColourCase => (doc) => ({
+      content: `0 0 0 rg /GS0 gs ${FILL_SQUARE}`,
+      resources: { ExtGState: { GS0: { SMask: { S: 'Luminosity', G: stream(doc, group, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Group: { S: 'Transparency', CS: 'DeviceGray' } }) } } } },
+    });
+    // Three operands fit the caller's /DeviceRGB (pdf.js) and not the initial /DeviceGray (PDFium).
+    await expect(colourDocument(masked('1 1 1 sc 0 0 600 800 re f')).then(assertColourOperandsAgree)).rejects.toBeInstanceOf(GraphicsStateError);
+    assertColourOperandsAgree(await colourDocument(masked('1 g 0 0 600 800 re f')));
   });
 });

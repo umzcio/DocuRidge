@@ -24,7 +24,7 @@ import { PDFDocument, PDFString } from 'pdf-lib';
 import { checkPdfStructure } from '../verify/pdf-structure';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
 import { flattenPdfFormAppearances } from './form-appearance';
-import { GraphicsStateError, assertGraphicsStateBalanced, isolatePageContents } from './page-content';
+import { GraphicsStateError, assertColourOperandsAgree, assertGraphicsStateBalanced, isolatePageContents } from './page-content';
 import { pageTreeLeaves, sealedMaxParseObjects } from './page-tree';
 import { PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
 import { PdfComplexityError, assertSealCost, getPdfSealLimits, type PdfSealCost } from './seal-limits';
@@ -367,6 +367,10 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
   // the pages can run.
   try {
     await withPdfDecodeBudget(async () => assertGraphicsStateBalanced(canonical));
+    // Nor may a colour operator come with operands its colour space does
+    // not take, or `cs` name a space the stream's resources lack: pdf.js
+    // and PDFium then paint different colours (page-content.ts).
+    await withPdfDecodeBudget(async () => assertColourOperandsAgree(canonical));
   } catch (err) {
     if (err instanceof GraphicsStateError) refuse('unreadable_pdf');
     throw err;
