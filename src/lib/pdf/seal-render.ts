@@ -236,8 +236,8 @@ export async function renderSealedEnvelope(
     // Patterns, XObjects, soft masks and optional content pdf.js draws
     // otherwise than other viewers (resource-check.ts). Copies made before
     // that check hold them as uploaded, XObject /OC included. It reads
-    // dictionaries, decoding only uncoloured pattern cells, so it runs on
-    // every copy.
+    // dictionaries, decoding only tiling pattern cells and sampled
+    // functions, so it runs on every copy.
     await sourceStep(() => withPdfDecodeBudget(async () => assertResourcesDrawAlike(source)), CANONICAL_RESOURCES_MESSAGE);
     // Every field must land on a page of its document. Send checks this
     // against the canonical page count; a field that still misses (a row

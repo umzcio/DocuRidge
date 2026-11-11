@@ -57,8 +57,10 @@ class Ref {
   constructor(readonly num: number, readonly gen: number) {}
 }
 
-/** An inline image, as an operand of `EI`. */
-class InlineImage {}
+/** An inline image, as an operand of `EI`, with the colour space its dictionary gives (`/CS`, else `/ColorSpace`). */
+class InlineImage {
+  constructor(readonly colourSpace?: Value) {}
+}
 
 type Value = number | string | boolean | null | Cmd | Name | Ref | InlineImage | Value[] | Map<string, Value>;
 type Token = Value | typeof EOF;
@@ -841,7 +843,7 @@ class Parser {
     this.inlineImages.push(this.inlineImageRead(dict, filters, early, start, length));
     this.buf2 = Cmd.get('EI');
     this.shift();
-    return new InlineImage();
+    return new InlineImage(dict.has('CS') ? dict.get('CS') : dict.get('ColorSpace'));
   }
 
   /**
@@ -1516,4 +1518,68 @@ export function inlineImagesOf(bytes: Uint8Array): InlineImageRead[] | undefined
     if (err instanceof Stop || err instanceof RangeError) return undefined;
     throw err;
   }
+}
+
+/** A category of a /Resources dictionary that content names things in. */
+export type ResourceCategory = 'XObject' | 'ExtGState' | 'Shading' | 'Font' | 'ColorSpace' | 'Pattern' | 'Properties';
+
+/** The colour spaces `cs` and `CS` name that neither viewer looks up in /Resources /ColorSpace. */
+const SPACES_WITHOUT_RESOURCES = new Set(['DeviceGray', 'DeviceRGB', 'DeviceCMYK', 'Pattern']);
+/** Colour-space families whose parameters name no other colour space. */
+const SELF_CONTAINED_FAMILIES = new Set(['CalGray', 'CalRGB', 'Lab', 'ICCBased']);
+
+/**
+ * Whether an inline image's colour space names one in the content's
+ * /Resources /ColorSpace: a name that is no device space (or abbreviation
+ * of one), on its own or as the base of an /Indexed space or the alternate
+ * of a /Separation or /DeviceN one. A family this does not know counts.
+ */
+function inlineSpaceNamesResource(space: Value | undefined, depth = 0): boolean {
+  if (space instanceof Name) return !INLINE_DEVICE_COMPONENTS.has(space.name) && space.name !== 'Pattern';
+  if (!Array.isArray(space) || depth > 8) return false;
+  const family = space[0];
+  if (!(family instanceof Name)) return false;
+  if (family.name === 'Indexed' || family.name === 'I') return inlineSpaceNamesResource(space[1], depth + 1);
+  if (family.name === 'Separation' || family.name === 'DeviceN') return inlineSpaceNamesResource(space[2], depth + 1);
+  if (family.name === 'Pattern') return space.length > 1 && inlineSpaceNamesResource(space[1], depth + 1);
+  return !INLINE_DEVICE_COMPONENTS.has(family.name) && !SELF_CONTAINED_FAMILIES.has(family.name);
+}
+
+/**
+ * The /Resources categories the operators pdf.js runs in a content stream
+ * name things in: `Do` /XObject, `gs` /ExtGState, `sh` /Shading, `Tf` and
+ * any text shown /Font, `cs` or `CS` with a name other than a device space
+ * or /Pattern /ColorSpace (the inline-image abbreviations too: PDFium looks
+ * `/G cs` up), `scn` or `SCN` with a name /Pattern, `BDC` or `DP` with a
+ * named property list /Properties, and an inline image whose colour space
+ * names one /ColorSpace. Undefined when the stream is one pdf.js cannot be
+ * shown to read as other viewers do (`'unreadable'` to
+ * `graphicsStateBalance`).
+ */
+export function resourceCategoriesUsed(bytes: Uint8Array): Set<ResourceCategory> | undefined {
+  const used = new Set<ResourceCategory>();
+  try {
+    const preprocessor = new Preprocessor(bytes);
+    for (let operation = preprocessor.read(); operation !== undefined; operation = preprocessor.read()) {
+      const { operator, operands } = operation;
+      const last = operands[operands.length - 1];
+      if (operator === 'Do') used.add('XObject');
+      else if (operator === 'gs') used.add('ExtGState');
+      else if (operator === 'sh') used.add('Shading');
+      else if (operator === 'Tf' || TEXT_SHOW.has(operator)) used.add('Font');
+      else if (operator === 'cs' || operator === 'CS') {
+        if (!(last instanceof Name) || !SPACES_WITHOUT_RESOURCES.has(last.name)) used.add('ColorSpace');
+      } else if (operator === 'scn' || operator === 'SCN') {
+        if (last instanceof Name) used.add('Pattern');
+      } else if (operator === 'BDC' || operator === 'DP') {
+        if (last instanceof Name) used.add('Properties');
+      } else if (operator === 'EI') {
+        if (last instanceof InlineImage && inlineSpaceNamesResource(last.colourSpace)) used.add('ColorSpace');
+      }
+    }
+  } catch (err) {
+    if (err instanceof Stop || err instanceof RangeError) return undefined;
+    throw err;
+  }
+  return used;
 }

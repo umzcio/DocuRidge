@@ -66,7 +66,7 @@ describe('assertResourcesDrawAlike: tiling patterns', () => {
   it.each([
     ['a TikZ-style hatching cell', '0.4 w 0 0 m 10 10 l S', 'ok'],
     ['a cell that fills and clips', 'q 0 0 5 5 re W n 0 0 10 10 re f Q', 'ok'],
-    ['`g` in a comment, a string and a name', '% 1 g\n/g (1 g) pop 0 0 10 10 re f', 'ok'],
+    ['`g` in a comment, a string and a name', '% 1 g\n/g << /g (1 g) >> BDC EMC 0 0 10 10 re f', 'ok'],
     ['`1 g`', '1 g 0 0 10 10 re f', 'draw'],
     ['`0g`, run into its operand', '0g 0 0 10 10 re f', 'draw'],
     ['`1 0 0 rg`', '1 0 0 rg 0 0 10 10 re f', 'draw'],

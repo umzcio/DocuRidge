@@ -60,13 +60,19 @@
  *     and Type3 fonts only as numbers, as many as each takes
  *     (`geometryFault`, geometry-check.ts): pdf.js takes such an array all
  *     or nothing and falls back to the identity, no clip or a default where
- *     PDFium reads entry by entry, zeros for what is not a number.
+ *     PDFium reads entry by entry, zeros for what is not a number;
+ *   - a tiling pattern's cell only when every /Resources category its
+ *     operators name something in is a dictionary of the pattern's own
+ *     (`tilingCellResourceFault`, pattern-resources.ts): pdf.js fills each
+ *     category the pattern lacks from the page's resources, PDFium gives
+ *     the cell the pattern's own and nothing else.
  *
  * Every indirect object, and the dictionaries and arrays nested in it, is
  * visited, so resources of forms, patterns, Type3 fonts and soft masks are
  * checked as well as a page's. `assertResourcesDrawAlike` decodes only
- * uncoloured pattern cells and sampled functions, which are small (run it
- * under a decode budget);
+ * tiling pattern cells (with the forms and glyphs that run against their
+ * resources) and sampled functions, which are small (run it under a decode
+ * budget);
  * `assertImagesDecodeAlike` decodes images, and runs where that is paid for.
  *
  * Worker-side: pdf-lib, decode-limits.ts and strict-decode.ts (node:zlib)
@@ -79,6 +85,7 @@ import {
 } from 'pdf-lib';
 import { PdfDecodeLimitError, usesPredictor, withPdfDecodeBudget, withPdfDecodeBudgetUsage } from './decode-limits';
 import { geometryFault } from './geometry-check';
+import { tilingCellResourceFault, type CategoryCache } from './pattern-resources';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { SourcePolicyError } from './source-policy';
 import { flateReadsAlike, lzwReadsAlike, type LzwReading } from './strict-decode';
@@ -971,11 +978,12 @@ async function agreed(stage: DecodableStage, data: Uint8Array, decoded: Uint8Arr
  * when optional content would hide something with every group on
  * (`assertOptionalContentAlike`). Run on every canonical copy, when it is
  * written and when it is sealed, under a decode budget (it decodes
- * uncoloured pattern cells and sampled functions).
+ * tiling pattern cells and sampled functions).
  */
 export function assertResourcesDrawAlike(doc: PDFDocument): void {
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
   const extGStates = new Set<PDFDict>();
+  const cellCategories: CategoryCache = new Map();
 
   const checkSoftMask = (mask: PDFDict) => {
     const subtype = resolve(mask.get(N('S')));
@@ -1034,6 +1042,10 @@ export function assertResourcesDrawAlike(doc: PDFDocument): void {
         if (paint !== 1 && !(paint === 2 && !uncolouredCellSetsColour(doc, stream))) {
           throw new ResourceDrawError('A tiling pattern is neither coloured (/PaintType 1) nor an uncoloured one whose cell sets no colour');
         }
+        // A cell may name only resources of the pattern's own: pdf.js fills
+        // what those lack from the page, PDFium does not (pattern-resources.ts).
+        const resources = tilingCellResourceFault(doc, stream, cellCategories);
+        if (resources) throw new ResourceDrawError(resources);
       }
       const group = dict.get(N('Group'));
       if (group !== undefined && resolve(dict.get(SUBTYPE)) === FORM) {

@@ -311,3 +311,57 @@ describe('operands pdf.js and PDFium pair with operators differently are refused
     expect(await sealRefuses(await storedCopy(await page(`0 g xyz 100 100 200 200 re f`)))).toBe(false);
   });
 });
+
+describe('a tiling pattern cell that names the page\'s resources is refused (pattern-resources.ts)', () => {
+  /** A white form the size of the page, and a black one. */
+  const whiteForm = (doc: PDFDocument) => formOf(doc, '1 g 0 0 600 800 re f');
+  const blackForm = (doc: PDFDocument) => formOf(doc, '0 g 0 0 600 800 re f');
+  /** The square filled with a pattern whose cell runs `cell` against `own`, on a page with `pageResources`. */
+  const cell = (content: string, own: unknown, pageResources: Record<string, unknown>, under = BLACK_SQUARE) => (doc: PDFDocument): Scene =>
+    patternFill(tilingOf(doc, content, { Resources: own }), under, pageResources);
+
+  it('refuses a cell that runs a form only the page lists, which pdf.js alone finds', async () => {
+    // The cell runs `/W Do`, a white form: pdf.js finds /W in the page's
+    // /XObject and hides the black square, PDFium finds none and shows it.
+    for (const own of [{}, undefined]) {
+      const attack = await scenePdf((doc) => cell('/W Do', own, { XObject: { W: whiteForm(doc) } })(doc));
+      expect(await squareInk(attack)).toBe(0);
+      expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+      expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+    }
+    // With /W in the pattern's own /Resources both draw the white form.
+    const { bytes } = ok(await upload((doc) => cell('/W Do', { XObject: { W: whiteForm(doc) } }, {})(doc)));
+    expect(await squareInk(bytes)).toBe(0);
+    expect(await sealRefuses(bytes, true)).toBe(false);
+  });
+
+  it('refuses the reverse: a cell that draws through the page\'s resources what PDFium leaves out', async () => {
+    const attack = await scenePdf((doc) => cell('/B Do', {}, { XObject: { B: blackForm(doc) } }, '')(doc));
+    expect(await squareInk(attack)).toBeGreaterThan(0.99);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+  });
+
+  it('refuses a cell that sets an ExtGState only the page lists', async () => {
+    // /GS0 makes the fill transparent: applied by pdf.js alone.
+    const attack = await scenePdf(cell('/GS0 gs 0 g 0 0 200 200 re f', {}, { ExtGState: { GS0: { Type: 'ExtGState', ca: 0 } } }, ''));
+    expect(await squareInk(attack)).toBe(0);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await storedCopy(attack), true)).toBe(true);
+  });
+
+  it('refuses a cell whose form, having no /Resources, finds the page\'s through the cell', async () => {
+    const attack = await scenePdf((doc) => cell(
+      '/F Do', { XObject: { F: formOf(doc, '/GS0 gs 0 g 0 0 200 200 re f', { Resources: undefined }) } },
+      { ExtGState: { GS0: { Type: 'ExtGState', ca: 0 } } }, '',
+    )(doc));
+    expect(await squareInk(attack)).toBe(0);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+  });
+
+  it('accepts a cell whose own /XObject lacks the name, which neither viewer finds', async () => {
+    // pdf.js falls back to the page only for a category the pattern lacks whole.
+    const original = await scenePdf((doc) => cell('/W Do', { XObject: { Z: formOf(doc, '') } }, { XObject: { W: whiteForm(doc) } })(doc));
+    const { bytes } = ok(await canonicalizeUploadedPdf(original));
+    expect(await squareInk(bytes)).toBeGreaterThan(0.99);
+  });
+});
