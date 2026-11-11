@@ -308,6 +308,33 @@ describe('a TrueType glyph pdf.js\'s repair empties where FreeType draws it is r
   it('accepts a repaired glyph no page shows', async () => {
     expect(await verdict(show('<0001>'), trueType([trueTypeComposite(1, -2)]))).toMatchObject(accepted);
   });
+
+  // What Word writes with a font whose hinting pdf.js gives up on: its
+  // repair empties a glyph no page shows, and the pages show a space, a
+  // code pdf.js has no glyph for in any TrueType font.
+  const simple = (glyphs: Uint8Array[], cmap: Record<number, number>): Fonts => (doc) =>
+    ({ Font: { F1: simpleTrueTypeFont(doc, trueTypeFont([EMPTY, trueTypeBox(), ...glyphs], { cmap })) } });
+  /** One contour of one point, as fonts hold for a mark's anchor: an outline, and nothing to fill. */
+  const POINT = Uint8Array.of(0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x31, 0);
+
+  it('accepts a space in a font where the repair emptied a glyph no page shows', async () => {
+    expect(await verdict(show('<000100030001>'), trueType([trueTypeComposite(1, -2), EMPTY]))).toMatchObject(accepted);
+    expect(await verdict(show('(A A)'), simple([trueTypeComposite(1, -2), EMPTY], { 65: 1, 66: 2, 32: 3 }))).toMatchObject(accepted);
+    expect(await verdict(show('<000100030001>'), trueType([POINT, EMPTY]))).toMatchObject(accepted);
+    expect(await verdict(show('(A A)'), simple([POINT, EMPTY], { 65: 1, 66: 2, 32: 3 }))).toMatchObject(accepted);
+  });
+
+  it('a code of a simple font whose glyph the repair emptied, though glyph 0 is empty', async () => {
+    const result = await verdict(show('(A B)'), simple([trueTypeComposite(1, -2), EMPTY], { 65: 1, 66: 2, 32: 3 }));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/no glyph for a shown code of a truetype font, where other viewers draw a glyph pdf\.js's repair emptied/);
+  });
+
+  it('a code of such a font that its cmap does not map: a viewer may find its glyph by name, and pdf.js may have emptied that one', async () => {
+    const result = await verdict(show('(A C)'), simple([trueTypeComposite(1, -2), EMPTY], { 65: 1, 66: 2, 32: 3 }));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(await verdict(show('(A C)'), simple([trueTypeBox([300, 300, 400, 400]), EMPTY], { 65: 1, 66: 2, 32: 3 }))).toMatchObject(accepted);
+  });
 });
 
 describe('a shown code pdf.js has no glyph for is refused when the font program gives other viewers one to draw', () => {

@@ -711,23 +711,22 @@ export class PdfjsFontCheck {
     const source = glyphSource(original, data, this.budget);
     this.compared.fonts++;
 
-    let emptiedByRepair: boolean | undefined;
+    // pdf.js's TrueType repair unmaps the codes of the glyphs it emptied,
+    // which is asked of the font it wrote only for a code that needs it.
+    let written: TrueTypeProgram | undefined;
+    let emptiedAny: boolean | undefined;
+    const repair: Repair | undefined = original.kind !== 'truetype' ? undefined : {
+      emptied: (gid) => (written ??= new TrueTypeProgram(data)).glyphOutline(gid, this.budget).path.length === 0,
+      emptiedAny: () => (emptiedAny ??= repairEmptiedGlyphs(original.program, (written ??= new TrueTypeProgram(data)), this.budget)),
+    };
     for (const { glyph, path, accentPath, asText, asPath } of use.glyphs.values()) {
       if (!glyph.isInFont) {
-        // pdf.js draws nothing for a code it has no glyph for. Its TrueType
-        // repair unmaps the codes of glyphs it emptied, so the code is only
-        // one no viewer has a glyph for when it emptied none FreeType draws.
-        if (original.kind === 'truetype') {
-          emptiedByRepair ??= repairEmptiedGlyphs(original.program, new TrueTypeProgram(data), this.budget);
-          if (emptiedByRepair) {
-            this.find('font_glyph_differs', 'pdf.js has no glyph for a shown code in a TrueType font whose glyphs its repair emptied');
-            return;
-          }
-        }
-        // And only when the glyph the program gives the code in the other
-        // viewers, glyph 0 where it gives none, is one they draw nothing for.
+        // pdf.js draws nothing for a code it has no glyph for: a code no
+        // viewer has a glyph for, only when the glyph the program gives the
+        // code in the other viewers, glyph 0 where it gives none, is one
+        // they draw nothing for.
         const drawnElsewhere = dicts.length === 0 ? 'a font dictionary that cannot be traced'
-          : dicts.map((dict) => unmappedCodeDrawn(this.doc, dict, use.font, original, glyph.originalCharCode, this.budget)).find((what) => what !== null);
+          : dicts.map((dict) => unmappedCodeDrawn(this.doc, dict, use.font, original, glyph.originalCharCode, this.budget, repair)).find((what) => what !== null);
         if (drawnElsewhere) {
           this.find('font_glyph_differs', `pdf.js has no glyph for a shown code of a ${original.kind} font, where other viewers draw ${drawnElsewhere}`);
           return;
@@ -878,18 +877,35 @@ function glyphNameOf(font: PdfjsFont, code: number): string | undefined {
  *   under each key a viewer reads it by. Where every one has a glyph with
  *   no outline for the code, that is what any viewer draws. Where one has
  *   none, a viewer reading that subtable draws glyph 0, which must then be
- *   empty too. (A glyph with an outline is one pdf.js would have found.);
+ *   empty too. (A glyph with an outline is one pdf.js would have found,
+ *   unless its repair emptied it: see below.);
  * - any other simple font: glyph 0, which FreeType gives a name the
  *   program lacks.
+ *
+ * There is a third case, in a TrueType font: pdf.js found the code's glyph
+ * and its repair emptied it, where FreeType draws it. pdf.js unmaps the
+ * code then as it does a space's. `repair` says what the repair emptied.
+ * In a composite font the code's glyph is the one glyph any viewer has for
+ * it, so the answer above already covers it: the glyph has an outline in
+ * the original, whatever pdf.js made of it. In a simple font a glyph with
+ * an outline that some subtable gives the code is refused when the repair
+ * emptied that glyph. And pdf.js, like PDFium, may find a simple font's
+ * glyph without the `cmap`, by its name in `post`, which is not read here:
+ * so in a font where the repair emptied any glyph FreeType draws, a code
+ * passes only on the first footing, a glyph with no outline in every
+ * subtable, which a viewer takes before it looks further. Glyph 0 being
+ * empty is not enough there.
  */
 function unmappedCodeDrawn(
-  doc: PDFDocument, dict: PDFDict, font: PdfjsFont, original: Original, code: number, budget: FontReadBudget,
+  doc: PDFDocument, dict: PDFDict, font: PdfjsFont, original: Original, code: number, budget: FontReadBudget, repair?: Repair,
 ): string | null {
   const inked = (gid: number): boolean => {
     if (original.kind === 'truetype') return original.program.glyphOutline(gid, budget).path.length > 0;
     return pathBox(original.program.glyphPath(gid, budget), IDENTITY) !== null;
   };
   const notdef = () => (inked(0) ? 'the font\'s glyph 0' : null);
+  // Glyph 0, in a simple TrueType font: or a glyph found by a way not followed here, which the repair may have emptied.
+  const notdefOrUnknown = () => notdef() ?? (repair?.emptiedAny() ? 'a glyph that may be one pdf.js\'s repair emptied' : null);
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
   if (resolve(dict.get(N('Subtype'))) !== N('Type0')) {
     if (original.kind !== 'truetype') return notdef();
@@ -897,7 +913,7 @@ function unmappedCodeDrawn(
     const subtables = subtablesOf(program.data);
     if (!subtables) throw new FontProgramError('a TrueType font program with a cmap this reader does not follow');
     // With no cmap at all PDFium takes the code for the glyph index.
-    if (subtables.length === 0) return inked(code) ? 'the glyph whose index is the code' : notdef();
+    if (subtables.length === 0) return inked(code) ? 'the glyph whose index is the code' : notdefOrUnknown();
     const mapped = font.toUnicode?._map?.[code];
     const unicode = typeof mapped === 'string' && mapped !== '' ? mapped.codePointAt(0)! : code;
     for (const subtable of subtables) {
@@ -911,10 +927,12 @@ function unmappedCodeDrawn(
         const gid = subtable.glyph(key);
         if (gid === undefined) throw new FontProgramError('a TrueType font program with a cmap this reader does not follow');
         // FreeType takes an index past the last glyph for none.
-        if (gid > 0 && gid < program.glyphCount && !inked(gid)) blank = true;
+        if (gid <= 0 || gid >= program.glyphCount) continue;
+        if (!inked(gid)) blank = true;
+        else if (repair?.emptied(gid)) return 'a glyph pdf.js\'s repair emptied';
       }
       // A viewer that reads this subtable finds no glyph for the code, and draws glyph 0.
-      if (!blank) return notdef();
+      if (!blank) return notdefOrUnknown();
     }
     return null;
   }
@@ -947,6 +965,14 @@ function unmappedCodeDrawn(
     throw new FontProgramError('a composite font whose glyphs this reader cannot find by character identifier');
   }
   return gid >= 0 && inked(gid) ? 'the glyph of the code\'s character identifier' : null;
+}
+
+/** What pdf.js's repair of a TrueType program emptied, of the glyphs FreeType draws from the original. */
+interface Repair {
+  /** Whether glyph `gid`, one with an outline in the original, has none in the font pdf.js wrote. */
+  emptied(gid: number): boolean;
+  /** Whether any glyph is so. */
+  emptiedAny(): boolean;
 }
 
 /** A glyph of the original program: its outline, the matrix that takes it to ems, and how far (in ems) the browser moves pdf.js's copy of it. */
