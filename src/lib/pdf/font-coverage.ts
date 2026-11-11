@@ -31,6 +31,16 @@ import {
 /** Chords a quadratic and a cubic curve are cut into. */
 const QUAD_CHORDS = 4;
 const CUBIC_CHORDS = 6;
+/**
+ * Crossings one band may hold. They are kept, and sorted, before the strips
+ * between them are measured, so without a bound an outline whose edges all
+ * cross each other in one band holds one number for every pair: 59 million
+ * for 10,900 edges, which a 57 KB font program can write, 2.6 GB in all and
+ * past the heap of the worker the check runs in. The edges of a real glyph
+ * cross a few times in a band, if at all; 400 that all cross are 80,000
+ * crossings.
+ */
+const MAX_BAND_CROSSINGS = 250_000;
 /** The edges of an outline: `x0, y0, x1, y1` for each, every contour closed. */
 export type OutlineEdges = number[];
 
@@ -266,7 +276,9 @@ export function transposed(edges: OutlineEdges): OutlineEdges {
  *
  * `budget` is charged an edge for every one a strip is measured through and
  * for every crossing: an outline can be written to cross itself a great
- * many times, and no real glyph does.
+ * many times, and no real glyph does. The charge bounds the time; what is
+ * held at once is bounded apart (MAX_BAND_CROSSINGS), and an outline past
+ * that is not measured (`FontProgramError`).
  */
 export function coverageDifference(p: OutlineEdges, q: OutlineEdges, budget?: FontReadBudget, wide = Infinity): FillDifference {
   const edges: Edge[] = [];
@@ -314,7 +326,10 @@ export function coverageDifference(p: OutlineEdges, q: OutlineEdges, budget?: Fo
         // `other` is left of `edge` on the lower line and right of it on the upper.
         const below = edge.low - other.low;
         const above = other.high - edge.high;
-        if (below > 0) cuts.push(bottom + ((top - bottom) * below) / (below + above));
+        if (below > 0) {
+          if (cuts.length >= MAX_BAND_CROSSINGS) throw new FontProgramError('an outline that crosses itself more than any real glyph does');
+          cuts.push(bottom + ((top - bottom) * below) / (below + above));
+        }
         order[j + 1] = other;
       }
       order[j + 1] = edge;

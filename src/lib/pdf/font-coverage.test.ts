@@ -105,6 +105,36 @@ describe('the difference is the area one outline fills and the other does not', 
   });
 });
 
+describe('an outline written to cross itself is refused before its crossings are held', () => {
+  /** `count` edges that each run from the bottom of one band to its top and cross every other. */
+  const star = (count: number) => {
+    const edges: number[] = [];
+    let [x, y] = [0, 0];
+    for (let i = 0; i < count; i++) {
+      const [nx, ny] = i % 2 === 0 ? [1 - i / count, 1] : [i / count, 0];
+      edges.push(x, y, nx, ny);
+      [x, y] = [nx, ny];
+    }
+    return edges;
+  };
+
+  it('measures one of a few hundred edges', () => {
+    const budget = { steps: 60_000_000 };
+    expect(coverageDifference(star(300), [], budget).area).toBeCloseTo(1 / 3, 2);
+    expect(budget.steps).toBeGreaterThan(59_000_000);
+  });
+
+  it('gives up on one of thousands, a 57 KB font, having held no more crossings than a band may have', () => {
+    // 10,900 edges cross 59 million times in one band: 2.6 GB of them, held
+    // and sorted before the first was charged for, past the worker's heap.
+    const budget = { steps: 60_000_000 };
+    const before = process.memoryUsage().heapUsed;
+    expect(() => coverageDifference(star(10_900), [], budget)).toThrow(FontProgramError);
+    expect(budget.steps).toBeGreaterThan(59_000_000);
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(100 * 1024 * 1024);
+  });
+});
+
 describe('a sliver along an edge is told from a hole', () => {
   const wideOf = (p: GlyphPath, q: GlyphPath, width: number, turn = false) => {
     const [a, b] = [outlineEdges(p, UNIT), outlineEdges(q, UNIT)];
