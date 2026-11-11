@@ -1666,6 +1666,8 @@ export type OperandSpace = { components: number; tint: boolean; high?: number; g
 
 /** The most operands a colour in a glyph's starting space may have: as many as a device or ICC colour. */
 const GLYPH_START_OPERANDS = 4;
+/** PDFium keeps the last 16 operands of an operator (`kParamBufSize`); pdf.js keeps them all. */
+const PDFIUM_OPERANDS_KEPT = 16;
 
 /** What one content stream does to colour spaces and colours, in order (`colourProgram`); opaque outside this module. */
 export interface ColourProgram {
@@ -1892,7 +1894,9 @@ export type ColourFault = 'colour_space_unresolved' | 'colour_operands';
  *     (pdf.js runs the tint transform on it, PDFium clamps it first), or,
  *     for an /Indexed space, with anything but an integer up to its highest
  *     index (pdf.js rounds 0.6 to 1 and reads past the table, PDFium
- *     truncates and clamps).
+ *     truncates and clamps); or, in any space, with more than 16 operands,
+ *     of which PDFium keeps the last 16 (for a /DeviceN space of 17 inks
+ *     that is too few, and it sets no colour where pdf.js sets one).
  *
  * One surplus is taken: in the /DeviceGray a Type3 glyph starts in
  * (`glyphStart`), `sc` or `scn` with up to four numbers. Ghostscript writes
@@ -1929,6 +1933,7 @@ export function colourOperandFault(program: ColourProgram, context: ColourContex
       context.graphicsState?.(program.names[payload]!, fill, stroke);
       continue;
     } else if (code === COLOUR_SET) {
+      if ((payload & 63) > PDFIUM_OPERANDS_KEPT) return 'colour_operands';
       const current = forStroke ? stroke : fill;
       if (current === 'pattern' || current === 'unknown') continue;
       const numbers = (payload & 64) !== 0;

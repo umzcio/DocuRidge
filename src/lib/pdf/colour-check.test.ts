@@ -275,6 +275,15 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
       content: `/Pattern cs /P0 scn ${FILL_SQUARE}`,
       resources: { Pattern: { P0: stream(doc, '0 0 0 sc 0 0 10 10 re f', { PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 10, 10], XStep: 10, YStep: 10, Resources: {} }) } },
     })],
+    // pdf.js (255, 255, 255), PDFium (0, 0, 0): it has only the last 16 operands, too few for the space, and keeps the colour it had.
+    ['a /DeviceN colour of 17 inks, more operands than PDFium keeps', (doc) => ({
+      content: `/CS0 cs ${'0 '.repeat(17)}scn ${FILL_SQUARE}`,
+      resources: {
+        ColorSpace: {
+          CS0: ['DeviceN', Array.from({ length: 17 }, (_, i) => PDFName.of(`Ink${i}`)), 'DeviceGray', calculator(doc, `{ ${'pop '.repeat(16)}1 exch sub }`, 1, 17)],
+        },
+      },
+    })],
     ['one that gives the space its full count of operands', (doc) => ({
       content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
       resources: { ColorSpace: { CS0: ['DeviceRGB'] }, Font: { F3: type3Font(doc, '1000 0 d0 /CS0 cs 0 0 0 sc 0 0 1000 1000 re f', { Widths: [1000], Resources: undefined }) } },
@@ -327,6 +336,14 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
             Widths: [1000],
             Resources: { XObject: { X: stream(doc, '0 1 1 scn 0 0 1000 1000 re f', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 1000, 1000] }) } },
           }),
+        },
+      },
+    })],
+    ['a /DeviceN colour of 16 inks', (doc) => ({
+      content: `/CS0 cs ${'1 '.repeat(16)}scn ${FILL_SQUARE}`,
+      resources: {
+        ColorSpace: {
+          CS0: ['DeviceN', Array.from({ length: 16 }, (_, i) => PDFName.of(`Ink${i}`)), 'DeviceGray', calculator(doc, `{ ${'pop '.repeat(15)}1 exch sub }`, 1, 16)],
         },
       },
     })],
