@@ -106,8 +106,12 @@ Flags:
   a signer, so it is retried under a draft, sent or in-progress envelope; a
   row a finished envelope or a template uses is left alone and reported as
   `skipped_in_use`.
-- `--recanonicalize`: also redoes rows whose stored canonical version is below
-  the current one. Use it only after a deliberate canonicalizer change. It
+- `--recanonicalize`: also redoes rows whose copy a canonicalizer version below
+  the current one wrote. That is told by the version that wrote the copy, not
+  by the row's canonical version alone: a copy that has since passed the
+  current checks (at a send, a seal or `--recheck`) records the current
+  version and is still redone, in whichever order the two flags are run. Use
+  it only after a deliberate canonicalizer change. It
   never clears a row a template uses (every envelope made from it shares the
   row) or one any non-draft envelope uses (a signer may already have seen the
   old bytes), checked again in the same statement that clears the row, so an
@@ -115,7 +119,9 @@ Flags:
   `skipped_in_use`, with the envelopes in `inUse`. A copy an earlier version
   wrote is served as it is, and its bytes are never changed; before it is
   sent or sealed it is run through the current checks once (see `--recheck`),
-  and a row whose copy passed records the current version from then on. (Version 2 runs each page's content as pdf.js runs the original.
+  and a row whose copy passed records the current version from then on, with
+  the version that wrote the copy kept beside it (in the row's seal cost, as
+  `writtenBy`). (Version 2 runs each page's content as pdf.js runs the original.
   Version 3 reads a `null` page attribute, a widget appearance without
   resources, soft masks and an upload's names as pdf.js does, refuses
   numbers pdf.js reads otherwise and objects pdf.js would read from another
@@ -187,7 +193,9 @@ Flags:
   replaces, a shown glyph it outlines otherwise than the embedded font
   program, and text that clips in a font it has no outlines for. Version 6
   also rewrites every `/ICCBased` colour space to the space pdf.js reads it
-  as, so a version 6 copy holds no ICC profile: a file with an honest
+  as, so a copy version 6 writes holds no ICC profile (a row that records
+  version 6 may still hold an earlier copy that passed its checks, profile
+  and all): a file with an honest
   profile (Adobe RGB, a press CMYK profile) is sealed in the device colours
   the signing page always showed. A version 1 to 5 copy is run through all
   of these checks before it is sent or sealed, and refused in the same way;
@@ -237,7 +245,7 @@ Flags:
   deterministic); otherwise it reports `repair_mismatch` and writes nothing.
   A copy an earlier canonicalizer version wrote cannot be made again byte for
   byte, so it is reported `not_reproducible` without trying (restore it from
-  a backup). It never changes a row. With `--dry-run` it reports
+  a backup), whether or not its row has since been recorded as checked. It never changes a row. With `--dry-run` it reports
   `would_repair`.
 
 ```sh

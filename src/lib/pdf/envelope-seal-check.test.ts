@@ -45,6 +45,7 @@ const { EnvelopeNotSealableError, assertEnvelopeItemsSealable } = await import('
 const { PdfWorkerError, runPdfJob } = await import('../pdf-worker/runner');
 const { QpdfMissingError } = await import('./decrypt');
 const { CURRENT_CANONICAL_VERSION } = await import('./canonical-result');
+const { canonicalWriterVersion } = await import('./canonical-source');
 const { olderCopy } = await import('./__fixtures__/stored-copy');
 const { colourPdf, exponential, stateCase } = await import('./__fixtures__/colour-pdf');
 
@@ -137,6 +138,9 @@ describe('assertEnvelopeItemsSealable', () => {
       expect(row.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
       // The copy itself is what it was: signers of envelopes already sent saw these bytes.
       expect(row.canonicalSha256).toBe(createHash('sha256').update(await olderCopy(await pagesPdf(1))).digest('hex'));
+      // And the row still says which version wrote it, beside the seal cost it had.
+      expect(row.canonicalSealCost).toEqual({ pages: 1, objects: 10, bytes: 100, writtenBy: CURRENT_CANONICAL_VERSION - 1 });
+      expect(canonicalWriterVersion(row as never)).toBe(CURRENT_CANONICAL_VERSION - 1);
       vi.mocked(runPdfJob).mockClear();
       await assertEnvelopeItemsSealable([item('A', 'a')]);
       expect(jobKinds()).toEqual([]);

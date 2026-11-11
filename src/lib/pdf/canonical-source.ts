@@ -66,6 +66,26 @@ function storedSealCost(value: Prisma.JsonValue | null): PdfSealCost | null {
   return isCount(pages) && isCount(objects) && isCount(bytes) ? { pages, objects, bytes } : null;
 }
 
+/**
+ * The canonicalizer version that wrote a row's copy, or null when the row
+ * does not say. `canonicalVersion` alone no longer tells: since a copy an
+ * earlier version wrote can pass the current checks and have its row set to
+ * the current version (`ensureCanonicalChecked`), that column says which
+ * version's checks the bytes passed. The version that wrote them is then
+ * kept beside the seal cost, as `writtenBy` (the row has no column of its
+ * own for it). What must know who wrote a copy asks this: whether a
+ * backfill may make the copy again, and whether making it again can give
+ * the same bytes.
+ */
+export function canonicalWriterVersion(row: { canonicalVersion: number | null; canonicalSealCost: Prisma.JsonValue | null }): number | null {
+  const cost = row.canonicalSealCost;
+  if (typeof cost === 'object' && cost !== null && !Array.isArray(cost) && Object.prototype.hasOwnProperty.call(cost, 'writtenBy')) {
+    const writer = (cost as Record<string, unknown>).writtenBy;
+    return typeof writer === 'number' && Number.isInteger(writer) ? writer : null;
+  }
+  return row.canonicalVersion;
+}
+
 function isRefusalKey(value: string): value is CanonicalRefusalKey {
   return Object.prototype.hasOwnProperty.call(CANONICAL_REFUSAL_MESSAGES, value);
 }
@@ -267,7 +287,8 @@ async function copyFaultOf(bytes: Uint8Array): Promise<CopyFault | null> {
  * set to the current version, which now says "these bytes passed this
  * version's checks", whether that version wrote them or read them: the seal
  * then takes the copy as checked, as it takes a new one, and no later send
- * or seal runs the job again. The copy itself is never changed (its sha256
+ * or seal runs the job again. Which version wrote them is kept beside it
+ * (`canonicalWriterVersion`), for the backfill. The copy itself is never changed (its sha256
  * is what was shown to signers). One that fails throws
  * `CanonicalCopyFaultError`, and nothing is stored.
  *
@@ -288,11 +309,15 @@ export async function ensureCanonicalChecked(
   const fault = await copyFaultOf(await readCanonicalPdf(existing));
   if (fault) throw new CanonicalCopyFaultError(fault);
   // Only the row that was read, holding the copy that was checked. A dry
-  // run of the backfill asks for the verdict alone (`record: false`).
+  // run of the backfill asks for the verdict alone (`record: false`). The
+  // version that wrote the copy stays on record (`canonicalWriterVersion`).
   if (options.record !== false) {
     await prisma.documentFile.updateMany({
       where: { id: row.id, canonicalSha256: existing.sha256, canonicalVersion: row.canonicalVersion },
-      data: { canonicalVersion: CURRENT_CANONICAL_VERSION },
+      data: {
+        canonicalVersion: CURRENT_CANONICAL_VERSION,
+        canonicalSealCost: { ...existing.sealCost, writtenBy: canonicalWriterVersion(row) },
+      },
     });
   }
   return { document: existing, rechecked: true };

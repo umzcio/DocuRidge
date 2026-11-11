@@ -121,8 +121,10 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      does in FreeType, and text that clips in a font it has no outlines
  *      for. And every /ICCBased colour space is rewritten to the space
  *      pdf.js reads it as, and an ExtGState's transfer function (/TR) is
- *      removed, so a version 6 copy carries no ICC profile and no transfer
- *      function.
+ *      removed, so a copy version 6 writes carries no ICC profile and no
+ *      transfer function. (A row that records version 6 may hold an
+ *      earlier copy that passed these checks: canonical-source.ts,
+ *      `canonicalWriterVersion`.)
  *      Copies of earlier versions were held to none of these, so the seal
  *      runs all of them on such a copy (`assertCopyContentDrawsAlike`) and
  *      refuses one that fails. Their profiles stay, as rewriting them would

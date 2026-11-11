@@ -19,6 +19,7 @@ import {
   CURRENT_CANONICAL_VERSION,
   CanonicalCopyFaultError,
   CanonicalRefusedError,
+  canonicalWriterVersion,
   canonicalizeStored,
   ensureCanonicalChecked,
   ensureCanonicalDocument,
@@ -146,6 +147,7 @@ const ROW_SELECT = {
   canonicalSha256: true,
   canonicalVersion: true,
   canonicalPageCount: true,
+  canonicalSealCost: true,
   canonicalRefusal: true,
 } as const;
 
@@ -190,10 +192,11 @@ async function recheckOutcome(id: string, dryRun: boolean): Promise<Outcome> {
 async function backfillRow(id: string, items: ItemRow[], options: Options): Promise<Outcome> {
   let row = await prisma.documentFile.findUnique({ where: { id }, select: ROW_SELECT });
   if (!row) throw new CanonicalUnavailableError();
-  const redo =
-    row.canonicalSha256 !== null &&
-    row.canonicalVersion !== null &&
-    row.canonicalVersion < CURRENT_CANONICAL_VERSION;
+  // By the version that wrote the copy, not the one whose checks it last
+  // passed: a draft's earlier copy that was sent a check, or rechecked,
+  // records the current version and is still one to make again.
+  const writer = canonicalWriterVersion(row);
+  const redo = row.canonicalSha256 !== null && writer !== null && writer < CURRENT_CANONICAL_VERSION;
   const retry = row.canonicalRefusal !== null && options.retryRefused;
   const clear = (options.recanonicalize && redo) || retry;
   // A copy an earlier canonicalizer wrote, or one whose row records no
@@ -342,14 +345,16 @@ interface VerifyRow {
   canonicalStoragePath: string | null;
   canonicalSha256: string | null;
   canonicalVersion: number | null;
+  canonicalSealCost: Prisma.JsonValue | null;
 }
 
 /**
  * Make the canonical file again from the original, and write it only if it
  * is byte for byte the copy the row names (canonicalization is
  * deterministic). A copy an earlier canonicalizer version wrote cannot be
- * made again by this one: it is reported `not_reproducible`, with no job
- * run. The row is never changed.
+ * made again by this one, whichever version's checks it has passed since
+ * (`canonicalWriterVersion`): it is reported `not_reproducible`, with no
+ * job run. The row is never changed.
  */
 async function repairCopy(
   row: VerifyRow & { canonicalStoragePath: string; canonicalSha256: string },
@@ -358,7 +363,7 @@ async function repairCopy(
   if (row.canonicalStoragePath !== `${row.orgId}/canonical/${row.canonicalSha256}.pdf`) {
     return { status: 'error', error: 'unexpected_path' };
   }
-  if (row.canonicalVersion !== CURRENT_CANONICAL_VERSION) return { status: 'not_reproducible' };
+  if (canonicalWriterVersion(row) !== CURRENT_CANONICAL_VERSION) return { status: 'not_reproducible' };
   const result = await canonicalizeStored(await readPdfFromStorage(row.storagePath));
   if (!result.ok) return { status: 'repair_mismatch' };
   const sha256 = createHash('sha256').update(result.bytes).digest('hex');
@@ -382,6 +387,7 @@ async function runVerify(targets: Array<{ id: string }>, options: Options, stdou
         where: { id },
         select: {
           id: true, orgId: true, storagePath: true, canonicalStoragePath: true, canonicalSha256: true, canonicalVersion: true,
+          canonicalSealCost: true,
         },
       });
       if (!row || row.canonicalSha256 === null || row.canonicalStoragePath === null) {

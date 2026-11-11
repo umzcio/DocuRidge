@@ -313,6 +313,64 @@ describe('canonical backfill', () => {
     it('is not a flag of --verify', async () => {
       expect((await run('--verify', '--recheck')).code).toBe(2);
     });
+
+    // A copy that passes has its row set to the current version, which says
+    // the bytes passed this version's checks, not that it wrote them. The
+    // row still remembers which version did.
+    it('leaves a draft\'s copy that passed one --recanonicalize still redoes', async () => {
+      const { row } = await seedCanonicalDocument(db.files, uploadsDir, 'draft', await pages(1, 'Draft'));
+      const earlier = await olderCopy(await pages(1, 'Draft'));
+      storeCopy(row, earlier, 5);
+      addItem(row, 'i1', 'e1', 'DRAFT', 1);
+
+      expect((await run('--recheck')).lines[0]).toMatchObject({ documentFileId: 'draft', status: 'rechecked' });
+      expect(row.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
+      const earlierSha = row.canonicalSha256;
+      // Rechecked again, it is neither checked nor redone.
+      vi.mocked(runPdfJob).mockClear();
+      expect((await run('--recheck')).lines[0]).toMatchObject({ status: 'already' });
+      expect(vi.mocked(runPdfJob)).not.toHaveBeenCalled();
+
+      const redone = await run('--recanonicalize');
+
+      expect(redone.lines[0]).toMatchObject({ documentFileId: 'draft', status: 'ok' });
+      expect(vi.mocked(runPdfJob).mock.calls.map(([kind]) => kind)).toEqual(['canonicalize']);
+      expect(row.canonicalSha256).not.toBe(earlierSha);
+      expect(row.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
+      // The copy it holds now is this version's own: nothing left to redo.
+      vi.mocked(runPdfJob).mockClear();
+      expect((await run('--recanonicalize')).lines[0]).toMatchObject({ status: 'already' });
+      expect(vi.mocked(runPdfJob)).not.toHaveBeenCalled();
+    });
+
+    it('and one a sent envelope uses still skipped, not redone', async () => {
+      const { row } = await seedCanonicalDocument(db.files, uploadsDir, 'sent', await pages(1, 'Sent'));
+      storeCopy(row, await olderCopy(await pages(1, 'Sent')), 5);
+      addItem(row, 'i1', 'e1', 'SENT', 1);
+      await run('--recheck');
+      const sha = row.canonicalSha256;
+
+      const { lines } = await run('--recanonicalize');
+
+      expect(lines[0]).toMatchObject({ documentFileId: 'sent', status: 'skipped_in_use' });
+      expect(row.canonicalSha256).toBe(sha);
+    });
+
+    it('and --verify --repair still reports its missing copy as not reproducible, without a job', async () => {
+      const { row } = await seedCanonicalDocument(db.files, uploadsDir, 'lost', await pages(1, 'Lost'));
+      storeCopy(row, await olderCopy(await pages(1, 'Lost')), 5);
+      addItem(row, 'i1', 'e1', 'SENT', 1);
+      await run('--recheck');
+      expect(row.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
+      rmSync(join(uploadsDir, row.canonicalStoragePath as string));
+      vi.mocked(runPdfJob).mockClear();
+
+      const { lines, code } = await run('--verify', '--repair');
+
+      expect(lines[0]).toMatchObject({ documentFileId: 'lost', status: 'not_reproducible', found: 'missing' });
+      expect(code).toBe(1);
+      expect(vi.mocked(runPdfJob)).not.toHaveBeenCalled();
+    });
   });
 
   it('--recanonicalize refuses a draft\'s earlier copy whose original the current canonicalizer refuses', async () => {
