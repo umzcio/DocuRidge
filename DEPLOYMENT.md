@@ -201,16 +201,28 @@ Flags:
   of these checks before it is sent or sealed, and refused in the same way;
   it keeps its profiles, each of which must be a gray or RGB profile that
   PDFium converts close to the device colours the signing page shows (a
-  CMYK profile, a lookup-table profile, an RGB profile of primaries wider
-  than sRGB's such as Adobe RGB, Display P3 or ProPhoto, and a linear or
-  otherwise far-off tone curve are refused: such a document is uploaded
-  again, and the new copy holds the device space). Rules that read dictionaries alone run at every seal on
+  CMYK profile, a lookup-table profile, an RGB profile whose primaries lie
+  far enough past sRGB's that PDFium brings to one colour what a signer
+  sees as two, such as Adobe RGB, Display P3, ProPhoto or a wide-gamut
+  display's, and a linear or otherwise far-off tone curve are refused: such
+  a document is uploaded again, and the new copy holds the device space.
+  The profiles of sRGB's primaries pass, and so do Apple's Generic RGB
+  Profile and the Color LCD profile of a panel about sRGB's size. A phone
+  photograph or a camera JPEG usually carries Display P3 or Adobe RGB, so
+  an envelope already sent with one in it is among those `--recheck`
+  reports). Rules that read dictionaries alone run at every seal on
   copies of any version: `/F`, `/DP`, `/FFilter` or `/FDecodeParms` on a
   stream, an LZW `/EarlyChange` other than 0 or 1, a `/BitsPerComponent`
   other than 1, 2, 4, 8 or 16, the numbers of patterns, forms, shadings,
   functions and Type3 fonts, a tiling pattern's cell that names resources
   the pattern does not hold, and the colour-space, calculator-function,
-  shading and transfer-function rules. These checks add time to a seal of
+  shading and transfer-function rules (among them a `/CalRGB` space that is
+  not sRGB by its numbers, a `/Lab` space whose white is neither D50 nor
+  D65, a spot colour over another spot colour, a tint transform or shading
+  function whose inputs and results do not fit its use, a function whose
+  `/Range` only PDFium clamps to, and a sampled function of several inputs
+  that the two interpolate differently, which Ghostscript writes when it
+  converts a page with two or more spot inks that mix). These checks add time to a seal of
   older copies; `--recanonicalize` moves their refusals to send for drafts.
   After an upgrade to version 6 every stored copy is an older copy, so the
   documents of every envelope already sent meet the version 6 checks before
