@@ -134,7 +134,11 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      because they read dictionaries alone (`assertCopyResourcesDrawAlike`):
  *      /F, /DP, /FFilter or /FDecodeParms on any stream; an LZW
  *      /EarlyChange other than 0 or 1; a /BitsPerComponent other than 1, 2,
- *      4, 8 or 16; an image in a colour space named through the resources;
+ *      4, 8 or 16; an image in a colour space named through the resources,
+ *      or whose /Width or /Height is no whole number a browser draws; an
+ *      ExtGState's /CA, /ca, /BM, /LC, /LJ, /LW or /ML that the canvas
+ *      ignores and PDFium takes; an axial or radial shading in a colour
+ *      space named through the resources;
  *      the numbers and number arrays of patterns, forms, shadings,
  *      functions and Type3 fonts (geometry-check.ts); a tiling pattern's
  *      cell that names resources the pattern does not hold
