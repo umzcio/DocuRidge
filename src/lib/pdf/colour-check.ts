@@ -173,6 +173,7 @@ import {
 import { iccProfileFault } from './icc-profile';
 import { bendOver, meshFigureStretches } from './mesh-function';
 import { ResourceDrawError, decodedAsPdfjs, dictionaryOf, directNumbers, everyContainer, isPlainDict } from './pdf-values';
+import { PdfComplexityError } from './seal-limits';
 import { postScriptFunctionFault, postScriptFunctionSpan } from './ps-function';
 
 const N = (name: string) => PDFName.of(name);
@@ -421,6 +422,16 @@ const COLOUR_BOUND_SLACK = 1e-6;
 const LAB_GRID = 9;
 /** How many stretches the inputs of a calculator function are cut into at the most, in all, to follow its results into a /Lab space. */
 const LAB_CALCULATOR_STRETCHES = 4096;
+/**
+ * How many stretches the calculator functions of one copy may be followed
+ * over in all, into /Lab spaces. These rules run on every copy of an
+ * envelope at every seal, in one job with one time limit: a swatch book of
+ * sixty spot inks, as Ghostscript writes one, takes some 2300 stretches
+ * and a sixteenth of a second, and this many take about a second, so that
+ * the 25 documents an envelope may hold cannot between them run the seal
+ * out of its time on this rule. Past it the copy is too complex.
+ */
+export const LAB_CALCULATOR_STRETCHES_A_COPY = 8 * LAB_CALCULATOR_STRETCHES;
 
 /** Whether the two viewers paint the /Lab colour `l a b` of the space `lab` more than a shade apart (content-lexer.ts, `labViewersApart`). */
 const labFar = (l: number, a: number, b: number, lab: readonly number[]) => !(labViewersApart(l, a, b, lab) <= LAB_VIEWERS_APART);
@@ -433,19 +444,52 @@ const labFar = (l: number, a: number, b: number, lab: readonly number[]) => !(la
  * array of functions) and those a mesh's /Decode names. It is the whole
  * box that is held, so a wide one, as a /Range of all of Lab is, fails.
  */
-function labBoxFar(bounds: readonly number[] | undefined, lab: readonly number[], grid = LAB_GRID, apart = LAB_VIEWERS_APART): boolean {
-  if (!bounds || bounds.length < 6 || bounds.slice(0, 6).some((end) => !Number.isFinite(end))) return true;
+function labBoxFar(bounds: readonly number[] | undefined, lab: readonly number[], grid = LAB_GRID): boolean {
+  if (!bounds || bounds.length < 6) return true;
+  for (let i = 0; i < 6; i++) if (!Number.isFinite(bounds[i])) return true;
   const along = (i: number) => Array.from({ length: grid }, (_unused, k) => bounds[2 * i]! + (k / (grid - 1)) * (bounds[2 * i + 1]! - bounds[2 * i]!));
-  return along(0).some((l) => along(1).some((a) => along(2).some((b) => !(labViewersApart(l, a, b, lab) <= apart))));
+  const [ls, as, bs] = [along(0), along(1), along(2)];
+  for (const l of ls) for (const a of as) for (const b of bs) if (!(labViewersApart(l, a, b, lab) <= LAB_VIEWERS_APART)) return true;
+  return false;
 }
 
 /**
  * How far below LAB_VIEWERS_APART every colour tried of a small box must
  * be for the box to be settled without following the function further
- * into it: between two values of the grid, a unit apart at most, the two
- * viewers move apart by a few levels at the most.
+ * into it, for values tried a unit apart: between two such values the two
+ * viewers move apart by a few levels at the most. Values tried closer
+ * together need less, in proportion, and never less than the one level
+ * the difference is counted in.
  */
 const LAB_SETTLED_MARGIN = 4;
+
+/**
+ * Whether the box `bounds` of /Lab colours, no side of it longer than
+ * LAB_GRID - 1, is one the viewers paint alike all through: every colour
+ * tried lies below LAB_VIEWERS_APART by the margin its neighbours' distance
+ * asks for (LAB_SETTLED_MARGIN). The colours tried are a unit apart at the
+ * most along each side, and no more of them than that takes: the two ends
+ * of a side shorter than a unit, one value for a side of no length. A tint
+ * transform's results over a short stretch of tints are such a box, a
+ * hundredth of a unit across, and trying nine values along each of its
+ * sides, as a box of unknown size is tried, was most of what following a
+ * swatch book's inks cost.
+ */
+function labBoxSettled(bounds: readonly number[], lab: readonly number[]): boolean {
+  let gap = 0;
+  const values = (i: number) => {
+    const [low, side] = [bounds[2 * i]!, bounds[2 * i + 1]! - bounds[2 * i]!];
+    if (!(side > 0)) return [low];
+    const count = Math.max(2, Math.ceil(side) + 1);
+    gap = Math.max(gap, side / (count - 1));
+    return Array.from({ length: count }, (_unused, k) => low + (k / (count - 1)) * side);
+  };
+  for (let i = 0; i < 6; i++) if (!Number.isFinite(bounds[i])) return false;
+  const [ls, as, bs] = [values(0), values(1), values(2)];
+  const within = LAB_VIEWERS_APART - (gap > 0 ? Math.max(1, LAB_SETTLED_MARGIN * gap) : 0);
+  for (const l of ls) for (const a of as) for (const b of bs) if (!(labViewersApart(l, a, b, lab) <= within)) return false;
+  return true;
+}
 
 /** The transfer functions that set nothing in any viewer: the two names, not an array of them. */
 const isNoTransfer = (value: PDFObject | undefined) => value === N('Identity') || value === N('Default');
@@ -650,9 +694,11 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
    * down to stretches of which LAB_CALCULATOR_STRETCHES make up the
    * whole, where the box is worked out at its corners and between them
    * and stands for the results. Most of a transform from white to an ink
-   * both paint alike is settled a few cuts in: a book of sixty such
-   * swatches is followed in a tenth of the time every stretch would take.
+   * both paint alike is settled a few cuts in (`labBoxSettled`), some forty
+   * stretches an ink. The stretches of every function of the copy count
+   * against LAB_CALCULATOR_STRETCHES_A_COPY.
    */
+  let labStretches = 0;
   const labCalculatorFar = (fn: PDFStream, over: readonly number[], lab: readonly number[]): boolean => {
     const program = decodedAsPdfjs(doc, fn);
     const range = directNumbers(resolve(fn.dict.get(N('Range'))));
@@ -662,13 +708,16 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     const depth = Math.floor(Math.log2(LAB_CALCULATOR_STRETCHES) / inputs);
     if (depth < 1) return labBoxFar(range, lab);
     const far = (domain: readonly number[], cuts: number): boolean => {
+      if (++labStretches > LAB_CALCULATOR_STRETCHES_A_COPY) {
+        throw new PdfComplexityError('seal_objects', `PDF tint transforms take more than ${LAB_CALCULATOR_STRETCHES_A_COPY} stretches to follow into /Lab`);
+      }
       const span = postScriptFunctionSpan(program, domain, range.length / 2);
       const held = span?.slice(0, 6).map((end, i) => Math.min(Math.max(end, range[i - (i % 2)]!), range[i - (i % 2) + 1]!));
       if (!held) return true;
       if (cuts === 0) return labBoxFar(held, lab, 3);
       // A box small enough that the grid's values lie a unit of L*, a* or b* apart at most.
       const small = [0, 2, 4].every((i) => held[i + 1]! - held[i]! <= LAB_GRID - 1);
-      if (small && !labBoxFar(held, lab, LAB_GRID, LAB_VIEWERS_APART - LAB_SETTLED_MARGIN)) return false;
+      if (small && labBoxSettled(held, lab)) return false;
       // Each half of each input's stretch, in every combination.
       for (let part = 0; part < 2 ** inputs; part++) {
         const half = domain.map((end, i) => {

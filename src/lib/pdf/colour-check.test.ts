@@ -18,6 +18,7 @@ import { SealedContentStructureError } from './page-tree';
 import { PDFJS_COLOUR_SPACE_REPLACED, PDFJS_EXT_GSTATE_DROPPED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
 import { everyContainer } from './pdf-values';
 import { ResourceDrawError, assertResourcesDrawAlike } from './resource-check';
+import { PdfComplexityError } from './seal-limits';
 import { inkFraction, rasterPage } from './__fixtures__/raster';
 import { SQUARE_REGION } from './__fixtures__/divergence-pdf';
 import {
@@ -1502,6 +1503,45 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     ])('accepts %s', async (_name, build) => {
       expect((await upload(build)).ok).toBe(true);
       expect(await sealRefused(await colourPdf(build))).toBe(false);
+    });
+  });
+
+  // The dictionary rules run on every copy of an envelope at every seal, in
+  // one job: a swatch book of spot inks is followed ink by ink, and what
+  // that may take in all is bounded for a copy.
+  describe('a book of spot inks whose calculator tint transforms lead into /Lab', () => {
+    const LAB_D50 = ['Lab', { WhitePoint: [0.9642, 1, 0.8249], Range: [-128, 127, -128, 127] }];
+    /** `count` inks as Ghostscript writes them: white at no ink, at full a colour both viewers paint alike. */
+    const book = (count: number): ColourCase => (doc) => ({
+      content: `/CS0 cs 1 scn ${FILL_SQUARE}`,
+      resources: {
+        ColorSpace: Object.fromEntries(Array.from({ length: count }, (_unused, i) => [`CS${i}`, separation(
+          calculator(doc, `{dup ${30 + (i % 27)} mul 100 exch sub exch dup ${10 + (i % 31)} mul exch ${5 + (i % 23)} mul }`, 3, 1, { Range: [0, 100, -128, 127, -128, 127] }),
+          LAB_D50, `Ink ${i}`,
+        )])),
+      },
+    });
+
+    it('follows sixty inks, as Ghostscript writes a swatch book, in a small part of what a copy may take', async () => {
+      const doc = await colourDocument(book(60));
+      const started = performance.now();
+      assertResourcesDrawAlike(doc);
+      // A second and a half before each ink's results were tried only as closely as they lie; a sixteenth of one now.
+      expect(performance.now() - started).toBeLessThan(1000);
+      expect((await upload(book(60))).ok).toBe(true);
+    });
+
+    it('refuses a copy whose inks take more stretches to follow than a copy may, as too complex', async () => {
+      const doc = await colourDocument(book(4000));
+      expect(() => assertResourcesDrawAlike(doc)).toThrow(PdfComplexityError);
+      expect(await upload(book(4000))).toEqual({ ok: false, key: 'pdf_too_complex' });
+    });
+
+    it('still refuses an ink the two paint more than a shade apart, wherever on its way from white that is', async () => {
+      const far = (program: string): ColourCase => spaceFill((doc) => separation(calculator(doc, program, 3, 1, { Range: [0, 100, -128, 127, -128, 127] }), LAB_D50), '/CS0 cs 1 scn');
+      // At full tint, and only between a tint of 0.4 and 0.6 (a* swings out and back).
+      expect(await drawsAlike(far('{dup 50 mul 100 exch sub exch dup 65 mul exch -112.583302 mul }'))).toMatch(/tint transform gives/);
+      expect(await drawsAlike(far('{dup 50 mul 100 exch sub exch dup dup 1 exch sub mul 4 mul dup 65 mul exch -112.583302 mul 3 -1 roll pop }'))).toMatch(/tint transform gives/);
     });
   });
 
