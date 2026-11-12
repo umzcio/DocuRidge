@@ -77,13 +77,18 @@
  *     that is absent or two direct numbers, the first below the second
  *     (pdf.js paints nothing for a reversed or empty one, PDFium paints the
  *     shading), inside the /Domain of its function (pdf.js evaluates an
- *     exponential function past its domain, PDFium clamps); a radial
+ *     exponential function past its domain, PDFium clamps); an axial
+ *     shading only along an axis the canvas keeps a length for (between
+ *     two points that are one point to a float pdf.js paints nothing, and
+ *     between points nearer than Skia tells apart one colour, where PDFium
+ *     paints a colour on each side: MIN_SHADING_EXTENT); a radial
  *     shading only between two circles the viewers paint alike between,
  *     neither radius negative (pdf.js paints nothing for one, PDFium the
  *     shading): one wholly inside the other, as nearly every producer
  *     writes a radial gradient; or a cone, circles that stand apart or
  *     overlap, when it is extended past its second circle (cairo writes
- *     these). A cone that stops at its second circle is painted on by
+ *     these) and is not one between two points (pdf.js paints nothing
+ *     there, PDFium a line). A cone that stops at its second circle is painted on by
  *     PDFium over ground pdf.js leaves bare (154 levels apart, for one
  *     cairo writes), and circles that touch from inside, or are one and
  *     the same, part the viewers wherever the end at the touching point
@@ -280,6 +285,14 @@ export function backgroundShownBySh(doc: PDFDocument, dict: PDFDict): boolean {
 
 /** How near, for each unit of the larger radius, a radial shading's smaller circle may come to the larger from inside or out before the two count as touching. */
 const RADIAL_TOUCHING = 1e-6;
+/**
+ * The least an axial shading's axis may be long, and a cone's wider circle
+ * across, in the shading's own units: sixteen times what Skia, which draws
+ * the signing page's canvas, takes for no length at all (2^-15).
+ */
+const MIN_SHADING_EXTENT = 5e-4;
+/** And the least for each unit of its largest coordinate: 32 steps of the float the canvas keeps a coordinate in. */
+const MIN_SHADING_EXTENT_SHARE = 2 ** -18;
 /** How far above 0 a /CalRGB space's /BlackPoint may be: pdf.js then moves no colour by half a step of 255 for it, and PDFium never reads it. */
 const BLACK_POINT_MAX = 0.1;
 /** How far from 1 pdf.js may bring a component of a /Lab space's white, in linear light: a step of 255 and a half, at white. */
@@ -563,6 +576,21 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       }
       [t0, t1] = domain as [number, number];
     }
+    // An axial shading's axis must have a length the canvas keeps. pdf.js
+    // hands the two points to the canvas as they are written: between
+    // points a float reads as one it paints nothing, and between points
+    // nearer than Skia tells apart its last colour all over, where PDFium
+    // paints the first colour on one side of the axis and the last on the
+    // other. A white shading on an axis of no length covers a clause in
+    // Chrome that the signer reads.
+    if (shadingType === 2) {
+      const coords = directNumbers(resolve(dict.get(N('Coords'))));
+      const length = coords?.length === 4 ? Math.hypot(coords[2]! - coords[0]!, coords[3]! - coords[1]!) : NaN;
+      const reach = Math.max(1, ...(coords ?? []).map(Math.abs));
+      if (!(length >= MIN_SHADING_EXTENT && length >= MIN_SHADING_EXTENT_SHARE * reach)) {
+        refuse('An axial shading\'s axis is shorter than the canvas pdf.js paints with tells from none');
+      }
+    }
     // A radial shading's two circles (see the module comment). What `sh`
     // makes of a /Background is `backgroundShownBySh`'s.
     if (shadingType === 3) {
@@ -575,7 +603,8 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       const nested = small >= 0 && past < -touching;
       const extend = resolve(dict.get(N('Extend')));
       const cone = small >= 0 && past > touching && extend instanceof PDFArray && extend.size() === 2 && extend.get(1) === PDFBool.True;
-      if (!nested && !cone) refuse('A radial shading\'s circles are ones between which viewers paint differently');
+      // Between two points, or circles next to points, pdf.js paints nothing and PDFium a line through them.
+      if (!nested && !(cone && large >= MIN_SHADING_EXTENT)) refuse('A radial shading\'s circles are ones between which viewers paint differently');
       // A pattern's /Background: pdf.js leaves the page bare beside a cone, where PDFium paints the background.
       if (!nested && dict.get(N('Background'), true) !== undefined) refuse('A shading has a /Background that viewers paint differently');
     }

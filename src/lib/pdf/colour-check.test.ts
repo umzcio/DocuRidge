@@ -175,6 +175,15 @@ describe('axial and radial shadings whose /Domain or /Background viewers read di
     ['one from a point outside the circle, not extended', shadingCase(radial({ Coords: [100, 200, 0, 250, 200, 60], Extend: undefined }))],
     // pdf.js paints nothing for a negative radius; PDFium paints the shading.
     ['one with a negative radius', shadingCase(radial({ Coords: [200, 200, -10, 200, 200, 80] }))],
+    // A canvas gradient between two points that are one point paints nothing, and one between points
+    // nearer than Skia tells apart paints its last colour all over; PDFium paints each side of the axis.
+    ['an axial shading whose axis has no length', shadingCase(axialShading({ Coords: [200, 0, 200, 0] }))],
+    ['one a millionth of a unit long, which a float reads as none', shadingCase(axialShading({ Coords: [200, 0, 200.000001, 0] }))],
+    ['one a fifty-thousandth of a unit long, which the canvas paints one colour for', shadingCase(axialShading({ Coords: [200, 0, 200.00002, 0] }))],
+    ['one a thousandth long at 5000 units, two steps of a float', shadingCase(axialShading({ Coords: [5000, 0, 5000.001, 0] }))],
+    ['one of no length in a shading pattern, not extended, with a /Background', asPattern(axialShading({ Coords: [200, 0, 200, 0], Extend: undefined, Background: [0] }))],
+    // pdf.js paints nothing between two points; PDFium paints a line through them.
+    ['a radial shading between two points that stand apart', shadingCase(radial({ Coords: [150, 200, 0, 250, 200, 0] }))],
     ['a /Domain past its function\'s', shadingCase(axialShading({ Domain: [0, 2], Function: exponential([1], [0.6]) }))],
     ['a /ShadingType that is not an integer', shadingCase(axialShading({ ShadingType: PDFNumber.of(2.5) }))],
     ['the key /CS, which pdf.js reads ahead of /ColorSpace', shadingCase(axialShading({ CS: 'DeviceCMYK' }))],
@@ -226,6 +235,10 @@ describe('axial and radial shadings whose /Domain or /Background viewers read di
   it.each<[string, ColourCase]>([
     ['an axial shading with no /Domain', shadingCase(axialShading())],
     ['an axial /Domain [0 1]', shadingCase(axialShading({ Domain: [0, 1] }))],
+    ['an axial shading a hundredth of a unit long', shadingCase(axialShading({ Coords: [200, 0, 200.01, 0] }))],
+    ['an axial shading a thousandth long in units a `cm` enlarges', (doc) => ({
+      content: 'q 100 100 200 200 re W n 400 0 0 400 0 0 cm /Sh0 sh Q', resources: { Shading: { Sh0: axialShading({ Coords: [0.5, 0, 0.501, 0] })(doc) } },
+    })],
     ['a radial /Domain [0 1]', shadingCase(radial({ Domain: [0, 1] }))],
     ['an axial /Background extended both ways, which nothing shows', shadingCase(axialShading({ Background: [0] }))],
     // Ghostscript keeps the /Background of a PostScript shading pattern; both paint it where the gradient ends.
