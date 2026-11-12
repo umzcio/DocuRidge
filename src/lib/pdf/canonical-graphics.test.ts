@@ -589,6 +589,13 @@ describe('a soft mask whose /G box does not meet what it masks is refused (pdfjs
       return { ...scene, resources: { ...scene.resources, Shading: { Sh0: axialShading({ Function: exponential({ C1: [0] }) }) } } };
     }],
     ['a stroked square', under([1000, 1000, 1200, 1200], '0 G 20 w 100 100 200 200 re S')],
+    // pdf.js takes a curve's box from the curve, which its worker's note of the path's points leaves out.
+    ['a shape made of curves alone', under([1000, 1000, 1200, 1200], '0 g 100 200 m 100 333 300 333 300 200 c 300 67 100 67 100 200 c f')],
+    // On a turned page pdf.js puts each point of the path through the matrix: the square is where it is drawn, beside the mask's box.
+    ['the square on a page turned a quarter, beside the box', under([100, 350, 300, 550], `0 1 -1 0 400 0 cm ${BLACK_SQUARE}`)],
+    ['the square under a matrix that is a quarter turn but for the rounding of its cosine, beside the box',
+      under([100, 350, 300, 550], `-0.00000000000000018369701987210296 1 -1 -0.00000000000000018369701987210296 400 0 cm ${BLACK_SQUARE}`)],
+    ['the square under a matrix turned by an eighth, beside the box', under([450, 100, 550, 300], `0.7071 0.7071 -0.7071 0.7071 300 -100 cm ${BLACK_SQUARE}`)],
   ])('refuses a mask with %s, which masks nothing on the signing page', async (_name, build) => {
     const attack = await scenePdf(build);
     expect(await squareInk(attack)).toBeGreaterThan(0.1);
@@ -615,6 +622,10 @@ describe('a soft mask whose /G box does not meet what it masks is refused (pdfjs
     // Boxes that share any ground meet at every zoom, by however little: WeasyPrint's short box with an
     // elliptical gradient is a fill of which the mask's box covers a strip a point and a half high.
     ['a /BBox over a strip of the square a point and a half high', under([100, 298.38, 300, 300], BLACK_SQUARE), 0.01],
+    // A page turned by /Rotate becomes a `cm` whose cosine is not quite 0: pdf.js still masks what lies in the box.
+    ['the square under a matrix that is a quarter turn but for the rounding of its cosine, in the box',
+      under([100, 100, 300, 300], `-0.00000000000000018369701987210296 1 -1 -0.00000000000000018369701987210296 400 0 cm ${BLACK_SQUARE}`), 1],
+    ['a shape made of curves alone, in the box', under([100, 100, 300, 300], '0 g 100 200 m 100 333 300 333 300 200 c 300 67 100 67 100 200 c f'), 0.78],
     ['a mask taken off again before anything is painted', (doc) => {
       const scene = under([1000, 1000, 1200, 1200], '')(doc);
       return { ...scene, content: `q /GS0 gs Q ${BLACK_SQUARE}` };
@@ -622,6 +633,36 @@ describe('a soft mask whose /G box does not meet what it masks is refused (pdfjs
   ])('accepts a mask with %s', async (_name, build, ink) => {
     const { bytes } = ok(await upload(build));
     expect(await squareInk(bytes)).toBeCloseTo(ink, 1);
+  });
+});
+
+describe('a soft mask in a tiling pattern\'s cell is measured on the cell\'s own canvas (pdfjs-font-check.ts)', () => {
+  // The cell paints its 200 by 200 black under a mask whose /G box is `box`, in the cell's units.
+  const maskedCell = (box: number[], pattern: Record<string, unknown> = {}, before = '') => (doc: PDFDocument): Scene => {
+    const state = softMaskState(doc, '1 g 0 0 200 200 re f', { BBox: box });
+    const tile = tilingOf(doc, '/GS0 gs 0 g 0 0 200 200 re f', { Resources: { ExtGState: { GS0: state } }, ...pattern });
+    return { content: `${before} /Pattern cs /P1 scn 100 100 200 200 re f`, resources: { Pattern: { P1: tile } } };
+  };
+  // What a /Rotate of 270 leaves before the page's content: a quarter turn whose cosine is not quite 0.
+  const TURNED = '-0.00000000000000018369701987210296 1 -1 -0.00000000000000018369701987210296 400 0 cm';
+
+  it.each<[string, (doc: PDFDocument) => Scene]>([
+    // Skia (Chrome, Firefox) writes a gradient with transparency as such a cell, and a page turned by
+    // /Rotate puts its matrix under it: pdf.js draws the cell upright all the same, and masks it.
+    ['under a page turned a quarter', maskedCell([0, 0, 200, 200], {}, TURNED)],
+    ['under a /Matrix turned by an eighth', maskedCell([0, 0, 200, 200], { Matrix: [0.7071, 0.7071, -0.7071, 0.7071, 200, 60] })],
+    ['drawn smaller', maskedCell([0, 0, 200, 200], { Matrix: [0.37602, 0, 0, 0.37602, 100, 100] })],
+  ])('accepts a cell whose fill is its mask\'s box %s', async (_name, build) => {
+    ok(await upload(build));
+  });
+
+  it.each<[string, (doc: PDFDocument) => Scene]>([
+    ['upright', maskedCell([250, 0, 450, 200])],
+    ['under a page turned a quarter', maskedCell([250, 0, 450, 200], {}, TURNED)],
+    // Through the turned /Matrix the two boxes would overlap on the page; on the cell's canvas they do not.
+    ['under a /Matrix turned by an eighth', maskedCell([201, 0, 401, 200], { Matrix: [0.7071, 0.7071, -0.7071, 0.7071, 200, 60] })],
+  ])('refuses a cell whose fill lies beside its mask\'s box %s', async (_name, build) => {
+    expect(await upload(build)).toEqual(REFUSED);
   });
 });
 

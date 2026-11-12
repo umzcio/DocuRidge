@@ -311,6 +311,15 @@ interface TextState {
   dash: readonly unknown[];
   cap: number;
   width: number;
+  /**
+   * The matrix of the canvas pdf.js is drawing on, by which it works out
+   * the boxes below: `ctm` for a page or a glyph, and for a tiling
+   * pattern's cell, which it draws upright on a canvas of its own, the
+   * cell's scale alone with what the cell's content has put before it.
+   */
+  canvas: Matrix;
+  /** Where the last path segment ended, which pdf.js starts a curve's box from. */
+  point: readonly [number, number];
   /** The box pdf.js keeps of the clip in force, and the box of the soft mask set, when it has one with no backdrop (pdfjs-paint-check.ts). */
   clip: Box;
   softMask: Box | null;
@@ -446,6 +455,37 @@ const concatenated = (m: Matrix, n: Matrix): Matrix => [
   m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
   m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5],
 ];
+
+/** The box that holds two boxes. */
+const boxesJoined = (a: Box, b: Box): Box => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
+
+/** The box of a cubic curve as pdf.js works it out (`Util.bezierBoundingBox`): its ends, and where it turns back along either axis. */
+function bezierBox(x0: number, y0: number, x1: number, y1: number, x2: number, y2: number, x3: number, y3: number): [number, number, number, number] {
+  const box: [number, number, number, number] = [Math.min(x0, x3), Math.min(y0, y3), Math.max(x0, x3), Math.max(y0, y3)];
+  const at = (t: number) => {
+    if (!(t > 0 && t < 1)) return;
+    const mt = 1 - t;
+    const px = mt * (mt * (mt * x0 + 3 * t * x1) + 3 * t * t * x2) + t * t * t * x3;
+    const py = mt * (mt * (mt * y0 + 3 * t * y1) + 3 * t * t * y2) + t * t * t * y3;
+    box[0] = Math.min(box[0], px);
+    box[1] = Math.min(box[1], py);
+    box[2] = Math.max(box[2], px);
+    box[3] = Math.max(box[3], py);
+  };
+  const turns = (a: number, b: number, c: number) => {
+    if (Math.abs(a) < 1e-12) {
+      if (Math.abs(b) >= 1e-12) at(-c / b);
+      return;
+    }
+    const delta = b ** 2 - 4 * c * a;
+    if (delta < 0) return;
+    at((-b + Math.sqrt(delta)) / (2 * a));
+    at((-b - Math.sqrt(delta)) / (2 * a));
+  };
+  turns(3 * (-x0 + 3 * (x1 - x2) + x3), 6 * (x0 - 2 * x1 + x2), 3 * (x1 - x0));
+  turns(3 * (-y0 + 3 * (y1 - y2) + y3), 6 * (y0 - 2 * y1 + y2), 3 * (y1 - y0));
+  return box;
+}
 
 /** The six numbers of a matrix among an operator's arguments, or undefined. */
 function matrixOf(value: unknown): Matrix | undefined {
@@ -661,10 +701,11 @@ export class PdfjsFontCheck {
    * own units are drawn through. The line style starts as a canvas's: a
    * solid line, which a glyph's procedure is taken to start with as well.
    */
-  private readList(objs: CommonObjs, list: OperatorListIR, patterned: boolean, through: Matrix, canvas: Box = EVERYWHERE): void {
+  private readList(objs: CommonObjs, list: OperatorListIR, patterned: boolean, through: Matrix, canvas: Box = EVERYWHERE, onCanvas: Matrix = through): void {
     const { ops } = this;
     let state: TextState = {
       font: null, size: NaN, ctm: through, textMatrix: IDENTITY, stretch: 1, base: through, dash: [], cap: 0, width: 1,
+      canvas: onCanvas, point: [0, 0],
       clip: canvas, softMask: null, mode: 0, patternFill: patterned, patternStroke: patterned, emptyClip: false,
     };
     const number = (value: unknown, fallback: number) => (typeof value === 'number' ? value : fallback);
@@ -709,21 +750,19 @@ export class PdfjsFontCheck {
         stack.push({ ...state });
         // A form is drawn through its /Matrix.
         const matrix = fn === ops.paintFormXObjectBegin ? matrixOf(args?.[0]) : undefined;
-        if (matrix) state.ctm = concatenated(matrix, state.ctm);
+        if (matrix) {
+          state.ctm = concatenated(matrix, state.ctm);
+          state.canvas = concatenated(matrix, state.canvas);
+        }
         // And a pattern set inside it is set through the matrix in force here.
         if (fn === ops.paintFormXObjectBegin) state.base = state.ctm;
         // And it is clipped to its /BBox.
         const formBox = fn === ops.paintFormXObjectBegin && Array.isArray(args?.[1]) && args[1].length === 4 ? args[1] as unknown as Box : undefined;
-        if (formBox) state.clip = boxesShared(state.clip, boxThrough(formBox, state.ctm)) ?? NOWHERE;
+        if (formBox) state.clip = boxesShared(state.clip, boxThrough(formBox, state.canvas)) ?? NOWHERE;
       } else if (fn === ops.constructPath) {
-        // pdf.js keeps the path's box from the box of each run of segments
-        // (`minMax`), through the matrix as `Util.scaleMinMax` reads it: an
-        // upright one, or one turned by a quarter.
-        const minMax = Array.isArray(args?.[2]) || ArrayBuffer.isView(args?.[2]) ? Array.from(args![2] as ArrayLike<number>) : [];
-        const [a, b, c, d, e, f] = state.ctm;
-        const upright: Matrix = a !== 0 ? [a, 0, 0, d, e, f] : [0, b, c, 0, e, f];
-        const box = minMax.length === 4 ? boxThrough(minMax as unknown as Box, upright) : EVERYWHERE;
-        path = path ? [Math.min(path[0], box[0]), Math.min(path[1], box[1]), Math.max(path[2], box[2]), Math.max(path[3], box[3])] : box;
+        const built = this.pathBox(args, state.canvas, state.point);
+        state.point = built.point;
+        if (built.box) path = path ? boxesJoined(path, built.box) : built.box;
       } else if (fn === ops.clip || fn === ops.eoClip) {
         clipPending = true;
       } else if (fn === ops.endPath) {
@@ -744,7 +783,7 @@ export class PdfjsFontCheck {
         const matrix = matrixOf(group.matrix);
         const bbox = Array.isArray(group.bbox) && group.bbox.length === 4 ? group.bbox as unknown as Box : undefined;
         const onCanvas = groups.length > 0 ? groups[groups.length - 1]!.box : canvas;
-        const box = bbox ? boxesShared(boxThrough(bbox, matrix ? concatenated(matrix, state.ctm) : state.ctm), onCanvas) : undefined;
+        const box = bbox ? boxesShared(boxThrough(bbox, matrix ? concatenated(matrix, state.canvas) : state.canvas), onCanvas) : undefined;
         // A box that misses the canvas: pdf.js draws the group on one pixel at the canvas's corner.
         groups.push({ box: box ?? [onCanvas[0], onCanvas[3], onCanvas[0], onCanvas[3]], mask: Boolean(group.smask), plain: !group.smask || Boolean(group.smask.backdrop) });
         stack.push({ ...state });
@@ -765,7 +804,9 @@ export class PdfjsFontCheck {
       } else if (fn === ops.restore || fn === ops.paintFormXObjectEnd) {
         state = stack.pop() ?? state;
       } else if (fn === ops.transform) {
-        state.ctm = concatenated(matrixOf(args) ?? [NaN, NaN, NaN, NaN, 0, 0], state.ctm);
+        const matrix = matrixOf(args) ?? [NaN, NaN, NaN, NaN, 0, 0];
+        state.ctm = concatenated(matrix, state.ctm);
+        state.canvas = concatenated(matrix, state.canvas);
       } else if (fn === ops.beginText) {
         state.textMatrix = IDENTITY;
       } else if (fn === ops.setTextMatrix) {
@@ -807,7 +848,9 @@ export class PdfjsFontCheck {
           const placed = concatenated(matrixOf(args![3]) ?? IDENTITY, state.base);
           const fault = tilingCellFault(Array.isArray(args![4]) ? args![4] as unknown[] : [], args![5], args![6], placed);
           if (fault) return this.find('tiling_pattern_out_of_reach', fault);
-          this.readList(objs, cell, false, placed);
+          // pdf.js draws a cell on a canvas of its own, upright whatever
+          // the pattern's /Matrix turns it by, and scaled as the cell is.
+          this.readList(objs, cell, false, placed, EVERYWHERE, [Math.hypot(placed[0], placed[1]), 0, 0, Math.hypot(placed[2], placed[3]), 0, 0]);
           if (this.finding) return;
         }
       } else if (fn === ops.setFillRGBColor || fn === ops.setFillTransparent) {
@@ -823,6 +866,70 @@ export class PdfjsFontCheck {
         if (this.readText(objs, state, Array.isArray(args?.[0]) ? args[0] as unknown[] : [], pending)) pending.emptyClip = true;
       }
     }
+  }
+
+  /**
+   * The box pdf.js keeps for the segments one `constructPath` adds
+   * (`CanvasGraphics.constructPath`), through `matrix`, and the point they
+   * end at; no box for one that adds no point. For a matrix that only
+   * scales, or turns by a quarter, pdf.js takes the box of the points its
+   * worker noted (rectangles and the ends of lines) with the box of each
+   * curve, and puts that through the matrix. For any other it puts each
+   * point through the matrix, a rectangle and a curve's box by their four
+   * corners. A curve's box is the curve's own (`Util.bezierBoundingBox`),
+   * not that of its control points, and starts where the segment before
+   * ended.
+   */
+  private pathBox(args: unknown[] | null, matrix: Matrix, from: readonly [number, number]): { box: Box | undefined; point: readonly [number, number] } {
+    const { ops } = this;
+    const list = (value: unknown): number[] => (Array.isArray(value) || ArrayBuffer.isView(value) ? Array.from(value as ArrayLike<number>) : []);
+    const [segments, numbers, noted] = [list(args?.[0]), list(args?.[1]), list(args?.[2])];
+    const scaling = (matrix[0] === 0 && matrix[3] === 0) || (matrix[1] === 0 && matrix[2] === 0);
+    let [x, y] = from;
+    // In the path's own units: what the worker noted, with the curves' boxes.
+    let own: [number, number, number, number] = noted.length === 4 ? [noted[0]!, noted[1]!, noted[2]!, noted[3]!] : [Infinity, Infinity, -Infinity, -Infinity];
+    // Through the matrix, point by point.
+    let through: [number, number, number, number] = [Infinity, Infinity, -Infinity, -Infinity];
+    const corner = (px: number, py: number) => {
+      const [tx, ty] = [matrix[0] * px + matrix[2] * py + matrix[4], matrix[1] * px + matrix[3] * py + matrix[5]];
+      through = [Math.min(through[0], tx), Math.min(through[1], ty), Math.max(through[2], tx), Math.max(through[3], ty)];
+    };
+    const rectangle = (x0: number, y0: number, x1: number, y1: number) => {
+      corner(x0, y0);
+      corner(x1, y1);
+      corner(x0, y1);
+      corner(x1, y0);
+    };
+    const curve = (x1: number, y1: number, x2: number, y2: number, x3: number, y3: number) => {
+      const box = bezierBox(x, y, x1, y1, x2, y2, x3, y3);
+      own = [Math.min(own[0], box[0]), Math.min(own[1], box[1]), Math.max(own[2], box[2]), Math.max(own[3], box[3])];
+      rectangle(box[0], box[1], box[2], box[3]);
+      [x, y] = [x3, y3];
+    };
+    let at = 0;
+    for (const segment of segments) {
+      if (segment === ops.rectangle) {
+        [x, y] = [numbers[at]!, numbers[at + 1]!];
+        rectangle(x, y, x + numbers[at + 2]!, y + numbers[at + 3]!);
+        at += 4;
+      } else if (segment === ops.moveTo || segment === ops.lineTo) {
+        [x, y] = [numbers[at]!, numbers[at + 1]!];
+        corner(x, y);
+        at += 2;
+      } else if (segment === ops.curveTo) {
+        curve(numbers[at]!, numbers[at + 1]!, numbers[at + 2]!, numbers[at + 3]!, numbers[at + 4]!, numbers[at + 5]!);
+        at += 6;
+      } else if (segment === ops.curveTo2) {
+        curve(x, y, numbers[at]!, numbers[at + 1]!, numbers[at + 2]!, numbers[at + 3]!);
+        at += 4;
+      } else if (segment === ops.curveTo3) {
+        curve(numbers[at]!, numbers[at + 1]!, numbers[at + 2]!, numbers[at + 3]!, numbers[at + 2]!, numbers[at + 3]!);
+        at += 4;
+      }
+    }
+    const box: Box | undefined = scaling ? (own[0] <= own[2] && own[1] <= own[3] ? boxThrough(own, matrix) : undefined)
+      : through[0] <= through[2] && through[1] <= through[3] ? through : undefined;
+    return { box, point: [x, y] };
   }
 
   /**
