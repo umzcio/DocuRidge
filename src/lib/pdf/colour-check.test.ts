@@ -526,6 +526,43 @@ describe('a shading\'s colours are held to what its colour space takes', () => {
   });
 });
 
+describe('an axial or radial shading\'s colour space is one both viewers build without the content\'s resources', () => {
+  // pdf.js looks a shading's /ColorSpace name up in the /ColorSpace
+  // resources of the content that paints with it; PDFium loads a shading's
+  // space with no resources, finds no such name, and paints nothing. A
+  // white shading in `/CS0` hides a clause from the signer alone.
+  const named = (extra: Record<string, unknown> = {}) => axialShading({ ColorSpace: 'CS0', Function: exponential([1], [1]), ...extra });
+  const withSpace = (build: ColourCase, space: unknown = ['DeviceGray']): ColourCase => (doc) => {
+    const parts = build(doc);
+    return { ...parts, resources: { ...parts.resources, ColorSpace: { CS0: space } } };
+  };
+  it.each<[string, ColourCase]>([
+    ['an axial shading in /CS0, painted with `sh`', withSpace(shadingCase(named()))],
+    ['one a pattern paints with', withSpace(shadingPatternCase(named()))],
+    ['one whose /CS0 is /DeviceRGB', withSpace(shadingCase(named({ Function: exponential([1, 1, 1], [1, 1, 1]) })), ['DeviceRGB'])],
+    ['a radial shading in /CS0', withSpace(shadingCase(named({ ShadingType: 3, Coords: [200, 200, 0, 200, 200, 300] })))],
+    ['one in a name no resources hold', shadingCase(named())],
+    ['one in /Pattern', shadingCase(named({ ColorSpace: 'Pattern' }))],
+    // Both read an inline image's abbreviation as gray here; no producer writes one in a shading, and it is refused with the names.
+    ['one in /G', shadingCase(named({ ColorSpace: 'G' }))],
+    ['one with no /ColorSpace', shadingCase(named({ ColorSpace: undefined }))],
+  ])('refuses %s', async (_name, build) => {
+    expect(await upload(build)).toEqual(REFUSED);
+    expect(await drawsAlike(build)).toMatch(/colour space is not one viewers build alike/);
+    // A dictionary rule: it reaches a stored copy of any version, at every seal.
+    expect(await sealRefused(await colourPdf(build))).toBe(true);
+  });
+
+  it.each<[string, ColourCase]>([
+    ['/DeviceGray', shadingCase(named({ ColorSpace: 'DeviceGray' }))],
+    ['[/DeviceGray]', shadingCase(named({ ColorSpace: ['DeviceGray'] }))],
+    ['a space by reference', shadingCase((doc) => named({ ColorSpace: doc.context.register(doc.context.obj(['DeviceGray'])) })(doc))],
+  ])('accepts one in %s', async (_name, build) => {
+    expect((await upload(build)).ok).toBe(true);
+    expect(await drawsAlike(build)).toBe('ok');
+  });
+});
+
 // An uncoloured tiling pattern is painted in a colour of the space under
 // its /Pattern space, given before the pattern's name. pdf.js converts it
 // as it is; PDFium bounds a tint and drops an index that is none.

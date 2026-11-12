@@ -947,19 +947,25 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       // A pattern's /Background: pdf.js leaves the page bare beside a cone, where PDFium paints the background.
       if (!nested && dict.get(N('Background'), true) !== undefined) refuse('A shading has a /Background that viewers paint differently');
     }
+    // A space both build from the shading alone. pdf.js looks a name that
+    // is no device space's up in the /ColorSpace resources of the content
+    // that paints with the shading; PDFium loads a shading's space with no
+    // resources at all, finds no such space and paints nothing. A white
+    // shading in `/CS0` covers a clause on the signing page alone.
     const space = colourSpaceShape(doc, dict.get(N('ColorSpace')));
-    const plain = space && space !== 'pattern' ? space : undefined;
+    if (!space || space === 'pattern') return refuse('An axial or radial shading\'s colour space is not one viewers build alike');
+    const plain = space;
     // PDFium paints nothing for an axial or radial shading in an /Indexed
     // space, whatever index its function gives; pdf.js looks the index up.
-    if (plain?.high !== undefined) refuse('An axial or radial shading is in an /Indexed colour space, in which PDFium paints none');
-    checkShadingFunctions(resolve(dict.get(N('Function'))), plain?.components, t0, t1, false, plain?.lab, plain);
+    if (plain.high !== undefined) refuse('An axial or radial shading is in an /Indexed colour space, in which PDFium paints none');
+    checkShadingFunctions(resolve(dict.get(N('Function'))), plain.components, t0, t1, false, plain.lab, plain);
     // A /Background is a colour of the shading's space: a number for each
     // component (pdf.js reads the ones a short array lacks as 0 and paints,
     // PDFium paints no background), held to what the space takes.
     const background = dict.get(N('Background'), true);
     if (background !== undefined) {
       const colour = directNumbers(resolve(background));
-      if (!plain || !colour || colour.length !== plain.components) {
+      if (!colour || colour.length !== plain.components) {
         return refuse('A shading\'s /Background is not a number for each component of its colour space');
       }
       checkColourBox(plain, colour.flatMap((value) => [value, value]), 'A shading\'s /Background is a colour');
