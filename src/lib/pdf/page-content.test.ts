@@ -6,7 +6,9 @@ import {
   GraphicsStateError, MAX_RUN_OPERATORS, assertContentRunBounded, assertGraphicsStateBalanced, isolatePageContents, joinedPageContents,
 } from './page-content';
 import { PdfComplexityError } from './seal-limits';
-import { pageTreeLeaves } from './page-tree';
+import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
+import { checkStoredCopy } from './copy-checks';
+import { olderCopy, sealOne } from './__fixtures__/stored-copy';
 
 async function doc(build: (doc: PDFDocument) => void): Promise<PDFDocument> {
   const d = await PDFDocument.create();
@@ -423,6 +425,18 @@ describe('assertContentRunBounded', () => {
       page.node.set(PDFName.of('Resources'), d2.context.obj({ XObject: { F: ref } }));
     });
     expect(await refused(d)).toBe(false);
+  });
+
+  // The bound is pdf.js's own, not a setting: a stored copy past it fails
+  // the same way on every run, and is answered as a copy that stops
+  // drawing, so `--recheck` lists it as refused and a seal says the
+  // document must be uploaded again, not that an object limit was passed.
+  it('answers a stored copy past the bound as a fault of the copy, and seals none', async () => {
+    const copy = await olderCopy(await (await repeated(100_000, 200)).save({ useObjectStreams: false }));
+    expect(await checkStoredCopy(copy)).toEqual({ ok: false, fault: 'stops_drawing' });
+    const sealed = await sealOne(copy).catch((err: unknown) => err);
+    expect(sealed).toBeInstanceOf(SealedContentStructureError);
+    expect((sealed as SealedContentStructureError).copyFault).toBe('stops_drawing');
   });
 
   it('refuses such an upload as too complex, in the time the count takes', async () => {

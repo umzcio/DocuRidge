@@ -229,7 +229,7 @@ export async function renderSealedEnvelope(
     // same bytes; one an earlier canonicalizer wrote is held to them here.
     await copyStep(() => assertCopyResourcesDrawAlike(source));
     if (item.contentChecked !== true) {
-      await copyStep(() => assertCopyContentDrawsAlike(item.bytes, source, { imageBudget }));
+      await copyStep(() => assertCopyContentDrawsAlike(item.bytes, source, { imageBudget, stored: true }));
     }
     // Every field must land on a page of its document. Send checks this
     // against the canonical page count; a field that still misses (a row

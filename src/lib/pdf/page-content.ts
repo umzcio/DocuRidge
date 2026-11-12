@@ -766,7 +766,23 @@ export function assertShadingBackgroundsAgree(doc: PDFDocument, content: CopyCon
 export const MAX_RUN_OPERATORS = 32_000_000;
 
 /**
- * Throws `PdfComplexityError` when pdf.js would run more than
+ * The pages of a copy run more operators than pdf.js can list
+ * (`assertContentRunBounded`). A complexity error, so an upload is refused
+ * as too complex; but not one of the configured ceilings: the bound is
+ * pdf.js's, no setting moves it, and a stored copy past it can never be
+ * drawn for a signer, so where a stored copy is checked it is answered as
+ * a fault of the copy (copy-checks.ts), not thrown as a limit to retry or
+ * raise.
+ */
+export class ContentRunError extends PdfComplexityError {
+  constructor() {
+    super('seal_objects', `PDF pages run more than ${MAX_RUN_OPERATORS} operators`);
+    this.name = 'ContentRunError';
+  }
+}
+
+/**
+ * Throws `ContentRunError` when pdf.js would run more than
  * MAX_RUN_OPERATORS operators for `doc`'s pages: each page's own, and for
  * every `Do` those of the form it names, for every `gs` those of the soft
  * mask's /G its ExtGState carries, and once for each pattern a stream sets
@@ -783,7 +799,7 @@ export const MAX_RUN_OPERATORS = 32_000_000;
  */
 export function assertContentRunBounded(doc: PDFDocument, content: CopyContent = new CopyContent(doc)): void {
   const tooMany = (): never => {
-    throw new PdfComplexityError('seal_objects', `PDF pages run more than ${MAX_RUN_OPERATORS} operators`);
+    throw new ContentRunError();
   };
   const ids = new Map<unknown, number>();
   const id = (value: unknown): number => {

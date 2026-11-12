@@ -71,7 +71,7 @@ import { sealedMaxParseObjects } from './page-tree';
 
 export { isCopyFault, type CopyCheckResult, type CopyFault } from './copy-fault';
 import {
-  CopyContent, GraphicsStateError, assertColourOperandsAgree, assertContentRunBounded, assertGraphicsStateBalanced,
+  ContentRunError, CopyContent, GraphicsStateError, assertColourOperandsAgree, assertContentRunBounded, assertGraphicsStateBalanced,
   assertShadingBackgroundsAgree,
 } from './page-content';
 import { PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
@@ -137,19 +137,31 @@ export async function assertCopyResourcesDrawAlike(doc: PDFDocument): Promise<vo
  * stored (what pdf.js is given), `doc` the same bytes as pdf-lib loaded
  * them. `imageBudget` is the image data the copies of one seal may still
  * decode between them; without it only the per-document bound applies.
- * Throws `CopyCheckError` or a limit error.
+ * `stored` says the copy is one already stored, not one being written:
+ * pages that run more operators than pdf.js can list are then the copy's
+ * fault (`'stops_drawing'`: no viewer of the signing page will ever list
+ * them, and no setting changes that), where for an upload they are a
+ * complexity error like any other. Throws `CopyCheckError` or a limit
+ * error.
  */
 export async function assertCopyContentDrawsAlike(
   bytes: Uint8Array,
   doc: PDFDocument,
-  options: { imageBudget?: ImageDecodeBudget } = {},
+  options: { imageBudget?: ImageDecodeBudget; stored?: boolean } = {},
 ): Promise<void> {
   // One reading of the content for all three: each stream is decoded, and
   // counted against the budget, once.
   const content = new CopyContent(doc);
   await withPdfDecodeBudget(async () => {
     await step('graphics_state', async () => assertGraphicsStateBalanced(doc, content));
-    await step('stops_drawing', async () => assertContentRunBounded(doc, content));
+    await step('stops_drawing', async () => {
+      try {
+        assertContentRunBounded(doc, content);
+      } catch (err) {
+        if (options.stored && err instanceof ContentRunError) throw new CopyCheckError('stops_drawing', err);
+        throw err;
+      }
+    });
     await step('draws_differently', async () => assertColourOperandsAgree(doc, content));
     await step('draws_differently', async () => assertShadingBackgroundsAgree(doc, content));
   });
@@ -168,13 +180,15 @@ export async function assertCopyContentDrawsAlike(
  * a copy that passes is recorded as checked and never checked again, and a
  * copy that fails is found before anyone signs, not after the last signer
  * has. A fault is an answer; a decode or complexity limit, or a file
- * pdf-lib cannot load, is thrown.
+ * pdf-lib cannot load, is thrown. Pages that run more operators than
+ * pdf.js can list are a fault (`'stops_drawing'`): that bound is no
+ * setting, and the copy fails the same way on every run.
  */
 export async function checkStoredCopy(bytes: Uint8Array): Promise<CopyCheckResult> {
   const doc = await loadPdfWithDecodeLimits(bytes, { pageTreeMode: 'sealed', maxParseObjects: sealedMaxParseObjects() });
   try {
     await assertCopyResourcesDrawAlike(doc);
-    await assertCopyContentDrawsAlike(bytes, doc);
+    await assertCopyContentDrawsAlike(bytes, doc, { stored: true });
   } catch (err) {
     if (err instanceof CopyCheckError) return { ok: false, fault: err.fault };
     // Optional content that would hide something, in a copy stored before that was refused.
