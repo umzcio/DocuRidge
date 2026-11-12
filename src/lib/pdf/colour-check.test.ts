@@ -165,12 +165,31 @@ describe('axial and radial shadings whose /Domain or /Background viewers read di
     ['a radial /Domain [1 0]', shadingCase(radial({ Domain: [1, 0] }))],
     ['a /Background in a shading pattern between circles that are not nested, which pdf.js leaves bare', asPattern(radial({ Coords: [160, 200, 25, 240, 200, 25], Background: [0] }))],
     ['one between circles that touch from inside', asPattern(radial({ Coords: [160, 200, 20, 200, 200, 60], Extend: undefined, Background: [0] }))],
+    // Without a /Background too: PDFium paints on past the second circle of a cone that is not extended there.
+    ['a radial shading between circles that stand apart, not extended past the second', shadingCase(radial({ Coords: [140, 200, 30, 260, 200, 30], Extend: [PDFBool.True, PDFBool.False] }))],
+    ['one between circles that overlap, in a pattern, not extended at all, as cairo writes one', asPattern(radial({ Coords: [160, 160, 10, 220, 220, 90], Extend: undefined }))],
+    ['one between circles that touch from inside, extended', shadingCase(radial({ Coords: [160, 200, 20, 200, 200, 60], Extend: [PDFBool.True, PDFBool.True] }))],
+    ['one between circles that all but touch from inside', shadingCase(radial({ Coords: [160, 200, 20, 200, 200, 60.00000001], Extend: [PDFBool.True, PDFBool.True] }))],
+    // pdf.js paints nothing; PDFium fills everything outside the circle with the end colour.
+    ['one between a circle and itself, extended', shadingCase(radial({ Coords: [200, 200, 60, 200, 200, 60], Extend: [PDFBool.True, PDFBool.True] }))],
+    ['one from a point outside the circle, not extended', shadingCase(radial({ Coords: [100, 200, 0, 250, 200, 60], Extend: undefined }))],
+    // pdf.js paints nothing for a negative radius; PDFium paints the shading.
+    ['one with a negative radius', shadingCase(radial({ Coords: [200, 200, -10, 200, 200, 80] }))],
     ['a /Domain past its function\'s', shadingCase(axialShading({ Domain: [0, 2], Function: exponential([1], [0.6]) }))],
     ['a /ShadingType that is not an integer', shadingCase(axialShading({ ShadingType: PDFNumber.of(2.5) }))],
     ['the key /CS, which pdf.js reads ahead of /ColorSpace', shadingCase(axialShading({ CS: 'DeviceCMYK' }))],
   ])('%s', async (_name, build) => {
     expect(await upload(build)).toEqual(REFUSED);
     expect(await drawsAlike(build)).toMatch(/shading/);
+  });
+
+  it.each<[string, ColourCase]>([
+    ['a point inside a circle, the gradient CSS and SVG give', shadingCase(radial({}))],
+    ['a circle inside a circle, off centre, not extended', shadingCase(radial({ Coords: [190, 200, 20, 200, 200, 300], Extend: undefined }))],
+    ['a cone between circles that overlap, extended both ways, as cairo writes one', shadingCase(radial({ Coords: [160, 160, 10, 220, 220, 300] }))],
+    ['a cone between circles that stand apart, extended past the second only', shadingCase(radial({ Coords: [140, 200, 30, 260, 200, 300], Extend: [PDFBool.False, PDFBool.True] }))],
+  ])('accepts a radial shading between %s', async (_name, build) => {
+    expect((await upload(build)).ok).toBe(true);
   });
 
   // What `sh` makes of a /Background is a rule of the content that runs it.

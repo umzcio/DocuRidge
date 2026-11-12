@@ -74,13 +74,22 @@
  *     that is absent or two direct numbers, the first below the second
  *     (pdf.js paints nothing for a reversed or empty one, PDFium paints the
  *     shading), inside the /Domain of its function (pdf.js evaluates an
- *     exponential function past its domain, PDFium clamps); and a
- *     /Background only where both paint it alike. A pattern paints the
- *     background wherever its gradient does not reach, in both, when the
- *     shading is axial, or radial with one circle wholly inside the other
- *     (Ghostscript keeps the /Background of a PostScript shading pattern).
- *     Between circles that are not nested pdf.js leaves the page bare where
- *     PDFium paints the background: refused. `sh` is another matter:
+ *     exponential function past its domain, PDFium clamps); a radial
+ *     shading only between two circles the viewers paint alike between,
+ *     neither radius negative (pdf.js paints nothing for one, PDFium the
+ *     shading): one wholly inside the other, as nearly every producer
+ *     writes a radial gradient; or a cone, circles that stand apart or
+ *     overlap, when it is extended past its second circle (cairo writes
+ *     these). A cone that stops at its second circle is painted on by
+ *     PDFium over ground pdf.js leaves bare (154 levels apart, for one
+ *     cairo writes), and circles that touch from inside, or are one and
+ *     the same, part the viewers wherever the end at the touching point
+ *     is extended: refused. A /Background is held to where both paint it
+ *     alike: a pattern paints it wherever its gradient does not reach, in
+ *     both, for an axial shading and for a radial one whose circles are
+ *     nested (Ghostscript keeps the /Background of a PostScript shading
+ *     pattern); beside a cone pdf.js leaves the page bare where PDFium
+ *     paints the background. `sh` is another matter:
  *     PDFium never shows a /Background for it and pdf.js paints it past an
  *     unextended end, so content may paint a shading that has one with
  *     `sh` only when it is axial and extended both ways, where nothing
@@ -260,6 +269,8 @@ export function backgroundShownBySh(doc: PDFDocument, dict: PDFDict): boolean {
   return !(type instanceof PDFNumber && type.asNumber() === 2 && both);
 }
 
+/** How near, for each unit of the larger radius, a radial shading's smaller circle may come to the larger from inside or out before the two count as touching. */
+const RADIAL_TOUCHING = 1e-6;
 /** How far above 0 a /CalRGB space's /BlackPoint may be: pdf.js then moves no colour by half a step of 255 for it, and PDFium never reads it. */
 const BLACK_POINT_MAX = 0.1;
 /** How far from 1 pdf.js may bring a component of a /Lab space's white, in linear light: a step of 255 and a half, at white. */
@@ -543,13 +554,21 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       }
       [t0, t1] = domain as [number, number];
     }
-    // A /Background a pattern paints with (see the module comment); what
-    // `sh` makes of one is `backgroundShownBySh`'s.
-    if (dict.get(N('Background'), true) !== undefined && shadingType === 3) {
+    // A radial shading's two circles (see the module comment). What `sh`
+    // makes of a /Background is `backgroundShownBySh`'s.
+    if (shadingType === 3) {
       const coords = directNumbers(resolve(dict.get(N('Coords'))));
       const [x0, y0, r0, x1, y1, r1] = coords?.length === 6 ? coords : [0, 0, 0, 0, 0, 0];
-      const nested = r0! >= 0 && r1! >= 0 && Math.hypot(x1! - x0!, y1! - y0!) + Math.min(r0!, r1!) < Math.max(r0!, r1!);
-      if (!nested) refuse('A shading has a /Background that viewers paint differently');
+      const [small, large] = [Math.min(r0!, r1!), Math.max(r0!, r1!)];
+      // How far the smaller circle reaches past the larger: below 0, it lies inside.
+      const past = Math.hypot(x1! - x0!, y1! - y0!) + small - large;
+      const touching = RADIAL_TOUCHING * Math.max(1, large);
+      const nested = small >= 0 && past < -touching;
+      const extend = resolve(dict.get(N('Extend')));
+      const cone = small >= 0 && past > touching && extend instanceof PDFArray && extend.size() === 2 && extend.get(1) === PDFBool.True;
+      if (!nested && !cone) refuse('A radial shading\'s circles are ones between which viewers paint differently');
+      // A pattern's /Background: pdf.js leaves the page bare beside a cone, where PDFium paints the background.
+      if (!nested && dict.get(N('Background'), true) !== undefined) refuse('A shading has a /Background that viewers paint differently');
     }
     const space = colourSpaceShape(doc, dict.get(N('ColorSpace')));
     checkShadingFunctions(resolve(dict.get(N('Function'))), space && space !== 'pattern' ? space.components : undefined, t0, t1, false);
