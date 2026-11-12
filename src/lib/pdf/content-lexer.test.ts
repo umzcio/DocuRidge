@@ -85,6 +85,8 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
       '/W 1 /H 1 /BPC 8 /CS /G /SMask 5 0 R', '/W 1 /H 1 /BPC 8 /CS /G /SMask /S0', '/W 1 /H 1 /BPC 8 /CS /G /SMask null',
       // No colour space on an image that is not a mask (pdf.js drops it, PDFium paints a stencil).
       '/W 1 /H 1 /BPC 1', '/W 1 /H 1 /BPC 8 /CS null', '/ImageMask false /W 1 /H 1 /BPC 1',
+      // A side that is no whole number above 0, or one of 65536 or more, which the browser's pdf.js draws nothing of.
+      '/W 1.5 /H 1 /BPC 8 /CS /G', '/W 1 /H 0 /BPC 8 /CS /G', '/IM true /W 65536 /H 1', '/IM true /W 1 /H 65536', '/W 1 /H 131072 /BPC 8 /CS /G',
     ]) {
       expect(image(dict)).toBe('unreadable');
     }
@@ -95,6 +97,12 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     ]) {
       expect(image(dict)).toBe('balanced');
     }
+    // A side of 65535 is the last a browser's pdf.js draws.
+    const sized = (dict: string, bytes: number) => balance(`q BI ${dict} ID ${'\x00'.repeat(bytes)} EI Q`);
+    expect(sized('/IM true /W 65535 /H 1', 8192)).toBe('balanced');
+    expect(sized('/IM true /W 1 /H 65535', 65535)).toBe('balanced');
+    expect(sized('/IM true /W 65536 /H 1', 8192)).toBe('unreadable');
+    expect(sized('/IM true /W 1 /H 65536', 65536)).toBe('unreadable');
   });
 
   it('reports a stream pdf.js stops reading', () => {

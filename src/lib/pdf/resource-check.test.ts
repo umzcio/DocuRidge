@@ -466,6 +466,32 @@ describe('assertResourcesDrawAlike: image dictionaries', () => {
     ['/SMask a stream with no /Subtype and /Decode [1 0 0]', (doc) =>
       gray({ SMask: stream(doc, { Width: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8, Decode: [1, 0, 0] }, '\x00') })(doc), 'draw'],
     ['/SMask an image with /W', (doc) => gray({ SMask: stream(doc, { Subtype: 'Image', W: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8 }, '\x00') })(doc), 'draw'],
+    // /Width and /Height: whole numbers above 0, as PDFium sizes the image
+    // by. pdf.js reads a fraction as it is, and then asks for no number of
+    // bytes anyone can hold the data to.
+    ['an image with /Height 20.5', gray({ Height: PDFNumber.of(20.5) }), 'draw'],
+    ['an image with /Width 20.5', gray({ Width: PDFNumber.of(20.5) }), 'draw'],
+    ['an image with /Width 0', gray({ Width: 0 }), 'draw'],
+    ['an image with /Height -1', gray({ Height: -1 }), 'draw'],
+    ['an image with no /Width', gray({ Width: undefined }), 'draw'],
+    ['an image with no /Height', gray({ Height: undefined }), 'draw'],
+    ['an image with /Width a name', gray({ Width: 'x' }), 'draw'],
+    ['an image with /Height null', gray({ Height: PDFNull }), 'draw'],
+    ['an image with /Width by reference', (doc) => gray({ Width: doc.context.register(PDFNumber.of(1)) })(doc), 'ok'],
+    ['an image mask with /Height 1.5', (doc) => image(doc, { Height: PDFNumber.of(1.5) }), 'draw'],
+    ['/SMask a stream with /Height 1.5', (doc) =>
+      gray({ SMask: stream(doc, { Width: 1, Height: PDFNumber.of(1.5), ColorSpace: 'DeviceGray', BitsPerComponent: 8 }, '\x00') })(doc), 'draw'],
+    ['/Mask an image-mask stream with /Width 1.5', (doc) => gray({ Mask: image(doc, { Width: PDFNumber.of(1.5) }) })(doc), 'draw'],
+    // A side of 65536 or more: the browser's pdf.js draws nothing of the
+    // image (it cannot scale one that large down), PDFium draws it up to 131071.
+    ['an image 65535 high', gray({ Height: 65535 }), 'ok'],
+    ['an image 65535 wide', gray({ Width: 65535 }), 'ok'],
+    ['an image 65536 high', gray({ Height: 65536 }), 'draw'],
+    ['an image 65536 wide', gray({ Width: 65536 }), 'draw'],
+    ['an image 131072 high', gray({ Height: 131072 }), 'draw'],
+    ['an image mask 65536 wide', (doc) => image(doc, { Width: 65536 }), 'draw'],
+    ['/SMask a stream 65536 high', (doc) =>
+      gray({ SMask: stream(doc, { Width: 1, Height: 65536, ColorSpace: 'DeviceGray', BitsPerComponent: 8 }, '\x00') })(doc), 'draw'],
   ])('%s', async (_name, xobject, expected) => {
     expect(await refusal((doc) => ({ XObject: { X1: xobject(doc) } }))).toBe(expected);
   });

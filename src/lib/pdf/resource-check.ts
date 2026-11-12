@@ -50,7 +50,8 @@
  *     dictionaries in content are left alone: PDFium ignores them, and
  *     pdf.js without /OCProperties shows them;
  *   - an Image XObject's dictionary only in shapes both read alike
- *     (`checkImageDictionary`: no inline-image abbreviations, a boolean
+ *     (`checkImageDictionary`: no inline-image abbreviations, a /Width and
+ *     /Height that are whole numbers a browser draws, a boolean
  *     /ImageMask, a /Decode both apply alike), and its data only when pdf.js
  *     decodes it (`assertImagesDecodeAlike`): pdf.js drops an image whose
  *     data fails to decode, PDFium draws what it decoded;
@@ -101,7 +102,7 @@ import {
   decodePDFRawStream, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
 import { assertColourResourcesDrawAlike } from './colour-check';
-import { predictorUndoneAlike } from './content-lexer';
+import { MAX_IMAGE_SIDE, predictorUndoneAlike } from './content-lexer';
 import { PdfDecodeLimitError, withPdfDecodeBudgetUsage } from './decode-limits';
 import { geometryFault } from './geometry-check';
 import { ccittFault, dctFault, jpxFault, type CodecImage, type CodecParam } from './image-codec';
@@ -435,6 +436,10 @@ function checkImageMasks(doc: PDFDocument, dict: PDFDict): void {
  *   - no inline-image abbreviation as a key (/IM, /D, /W, /H, /BPC, /CS, /F,
  *     /DP, /I, /L): pdf.js reads them on an XObject too, ahead of the full
  *     names (`/D [1 0]` inverts an image mask in pdf.js alone), PDFium never;
+ *   - /Width and /Height whole numbers above 0, neither past
+ *     MAX_IMAGE_SIDE (content-lexer.ts): PDFium sizes an image by their
+ *     integer parts, pdf.js by a fraction as written, and a browser's
+ *     pdf.js draws nothing of an image with a side of 65536 or more;
  *   - /ImageMask, if present, a direct boolean (pdf.js takes any truthy
  *     value, and follows a reference that PDFium reads as false);
  *   - an image mask's /Decode, if present, exactly [0 1] or [1 0]: pdf.js
@@ -457,6 +462,16 @@ function checkImageDictionary(doc: PDFDocument, dict: PDFDict, options: { nested
     if (dict.get(N(key), true) !== undefined) {
       throw new ResourceDrawError(`An Image XObject has the inline-image key /${key}`);
     }
+  }
+  // /Width and /Height, whole numbers above 0: PDFium sizes the image by
+  // their integer parts, pdf.js reads a fraction as it is and then asks the
+  // data for no number of bytes it can be held to (`imageRead`), so short
+  // data, which the two pad differently, would pass. And neither past what
+  // a browser's pdf.js can draw (MAX_IMAGE_SIDE).
+  for (const key of ['Width', 'Height']) {
+    const side = positiveInteger(doc, dict, key);
+    if (side === undefined) throw new ResourceDrawError(`An image's /${key} is not a whole number above 0`);
+    if (side > MAX_IMAGE_SIDE) throw new ResourceDrawError(`An image's /${key} is past the ${MAX_IMAGE_SIDE} pixels a browser draws`);
   }
   // Direct: PDFium reads a boolean without following a reference
   // (`GetBooleanFor`, false), where pdf.js follows it.

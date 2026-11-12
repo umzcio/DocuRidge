@@ -325,6 +325,39 @@ describe('image data that ends early (find_01W3jQAwKgGbLehCegvgeZak)', () => {
   });
 });
 
+describe('an image sized by a fraction, or with a side the browser cannot draw', () => {
+  const half = (dict: Record<string, unknown>, data: Uint8Array): Pdf => () => imagePdf(data, { BitsPerComponent: 8, ...dict });
+  const G = { Width: 40, ColorSpace: 'DeviceGray' };
+  const CMYK = { Width: 20, ColorSpace: 'DeviceCMYK' };
+  const tall = (height: number): Pdf => half({ Width: 1, Height: height, ColorSpace: 'DeviceGray', Filter: 'FlateDecode' }, flate(filled(height, 0)));
+  // pdf.js sizes the data by the fraction and pads what is missing black;
+  // PDFium by the whole number, and pads white after RunLength, in CMYK or
+  // under /Decode [1 0]. No rule held the data to a size: measured, pdf.js
+  // against PDFium, 0.50 against 0.00 for the first three.
+  const cases: Array<[string, Pdf]> = [
+    ['a Flate CMYK image of /Height 20.5 with half its rows', half({ ...CMYK, Height: PDFNumber.of(20.5), Filter: 'FlateDecode' }, flate(filled(800, 0)))],
+    ['a Flate CMYK image of /Width 20.5 with half its rows', half({ ...CMYK, Width: PDFNumber.of(20.5), Height: 20, Filter: 'FlateDecode' }, flate(filled(800, 0)))],
+    ['a RunLength gray image of /Height 40.5 with half its rows', half({ ...G, Height: PDFNumber.of(40.5), Filter: 'RunLengthDecode' }, runLength(filled(800, 0xff)))],
+    // The browser build of pdf.js drops this one; PDFium draws it.
+    ['an unfiltered RGB image of /Height 20.5 with half its rows', half({ Width: 20, Height: PDFNumber.of(20.5), ColorSpace: 'DeviceRGB' }, filled(600, 0xff))],
+    ['a Flate gray image of /Height 40.5 with all its rows', half({ ...G, Height: PDFNumber.of(40.5), Filter: 'FlateDecode' }, flate(filled(1640, 0)))],
+    // Measured: the browser's pdf.js 0.00, PDFium 1.00 (and node's pdf.js, which the upload check runs, 1.00).
+    ['a black image one pixel wide and 65536 high', tall(65536)],
+    ['a black image one pixel wide and 131071 high', tall(131071)],
+    ['a black image 65536 wide and one pixel high', half({ Width: 65536, Height: 1, ColorSpace: 'DeviceGray', Filter: 'FlateDecode' }, flate(filled(65536, 0)))],
+  ];
+  refusesEach(cases);
+
+  acceptsEach([
+    ['a black image one pixel wide and 65535 high', tall(65535), 1],
+  ]);
+
+  it('refuses them at every seal, whatever version wrote the copy', async () => {
+    await sealRefuses(cases[0]![1], RESOURCES_MESSAGE, true);
+    await sealRefuses(cases[5]![1], RESOURCES_MESSAGE, true);
+  });
+});
+
 describe('predictors, which both viewers undo (Ghostscript writes its Flate images with one)', () => {
   const inPage = (content: Uint8Array): Pdf => () => contentPdf(content);
   const PNG_INLINE = '/W 10 /H 10 /CS /G /BPC 8 /F /Fl';

@@ -26,6 +26,19 @@
  * Worker-side and pure: no imports at all.
  */
 
+/**
+ * The longest side an image may have, an Image XObject as well as an inline
+ * one. In a browser pdf.js scales a large image down before it draws it
+ * (`ImageResizer`), through a bitmap the browser will not make of an image
+ * with a side of 65536 pixels or more: such an image is dropped there with
+ * `InvalidStateError: The source image could not be decoded`, while PDFium
+ * draws one up to 131071 on a side. The pdf.js the upload check runs, under
+ * Node, has no such step and draws it, so no warning of its tells. No
+ * scanner or printer driver comes near it: 65535 pixels are 109 inches at
+ * 600 dpi.
+ */
+export const MAX_IMAGE_SIDE = 65535;
+
 /** pdf.js threw (FormatError, ParserEOFException, ...): it runs nothing after this point. */
 class Stop extends Error {
   constructor(message: string) {
@@ -660,10 +673,11 @@ function checkInlineImageDictionary(dict: Map<string, Value>): void {
     bad('a /ColorSpace');
   }
   // PDFium sizes the data by /Width and /Height as integers; pdf.js drops
-  // an image with either below 1 and reads a fraction as it is.
+  // an image with either below 1 and reads a fraction as it is. Nor may a
+  // side be past MAX_IMAGE_SIDE.
   for (const [short, full] of [['W', 'Width'], ['H', 'Height']] as const) {
     const side = get(short, full);
-    if (!(typeof side === 'number' && Number.isInteger(side) && side > 0)) bad(`a /${full}`);
+    if (!(typeof side === 'number' && Number.isInteger(side) && side > 0 && side <= MAX_IMAGE_SIDE)) bad(`a /${full}`);
   }
   // Colour spaces viewers convert differently unless their parameters are
   // ones colour-check.ts passes (a /CalRGB space's numbers, a /Lab space's
