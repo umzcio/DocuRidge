@@ -6,7 +6,9 @@
  * canonical-graphics.test.ts.
  */
 import { describe, expect, it } from 'vitest';
-import { boxThrough, boxesShared, dashFault, dashedTextFault, matrixScales, softMaskMisses, tilingCellFault, type Box } from './pdfjs-paint-check';
+import {
+  boxThrough, boxesShared, dashFault, dashedTextFault, matrixScales, softMaskMisses, strokeEscapesMask, tilingCellFault, type Box,
+} from './pdfjs-paint-check';
 import type { Matrix } from './font-outline';
 
 const UNIT: Matrix = [1, 0, 0, 1, 0, 0];
@@ -139,5 +141,19 @@ describe('softMaskMisses', () => {
     expect(boxesShared([0, 0, 10, 10], [5, 5, 20, 20])).toEqual([5, 5, 10, 10]);
     expect(boxesShared([0, 0, 10, 10], [10, 0, 20, 10])).toEqual([10, 0, 10, 10]);
     expect(boxesShared([0, 0, 10, 10], [11, 0, 20, 10])).toBeUndefined();
+  });
+});
+
+describe('strokeEscapesMask', () => {
+  it.each<[string, Box | undefined, number, boolean]>([
+    ['a square outlined with a wide line', [100, 100, 300, 300], 40, true],
+    ['one outlined with a line of a point', [100, 100, 300, 300], 1, true],
+    ['one outlined with a line a tenth of a point wide', [100, 100, 300, 300], 0.1, false],
+    ['a level line, whose box has no height', [100, 200, 300, 200], 0.1, true],
+    ['an upright one', [200, 100, 200, 300], 0, true],
+    ['a path outside the clip, of which nothing is painted', undefined, 40, false],
+    ['a width that is no number', [100, 100, 300, 300], NaN, true],
+  ])('%s', (_name, box, width, escapes) => {
+    expect(strokeEscapesMask(box, width)).toBe(escapes);
   });
 });

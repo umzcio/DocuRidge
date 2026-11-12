@@ -97,7 +97,8 @@
  * with an elliptical gradient as a fill of which the mask's box covers a
  * strip a point and a half high, and pdf.js masks it as PDFium does. A
  * mask with a backdrop (/BC) is filled out past its box by pdf.js too,
- * and is not held to this.
+ * and is not held to this. A path that is only stroked is held to more,
+ * under either kind of mask (`strokeEscapesMask`).
  *
  * Worker-side and pure: font-outline.ts's matrix type only.
  */
@@ -238,4 +239,31 @@ export function softMaskMisses(painted: Box, mask: Box): boolean {
     if (!(shared >= Math.min(painted[axis + 2]! - painted[axis]!, SOFT_MASK_OVERLAP) - BOX_ROUNDING)) return true;
   }
   return false;
+}
+
+/** The widest, in points, a line stroked under a soft mask may be: the half of it past the path's box is then a twentieth of a point. */
+export const MASKED_STROKE_WIDTH = 0.1;
+
+/**
+ * Whether a path that is only stroked, under a soft mask, is painted where
+ * pdf.js does not mask it. `box` is the path's own box within the clip
+ * (undefined when the two share nothing), `width` the line's width on the
+ * page.
+ *
+ * pdf.js 4.10 takes the path's box for what a stroke painted, not the box
+ * of the stroke, and masks inside it alone: the half of the line's width
+ * that lies outside stays as it was drawn. A square outlined with a line
+ * 40 points wide, under a mask that lets nothing through, is gone in
+ * PDFium and leaves its outer 20 points on the signing page. And a level
+ * or upright line has a box of no height or width: pdf.js then masks none
+ * of it, or, where the line falls on a whole pixel, drops it altogether,
+ * whatever the mask lets through. So such a line must be next to no line
+ * (MASKED_STROKE_WIDTH), and its path's box must have a size, of
+ * SOFT_MASK_OVERLAP each way. A path that is filled and stroked is not
+ * held to this: pdf.js takes the whole page for it.
+ */
+export function strokeEscapesMask(box: Box | undefined, width: number): boolean {
+  // Wholly outside the clip: nothing of it is painted, and pdf.js takes the whole page for it.
+  if (!box) return false;
+  return !(width <= MASKED_STROKE_WIDTH) || !(box[2] - box[0] >= SOFT_MASK_OVERLAP && box[3] - box[1] >= SOFT_MASK_OVERLAP);
 }

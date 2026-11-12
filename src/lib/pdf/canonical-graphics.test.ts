@@ -636,6 +636,41 @@ describe('a soft mask whose /G box does not meet what it masks is refused (pdfjs
   });
 });
 
+describe('a path that is only stroked under a soft mask is refused (pdfjs-paint-check.ts)', () => {
+  /** `content` under a luminosity mask over the whole page whose /G paints `group`: black lets nothing through, MASK_ALL everything. */
+  const masked = (group: string, content: string) => (doc: PDFDocument): Scene =>
+    ({ content: `/GS0 gs ${content}`, resources: { ExtGState: { GS0: softMaskState(doc, group) } } });
+  const NOTHING = '0 g 0 0 600 800 re f';
+
+  it.each<[string, (doc: PDFDocument) => Scene]>([
+    // pdf.js masks what lies inside the path's own box: the outer half of the line stays. PDFium paints none of it.
+    ['a square outlined with a line 40 points wide, under a mask that lets nothing through', masked(NOTHING, '0 G 40 w 120 120 160 160 re S')],
+    // A level line's box has no height: pdf.js masks none of it, or drops it where it falls on a whole pixel.
+    ['a level line under such a mask, as TikZ draws a line with a path fading', masked(NOTHING, '0 G 20 w 100 200 m 300 200 l S')],
+    ['a level line under a mask that lets everything through, which pdf.js may drop', masked(MASK_ALL, '0 G 20 w 100 200 m 300 200 l S')],
+    ['an upright hairline', masked(NOTHING, '0 G 0.1 w 200 100 m 200 300 l S')],
+    ['a closed and stroked path', masked(NOTHING, '0 G 40 w 120 120 m 280 120 l 280 280 l s')],
+    ['a line under a mask with a backdrop', (doc) => {
+      const state = softMaskState(doc, NOTHING);
+      return { content: '/GS0 gs 0 G 40 w 120 120 160 160 re S', resources: { ExtGState: { GS0: { ...state, SMask: { ...(state.SMask as object), BC: [0] } } } } };
+    }],
+  ])('refuses %s', async (_name, build) => {
+    const attack = await scenePdf(build);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await olderCopy(attack))).toBe(true);
+  });
+
+  it.each<[string, (doc: PDFDocument) => Scene]>([
+    // pdf.js takes the whole page for a path it fills and strokes.
+    ['a path filled and stroked under a mask', masked(MASK_ALL, '0 G 0 g 40 w 120 120 160 160 re B')],
+    ['a square outlined with a line a tenth of a point wide', masked(MASK_ALL, '0 G 0.1 w 120 120 160 160 re S')],
+    ['a line stroked once the mask is taken off', (doc) => ({ ...masked(NOTHING, '')(doc), content: 'q /GS0 gs Q 0 G 20 w 100 200 m 300 200 l S' })],
+    ['a filled square under a mask, as before', masked(MASK_ALL, BLACK_SQUARE)],
+  ])('accepts %s', async (_name, build) => {
+    ok(await upload(build));
+  });
+});
+
 describe('a soft mask in a tiling pattern\'s cell is measured on the cell\'s own canvas (pdfjs-font-check.ts)', () => {
   // The cell paints its 200 by 200 black under a mask whose /G box is `box`, in the cell's units.
   const maskedCell = (box: number[], pattern: Record<string, unknown> = {}, before = '') => (doc: PDFDocument): Scene => {

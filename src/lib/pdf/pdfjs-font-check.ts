@@ -146,7 +146,7 @@ import { TrueTypeProgram, sfntFlavour, sfntGlyphCount, sfntTable, sfntUnitsPerEm
 import { Type1Program } from './font-type1';
 import { latin1, withIncrementalUpdate, type UpdateObject } from './pdf-update';
 import {
-  boxThrough, boxesShared, dashFault, dashedTextFault, matrixScales, softMaskMisses, tilingCellFault, type Box,
+  boxThrough, boxesShared, dashFault, dashedTextFault, matrixScales, softMaskMisses, strokeEscapesMask, tilingCellFault, type Box,
 } from './pdfjs-paint-check';
 
 /** How far apart, in ems, a side of two control boxes may be. */
@@ -328,6 +328,8 @@ interface TextState {
   /** The box pdf.js keeps of the clip in force, and the box of the soft mask set, when it has one with no backdrop (pdfjs-paint-check.ts). */
   clip: Box;
   softMask: Box | null;
+  /** A soft mask is set, with a backdrop or without. */
+  masked: boolean;
   mode: unknown;
   patternFill: boolean;
   patternStroke: boolean;
@@ -711,7 +713,7 @@ export class PdfjsFontCheck {
     let state: TextState = {
       font: null, size: NaN, ctm: through, textMatrix: IDENTITY, stretch: 1, base: through, dash: [], cap: 0, width: 1,
       canvas: onCanvas, point: [0, 0],
-      clip: canvas, softMask: null, mode: 0, patternFill: patterned, patternStroke: patterned, emptyClip: false,
+      clip: canvas, softMask: null, masked: false, mode: 0, patternFill: patterned, patternStroke: patterned, emptyClip: false,
     };
     const number = (value: unknown, fallback: number) => (typeof value === 'number' ? value : fallback);
     // The box of the path being built, as pdf.js keeps it; whether `W` has
@@ -777,6 +779,15 @@ export class PdfjsFontCheck {
           const fault = dashFault(state.dash, state.ctm, state.cap, state.width);
           if (fault) return this.find('dash_drawn_differently', `a path stroked with ${fault}`);
         }
+        // A path that is only stroked, under a soft mask of either kind:
+        // pdf.js masks what lies inside the path's own box, which a line's
+        // width reaches past and a level or upright line has none of.
+        if ((fn === ops.stroke || fn === ops.closeStroke) && state.masked && !clipPending) {
+          const box = path ? boxesShared(state.clip, path) : undefined;
+          if (strokeEscapesMask(box, Math.abs(state.width) * matrixScales(state.ctm)[1])) {
+            return this.find('soft_mask_missed', 'a path stroked under a soft mask, of which pdf.js masks only what lies inside the path\'s own box');
+          }
+        }
         if (endPath(true)) return;
       } else if (fn === ops.shadingFill) {
         // `sh`: pdf.js takes the clip's box for what it painted.
@@ -794,6 +805,7 @@ export class PdfjsFontCheck {
         stack.push({ ...state });
         state.clip = groups[groups.length - 1]!.box;
         state.softMask = null;
+        state.masked = false;
       } else if (fn === ops.endGroup) {
         const group = groups.pop();
         state = stack.pop() ?? state;
@@ -838,6 +850,7 @@ export class PdfjsFontCheck {
           } else if (entry[0] === 'SMask') {
             // The /G just drawn becomes the mask, or the mask is taken off.
             state.softMask = entry[1] ? drawnMask : null;
+            state.masked = Boolean(entry[1]);
             drawnMask = null;
           }
         }
