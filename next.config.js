@@ -35,7 +35,13 @@ const nextConfig = {
             key: 'Content-Security-Policy',
             value: [
               "default-src 'self'",
-              "script-src 'self' 'unsafe-inline'",
+              // 'wasm-unsafe-eval': pdf.js decodes JPEG 2000 images with a
+              // WebAssembly build of OpenJPEG, in its worker, which this
+              // policy also covers. Without it a signer's page draws no
+              // such image, where the upload check and every other viewer
+              // draw it. It allows compiling WebAssembly and nothing else
+              // of 'unsafe-eval'.
+              "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
               "style-src 'self' 'unsafe-inline'",
               "img-src 'self' data: blob:",
               "font-src 'self' data:",

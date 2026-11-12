@@ -7,6 +7,7 @@ import {
 import { PdfDecodeLimitError } from './decode-limits';
 import { INLINE_ARRAY_COMPONENTS, INLINE_DEVICE_COMPONENTS } from './content-lexer';
 import { SourcePolicyError } from './source-policy';
+import { JPEG_GRAY } from './__fixtures__/codec-data';
 import { iccBased, rgbProfile } from './__fixtures__/colour-pdf';
 
 type Build = (doc: PDFDocument) => Record<string, unknown>;
@@ -489,7 +490,12 @@ describe('assertImagesDecodeAlike', () => {
     ['ASCIIHex over Flate', new TextEncoder().encode(`${Buffer.from(flate).toString('hex')}>`), { Filter: ['ASCIIHexDecode', 'FlateDecode'] }, 'ok'],
     ['an abbreviated filter name', flate, { Filter: 'Fl' }, 'draw'],
     ['an unknown filter', flate, { Filter: 'NoSuchDecode' }, 'draw'],
-    ['a DCT image (left to the image decoders)', Uint8Array.of(1, 2, 3), { Filter: 'DCTDecode' }, 'ok'],
+    // What a JPEG decodes to is left to the image decoders; what it says of its size and colours is not (image-codec.ts).
+    ['a DCT image', JPEG_GRAY, { Filter: 'DCTDecode', Width: 16, Height: 16 }, 'ok'],
+    ['a DCT image under Flate', deflateSync(JPEG_GRAY), { Filter: ['FlateDecode', 'DCTDecode'], Width: 16, Height: 16 }, 'ok'],
+    ['a DCT image of another size than its JPEG', JPEG_GRAY, { Filter: 'DCTDecode' }, 'draw'],
+    ['a DCT image under Flate of another size than its JPEG', deflateSync(JPEG_GRAY), { Filter: ['FlateDecode', 'DCTDecode'] }, 'draw'],
+    ['a DCT image whose data is no JPEG', Uint8Array.of(1, 2, 3), { Filter: 'DCTDecode' }, 'draw'],
     ['a PNG predictor', png(0), PNG, 'ok'],
     ['a PNG predictor with a row tagged 4', png(4), PNG, 'ok'],
     ['a PNG predictor with a row tagged 5', png(5), PNG, 'draw'],

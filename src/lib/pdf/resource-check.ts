@@ -58,6 +58,11 @@
  *     (`checkImageBits`), and its data only when it holds every byte the
  *     dictionary sizes and its Flate and LZW stages read alike in both
  *     (`assertImagesDecodeAlike`);
+ *   - what an image filter (DCT, CCITT, JPX) is handed only when both take
+ *     the same picture from it: a JPEG of the dictionary's size, sample
+ *     size and components, fax data that is what its parameters say, a
+ *     JPEG 2000 picture whose own header agrees with the dictionary
+ *     (`imageCodecFault`, image-codec.ts);
  *   - any stream's filters only under /Filter and /DecodeParms, never /F or
  *     /DP, and an LZW stage's /EarlyChange only as 0 or 1
  *     (`checkStreamFilters`);
@@ -99,6 +104,7 @@ import { assertColourResourcesDrawAlike } from './colour-check';
 import { predictorUndoneAlike } from './content-lexer';
 import { PdfDecodeLimitError, withPdfDecodeBudgetUsage } from './decode-limits';
 import { geometryFault } from './geometry-check';
+import { ccittFault, dctFault, jpxFault, type CodecImage, type CodecParam } from './image-codec';
 import { categoriesOf, tilingCellResourceFault, type CategoryCache } from './pattern-resources';
 import { ResourceDrawError, decodedAsPdfjs, dictionaryOf, everyDictionary, isPdfWhiteSpace, isPlainDict } from './pdf-values';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
@@ -516,7 +522,9 @@ export const IMAGE_BITS = new Set([1, 2, 4, 8, 16]);
  * refused). An image mask, which both read as 1 bit, may leave it out or
  * give 1: PDFium drops a mask whose value is outside 0 to 16, pdf.js never
  * looks. An image whose first filter is JPXDecode takes its sample size
- * from its own data in both. `first` is the image's first filter.
+ * from its own data in both. `first` is the image's first filter. A DCT
+ * image is further held to 8, and a CCITT one to 1, where its data is read
+ * (`imageCodecFault`).
  */
 function checkImageBits(dict: PDFDict, mask: boolean, first: PDFObject | undefined): void {
   const raw = dict.get(N('BitsPerComponent'), true);
@@ -769,6 +777,8 @@ interface ImageRead {
   stages: DecodableStage[];
   /** Whether an image filter (DCT, JPX, JBIG2, CCITT) ends the chain: its data is left to the viewers' own decoders. */
   codec: boolean;
+  /** That filter and its parameters, for what is checked of its data all the same (`imageCodecFault`). */
+  last?: FilterStage;
   /** The bytes pdf.js reads (`getBytes(length)`), when the dictionary gives them and no image filter decodes them. */
   length?: number;
   /** A PNG predictor (/Predictor 10 to 15) on the last filter: the bytes in a row, before its tag. */
@@ -821,7 +831,7 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead {
     if (i !== filters.length - 1) bad();
     if (predictor.png) pngRow = predictor.row;
   }
-  if (codec) return { stages, codec };
+  if (codec) return { stages, codec, last: last! };
   // The bytes pdf.js asks the decoded stream for (PDFImage), when the
   // dictionary sizes the image.
   const width = positiveInteger(doc, dict, 'Width');
@@ -848,7 +858,9 @@ function imageRead(doc: PDFDocument, stream: PDFRawStream): ImageRead {
  *     CCITT), which must be the chain's last, the other stages are decoded
  *     in full: pdf.js drops a `[/FlateDecode /DCTDecode]` image whose Flate
  *     data fails anywhere, PDFium decodes the JPEG it inflated before the
- *     failure. What the image filter itself decodes is left to the viewers.
+ *     failure. What the image filter itself decodes is left to the
+ *     viewers; what it is handed must be something both take the same
+ *     picture from (`imageCodecFault`).
  *   - Data that ends early. An image with fewer bytes than its dictionary
  *     sizes is padded differently: the missing rows are black in pdf.js,
  *     and in PDFium black after Flate but white after RunLength, in CMYK or
@@ -898,6 +910,8 @@ export async function assertImagesDecodeAlike(doc: PDFDocument, shared?: ImageDe
     // The stored bytes are the image: nothing to decode, only to count.
     if (read.stages.length === 0) {
       if (!read.codec && read.length !== undefined && image.contents.length < read.length) throw shortImage();
+      const fault = read.last && imageCodecFault(doc, image.dict, read.last, image.contents);
+      if (fault) throw new ResourceDrawError(fault);
       continue;
     }
     const remaining = IMAGE_DECODE_TOTAL_BYTES - used;
@@ -934,6 +948,55 @@ export async function assertImagesDecodeAlike(doc: PDFDocument, shared?: ImageDe
 
 const shortImage = () => new ResourceDrawError('An image has less data than its dictionary sizes');
 
+/** The colour-space families both viewers draw a JPEG 2000 picture in, when its dictionary names one. */
+const JPX_SPACES = new Set(['DeviceGray', 'DeviceRGB', 'DeviceCMYK', 'ICCBased', 'Indexed']);
+
+/** A filter's parameters as image-codec.ts takes them: numbers and booleans, references followed, `null` for any other value. */
+export function codecParams(doc: PDFDocument, param: PDFObject | undefined): Map<string, CodecParam> {
+  const params = new Map<string, CodecParam>();
+  if (!isPlainDict(param)) return params;
+  for (const [key, raw] of param.entries()) {
+    const value = raw instanceof PDFRef ? doc.context.lookup(raw) : raw;
+    if (value === undefined || value === PDFNull) continue;
+    params.set(key.decodeText(), value instanceof PDFNumber ? value.asNumber() : value instanceof PDFBool ? value.asBoolean() : null);
+  }
+  return params;
+}
+
+/**
+ * What an image filter is handed (`data`: the stored bytes, or what the
+ * filters before it decode to) must be something pdf.js and PDFium take
+ * the same picture from: image-codec.ts, which says what each of the
+ * three filters is held to. A JBIG2 image is left to the viewers.
+ */
+function imageCodecFault(doc: PDFDocument, dict: PDFDict, stage: FilterStage, data: Uint8Array): string | undefined {
+  const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
+  const mask = dict.get(N('ImageMask')) === PDFBool.True;
+  const image: CodecImage = {
+    width: positiveInteger(doc, dict, 'Width') ?? 0,
+    height: positiveInteger(doc, dict, 'Height') ?? 0,
+    mask,
+    bits: mask ? 1 : positiveInteger(doc, dict, 'BitsPerComponent'),
+    components: mask ? 1 : componentCount(doc, dict.get(N('ColorSpace'))),
+  };
+  const params = codecParams(doc, stage.param);
+  if (stage.name === 'DCTDecode' || stage.name === 'DCT') return dctFault(image, params.get('ColorTransform'), data);
+  if (stage.name === 'CCITTFaxDecode' || stage.name === 'CCF') return ccittFault(image, params, data);
+  if (stage.name !== 'JPXDecode') return undefined;
+  const space = resolve(dict.get(N('ColorSpace')));
+  const family = space instanceof PDFArray ? resolve(space.get(0)) : space;
+  const inData = dict.get(N('SMaskInData'), true);
+  const decode = resolve(dict.get(N('Decode')));
+  return jpxFault({
+    ...image,
+    space: space === undefined ? 'none' : family instanceof PDFName && JPX_SPACES.has(family.decodeText()) ? 'known' : 'other',
+    smaskInData: inData === undefined ? 0 : inData instanceof PDFNumber && Number.isInteger(inData.asNumber()) ? inData.asNumber() : null,
+    softMask: dict.get(N('SMask'), true) !== undefined,
+    decoded: decode !== undefined
+      && !(decode instanceof PDFArray && decode.asArray().every((v, i) => v instanceof PDFNumber && v.asNumber() === i % 2)),
+  }, data);
+}
+
 /**
  * Decode `image` as `assertImagesDecodeAlike` reads it, under `limits`:
  * `bytes` it took, every filter stage counted, and the bytes its Flate and
@@ -965,6 +1028,8 @@ async function decodeImage(
         again += await agreed(stage, data, raw, want === undefined);
         taken = raw.length;
       }
+      const fault = read.last && imageCodecFault(doc, image.dict, read.last, data);
+      if (fault) throw new ResourceDrawError(fault);
       return Math.max(reserved, taken);
     } catch (err) {
       if (err instanceof PdfDecodeLimitError || err instanceof ResourceDrawError) throw err;

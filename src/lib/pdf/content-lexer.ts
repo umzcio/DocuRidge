@@ -551,6 +551,14 @@ export interface InlineImageRead {
   width: number;
   height: number;
   bits: number;
+  /** Whether it is an image mask. */
+  mask: boolean;
+  /**
+   * The parameters of the image filter (DCT, CCITT) that ends its filters,
+   * when one does: numbers and booleans as they are, `null` for any other
+   * value (a PDF null is left out). image-codec.ts says what they are held to.
+   */
+  codecParams?: Map<string, number | boolean | null>;
   /** The components of its colour space (1 for an image mask); undefined when `space` names a resource. */
   components?: number;
   /** The name of the /ColorSpace resource it is in, when it is in one. */
@@ -832,7 +840,9 @@ class Parser {
    *     every small image inline, under Flate with a PNG predictor. The
    *     data under it is checked by stream-data-check.ts.
    */
-  private static inlineStages(dict: Map<string, Value>): { filters: string[]; early: Array<0 | 1>; predictor?: { png: boolean; row: number } } {
+  private static inlineStages(dict: Map<string, Value>): {
+    filters: string[]; early: Array<0 | 1>; predictor?: { png: boolean; row: number }; codecParams?: Map<string, number | boolean | null>;
+  } {
     function bad(what: string): never {
       throw new Stop(`An inline image has ${what} viewers read differently`);
     }
@@ -844,13 +854,18 @@ class Parser {
     const filters: string[] = [];
     const early: Array<0 | 1> = [];
     let predictor: { png: boolean; row: number } | undefined;
+    let codecParams: Map<string, number | boolean | null> | undefined;
     for (const [i, entry] of names.entries()) {
       const full = entry instanceof Name ? INLINE_FILTERS.get(entry.name) : undefined;
       if (full === undefined || (INLINE_CODECS.has(full) && i !== names.length - 1)) bad('a /Filter');
       const param = Array.isArray(filter) ? (Array.isArray(params) ? params[i] : undefined) : params;
       let change: 0 | 1 = 1;
+      if (INLINE_CODECS.has(full)) codecParams = new Map();
       if (param !== undefined && param !== null) {
         if (!(param instanceof Map)) bad('a /DecodeParms');
+        for (const [key, value] of codecParams ? param : []) {
+          if (value !== null) codecParams!.set(key, typeof value === 'number' || typeof value === 'boolean' ? value : null);
+        }
         if (full === 'LZWDecode' || full === 'FlateDecode') {
           const p = param.has('Predictor') ? param.get('Predictor') : 1;
           if (typeof p !== 'number' || !Number.isInteger(p) || (p > 2 && (p < 10 || p > 15))) bad('a /Predictor');
@@ -873,7 +888,7 @@ class Parser {
       filters.push(full);
       early.push(change);
     }
-    return { filters, early, ...(predictor ? { predictor } : {}) };
+    return { filters, early, ...(predictor ? { predictor } : {}), ...(codecParams ? { codecParams } : {}) };
   }
 
   makeInlineImage(depth: number): InlineImage {
@@ -889,7 +904,7 @@ class Parser {
       dict.set(key, this.getObj(depth + 1) as Value);
     }
     checkInlineImageDictionary(dict);
-    const { filters, early, predictor } = Parser.inlineStages(dict);
+    const { filters, early, predictor, codecParams } = Parser.inlineStages(dict);
     // The data starts one byte after `ID`: pdf.js leaves that byte out
     // whatever it is, PDFium only when it is white space.
     const start = stream.pos;
@@ -913,7 +928,7 @@ class Parser {
     }
     Parser.checkInlineFilter(dict);
     const read = this.inlineImageRead(dict, filters, early, start, length);
-    this.inlineImages.push(predictor ? { ...read, predictor } : read);
+    this.inlineImages.push({ ...read, ...(predictor ? { predictor } : {}), ...(codecParams ? { codecParams } : {}) });
     this.buf2 = Cmd.get('EI');
     this.shift();
     return new InlineImage(dict.has('CS') ? dict.get('CS') : dict.get('ColorSpace'));
@@ -960,6 +975,7 @@ class Parser {
       width: get('W', 'Width') as number,
       height: get('H', 'Height') as number,
       bits: mask ? 1 : get('BPC', 'BitsPerComponent') as number,
+      mask,
       ...(components !== undefined ? { components } : { space: (space as Name).name }),
     };
     if (filters.length === 0 && components !== undefined && !storedInlineDataEnds(bytes, read, components)) {

@@ -45,6 +45,7 @@
 import { PDFDict, PDFName, PDFRawStream, PDFStream, type PDFDocument, type PDFRef } from 'pdf-lib';
 import { storedInlineDataEnds, type InlineImageRead } from './content-lexer';
 import { PdfDecodeLimitError, chargePdfDecode, getPdfDecodeLimits, withPdfDecodeBudget } from './decode-limits';
+import { ccittFault, dctFault } from './image-codec';
 import { CopyContent, contentStreamsOf } from './page-content';
 import { imagesUsedOnlyAsImages } from './pdfjs-content-check';
 import { ResourceDrawError, isPdfWhiteSpace } from './pdf-values';
@@ -218,8 +219,10 @@ function encodedEnd(filter: string, data: Uint8Array): number | undefined {
  *   - each stage decodes as pdf.js decodes it, in full, a Flate or LZW
  *     stage to the same bytes as PDFium reads, and the last gives at least
  *     the bytes the dictionary sizes (through a predictor, the rows they
- *     are undone from, as for an Image XObject). An image filter in the last place is
- *     left to the viewers' decoders, the stages before it decoded in full.
+ *     are undone from, as for an Image XObject). What an image filter in
+ *     the last place decodes is left to the viewers' decoders, the stages
+ *     before it decoded in full; what it is handed is held to what an
+ *     Image XObject's is (image-codec.ts).
  */
 async function checkInlineImage(doc: PDFDocument, bytes: Uint8Array, image: InlineImageRead, resources: PDFDict | undefined): Promise<void> {
   const what = 'An inline image\'s data';
@@ -254,7 +257,15 @@ async function checkInlineImage(doc: PDFDocument, bytes: Uint8Array, image: Inli
     }
     current = decoded;
   }
-  if (codec) return;
+  if (codec) {
+    // What the image filter is handed: held to what an Image XObject's is (image-codec.ts).
+    const described = { width: image.width, height: image.height, mask: image.mask, bits: image.bits, components };
+    const params = image.codecParams ?? new Map<string, number | boolean | null>();
+    const fault = image.filters[image.filters.length - 1] === 'DCTDecode'
+      ? dctFault(described, params.get('ColorTransform'), current) : ccittFault(described, params, current);
+    if (fault) throw new ResourceDrawError(fault);
+    return;
+  }
   // The last stage's output is the image's bytes, or with a predictor the
   // rows those are undone from, each PNG row under a tag pdf.js knows.
   const size = Math.ceil((image.width * components * image.bits) / 8) * image.height;

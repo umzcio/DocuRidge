@@ -1,0 +1,630 @@
+/**
+ * What an image filter (DCTDecode, CCITTFaxDecode, JPXDecode) is given,
+ * held to what pdf.js (the signer's view) and PDFium (Chrome, Edge) both
+ * make of it. The pixels such a filter decodes are left to the viewers' own
+ * decoders; what is checked here is where the two take a fact about the
+ * picture from different places:
+ *
+ *   - a JPEG's size, sample size and component count, which pdf.js takes
+ *     from the JPEG itself and PDFium from the image dictionary, and how
+ *     its components are turned into colours, which each works out in its
+ *     own way from the Adobe and JFIF markers, the component names and
+ *     /ColorTransform (`dctFault`);
+ *   - a fax image's parameters, which pdf.js takes as they are written
+ *     (anything truthy for a boolean, a fraction for /K) and PDFium as
+ *     integers, the width of its rows (/Columns), which pdf.js cuts into
+ *     the image's rows as one run of bytes and PDFium row by row, and data
+ *     that is not what the parameters say it is, which each decoder makes
+ *     its own garbage of (`ccittFault`, which reads the data as T.4 and
+ *     T.6 define it and takes nothing else);
+ *   - a JPEG 2000 picture's components, size, alpha channel and colour
+ *     specification, which the two set against the image dictionary each
+ *     in their own way (`jpxFault`).
+ *
+ * resource-check.ts runs these on every Image XObject and
+ * stream-data-check.ts on every inline image, on the bytes the filter is
+ * handed (after any filter before it).
+ *
+ * Worker-side: no imports.
+ */
+
+/** A value of a filter's /DecodeParms: a number, a boolean, or `null` for anything else that is there (a PDF null is not there). */
+export type CodecParam = number | boolean | null;
+
+/** The image an image filter decodes for, as its dictionary describes it. */
+export interface CodecImage {
+  width: number;
+  height: number;
+  /** /ImageMask true. */
+  mask: boolean;
+  /** /BitsPerComponent, when it is a whole number above 0 (1 for a mask). */
+  bits: number | undefined;
+  /** The components of its colour space; undefined when it has none or they cannot be told. */
+  components: number | undefined;
+}
+
+// ---------------------------------------------------------------- DCT
+
+/** What a JPEG says of itself, up to its first scan. */
+export interface JpegFacts {
+  /** The frame's sample size in bits. */
+  precision: number;
+  width: number;
+  height: number;
+  /** Each component's identifier, in frame order. */
+  ids: number[];
+  /** The transform flag of its Adobe (APP14) marker, when it has one. */
+  adobe?: number;
+  /** Whether it has a JFIF (APP0) marker. */
+  jfif: boolean;
+}
+
+/** Frame headers pdf.js decodes: baseline, extended sequential and progressive, Huffman-coded. */
+const JPEG_FRAMES = new Set([0xc0, 0xc1, 0xc2]);
+/** Segments a JPEG may hold after its first scan has begun: Huffman and quantization tables, a restart interval, another scan, a comment. */
+const JPEG_AFTER_SCAN = new Set([0xc4, 0xdb, 0xdd, 0xda, 0xfe]);
+
+/**
+ * The frame and colour markers of a JPEG, or undefined when it is not one
+ * both viewers are known to read the same facts from: it starts with the
+ * start-of-image marker (pdf.js and PDFium each skip bytes before it in
+ * their own way); its segments follow each other with no bytes between;
+ * it has one frame header, of a kind pdf.js decodes (PDFium's libjpeg also
+ * decodes arithmetic coding), ahead of the first scan; at most one Adobe
+ * marker, ahead of the first scan too (libjpeg settles the colours when it
+ * has read the header, pdf.js takes the last marker in the file); and
+ * after the first scan nothing but tables, restart markers, further scans
+ * and comments up to the end-of-image marker or the end of the data.
+ */
+export function jpegFacts(data: Uint8Array): JpegFacts | undefined {
+  const n = data.length;
+  if (n < 4 || data[0] !== 0xff || data[1] !== 0xd8) return undefined;
+  let frame: Omit<JpegFacts, 'adobe' | 'jfif'> | undefined;
+  let adobe: number | undefined;
+  let jfif = false;
+  let i = 2;
+  // The segments ahead of the first scan.
+  for (;;) {
+    if (i + 4 > n || data[i] !== 0xff) return undefined;
+    const marker = data[i + 1]!;
+    const length = (data[i + 2]! << 8) | data[i + 3]!;
+    if (length < 2 || i + 2 + length > n) return undefined;
+    const body = i + 4;
+    if (marker === 0xda) break;
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      if (frame || !JPEG_FRAMES.has(marker) || length < 8) return undefined;
+      const count = data[body + 5]!;
+      if (length !== 8 + 3 * count) return undefined;
+      frame = {
+        precision: data[body]!,
+        height: (data[body + 1]! << 8) | data[body + 2]!,
+        width: (data[body + 3]! << 8) | data[body + 4]!,
+        ids: Array.from({ length: count }, (_unused, k) => data[body + 6 + 3 * k]!),
+      };
+    } else if (marker === 0xee && length >= 14 && startsWith(data, body, 'Adobe')) {
+      if (adobe !== undefined) return undefined;
+      adobe = data[body + 11]!;
+    } else if (marker === 0xe0 && length >= 7 && startsWith(data, body, 'JFIF\0')) {
+      jfif = true;
+    } else if (marker < 0xc0 || (marker >= 0xd0 && marker <= 0xd9) || marker === 0xdc) {
+      // No marker without a segment, no end of image and no line count (DNL) belongs here.
+      return undefined;
+    }
+    i += 2 + length;
+  }
+  if (!frame) return undefined;
+  // From the first scan on: entropy-coded data, in which a 0xFF is followed
+  // by a zero, a restart marker or another 0xFF, and the segments between.
+  i += 2 + ((data[i + 2]! << 8) | data[i + 3]!);
+  while (i < n) {
+    if (data[i] !== 0xff) {
+      i++;
+      continue;
+    }
+    const marker = data[i + 1];
+    if (marker === undefined) break;
+    if (marker === 0x00 || marker === 0xff || (marker >= 0xd0 && marker <= 0xd7)) {
+      i += marker === 0xff ? 1 : 2;
+    } else if (marker === 0xd9) {
+      break;
+    } else if (JPEG_AFTER_SCAN.has(marker)) {
+      if (i + 4 > n) return undefined;
+      const length = (data[i + 2]! << 8) | data[i + 3]!;
+      if (length < 2 || i + 2 + length > n) return undefined;
+      i += 2 + length;
+    } else {
+      return undefined;
+    }
+  }
+  return { ...frame, ...(adobe !== undefined ? { adobe } : {}), jfif };
+}
+
+function startsWith(data: Uint8Array, at: number, text: string): boolean {
+  for (let k = 0; k < text.length; k++) if (data[at + k] !== text.charCodeAt(k)) return false;
+  return true;
+}
+
+/**
+ * What is wrong with a DCTDecode image, or undefined. `colorTransform` is
+ * the /ColorTransform of the filter's parameters, `data` what the filter is
+ * handed.
+ *
+ *   - Not an image mask: pdf.js paints nothing through a JPEG stencil,
+ *     PDFium paints it.
+ *   - /BitsPerComponent 8, and a frame of 8-bit samples: pdf.js unpacks
+ *     the decoded samples at the dictionary's size (a solid block at 1, no
+ *     picture at 2 and 4), PDFium uses the JPEG's own.
+ *   - /Width and /Height those of the frame: pdf.js scales the whole JPEG
+ *     into the box, PDFium draws the rows the dictionary sizes and none
+ *     after.
+ *   - As many components as the colour space has (1, 3 or 4): pdf.js
+ *     draws by the JPEG's count, PDFium by the colour space's, or not at
+ *     all.
+ *   - /ColorTransform absent, or the whole number 0 or 1: pdf.js takes
+ *     only a whole number, PDFium the integer part of any number and a
+ *     boolean as one.
+ *   - With four components and no Adobe marker, no /ColorTransform 1:
+ *     pdf.js then undoes a YCCK transform, PDFium, which goes by the
+ *     marker alone, reads plain CMYK.
+ *   - With three components named R, G and B, a JFIF marker and no Adobe
+ *     marker, /ColorTransform 0: pdf.js takes such names for RGB samples,
+ *     libjpeg takes the JFIF marker for YCbCr whatever the names.
+ *
+ * In every other case the two follow the Adobe marker, then
+ * /ColorTransform, then the same defaults.
+ */
+export function dctFault(image: CodecImage, colorTransform: CodecParam | undefined, data: Uint8Array): string | undefined {
+  if (image.mask) return 'An image mask is a JPEG, which pdf.js paints nothing through';
+  if (image.bits !== 8) return 'A JPEG image\'s /BitsPerComponent is not 8';
+  const jpeg = jpegFacts(data);
+  if (!jpeg) return 'A JPEG image\'s markers are not ones viewers are known to read alike';
+  if (jpeg.precision !== 8) return 'A JPEG image\'s samples are not 8 bits';
+  if (jpeg.width !== image.width || jpeg.height !== image.height) return 'A JPEG image\'s size is not its dictionary\'s /Width and /Height';
+  const count = jpeg.ids.length;
+  if (![1, 3, 4].includes(count) || count !== image.components) return 'A JPEG image has other components than its colour space';
+  if (colorTransform !== undefined && colorTransform !== 0 && colorTransform !== 1) return 'A JPEG image\'s /ColorTransform is not 0 or 1';
+  if (jpeg.adobe !== undefined) return undefined;
+  if (count === 4 && colorTransform === 1) return 'A JPEG image of four components has a /ColorTransform and no Adobe marker';
+  if (count === 3 && jpeg.jfif && colorTransform !== 0 && jpeg.ids[0] === 0x52 && jpeg.ids[1] === 0x47 && jpeg.ids[2] === 0x42) {
+    return 'A JPEG image names its components R, G and B under a JFIF marker';
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------- CCITT
+
+/**
+ * The run-length codes of ITU-T T.4 (tables 2 and 3): `run:code` for white
+ * runs, then for black. Runs of 64 and more are make-up codes, which a
+ * terminating code (0 to 63) follows.
+ */
+const WHITE_RUNS = '0:00110101 1:000111 2:0111 3:1000 4:1011 5:1100 6:1110 7:1111 8:10011 9:10100 10:00111 11:01000 12:001000 ' +
+  '13:000011 14:110100 15:110101 16:101010 17:101011 18:0100111 19:0001100 20:0001000 21:0010111 22:0000011 23:0000100 ' +
+  '24:0101000 25:0101011 26:0010011 27:0100100 28:0011000 29:00000010 30:00000011 31:00011010 32:00011011 33:00010010 ' +
+  '34:00010011 35:00010100 36:00010101 37:00010110 38:00010111 39:00101000 40:00101001 41:00101010 42:00101011 43:00101100 ' +
+  '44:00101101 45:00000100 46:00000101 47:00001010 48:00001011 49:01010010 50:01010011 51:01010100 52:01010101 53:00100100 ' +
+  '54:00100101 55:01011000 56:01011001 57:01011010 58:01011011 59:01001010 60:01001011 61:00110010 62:00110011 63:00110100 ' +
+  '64:11011 128:10010 192:010111 256:0110111 320:00110110 384:00110111 448:01100100 512:01100101 576:01101000 640:01100111 ' +
+  '704:011001100 768:011001101 832:011010010 896:011010011 960:011010100 1024:011010101 1088:011010110 1152:011010111 ' +
+  '1216:011011000 1280:011011001 1344:011011010 1408:011011011 1472:010011000 1536:010011001 1600:010011010 1664:011000 ' +
+  '1728:010011011';
+const BLACK_RUNS = '0:0000110111 1:010 2:11 3:10 4:011 5:0011 6:0010 7:00011 8:000101 9:000100 10:0000100 11:0000101 12:0000111 ' +
+  '13:00000100 14:00000111 15:000011000 16:0000010111 17:0000011000 18:0000001000 19:00001100111 20:00001101000 ' +
+  '21:00001101100 22:00000110111 23:00000101000 24:00000010111 25:00000011000 26:000011001010 27:000011001011 ' +
+  '28:000011001100 29:000011001101 30:000001101000 31:000001101001 32:000001101010 33:000001101011 34:000011010010 ' +
+  '35:000011010011 36:000011010100 37:000011010101 38:000011010110 39:000011010111 40:000001101100 41:000001101101 ' +
+  '42:000011011010 43:000011011011 44:000001010100 45:000001010101 46:000001010110 47:000001010111 48:000001100100 ' +
+  '49:000001100101 50:000001010010 51:000001010011 52:000000100100 53:000000110111 54:000000111000 55:000000100111 ' +
+  '56:000000101000 57:000001011000 58:000001011001 59:000000101011 60:000000101100 61:000001011010 62:000001100110 ' +
+  '63:000001100111 64:0000001111 128:000011001000 192:000011001001 256:000001011011 320:000000110011 384:000000110100 ' +
+  '448:000000110101 512:0000001101100 576:0000001101101 640:0000001001010 704:0000001001011 768:0000001001100 ' +
+  '832:0000001001101 896:0000001110010 960:0000001110011 1024:0000001110100 1088:0000001110101 1152:0000001110110 ' +
+  '1216:0000001110111 1280:0000001010010 1344:0000001010011 1408:0000001010100 1472:0000001010101 1536:0000001011010 ' +
+  '1600:0000001011011 1664:0000001100100 1728:0000001100101';
+/** The make-up codes both colours share. */
+const LONG_RUNS = '1792:00000001000 1856:00000001100 1920:00000001101 1984:000000010010 2048:000000010011 2112:000000010100 ' +
+  '2176:000000010101 2240:000000010110 2304:000000010111 2368:000000011100 2432:000000011101 2496:000000011110 ' +
+  '2560:000000011111';
+/** The two-dimensional codes of T.4 and T.6: pass, horizontal, and vertical by 0, then 1, 2 and 3 to the right and to the left. */
+const MODE_PASS = 0;
+const MODE_HORIZONTAL = 1;
+/** Vertical modes are MODE_VERTICAL + the offset, -3 to 3. */
+const MODE_VERTICAL = 5;
+const MODES = `${MODE_PASS}:0001 ${MODE_HORIZONTAL}:001 ${MODE_VERTICAL}:1 ${MODE_VERTICAL + 1}:011 ${MODE_VERTICAL - 1}:010 ` +
+  `${MODE_VERTICAL + 2}:000011 ${MODE_VERTICAL - 2}:000010 ${MODE_VERTICAL + 3}:0000011 ${MODE_VERTICAL - 3}:0000010`;
+
+/** The longest code: 13 bits (a black make-up). */
+const CODE_BITS = 13;
+
+/**
+ * A table from the next CODE_BITS bits to the code they begin with: its
+ * length in the low 4 bits, its value above them; 0 where no code begins.
+ */
+function codeTable(codes: string): Int32Array {
+  const table = new Int32Array(1 << CODE_BITS);
+  for (const entry of codes.split(' ')) {
+    const [value, code] = entry.split(':') as [string, string];
+    const first = parseInt(code, 2) << (CODE_BITS - code.length);
+    table.fill((Number(value) << 4) | code.length, first, first + (1 << (CODE_BITS - code.length)));
+  }
+  return table;
+}
+
+let tables: { white: Int32Array; black: Int32Array; modes: Int32Array } | undefined;
+const codeTables = () => (tables ??= {
+  white: codeTable(`${WHITE_RUNS} ${LONG_RUNS}`), black: codeTable(`${BLACK_RUNS} ${LONG_RUNS}`), modes: codeTable(MODES),
+});
+
+/** Fax data read a bit at a time, most significant first. */
+class FaxBits {
+  /** The next bit's offset. */
+  pos = 0;
+  readonly end: number;
+  constructor(private readonly data: Uint8Array) {
+    this.end = data.length * 8;
+  }
+
+  /** The next CODE_BITS bits, zeros past the end. */
+  peek(): number {
+    const at = this.pos >> 3;
+    const data = this.data;
+    const three = ((data[at] ?? 0) << 16) | ((data[at + 1] ?? 0) << 8) | (data[at + 2] ?? 0);
+    return (three >> (24 - CODE_BITS - (this.pos & 7))) & ((1 << CODE_BITS) - 1);
+  }
+
+  /** The code of `table` at the next bit, taken: its value, or -1 when none begins there or it runs past the end. */
+  code(table: Int32Array): number {
+    const entry = table[this.peek()]!;
+    const length = entry & 15;
+    if (length === 0 || this.pos + length > this.end) return -1;
+    this.pos += length;
+    return entry >> 4;
+  }
+
+  /** Take one bit: 0 or 1, or -1 at the end. */
+  bit(): number {
+    if (this.pos >= this.end) return -1;
+    const bit = (this.data[this.pos >> 3]! >> (7 - (this.pos & 7))) & 1;
+    this.pos++;
+    return bit;
+  }
+
+  /**
+   * Take an end-of-line code if one is next: eleven zeros or more, then a
+   * one (fill bits before the code count among the zeros). Nothing is
+   * taken, and false returned, when what is next is anything else.
+   */
+  endOfLine(): boolean {
+    let p = this.pos;
+    while (p < this.end && ((this.data[p >> 3]! >> (7 - (p & 7))) & 1) === 0) p++;
+    if (p >= this.end || p - this.pos < 11) return false;
+    this.pos = p + 1;
+    return true;
+  }
+
+  /** Move to the next byte's first bit; false when a bit stepped over is not zero. */
+  align(): boolean {
+    while (this.pos & 7) if (this.bit() !== 0) return false;
+    return true;
+  }
+}
+
+/** One run of one colour: make-up codes, then a terminating code. -1 when the codes are not that. */
+function faxRun(bits: FaxBits, table: Int32Array): number {
+  let run = 0;
+  for (;;) {
+    const part = bits.code(table);
+    if (part < 0) return -1;
+    run += part;
+    if (part < 64) return run;
+    // No run is longer than a line both viewers size (`MAX_FAX_COLUMNS`).
+    if (run > MAX_FAX_COLUMNS) return -1;
+  }
+}
+
+/** The widest fax row taken: well past any scanner's, and a bound on what one row's bookkeeping holds. */
+const MAX_FAX_COLUMNS = 1 << 16;
+
+/**
+ * Whether `data` is `rows` rows of `columns` pixels in the coding /K
+ * names (below 0 two-dimensional, T.6; 0 one-dimensional, T.4; above 0
+ * mixed, T.4, where every row follows an end-of-line code and a bit that
+ * says which coding it is in): each row made of codes of the tables only,
+ * its runs adding up to the row's width exactly, every changing element
+ * to the right of the one before it. An end-of-line code may stand before
+ * any row of the T.4 codings, as both viewers allow, and never inside
+ * T.6 data, where it is the end. With `byteAlign` every row starts on a
+ * byte, the bits before it zeros. What follows the last row is not read.
+ * No pixel is stored: only each row's changing elements, for the next.
+ */
+export function faxDataReadsAsCoded(data: Uint8Array, k: number, columns: number, rows: number, byteAlign: boolean): boolean {
+  if (columns > MAX_FAX_COLUMNS) return false;
+  const { white, black, modes } = codeTables();
+  const bits = new FaxBits(data);
+  // The changing elements of the reference row and of the one being read:
+  // the pixels at which the colour changes, to black at even places of the
+  // list and back to white at odd ones, each to the right of the one
+  // before. A row that starts black has its first at 0.
+  let reference = new Int32Array(columns + 1);
+  let current = new Int32Array(columns + 1);
+  let referenceCount = 0;
+  for (let row = 0; row < rows; row++) {
+    let twoDimensional = k < 0;
+    if (k >= 0) {
+      const marked = bits.endOfLine();
+      if (k > 0) {
+        if (!marked) return false;
+        const tag = bits.bit();
+        if (tag < 0) return false;
+        twoDimensional = tag === 0;
+      }
+    }
+    let count = 0;
+    let isWhite = true;
+    if (!twoDimensional) {
+      let at = 0;
+      while (at < columns) {
+        const run = faxRun(bits, isWhite ? white : black);
+        // Only a row's first run, the white one, may be empty.
+        if (run < 0 || at + run > columns || (run === 0 && at > 0)) return false;
+        at += run;
+        if (at < columns) current[count++] = at;
+        isWhite = !isWhite;
+      }
+    } else {
+      // a0 of the standard: before the first pixel at the start of a row.
+      let a0 = -1;
+      let b = 0;
+      while (a0 < columns) {
+        // b1: the first change of the reference row to the right of a0 to
+        // the colour a0 does not have; b2 the change after it. A vertical
+        // mode to the left can leave an earlier one to the right of a0.
+        while (b > 0 && reference[b - 1]! > a0) b--;
+        while (b < referenceCount && (reference[b]! <= a0 || (b & 1) !== (isWhite ? 0 : 1))) b++;
+        const b1 = b < referenceCount ? reference[b]! : columns;
+        const b2 = b + 1 < referenceCount ? reference[b + 1]! : columns;
+        const mode = bits.code(modes);
+        if (mode < 0) return false;
+        if (mode === MODE_PASS) {
+          if (b1 >= columns) return false;
+          a0 = b2;
+        } else if (mode === MODE_HORIZONTAL) {
+          const first = faxRun(bits, isWhite ? white : black);
+          const second = first < 0 ? -1 : faxRun(bits, isWhite ? black : white);
+          const a1 = Math.max(a0, 0) + first;
+          const a2 = a1 + second;
+          // Only a row's first run may be empty, and the second only at the row's end.
+          if (second < 0 || a2 > columns || (first === 0 && a0 >= 0) || (second === 0 && a1 < columns)) return false;
+          if (a1 < columns) current[count++] = a1;
+          if (a2 < columns) current[count++] = a2;
+          a0 = a2;
+        } else {
+          const a1 = b1 + (mode - MODE_VERTICAL);
+          if (a1 > columns || a1 <= a0) return false;
+          if (a1 < columns) current[count++] = a1;
+          a0 = a1;
+          isWhite = !isWhite;
+        }
+      }
+    }
+    [reference, current] = [current, reference];
+    referenceCount = count;
+    if (byteAlign && !bits.align()) return false;
+  }
+  return true;
+}
+
+/**
+ * What is wrong with a CCITTFaxDecode image, or undefined. `params` are
+ * the filter's parameters, `data` what it is handed.
+ *
+ *   - One bit a sample, of one component (or an image mask): pdf.js
+ *     unpacks the decoded bits by the dictionary, PDFium knows them for
+ *     one bit of one component.
+ *   - /K a whole number: pdf.js takes a fraction as it is (-0.5 is below
+ *     0, so two-dimensional), PDFium its integer part (0: one-dimensional).
+ *   - /BlackIs1, /EncodedByteAlign, /EndOfLine and /EndOfBlock booleans:
+ *     pdf.js takes anything truthy for true (0.5, a name, an array),
+ *     PDFium the integer part of a number and no other kind, so one
+ *     inverts the picture, or reads it byte-aligned, and the other does
+ *     not.
+ *   - /Columns the image's /Width (1728 when absent, the default):
+ *     pdf.js reads the decoder's rows as one run of bytes and cuts it
+ *     into rows of the image's width, PDFium takes the first /Width bits
+ *     of each decoded row.
+ *   - /Rows absent, 0 or the image's /Height.
+ *   - Data that is what the parameters say (`faxDataReadsAsCoded`), for
+ *     every row of the image: two-dimensional data read as
+ *     one-dimensional, or a code neither table holds, is one pattern of
+ *     noise in pdf.js and another in PDFium.
+ */
+export function ccittFault(image: CodecImage, params: ReadonlyMap<string, CodecParam>, data: Uint8Array): string | undefined {
+  if (image.bits !== 1 || image.components !== 1) return 'A fax-coded image is not one bit of one component';
+  const k = params.get('K') ?? 0;
+  if (typeof k !== 'number' || !Number.isInteger(k)) return 'A fax-coded image\'s /K is not a whole number';
+  for (const key of ['BlackIs1', 'EncodedByteAlign', 'EndOfLine', 'EndOfBlock']) {
+    if (params.has(key) && typeof params.get(key) !== 'boolean') return `A fax-coded image's /${key} is not a boolean`;
+  }
+  if ((params.get('Columns') ?? 1728) !== image.width) return 'A fax-coded image\'s /Columns is not its /Width';
+  const rows = params.get('Rows') ?? 0;
+  if (rows !== 0 && rows !== image.height) return 'A fax-coded image\'s /Rows is not its /Height';
+  if (!faxDataReadsAsCoded(data, k, image.width, image.height, params.get('EncodedByteAlign') === true)) {
+    return 'A fax-coded image\'s data is not what its parameters say for every row';
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------- JPX
+
+/** What a JPEG 2000 picture says of itself. */
+export interface JpxFacts {
+  width: number;
+  height: number;
+  /** Its components, the opacity channel included. */
+  components: number;
+  /** Whether its last component is an opacity channel (a JP2 file's channel definitions say so). */
+  alpha: boolean;
+  /** Bits of every component. */
+  depth: number;
+  /** The colour space a JP2 file names by number (16 sRGB, 17 gray, 12 CMYK, 18 sYCC); undefined for a codestream alone or a colour profile. */
+  enumerated?: number;
+}
+
+/** sYCC, which both viewers turn into RGB only where the dictionary names no colour space. */
+const JP2_SYCC = 18;
+
+const u32 = (data: Uint8Array, at: number) => ((data[at]! << 24) | (data[at + 1]! << 16) | (data[at + 2]! << 8) | data[at + 3]!) >>> 0;
+const u16 = (data: Uint8Array, at: number) => (data[at]! << 8) | data[at + 1]!;
+
+/**
+ * The boxes of `data` from `from` to `to`: type, and where the contents
+ * start and end. Undefined when they do not fill it. With `last`, the
+ * boxes up to the first of that type, which may run to the end of the
+ * data or be cut short by it: nothing after its start is looked at.
+ */
+function jp2Boxes(data: Uint8Array, from: number, to: number, last?: string): Array<{ type: string; start: number; end: number }> | undefined {
+  const boxes: Array<{ type: string; start: number; end: number }> = [];
+  let i = from;
+  while (i < to) {
+    if (i + 8 > to) return undefined;
+    const length = u32(data, i);
+    const type = String.fromCharCode(data[i + 4]!, data[i + 5]!, data[i + 6]!, data[i + 7]!);
+    // 0: to the end. 1: a 64-bit length, which no picture here needs.
+    const end = length === 0 || type === last ? to : i + length;
+    if (length === 1 || (length !== 0 && length < 8) || end > to) return undefined;
+    boxes.push({ type, start: i + 8, end });
+    if (type === last) break;
+    i = end;
+  }
+  return boxes;
+}
+
+/** The colour spaces a JP2 file may name by number, and the colour components each has: sRGB, gray, CMYK, and sYCC. */
+const JP2_ENUMERATED = new Map([[16, 3], [17, 1], [12, 4], [JP2_SYCC, 3]]);
+
+/**
+ * The size, components and colour specification of a JPEG 2000 picture,
+ * or undefined when it is not one of the kinds both viewers were seen to
+ * draw alike: a codestream alone, or a JP2 file with one header, whose
+ * colour is an enumerated sRGB, gray, CMYK or sYCC space of as many components
+ * as the picture has, or a colour profile; no palette and no component
+ * mapping; channel definitions, if any, that name every colour in order
+ * and at most one more channel, the last, as opacity for the whole
+ * picture; every component unsigned, 8 or 16 bits, and sampled at every
+ * pixel.
+ */
+export function jpxFacts(data: Uint8Array): JpxFacts | undefined {
+  let codestream = 0;
+  let enumerated: number | undefined;
+  let alpha = false;
+  let colours: number | undefined;
+  const raw = data[0] === 0xff && data[1] === 0x4f;
+  if (!raw) {
+    const boxes = jp2Boxes(data, 0, data.length, 'jp2c');
+    if (!boxes || boxes[0]?.type !== 'jP  ' || boxes[0].end - boxes[0].start !== 4 || u32(data, boxes[0].start) !== 0x0d0a870a) return undefined;
+    const headers = boxes.filter((box) => box.type === 'jp2h');
+    const streams = boxes.filter((box) => box.type === 'jp2c');
+    if (headers.length !== 1 || streams.length !== 1 || headers[0]!.start > streams[0]!.start) return undefined;
+    const inner = jp2Boxes(data, headers[0]!.start, headers[0]!.end);
+    if (!inner || inner.some((box) => box.type === 'pclr' || box.type === 'cmap')) return undefined;
+    const specs = inner.filter((box) => box.type === 'colr');
+    const spec = specs[0];
+    if (specs.length !== 1 || !spec || spec.end - spec.start < 3) return undefined;
+    const method = data[spec.start];
+    if (method === 1) {
+      if (spec.end - spec.start < 7) return undefined;
+      enumerated = u32(data, spec.start + 3);
+      colours = JP2_ENUMERATED.get(enumerated);
+      if (colours === undefined) return undefined;
+    } else if (method !== 2) {
+      return undefined;
+    }
+    const definitions = inner.filter((box) => box.type === 'cdef');
+    if (definitions.length > 1) return undefined;
+    const definition = definitions[0];
+    if (definition) {
+      const count = definition.end - definition.start >= 2 ? u16(data, definition.start) : 0;
+      if (count === 0 || definition.end - definition.start !== 2 + 6 * count) return undefined;
+      for (let c = 0; c < count; c++) {
+        const at = definition.start + 2 + 6 * c;
+        const [channel, type, association] = [u16(data, at), u16(data, at + 2), u16(data, at + 4)];
+        if (channel !== c) return undefined;
+        if (type === 0 && association === c + 1) continue;
+        // Opacity (type 1) of the whole picture (association 0), in the last place.
+        if (type !== 1 || association !== 0 || c !== count - 1 || c === 0) return undefined;
+        alpha = true;
+      }
+    }
+    codestream = streams[0]!.start;
+  }
+  // SOC, then SIZ.
+  const siz = codestream + 2;
+  if (data.length < siz + 40 || u16(data, codestream) !== 0xff4f || u16(data, siz) !== 0xff51) return undefined;
+  const components = u16(data, siz + 38);
+  if (u16(data, siz + 2) !== 38 + 3 * components || data.length < siz + 40 + 3 * components) return undefined;
+  const width = u32(data, siz + 6) - u32(data, siz + 14);
+  const height = u32(data, siz + 10) - u32(data, siz + 18);
+  const depth = data[siz + 40]! + 1;
+  if (depth !== 8 && depth !== 16) return undefined;
+  for (let c = 0; c < components; c++) {
+    const at = siz + 40 + 3 * c;
+    if (data[at] !== depth - 1 || data[at + 1] !== 1 || data[at + 2] !== 1) return undefined;
+  }
+  if (colours !== undefined && components !== colours + (alpha ? 1 : 0)) return undefined;
+  return { width, height, components, alpha, depth, ...(enumerated !== undefined ? { enumerated } : {}) };
+}
+
+/** What a JPXDecode image's dictionary says beside its size. */
+export interface JpxImage extends CodecImage {
+  /** Whether it has a /ColorSpace, and one of a family both draw such a picture in (a device space, /ICCBased or /Indexed). */
+  space: 'none' | 'known' | 'other';
+  /** /SMaskInData: absent counts as 0; `null` for anything but a whole number. */
+  smaskInData: number | null;
+  /** Whether it has an /SMask. */
+  softMask: boolean;
+  /** Whether it has a /Decode that is not each component's `0 1`. */
+  decoded: boolean;
+}
+
+/**
+ * What is wrong with a JPXDecode image, or undefined. pdf.js sizes and
+ * colours such an image by the picture's own header where the dictionary
+ * says nothing, PDFium by its own reading of the same header, and the two
+ * part wherever the header and the dictionary disagree. So:
+ *
+ *   - not an image mask (PDFium stops on one), and a picture of a kind
+ *     both read alike (`jpxFacts`), of the dictionary's /Width and
+ *     /Height (pdf.js draws the picture's own size, PDFium the
+ *     dictionary's rows);
+ *   - no /Decode but the default (PDFium applies none to such an image);
+ *   - /SMaskInData absent, 0 or 1, and not 1 beside an /SMask;
+ *   - with a /ColorSpace: a device space, /ICCBased or /Indexed, of as
+ *     many components as the picture has colours (PDFium draws nothing
+ *     through /Separation, and each draws a count that differs its own
+ *     way); an opacity channel only with /SMaskInData 1 (pdf.js reads the
+ *     channel as a colour otherwise);
+ *   - without one: a picture of one or three colours (pdf.js and PDFium
+ *     turn four into different colours); a codestream alone has no
+ *     opacity channel;
+ *   - an opacity channel only beside three colours (each draws gray with
+ *     one its own way), and sYCC only without a /ColorSpace (PDFium turns
+ *     it into RGB under one too, pdf.js does not).
+ */
+export function jpxFault(image: JpxImage, data: Uint8Array): string | undefined {
+  if (image.mask) return 'An image mask is a JPEG 2000 picture';
+  const jpx = jpxFacts(data);
+  if (!jpx) return 'A JPEG 2000 image is not of a kind viewers are known to draw alike';
+  if (jpx.width !== image.width || jpx.height !== image.height) return 'A JPEG 2000 image\'s size is not its dictionary\'s /Width and /Height';
+  if (image.decoded) return 'A JPEG 2000 image has a /Decode';
+  if (image.smaskInData !== 0 && image.smaskInData !== 1) return 'A JPEG 2000 image\'s /SMaskInData is not 0 or 1';
+  if (image.smaskInData === 1 && image.softMask) return 'A JPEG 2000 image has /SMaskInData and an /SMask';
+  const colours = jpx.components - (jpx.alpha ? 1 : 0);
+  if (jpx.alpha && colours !== 3) return 'A JPEG 2000 image has an opacity channel beside other than three colours';
+  if (jpx.enumerated === JP2_SYCC && image.space !== 'none') return 'A JPEG 2000 image in sYCC has a /ColorSpace';
+  if (image.space === 'none') {
+    return colours === 1 || colours === 3 ? undefined : 'A JPEG 2000 image with no /ColorSpace is not of one or three colours';
+  }
+  if (image.space !== 'known' || image.components !== colours) return 'A JPEG 2000 image has other colours than its colour space';
+  if (jpx.alpha && image.smaskInData !== 1) return 'A JPEG 2000 image has an opacity channel its dictionary does not name';
+  return undefined;
+}
