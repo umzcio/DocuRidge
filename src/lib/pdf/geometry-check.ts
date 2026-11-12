@@ -563,6 +563,17 @@ const MIN_STITCHED_DOMAIN = 1e-3;
  * first part's colour to pdf.js and the second's to PDFium, across the
  * page. Nor may the /Domain be so narrow that a float's rounding covers
  * it. A stitching function inside the one named may not jump at all.
+ *
+ * An end that is a bound, and an end of the function's own /Domain as
+ * well, is clear: the way cairo and WeasyPrint write a colour stop at 0%
+ * or 100% (`/Bounds [0]`, `[1]` or `[0 0]` over `/Domain [0 1]`). Both
+ * viewers run the function first at the start itself, which each has
+ * brought within the function's /Domain, so it is the bound's own number
+ * in both and both take the part after it; and neither runs it at the far
+ * end (pdf.js stops a step of 840 short, PDFium one of 256). Where the
+ * shading starts at a bound inside the function's /Domain there is no
+ * such clamp: pdf.js reads the start as a float, which may fall below the
+ * bound it compares as a double (0.7 does), and takes the part before.
  */
 export function stitchedEndsFault(doc: PDFDocument, value: PDFObject | undefined, t0: number, t1: number): string | undefined {
   if (!functionJumps(doc, value)) return undefined;
@@ -574,7 +585,9 @@ export function stitchedEndsFault(doc: PDFDocument, value: PDFObject | undefined
   if (functions.asArray().some((part) => functionJumps(doc, part, 1))) return refusal;
   if (!(t1 - t0 >= MIN_STITCHED_DOMAIN * Math.max(1, Math.abs(t0), Math.abs(t1)))) return refusal;
   const bounds = numbersOf(doc, fn, 'Bounds') as number[];
-  const clear = [t0, t1].every((end) => bounds.every((bound) => Math.abs(end - bound) >= CLEAR_OF_BOUND * Math.max(1, Math.abs(bound))));
+  const domain = numbersOf(doc, fn, 'Domain') as number[];
+  const clear = [t0, t1].every((end, i) => bounds.every((bound) =>
+    (bound === end && end === domain[i]) || Math.abs(end - bound) >= CLEAR_OF_BOUND * Math.max(1, Math.abs(bound))));
   return clear ? undefined : refusal;
 }
 

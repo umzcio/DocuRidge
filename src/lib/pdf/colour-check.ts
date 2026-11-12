@@ -44,7 +44,8 @@
  *     does at a bound whose two sides differ (`functionJumps`): pdf.js
  *     computes with the tint as a double, PDFium as a float. A shading may
  *     run such a function, a gradient with hard stops, between ends that
- *     lie clear of its jumps (`stitchedEndsFault`);
+ *     lie clear of its jumps, or on one at an end of the function's own
+ *     /Domain (`stitchedEndsFault`);
  *   - an /ICCBased space only with /N 1, 3 or 4, an /Alternate that is
  *     absent or the device space of /N, and a profile icc-profile.ts
  *     passes;

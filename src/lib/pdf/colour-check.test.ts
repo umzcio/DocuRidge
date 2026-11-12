@@ -1055,6 +1055,34 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
       }
     });
 
+    // cairo and WeasyPrint write a colour stop at 0% or at 100% as a part of no width at that end of
+    // the function's /Domain. Both viewers start at the end itself, on the same side of the bound,
+    // and neither runs the function at the far end.
+    it.each<[string, Record<string, unknown>, 'black' | 'white']>([
+      ['at 0%', { Function: { FunctionType: 3, Domain: [0, 1], Bounds: [0], Encode: [0, 1, 0, 1], Functions: [WHITE, BLACK] } }, 'black'],
+      ['twice at 0%', { Function: { FunctionType: 3, Domain: [0, 1], Bounds: [0, 0], Encode: [0, 1, 0, 1, 0, 1], Functions: [WHITE, WHITE, BLACK] } }, 'black'],
+      ['at 100%', { Function: { FunctionType: 3, Domain: [0, 1], Bounds: [1], Encode: [0, 1, 0, 1], Functions: [BLACK, WHITE] } }, 'black'],
+      ['at both ends of a /Domain that is not 0 to 1', {
+        Domain: [0.2, 0.8],
+        Function: { FunctionType: 3, Domain: [0.2, 0.8], Bounds: [0.2, 0.8], Encode: [0, 1, 0, 1, 0, 1], Functions: [WHITE, BLACK, WHITE] },
+      }, 'black'],
+    ])('accepts a gradient with a hard stop %s, as cairo and WeasyPrint write one', async (_name, extra, colour) => {
+      const { bytes } = ok(await upload(shadingCase(axialShading(extra))));
+      expect(await ink(bytes)).toBe(colour === 'black' ? 1 : 0);
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ['a float\'s rounding above the start', { Function: { FunctionType: 3, Domain: [0, 1], Bounds: [0.00000001], Encode: [0, 1, 0, 1], Functions: [WHITE, BLACK] } }],
+      // pdf.js reads the start as a float, a hair below 0.7, and so before the bound; PDFium reads both as one float.
+      ['at the start of a shading that starts inside its function\'s /Domain', {
+        Domain: [0.7, 1], Function: { FunctionType: 3, Domain: [0, 1], Bounds: [0.7], Encode: [0, 1, 0, 1], Functions: [WHITE, BLACK] },
+      }],
+    ])('refuses a gradient with a hard stop %s', async (_name, extra) => {
+      const build = shadingCase(axialShading(extra));
+      expect(await upload(build)).toEqual(REFUSED);
+      expect(await drawsAlike(build)).toMatch(/shading runs a function that jumps/);
+    });
+
     it('refuses a shading whose /Domain ends a float\'s rounding from its function\'s jump', async () => {
       const build = shadingCase(axialShading({
         Domain: [0, 0.49999999],
