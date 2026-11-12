@@ -116,9 +116,18 @@ describe('softMaskMisses', () => {
     ['one off the page', SQUARE, [1000, 1000, 1200, 1200], true],
     ['one of no size, at a corner of it', SQUARE, [100, 100, 100, 100], true],
     ['one that only touches it', SQUARE, [300, 100, 500, 300], true],
-    ['one that reaches a unit into it', SQUARE, [299, 100, 500, 300], true],
+    // Boxes that share any ground meet at every zoom: pdf.js rounds both outwards to whole pixels.
+    ['one that reaches a unit into it', SQUARE, [299, 100, 500, 300], false],
+    ['one that reaches a hundredth of a unit into it, which the rounding of a sum could undo', SQUARE, [299.99, 100, 500, 300], true],
     ['a hairline painted inside the mask box', [150, 150, 150.5, 250], [100, 100, 300, 300], false],
-    ['a hairline painted across its edge', [299.9, 150, 300.4, 250], [100, 100, 300, 300], true],
+    ['a hairline painted across its edge', [299.9, 150, 300.4, 250], [100, 100, 300, 300], false],
+    ['a hairline painted against its edge from outside', [300, 150, 300.5, 250], [100, 100, 300, 300], true],
+    // WeasyPrint's short box with an elliptical gradient: the mask's box covers a strip of the fill.
+    ['a mask box over a strip a point and a half high of what is painted', [49.27, 739.3, 274.27, 752.8], [49.27, 751.18, 274.27, 752.8], false],
+    // Firefox's fading rule fills its mask's box, and the two come out a float's last bit apart.
+    ['a rule that is its mask box but for the last bit, placed two to a sheet', [332.57942, 563.86016, 509.30882, 564.23618], [332.57941999999997, 563.86016, 509.30881999999997, 564.23618], false],
+    ['the same on a page turned half round', [71, 83, 541, 84], [71.00000000000011, 82.99999999999989, 541.0000000000001, 84], false],
+    ['a box of next to no size, which paints nothing', [841.9199799999999, -1.47e-13, 841.91998, -7.7e-15], [41.92, 42, 799.92, 553], false],
     ['a line of no height, of which pdf.js masks nothing either way', [100, 200, 300, 200], [1000, 1000, 1200, 1200], false],
   ])('%s', (_name, painted, mask, misses) => {
     expect(softMaskMisses(painted, mask)).toBe(misses);

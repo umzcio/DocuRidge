@@ -612,6 +612,9 @@ describe('a soft mask whose /G box does not meet what it masks is refused (pdfjs
     ['text under a mask whose /BBox is off the page', under([1000, 1000, 1200, 1200], '0 g BT /F1 150 Tf 110 130 Td (HI) Tj ET'), 0],
     // pdf.js fills a mask with a backdrop out past its box: white, so nothing is masked, in both.
     ['a /BBox off the page on a mask with a white backdrop', under([1000, 1000, 1200, 1200], BLACK_SQUARE, {}, { BC: [1] }), 1],
+    // Boxes that share any ground meet at every zoom, by however little: WeasyPrint's short box with an
+    // elliptical gradient is a fill of which the mask's box covers a strip a point and a half high.
+    ['a /BBox over a strip of the square a point and a half high', under([100, 298.38, 300, 300], BLACK_SQUARE), 0.01],
     ['a mask taken off again before anything is painted', (doc) => {
       const scene = under([1000, 1000, 1200, 1200], '')(doc);
       return { ...scene, content: `q /GS0 gs Q ${BLACK_SQUARE}` };

@@ -72,7 +72,7 @@
  * units, so the sizes alone do not tell the two apart: what does is how
  * many cells a fill takes in, which this does not follow.
  *
- * Soft masks (`softMaskMissFault`). pdf.js draws a soft mask's /G on a
+ * Soft masks (`softMaskMisses`). pdf.js draws a soft mask's /G on a
  * canvas the size of the group's box, and masks what is painted next by
  * drawing that canvas over the part of the page just painted. Where the
  * two do not meet, there is nothing to draw, and pdf.js 4.10 then masks
@@ -85,11 +85,19 @@
  * the path it filled or stroked within the clip in force, the clip alone
  * for `sh`, and the box of a transparency group it has just drawn; for
  * text and images it takes the whole page, which a mask's canvas always
- * meets. So each of those boxes, painted while such a mask is set, must
- * lie inside the mask's box or overlap it by SOFT_MASK_OVERLAP both ways:
- * boxes that only touch meet or not by how the pixels fall. A mask with a
- * backdrop (/BC) is filled out past its box by pdf.js too, and is not held
- * to this.
+ * meets. Both boxes are rounded outwards to whole pixels, so two that
+ * share any ground meet at every zoom, and two that only touch meet or not
+ * by how the pixels fall. So each of those boxes, painted while such a
+ * mask is set, must reach into the mask's box, along each axis, by all of
+ * its own extent or by SOFT_MASK_OVERLAP. Edges that are one edge but for
+ * the rounding of two sums (BOX_ROUNDING) count as one: Firefox's fading
+ * rule fills its mask's box exactly, and the two come out a float's last
+ * bit apart once the page is turned or drawn smaller. The overlap is a
+ * small one because a small one is enough: WeasyPrint writes a short box
+ * with an elliptical gradient as a fill of which the mask's box covers a
+ * strip a point and a half high, and pdf.js masks it as PDFium does. A
+ * mask with a backdrop (/BC) is filled out past its box by pdf.js too,
+ * and is not held to this.
  *
  * Worker-side and pure: font-outline.ts's matrix type only.
  */
@@ -193,8 +201,10 @@ export function tilingCellFault(bbox: readonly unknown[], xStep: unknown, yStep:
 /** A box on the page: [minX, minY, maxX, maxY]. */
 export type Box = readonly [number, number, number, number];
 
-/** How far, in points both ways, a painted box must reach into a soft mask's box that it does not lie inside. */
-export const SOFT_MASK_OVERLAP = 2;
+/** How far, in points, a painted box must reach into a soft mask's box along an axis on which it does not lie inside it. */
+export const SOFT_MASK_OVERLAP = 0.05;
+/** How far apart, in points, two edges may be that are one edge worked out by two sums; a box no larger paints nothing. */
+const BOX_ROUNDING = 1e-6;
 
 /** The box that holds `box` drawn through `matrix`. */
 export function boxThrough(box: Box, matrix: Matrix): Box {
@@ -216,14 +226,16 @@ export function boxesShared(a: Box, b: Box): Box | undefined {
 /**
  * Whether `painted`, the box pdf.js takes for what it has just painted,
  * may fail to meet the canvas of the soft mask in force, whose /G box is
- * `mask` on the page: true unless it lies inside the mask's box or
- * overlaps it by SOFT_MASK_OVERLAP both ways (see the module comment). A
- * box of no size paints nothing pdf.js masks, and is passed over.
+ * `mask` on the page: true unless, along each axis, the two share all of
+ * the painted box's extent or SOFT_MASK_OVERLAP of it, to within
+ * BOX_ROUNDING (see the module comment). A box of no size paints nothing
+ * pdf.js masks, and is passed over.
  */
 export function softMaskMisses(painted: Box, mask: Box): boolean {
-  if (!(painted[2] > painted[0] && painted[3] > painted[1])) return false;
-  const inside = mask[0] <= painted[0] && mask[1] <= painted[1] && painted[2] <= mask[2] && painted[3] <= mask[3];
-  if (inside) return false;
-  const shared = boxesShared(painted, mask);
-  return !(shared && shared[2] - shared[0] >= SOFT_MASK_OVERLAP && shared[3] - shared[1] >= SOFT_MASK_OVERLAP);
+  if (!(painted[2] - painted[0] > BOX_ROUNDING && painted[3] - painted[1] > BOX_ROUNDING)) return false;
+  for (const axis of [0, 1] as const) {
+    const shared = Math.min(painted[axis + 2]!, mask[axis + 2]!) - Math.max(painted[axis]!, mask[axis]!);
+    if (!(shared >= Math.min(painted[axis + 2]! - painted[axis]!, SOFT_MASK_OVERLAP) - BOX_ROUNDING)) return true;
+  }
+  return false;
 }
