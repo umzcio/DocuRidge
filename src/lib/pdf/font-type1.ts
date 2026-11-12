@@ -341,6 +341,11 @@ export class Type1Program {
     return this.charstrings.length;
   }
 
+  /** Each glyph's name, by its index. */
+  glyphNames(): Array<readonly [number, string]> {
+    return this.names!.map((name, index) => [index, name] as const);
+  }
+
   /** `t1_get_name_index`: the first glyph called `name`, or -1. */
   glyphIndex(name: string): number {
     return this.names!.indexOf(name);

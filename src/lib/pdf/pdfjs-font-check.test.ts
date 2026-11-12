@@ -750,6 +750,74 @@ describe('a bearing a unit off moves a glyph pdf.js draws from its own outline b
   });
 });
 
+// A simple Type 1 or CFF font finds a glyph by the name its encoding gives
+// the code, but PDFium does not always arrive at the name pdf.js does, nor
+// stop where the program has no glyph of it.
+describe('a code of a simple Type 1 font must find one glyph in pdf.js and in PDFium', () => {
+  const BIG: Charstring = [...type1Box(), 'endchar'];
+  const SMALL: Charstring = [...type1Box([100, 0, 300, 200]), 'endchar'];
+  const NOTDEF: Charstring = [0, 500, 'hsbw', 'endchar'];
+  /** A simple font over a Type 1 program of the glyphs `glyphs`, with `over` put over the entries of its dictionary. */
+  const named = (glyphs: Record<string, Charstring>, over: Record<string, unknown> = {}, flags?: number): Fonts => (doc) => {
+    const ref = type1FontDict(doc, type1Font({ '.notdef': NOTDEF, ...glyphs }));
+    const dict = doc.context.lookup(ref, PDFDict);
+    for (const [key, value] of Object.entries(over)) {
+      if (value === undefined) dict.delete(PDFName.of(key));
+      else dict.set(PDFName.of(key), doc.context.obj(value as never));
+    }
+    dict.set(PDFName.of('FirstChar'), doc.context.obj(0));
+    dict.set(PDFName.of('LastChar'), doc.context.obj(255));
+    dict.set(PDFName.of('Widths'), doc.context.obj(new Array<number>(256).fill(1000)));
+    if (flags !== undefined) doc.context.lookup(dict.get(PDFName.of('FontDescriptor')), PDFDict).set(PDFName.of('Flags'), doc.context.obj(flags));
+    return { Font: { F1: ref } };
+  };
+
+  // /MacExpertEncoding, given as a name, is /WinAnsiEncoding to PDFium: `1` is `oneoldstyle` to pdf.js and `one` to PDFium.
+  it.each<[string, Record<string, Charstring>]>([
+    ['the old-style figure in pdf.js and the lining one in PDFium', { one: BIG, oneoldstyle: SMALL }],
+    ['nothing in pdf.js, whose glyph is empty, and the lining figure in PDFium', { one: BIG, oneoldstyle: NOTDEF }],
+    ['the old-style figure in pdf.js and nothing in PDFium', { oneoldstyle: SMALL }],
+  ])('refuses a code under /Encoding /MacExpertEncoding that is %s', async (_name, glyphs) => {
+    expect(await verdict(show('(1)'), named(glyphs, { Encoding: 'MacExpertEncoding' }))).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+  });
+
+  it('accepts /MacExpertEncoding under an encoding dictionary, which PDFium keeps for a font that is not TrueType', async () => {
+    const fonts = named({ one: BIG, oneoldstyle: SMALL }, { Encoding: { Type: 'Encoding', BaseEncoding: 'MacExpertEncoding' } });
+    expect(await verdict(show('(1)'), fonts)).toMatchObject(accepted);
+  });
+
+  it('accepts a code that /MacExpertEncoding and /WinAnsiEncoding name alike', async () => {
+    expect(await verdict(show('(.)'), named({ period: BIG }, { Encoding: 'MacExpertEncoding' }))).toMatchObject(accepted);
+  });
+
+  // The program has no glyph of the code's name: pdf.js draws nothing, and PDFium looks the name's
+  // character up among the glyph names, as FreeType reads them.
+  it.each<[string, string, Fonts]>([
+    ['a glyph named `uni0041` under /WinAnsiEncoding', '(A)', named({ uni0041: BIG })],
+    ['the same under no /Encoding, which is /StandardEncoding to both', '(A)', named({ uni0041: BIG }, { Encoding: undefined })],
+    ['the same in a font flagged symbolic, where PDFium reads the code as a character', '(A)', named({ uni0041: BIG }, { Encoding: undefined }, 4)],
+    ['a glyph named `u0041`', '(A)', named({ u0041: BIG })],
+    ['a variant, `A.alt`, with no plain `A`', '(A)', named({ 'A.alt': BIG })],
+    ['the Euro sign named `uni20AC`', '<80>', named({ uni20AC: BIG })],
+    ['a code /Differences names `B`, with a glyph named `uni0042`', '(A)', named({ uni0042: BIG }, { Encoding: { Type: 'Encoding', Differences: [65, 'B'] } })],
+    ['digits named by their characters, blank to the signer and plain in Chrome', '(0)', named({ uni0030: BIG })],
+  ])('refuses %s', async (_name, text, fonts) => {
+    const result = await verdict(show(text), fonts);
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/PDFium/);
+  });
+
+  it.each<[string, string, Fonts]>([
+    ['a code whose name the program has', '(A)', named({ A: BIG })],
+    ['a code /Differences gives a name that stands for no character', '(A)', named({ A: BIG }, { Encoding: { Type: 'Encoding', Differences: [65, 'foo'] } })],
+    ['a code /Differences names `uni0042` in a program with `B`, which both find', '(A)', named({ A: SMALL, B: BIG }, { Encoding: { Type: 'Encoding', Differences: [65, 'uni0042'] } })],
+    ['a code with no glyph of its name, nor of its character', '(A)', named({ B: BIG })],
+    ['a glyph named for the character that has no outline', '(A)', named({ uni0041: NOTDEF })],
+  ])('accepts %s', async (_name, text, fonts) => {
+    expect(await verdict(show(text), fonts)).toMatchObject(accepted);
+  });
+});
+
 describe('each pdf.js font is traced to the program its dictionary embeds', () => {
   const deep = cffFont([[...type2Box(), 'endchar'], [-107, 'callsubr', 'endchar']], chain(11, 107, type2Box()));
 

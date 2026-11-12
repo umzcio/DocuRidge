@@ -56,7 +56,16 @@
  * - and in a simple TrueType font, where each viewer finds a code's glyph
  *   through the `cmap` by rules of its own, the glyph PDFium finds
  *   (font-pdfium-glyph.ts) must be the one pdf.js drew, or one of the same
- *   outline, and for a code pdf.js has no glyph for, one with no outline.
+ *   outline, and for a code pdf.js has no glyph for, one with no outline;
+ * - in a simple Type 1 or CFF font, where both find a glyph by the name
+ *   the encoding gives the code, the name must be one name: PDFium reads
+ *   /Encoding /MacExpertEncoding, given as a name, as /WinAnsiEncoding, so
+ *   a code the two encodings name differently is refused. And where the
+ *   program has no glyph of the name, so that pdf.js draws nothing, or
+ *   the empty glyph 0, PDFium goes on to look the name's character up in
+ *   the Unicode charmap FreeType makes of the glyph names (`uni0041`, or
+ *   `A.alt`, is the letter A): no glyph with an outline may be named for
+ *   that character (`glyphByCharacter`).
  *
  * The tolerances are fractions of an em, so each is held to the size a
  * glyph is shown at (GLYPH_TOLERANCE_SIZE): the walk follows the matrix
@@ -150,7 +159,7 @@ import {
   FONT_READ_STEP_BUDGET, FontProgramError, OP_CUBIC, OP_LINE, OP_MOVE, OP_QUAD, pathBox, type FontReadBudget, type GlyphBox,
   type GlyphPath, type Matrix,
 } from './font-outline';
-import { pdfiumSimpleTrueTypeGlyphs } from './font-pdfium-glyph';
+import { fallbackCharacters, namedCharacters, namesMacExpert, pdfiumSimpleTrueTypeGlyphs, winAnsiName } from './font-pdfium-glyph';
 import { TrueTypeProgram, sfntFlavour, sfntGlyphCount, sfntTable, sfntUnitsPerEm } from './font-truetype';
 import { Type1Program } from './font-type1';
 import { latin1, withIncrementalUpdate, type UpdateObject } from './pdf-update';
@@ -1220,11 +1229,22 @@ export class PdfjsFontCheck {
       const [a, b] = [original.program.glyphPath(first, this.budget), original.program.glyphPath(second, this.budget)];
       return a.length === b.length && a.every((value, i) => value === b[i]);
     };
+    // A simple Type 1 or CFF font finds a glyph by the name its encoding
+    // gives the code, in both viewers, but not always the same name:
+    // PDFium reads /Encoding /MacExpertEncoding, given as a name, as
+    // /WinAnsiEncoding, so `1` is the old-style figure to pdf.js and the
+    // lining one to PDFium.
+    const simple = dicts.length > 0 && dicts.every((dict) => this.doc.context.lookup(dict.get(N('Subtype'))) !== N('Type0'));
+    const expertByName = original.kind !== 'truetype' && simple && dicts.some((dict) => namesMacExpert(this.doc, dict));
     for (const { glyph, path, accentPath, asText, asPath, size } of use.glyphs.values()) {
       // How many times larger than GLYPH_TOLERANCE_SIZE the glyph is shown:
       // lengths are held to their tolerance divided by it, areas by its square.
       const enlarged = Math.max(1, size / GLYPH_TOLERANCE_SIZE);
       const pointTolerance = GLYPH_POINT_TOLERANCE / enlarged;
+      if (expertByName && glyphNameOf(use.font, glyph.originalCharCode) !== winAnsiName(glyph.originalCharCode)) {
+        this.find('font_glyph_differs', 'a shown code of a font that names /MacExpertEncoding, which PDFium reads as /WinAnsiEncoding and so as another glyph name');
+        return;
+      }
       if (!glyph.isInFont) {
         // pdf.js draws nothing for a code it has no glyph for: a code no
         // viewer has a glyph for, only when the glyph the program gives the
@@ -1268,6 +1288,22 @@ export class PdfjsFontCheck {
       }
       if (drawn === undefined) throw new FontProgramError('pdf.js built an outline that is not a path');
       const { path: outline, matrix, browserShift, flex1AsPdfjs: variant, index } = source(glyphId);
+      // A code for which pdf.js draws glyph 0, in a simple Type 1 or CFF
+      // font: the program has no glyph of the code's name, FreeType
+      // gives glyph 0 as well, and PDFium goes on to look for the name's
+      // character among the glyph names. (Where pdf.js found a glyph,
+      // by the name or by the program's own encoding, as LibreOffice's
+      // Type 1 subsets are read, the name is one the program has.)
+      if (original.kind !== 'truetype' && simple && !index) {
+        const name = glyphNameOf(use.font, glyph.originalCharCode);
+        if (name === undefined || !namedIn(original.program).names.has(name)) {
+          const found = dicts.map((dict) => glyphByCharacter(this.doc, dict, use.font, original.program, glyph.originalCharCode, this.budget, index)).find((what) => what !== null);
+          if (found) {
+            this.find('font_glyph_differs', `a shown code of a ${original.kind} font whose name the program has no glyph of: PDFium draws ${found}, pdf.js another glyph or none`);
+            return;
+          }
+        }
+      }
       if (pdfiumGlyph && index !== undefined && !sameOutline(pdfiumGlyph(glyph.originalCharCode), index)) {
         this.find('font_glyph_differs', `glyph ${index} of a truetype font: pdf.js draws it for a shown code for which PDFium's own lookup finds another glyph`);
         return;
@@ -1408,6 +1444,50 @@ function readsFlex1AsPdfjs(drawnEdges: number[], variant: GlyphPath, outline: Gl
   return samePath(inEms, 0, outline, matrix, GLYPH_SLIVER_WIDTH);
 }
 
+// The characters a Type 1 or CFF program's glyph names stand for, and the names themselves, worked out once for a program.
+const NAMED_CHARACTERS = new WeakMap<object, { characters: Map<number, number[]>; names: Set<string> }>();
+function namedIn(program: CffProgram | Type1Program): { characters: Map<number, number[]>; names: Set<string> } {
+  let named = NAMED_CHARACTERS.get(program);
+  if (!named) {
+    const names = program.glyphNames();
+    NAMED_CHARACTERS.set(program, (named = { characters: namedCharacters(names), names: new Set(names.map(([, name]) => name)) }));
+  }
+  return named;
+}
+
+/**
+ * What PDFium draws for `code` of the simple Type 1 or CFF font `dict`
+ * when the program has no glyph of the name the code stands for, where
+ * pdf.js draws nothing, or the empty glyph 0: `null` when PDFium draws
+ * nothing more either. FreeType gives glyph 0 for a name a program lacks,
+ * and PDFium then looks the name's character up in the Unicode charmap
+ * FreeType makes of the program's glyph names, where `uni0041`, or
+ * `A.alt`, is the letter A: digits named `uni0030` to `uni0039` under
+ * /WinAnsiEncoding are blank on the signing page and plain in Chrome. So
+ * no glyph with an outline may be named for a character the code can
+ * stand for (font-pdfium-glyph.ts, `fallbackCharacters`), but the glyph
+ * pdf.js itself drew for the code (`drawn`, its index in the program),
+ * or one of the same outline: pdf.js finds `B` for the name `uni0042`
+ * as well.
+ */
+function glyphByCharacter(
+  doc: PDFDocument, dict: PDFDict, font: PdfjsFont, program: CffProgram | Type1Program, code: number, budget: FontReadBudget, drawn?: number,
+): string | null {
+  const { characters } = namedIn(program);
+  const outline = drawn === undefined ? undefined : program.glyphPath(drawn, budget);
+  for (const character of fallbackCharacters(doc, dict, code, glyphNameOf(font, code))) {
+    for (const gid of characters.get(character) ?? []) {
+      if (gid === 0 || gid === drawn) continue;
+      const found = program.glyphPath(gid, budget);
+      if (pathBox(found, IDENTITY) === null) continue;
+      // The glyph pdf.js drew, under another name, is no difference.
+      if (outline && found.length === outline.length && found.every((value, i) => value === outline[i])) continue;
+      return 'a glyph PDFium finds by the character its name stands for';
+    }
+  }
+  return null;
+}
+
 // Read once for a font, however many of its codes are asked about.
 const SUBTABLES = new WeakMap<Uint8Array, ReturnType<typeof cmapSubtables>>();
 function subtablesOf(data: Uint8Array): ReturnType<typeof cmapSubtables> {
@@ -1487,7 +1567,7 @@ function unmappedCodeDrawn(
   const notdefOrUnknown = () => notdef() ?? (repair?.emptiedAny() ? 'a glyph that may be one pdf.js\'s repair emptied' : null);
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
   if (resolve(dict.get(N('Subtype'))) !== N('Type0')) {
-    if (original.kind !== 'truetype') return notdef();
+    if (original.kind !== 'truetype') return glyphByCharacter(doc, dict, font, original.program, code, budget) ?? notdef();
     const { program } = original;
     const subtables = subtablesOf(program.data);
     if (!subtables) throw new FontProgramError('a TrueType font program with a cmap this reader does not follow');
@@ -1584,7 +1664,7 @@ interface SourceGlyph {
   path: GlyphPath;
   matrix: Matrix;
   browserShift: number;
-  /** The glyph's index in a TrueType program. */
+  /** The glyph's index in the original program; none for the empty glyph pdf.js puts first in a Type 1 program it rewrites. */
   index?: number;
   /** A CFF glyph's outline with `flex1` read as pdf.js's outline builder reads it. */
   flex1AsPdfjs?: () => GlyphPath;
@@ -1627,6 +1707,7 @@ function glyphSource(original: Original, rewritten: Uint8Array, budget: FontRead
         path: program.glyphPath(gid, budget),
         matrix: program.glyphMatrix(gid),
         browserShift: 0,
+        index: gid,
         flex1AsPdfjs: () => program.glyphPath(gid, budget, true),
       };
     };
@@ -1655,7 +1736,7 @@ function glyphSource(original: Original, rewritten: Uint8Array, budget: FontRead
     if (glyphId === 0) return { path: [], matrix: program.matrix, browserShift: 0 };
     const entry = order[glyphId - 1];
     if (!entry) throw new FontProgramError('a glyph past the last of a Type 1 font program');
-    return { path: program.glyphPath(entry.index, budget), matrix: program.matrix, browserShift: 0 };
+    return { path: program.glyphPath(entry.index, budget), matrix: program.matrix, browserShift: 0, index: entry.index };
   };
 }
 

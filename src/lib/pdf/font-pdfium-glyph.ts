@@ -80,7 +80,7 @@ const ENCODING_TABLES: Partial<Record<BaseEncoding, readonly string[]>> = {
  * `a`): `uniXXXX` and `uXXXX` to `uXXXXXX` by their digits, any other by
  * the Adobe Glyph List, up to its first dot. 0 for a name that has none.
  */
-function glyphNameUnicode(name: string): { unicode: number; variant: boolean } {
+export function glyphNameUnicode(name: string): { unicode: number; variant: boolean } {
   const dot = name.indexOf('.');
   const plain = dot > 0 ? name.slice(0, dot) : name;
   const byValue = /^uni([0-9A-F]{4})$/.exec(plain) ?? /^u([0-9A-F]{4,6})$/.exec(plain);
@@ -96,7 +96,7 @@ MAC_ROMAN_ENCODING.forEach((name, code) => {
 });
 
 /** The second character FreeType gives a glyph name that has two, in the Unicode subtable it makes of names (its `ft_extra_glyph_names`). */
-const EXTRA_CHARACTERS: ReadonlyArray<readonly [string, number]> = [
+export const EXTRA_CHARACTERS: ReadonlyArray<readonly [string, number]> = [
   ['Delta', 0x0394], ['Omega', 0x03a9], ['fraction', 0x2215], ['hyphen', 0x00ad], ['macron', 0x02c9], ['mu', 0x03bc],
   ['periodcentered', 0x2219], ['space', 0x00a0], ['Tcommaaccent', 0x021a], ['tcommaaccent', 0x021b],
 ];
@@ -352,3 +352,87 @@ export function pdfiumSimpleTrueTypeGlyphs(doc: PDFDocument, dict: PDFDict, data
   if (last && Array.from({ length: 256 }, (_unused, code) => glyphIn(last, code)).some((glyph) => glyph !== 0)) return (code) => glyphIn(last, code);
   return (code) => code;
 }
+
+/**
+ * The characters the glyph names of a Type 1 or CFF program stand for, as
+ * FreeType makes a Unicode charmap of them (`ps_unicodes_init`): for each
+ * character, the glyphs whose name gives it, a variant (`a.sc`) with the
+ * plain name, and the second character of the names that have two.
+ * `names` gives each glyph's name by its index.
+ */
+export function namedCharacters(names: Iterable<readonly [index: number, name: string]>): Map<number, number[]> {
+  const characters = new Map<number, number[]>();
+  const add = (unicode: number, index: number) => {
+    if (unicode === 0) return;
+    const glyphs = characters.get(unicode);
+    if (glyphs) glyphs.push(index);
+    else characters.set(unicode, [index]);
+  };
+  for (const [index, name] of names) {
+    const { unicode } = glyphNameUnicode(name);
+    add(unicode, index);
+    for (const [extra, second] of EXTRA_CHARACTERS) if (name === extra) add(second, index);
+  }
+  return characters;
+}
+
+/**
+ * The characters PDFium looks for in the Unicode charmap FreeType makes
+ * of a Type 1 or CFF program's glyph names, for `code` of the simple font
+ * `dict`, when the program has no glyph of the name the code stands for
+ * (`CPDF_Type1Font::LoadGlyphMap`): the character of the code's name, by
+ * FreeType's reading of names; and where PDFium has no name for the code,
+ * the code itself. The name is the one /Differences gives the code, else
+ * the one its base encoding does (`CPDF_SimpleFont::LoadCommon`,
+ * `LoadPDFEncoding`): /WinAnsiEncoding or /MacRomanEncoding where
+ * /Encoding names one (as a name, or as a dictionary's /BaseEncoding),
+ * /WinAnsiEncoding for /MacExpertEncoding given as a name, and otherwise
+ * /StandardEncoding for a font not flagged symbolic and no name at all
+ * for one that is. Where the base encoding is one whose names are not
+ * carried here (/MacExpertEncoding under a dictionary), `pdfjsName`, the
+ * name pdf.js gives the code, stands in, with the code.
+ */
+export function fallbackCharacters(doc: PDFDocument, dict: PDFDict, code: number, pdfjsName: string | undefined): Set<number> {
+  const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
+  const characterOf = (name: string | undefined) => (name === undefined ? 0 : glyphNameUnicode(name).unicode);
+  const encoding = resolve(dict.get(N('Encoding')));
+  const differences = encoding instanceof PDFDict ? resolve(encoding.get(N('Differences'))) : undefined;
+  if (differences instanceof PDFArray) {
+    let at = -1;
+    let named: string | undefined;
+    for (const entry of differences.asArray().map(resolve)) {
+      if (entry instanceof PDFNumber) at = entry.asNumber();
+      else if (entry instanceof PDFName && at++ === code) named = entry.decodeText();
+    }
+    // The last name given for the code is its name; one that stands for no character finds nothing.
+    if (named !== undefined) return new Set([characterOf(named)].filter((character) => character !== 0));
+  }
+  const base = encoding instanceof PDFName ? encoding : encoding instanceof PDFDict ? resolve(encoding.get(N('BaseEncoding'))) : undefined;
+  const baseName = base instanceof PDFName ? base.decodeText() : undefined;
+  const descriptor = resolve(dict.get(N('FontDescriptor')));
+  const flags = descriptor instanceof PDFDict ? resolve(descriptor.get(N('Flags'))) : undefined;
+  const symbolic = flags instanceof PDFNumber && (Math.trunc(flags.asNumber()) & SYMBOLIC) !== 0;
+  let table: readonly string[] | undefined;
+  if (baseName === 'WinAnsiEncoding' || (baseName === 'MacExpertEncoding' && encoding instanceof PDFName)) table = WIN_ANSI_ENCODING;
+  else if (baseName === 'MacRomanEncoding') table = MAC_ROMAN_ENCODING;
+  else if (baseName === 'MacExpertEncoding' || baseName === 'PDFDocEncoding') table = undefined;
+  else if (!symbolic) table = STANDARD_ENCODING;
+  if (table) return new Set([characterOf(table[code] || undefined)].filter((character) => character !== 0));
+  // No name PDFium has for the code, or none carried here: the code itself, as it reads a charmap, and pdf.js's name for it.
+  return new Set([code, characterOf(pdfjsName)].filter((character) => character !== 0));
+}
+
+/**
+ * Whether the simple font `dict` names /MacExpertEncoding for its
+ * /Encoding, as a name: PDFium reads that as /WinAnsiEncoding in a font
+ * of any kind (`CPDF_SimpleFont::LoadPDFEncoding`), and pdf.js as the
+ * expert set it is. Under an encoding dictionary's /BaseEncoding PDFium
+ * keeps it for a font that is not TrueType, and the two agree.
+ */
+export function namesMacExpert(doc: PDFDocument, dict: PDFDict): boolean {
+  const encoding = dict.get(N('Encoding'));
+  return (encoding instanceof PDFRef ? doc.context.lookup(encoding) : encoding) === N('MacExpertEncoding');
+}
+
+/** The name /WinAnsiEncoding gives `code`, which PDFium takes for it in a font that names /MacExpertEncoding. */
+export const winAnsiName = (code: number): string | undefined => WIN_ANSI_ENCODING[code] || undefined;

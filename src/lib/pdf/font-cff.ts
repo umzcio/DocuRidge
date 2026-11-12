@@ -542,6 +542,16 @@ export class CffProgram {
     return this.sids ? this.sids.indexOf(cid) : -1;
   }
 
+  /** Each glyph's name, by its index, for the glyphs that have one (`glyphName`). */
+  glyphNames(): Array<readonly [number, string]> {
+    const names: Array<readonly [number, string]> = [];
+    for (let gid = 0; gid < this.glyphCount; gid++) {
+      const name = this.glyphName(gid);
+      if (name !== undefined) names.push([gid, name] as const);
+    }
+    return names;
+  }
+
   /** The name the charset gives glyph `gid`, when the font is not CID-keyed and the name can be read. */
   glyphName(gid: number): string | undefined {
     if (this.cidKeyed || !this.sids || gid < 0 || gid >= this.glyphCount) return undefined;
