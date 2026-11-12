@@ -28,8 +28,14 @@
  * data or a colour space named through the resources (`checkInlineImage`).
  * One thing stays out of reach: where an inline image whose only filter is
  * an image filter (DCT, CCITT) ends in PDFium, which sizes it by running
- * that decoder. Ghostscript writes small bitmaps that way, so they are
- * accepted as pdf.js ends them.
+ * that decoder and then takes the next `EI` it finds. Ghostscript writes
+ * small pictures both ways, so they are accepted as pdf.js ends them, and
+ * the two can still part: PDFium's JPEG decoder stops at the last row of
+ * the picture, so a comment segment between that and the JPEG's end
+ * marker that holds ` EI ` and operators is content to PDFium and part of
+ * the image to pdf.js, which follows the markers to the end (seen with
+ * both). Telling where each decoder stops takes reading the entropy-coded
+ * data as it does, which is not done here.
  *
  * Worker-side: pdf-lib, node:zlib (through strict-decode.ts) and the
  * modules named above. No prisma, env, crypto, audit or logger imports, and
