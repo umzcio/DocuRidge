@@ -14,8 +14,9 @@ import { SealedContentStructureError } from './page-tree';
 import { PDFJS_CHARSTRING_OPERANDS_SHORT, PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
 import { pdfjsPathBox } from './pdfjs-font-check';
 import {
-  boxTextFont, cffFont, cidCffFont, cidCffFontDict, cidTrueTypeFont, fontPagePdf, fontPageStream, helveticaFont, simpleTrueTypeFont,
-  trueTypeBox, trueTypeComposite, trueTypeFont, type1Box, type1CFont, type1Font, type1FontDict, type1Hex, type2Box, type Charstring,
+  TYPE1_CLEAR_TEXT, TYPE1_PRIVATE_END, TYPE1_PRIVATE_START, boxTextFont, cffFont, cidCffFont, cidCffFontDict, cidTrueTypeFont, fontPagePdf,
+  fontPageStream, helveticaFont, simpleTrueTypeFont, trueTypeBox, trueTypeComposite, trueTypeFont, type1Box, type1CFont, type1CharStrings, type1Font,
+  type1FontDict, type1Hex, type1Program, type2Box, type Charstring,
 } from './__fixtures__/font-programs';
 import { olderCopy, sealOne } from './__fixtures__/stored-copy';
 
@@ -1063,6 +1064,64 @@ describe('a composite font whose codes or glyphs the two viewers find by differe
     ['/CIDToGIDMap /Identity, which neither reads there', cffComposite(nameKeyed(), () => 'Identity')],
   ])('accepts the font with %s', async (_name, fonts) => {
     expect(await verdict(hex('0001'), fonts)).toMatchObject(accepted);
+  });
+});
+
+describe('a simple Type 1 or CFF font under /PDFDocEncoding is held to the glyph PDFium names for a code', () => {
+  // pdf.js knows no /PDFDocEncoding for a font: it goes by the program's
+  // own encoding in a font flagged symbolic and by /StandardEncoding in
+  // one that is not. PDFium goes by /PDFDocEncoding.
+  const object = (doc: PDFDocument, entries: Record<string, unknown>) => doc.context.register(doc.context.obj(entries as never));
+  const SMALL: readonly [number, number, number, number] = [100, 0, 300, 200];
+  const program = (named: Record<string, Charstring>, encoding = 'StandardEncoding') => type1Program(
+    TYPE1_CLEAR_TEXT.replace('/Encoding StandardEncoding def', `/Encoding ${encoding} def`),
+    [TYPE1_PRIVATE_START, '/Subrs 0 array\nND\n', type1CharStrings({ '.notdef': [0, 500, 'hsbw', 'endchar'], ...named }), TYPE1_PRIVATE_END],
+  );
+  const big: Charstring = [...type1Box(), 'endchar'];
+  const small: Charstring = [...type1Box(SMALL), 'endchar'];
+  const font = (file: ReturnType<typeof program> | Uint8Array, flags: number, encoding: unknown): Fonts => (doc) => ({
+    Font: {
+      F1: object(doc, {
+        Type: 'Font', Subtype: 'Type1', BaseFont: 'Fix', FirstChar: 0, LastChar: 255, Widths: new Array<number>(256).fill(1000),
+        ...(encoding === undefined ? {} : { Encoding: encoding }),
+        FontDescriptor: object(doc, {
+          Type: 'FontDescriptor', FontName: 'Fix', Flags: flags, FontBBox: [0, -200, 1000, 800], ItalicAngle: 0, Ascent: 800, Descent: -200, CapHeight: 700, StemV: 80,
+          ...(file instanceof Uint8Array
+            ? { FontFile3: doc.context.register(doc.context.stream(file, { Subtype: 'Type1C' } as never)) }
+            : { FontFile: doc.context.register(doc.context.stream(file.program, file.lengths as never)) }),
+        }),
+      }),
+    },
+  });
+  // A program whose own encoding gives code 65 the glyph B and 66 the glyph A.
+  const swapped = () => program({ A: small, B: big }, '256 array 0 1 255 {1 index exch /.notdef put} for dup 65 /B put dup 66 /A put readonly');
+  const quotes = () => program({ quotesingle: big, quoteright: small, A: small });
+
+  it.each<[string, string, Fonts]>([
+    // Measured, pdf.js against PDFium: the large box against the small one.
+    ['a symbolic font whose own encoding gives the code another glyph', show('(A)'), font(swapped(), 4, 'PDFDocEncoding')],
+    ['the same under an encoding dictionary\'s /BaseEncoding', show('(A)'), font(swapped(), 4, { Type: 'Encoding', BaseEncoding: 'PDFDocEncoding' })],
+    // 39 is quoteright in /StandardEncoding, which pdf.js falls back to, and quotesingle in /PDFDocEncoding.
+    ['the apostrophe of a font that is not symbolic', show('(\')'), font(quotes(), 32, 'PDFDocEncoding')],
+    ['the same under /BaseEncoding', show('(\')'), font(quotes(), 32, { Type: 'Encoding', BaseEncoding: 'PDFDocEncoding' })],
+    // PDFium's table has names of its own for five codes (`bullet3` for 128), which no font has a glyph of, and none for three.
+    ['a code PDFium has a name of its own for', show('<80>'), font(program({ bullet: big, A: small }), 32, 'PDFDocEncoding')],
+    ['a code /PDFDocEncoding leaves undefined', show('<AD>'), font(program({ hyphen: big, A: small }), 32, 'PDFDocEncoding')],
+  ])('refuses %s', async (_name, content, fonts) => {
+    const result = await verdict(content, fonts);
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/PDFDocEncoding/);
+    expect(await sealOne(await olderCopy(result.bytes)).catch((e: unknown) => e)).toBeInstanceOf(SealedContentStructureError);
+  });
+
+  it.each<[string, string, Fonts]>([
+    ['a letter, which every encoding names alike, in a font that is not symbolic', show('(A)'), font(program({ A: big }), 32, 'PDFDocEncoding')],
+    ['a letter in a symbolic font whose own encoding is the standard one', show('(A)'), font(program({ A: big, B: small }), 4, 'PDFDocEncoding')],
+    ['a code /Differences names, which both go by', show('(\')'), font(quotes(), 32, { Type: 'Encoding', BaseEncoding: 'PDFDocEncoding', Differences: [39, 'A'] })],
+    ['a CFF program\'s letter', show('(A)'), font(cffFont([[...type2Box(), 'endchar']]), 32, 'PDFDocEncoding')],
+    ['the swapped program with no /Encoding, where both go by the program\'s own', show('(A)'), font(swapped(), 4, undefined)],
+  ])('accepts %s', async (_name, content, fonts) => {
+    expect(await verdict(content, fonts)).toMatchObject(accepted);
   });
 });
 

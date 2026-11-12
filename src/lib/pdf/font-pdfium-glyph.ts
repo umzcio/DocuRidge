@@ -51,7 +51,7 @@
 
 import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRef, type PDFDocument, type PDFObject } from 'pdf-lib';
 import type { CmapSubtable } from './font-cmap';
-import { MAC_GLYPH_ORDER, MAC_ROMAN_ENCODING, STANDARD_ENCODING, WIN_ANSI_ENCODING } from './font-encodings';
+import { MAC_GLYPH_ORDER, MAC_ROMAN_ENCODING, PDF_DOC_ENCODING, STANDARD_ENCODING, WIN_ANSI_ENCODING } from './font-encodings';
 import { ADOBE_GLYPH_LIST } from './font-glyph-list';
 import { FontBytes, FontProgramError, GlyphLoadFailure } from './font-outline';
 import { sfntTable } from './font-truetype';
@@ -390,7 +390,9 @@ export function namedCharacters(names: Iterable<readonly [index: number, name: s
  * /StandardEncoding for a font not flagged symbolic and no name at all
  * for one that is. Where the base encoding is one whose names are not
  * carried here (/MacExpertEncoding under a dictionary), `pdfjsName`, the
- * name pdf.js gives the code, stands in, with the code.
+ * name pdf.js gives the code, stands in, with the code; as it does under
+ * /PDFDocEncoding, which is held to more than this before it is asked
+ * (`pdfDocName`).
  */
 export function fallbackCharacters(doc: PDFDocument, dict: PDFDict, code: number, pdfjsName: string | undefined): Set<number> {
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
@@ -436,3 +438,35 @@ export function namesMacExpert(doc: PDFDocument, dict: PDFDict): boolean {
 
 /** The name /WinAnsiEncoding gives `code`, which PDFium takes for it in a font that names /MacExpertEncoding. */
 export const winAnsiName = (code: number): string | undefined => WIN_ANSI_ENCODING[code] || undefined;
+
+/**
+ * The glyph name PDFium has for `code` of the simple font `dict` where
+ * the font goes by /PDFDocEncoding, as its /Encoding or as an encoding
+ * dictionary's /BaseEncoding, and /Differences gives the code no name of
+ * its own: the name of PDFium's table (font-encodings.ts), '' for a code
+ * the table has none for. Undefined for any other font and code, where
+ * PDFium goes by what pdf.js goes by.
+ *
+ * pdf.js knows three encodings by name and falls back from any other: to
+ * the program's own encoding in a font flagged symbolic, to
+ * /StandardEncoding in one that is not. PDFium reads /PDFDocEncoding
+ * (`CPDF_Font::GetPredefinedEncoding`). So in a symbolic font whose own
+ * encoding gives code 65 the glyph `B`, `(A)` is `B` to the signer and `A`
+ * in Chrome; and in one that is not, the apostrophe (39) is `quoteright`
+ * to pdf.js and `quotesingle` to PDFium, as are the codes from 128 on.
+ */
+export function pdfDocName(doc: PDFDocument, dict: PDFDict, code: number): string | undefined {
+  const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
+  const encoding = resolve(dict.get(N('Encoding')));
+  const base = encoding instanceof PDFName ? encoding : encoding instanceof PDFDict ? resolve(encoding.get(N('BaseEncoding'))) : undefined;
+  if (base !== N('PDFDocEncoding')) return undefined;
+  const differences = encoding instanceof PDFDict ? resolve(encoding.get(N('Differences'))) : undefined;
+  if (differences instanceof PDFArray) {
+    let at = -1;
+    for (const entry of differences.asArray().map(resolve)) {
+      if (entry instanceof PDFNumber) at = entry.asNumber();
+      else if (entry instanceof PDFName && at++ === code) return undefined;
+    }
+  }
+  return PDF_DOC_ENCODING[code] ?? '';
+}
