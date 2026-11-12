@@ -394,9 +394,12 @@ function labDictionaryFault(parameters: PDFDict, resolve: (value: PDFObject | un
  */
 const MESH_FUNCTION_BEND = 16 / 255;
 
+/** How far past a bound a colour may be and still be the bound to both: less than a step of a 16-bit sample. */
+const COLOUR_BOUND_SLACK = 1e-6;
+
 /** How many values along each of L*, a* and b* stand for a box of /Lab colours that cannot be followed more closely. */
 const LAB_GRID = 9;
-/** How many stretches the inputs of a calculator function are cut into, in all, to follow its results into a /Lab space. */
+/** How many stretches the inputs of a calculator function are cut into at the most, in all, to follow its results into a /Lab space. */
 const LAB_CALCULATOR_STRETCHES = 4096;
 
 /** Whether the two viewers paint the /Lab colour `l a b` of the space `lab` more than a shade apart (content-lexer.ts, `labViewersApart`). */
@@ -410,11 +413,19 @@ const labFar = (l: number, a: number, b: number, lab: readonly number[]) => !(la
  * array of functions) and those a mesh's /Decode names. It is the whole
  * box that is held, so a wide one, as a /Range of all of Lab is, fails.
  */
-function labBoxFar(bounds: readonly number[] | undefined, lab: readonly number[], grid = LAB_GRID): boolean {
+function labBoxFar(bounds: readonly number[] | undefined, lab: readonly number[], grid = LAB_GRID, apart = LAB_VIEWERS_APART): boolean {
   if (!bounds || bounds.length < 6 || bounds.slice(0, 6).some((end) => !Number.isFinite(end))) return true;
   const along = (i: number) => Array.from({ length: grid }, (_unused, k) => bounds[2 * i]! + (k / (grid - 1)) * (bounds[2 * i + 1]! - bounds[2 * i]!));
-  return along(0).some((l) => along(1).some((a) => along(2).some((b) => labFar(l, a, b, lab))));
+  return along(0).some((l) => along(1).some((a) => along(2).some((b) => !(labViewersApart(l, a, b, lab) <= apart))));
 }
+
+/**
+ * How far below LAB_VIEWERS_APART every colour tried of a small box must
+ * be for the box to be settled without following the function further
+ * into it: between two values of the grid, a unit apart at most, the two
+ * viewers move apart by a few levels at the most.
+ */
+const LAB_SETTLED_MARGIN = 4;
 
 /** The transfer functions that set nothing in any viewer: the two names, not an array of them. */
 const isNoTransfer = (value: PDFObject | undefined) => value === N('Identity') || value === N('Default');
@@ -526,21 +537,76 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     const range = directNumbers(resolve(fn.dict.get(N('Range'))));
     const inputs = over.length / 2;
     if (!program || !range || range.length < 6) return true;
-    const cuts = Math.max(2, Math.floor(LAB_CALCULATOR_STRETCHES ** (1 / inputs)));
-    if (cuts ** inputs > 4 * LAB_CALCULATOR_STRETCHES) return labBoxFar(range, lab);
-    const stretch = Array<number>(inputs).fill(0);
-    for (;;) {
-      const domain = stretch.flatMap((k, i) => {
-        const [low, high] = [over[2 * i]!, over[2 * i + 1]!];
-        return [low + (k / cuts) * (high - low), low + ((k + 1) / cuts) * (high - low)];
-      });
+    // How often a stretch may be cut in two along every input.
+    const depth = Math.floor(Math.log2(LAB_CALCULATOR_STRETCHES) / inputs);
+    if (depth < 1) return labBoxFar(range, lab);
+    const far = (domain: readonly number[], cuts: number): boolean => {
       const span = postScriptFunctionSpan(program, domain, range.length / 2);
       const held = span?.slice(0, 6).map((end, i) => Math.min(Math.max(end, range[i - (i % 2)]!), range[i - (i % 2) + 1]!));
-      if (!held || labBoxFar(held, lab, 3)) return true;
-      let i = 0;
-      while (i < inputs && ++stretch[i]! === cuts) stretch[i++] = 0;
-      if (i === inputs) return false;
+      if (!held) return true;
+      if (cuts === 0) return labBoxFar(held, lab, 3);
+      // A box small enough that the grid's values lie a unit of L*, a* or b* apart at most.
+      const small = [0, 2, 4].every((i) => held[i + 1]! - held[i]! <= LAB_GRID - 1);
+      if (small && !labBoxFar(held, lab, LAB_GRID, LAB_VIEWERS_APART - LAB_SETTLED_MARGIN)) return false;
+      // Each half of each input's stretch, in every combination.
+      for (let part = 0; part < 2 ** inputs; part++) {
+        const half = domain.map((end, i) => {
+          const [low, high] = [domain[i - (i % 2)]!, domain[i - (i % 2) + 1]!];
+          const upper = ((part >> (i >> 1)) & 1) === 1;
+          const middle = low + (high - low) / 2;
+          return i % 2 === 0 ? (upper ? middle : end) : (upper ? end : middle);
+        });
+        if (far(half, cuts - 1)) return true;
+      }
+      return false;
+    };
+    return far(over, depth);
+  };
+
+  /**
+   * A low and a high end for each result the one-input function `fn` gives
+   * over `from` to `to`, as both viewers hold them to its /Range; undefined
+   * when they cannot be told.
+   */
+  const resultBox = (fn: PDFObject | undefined, from: number, to: number): number[] | undefined => {
+    const target = resolve(fn);
+    if (isType4(target)) {
+      const program = decodedAsPdfjs(doc, target);
+      const range = directNumbers(resolve(target.dict.get(N('Range'))));
+      const span = program && range ? postScriptFunctionSpan(program, [from, to], range.length / 2) : undefined;
+      return span?.map((end, i) => Math.min(Math.max(end, range![i - (i % 2)]!), range![i - (i % 2) + 1]!));
     }
+    const results = functionOutputs(doc, fn, from, to);
+    if (!results) return outputBounds(doc, fn);
+    const box: number[] = [];
+    for (const result of results) {
+      result.forEach((value, j) => {
+        box[2 * j] = Math.min(box[2 * j] ?? Infinity, value);
+        box[2 * j + 1] = Math.max(box[2 * j + 1] ?? -Infinity, value);
+      });
+    }
+    return box;
+  };
+
+  /**
+   * The colours a shading takes from somewhere other than an operand (its
+   * function's results, a mesh's /Decode, its /Background), held to what
+   * an operand in the same space is held to (content-lexer.ts,
+   * `colourOperandFault`). `box` is a low and a high end for each
+   * component. A tint outside 0 to 1 goes through the tint transform as
+   * it is in pdf.js and is brought within the transform's /Domain by
+   * PDFium (-1 through a transform that squares it is white on the
+   * signing page and black in Chrome); a /CalRGB component past 0 to 1 is
+   * brought back by pdf.js alone; in a device space, with `unit`, the two
+   * bound a colour at different points of their work (a mesh's vertices
+   * in pdf.js, its pixels in PDFium).
+   */
+  const checkColourBox = (space: Exclude<ColourSpaceShape, 'pattern'>, box: readonly number[] | undefined, what: string, unit = false) => {
+    const bounds = space.tint || unit ? Array.from({ length: space.components }, () => [0, 1]).flat() : space.bounds;
+    if (!bounds) return;
+    const within = box !== undefined && box.length >= bounds.length
+      && bounds.every((bound, i) => (i % 2 === 0 ? box[i]! >= bound - COLOUR_BOUND_SLACK : box[i]! <= bound + COLOUR_BOUND_SLACK));
+    if (!within) refuse(`${what} outside what its colour space takes, which the viewers bound differently`);
   };
 
   const profiles = new Map<PDFStream, string | undefined>();
