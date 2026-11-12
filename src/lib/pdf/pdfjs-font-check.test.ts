@@ -608,6 +608,55 @@ describe('each pdf.js font is traced to the program its dictionary embeds', () =
     expect(await verdict('BT /F1 10 Tf (A) Tj /F2 10 Tf (B) Tj ET', fonts)).toMatchObject({ kind: 'font_glyph_differs', ...refused });
   });
 
+  // pdf.js keeps one font for two dictionaries over one descriptor when
+  // its digest of them is the same, and the digest reads a number and a
+  // name in /Differences as the same text, joined by commas: the second
+  // dictionary is then drawn with the first one's encoding, where PDFium
+  // and poppler use its own.
+  describe('two font dictionaries pdf.js draws as one must be one font', () => {
+    // Glyph A the box, glyph B a small box in its lower left corner.
+    const program = cffFont([[...type2Box(), 'endchar'], [...type2Box([100, 0, 300, 200]), 'endchar']]);
+    const pair = (first: unknown[], second: unknown[], over: Record<string, unknown> = {}): Fonts => (doc) => {
+      const descriptor = doc.context.lookup(type1CFont(doc, program), PDFDict).get(PDFName.of('FontDescriptor'));
+      const font = (differences: unknown[], extra: Record<string, unknown> = {}) => doc.context.register(doc.context.obj({
+        Type: 'Font', Subtype: 'Type1', BaseFont: 'Fix', FirstChar: 65, LastChar: 90, Widths: new Array<number>(26).fill(1000),
+        Encoding: { Type: 'Encoding', Differences: differences }, FontDescriptor: descriptor, ...extra,
+      } as never));
+      return { Font: { FA: font(first), FB: font(second, over) } };
+    };
+    const BOTH = 'BT /FA 1 Tf ET BT /FB 300 Tf 100 300 Td (A) Tj ET';
+
+    it.each<[string, unknown[], unknown[]]>([
+      // FA gives code 65 the small box; FB gives it the box, and pdf.js draws FB's `A` as the small box.
+      ['a number in one where the other has a name', [65, 'A', 65, 'B'], [65, 'A', '65', 'B']],
+      // FB names a glyph the font does not have: nothing in other viewers, the small box in pdf.js.
+      ['a name with a comma in one where the other has two names', [65, 'B', 'A'], [65, 'B,A']],
+    ])('refuses %s', async (_name, first, second) => {
+      const result = await verdict(BOTH, pair(first, second));
+      expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+      expect(result.detail).toMatch(/draws as one font/);
+    });
+
+    it('refuses a second dictionary that differs where the digest does not look', async () => {
+      expect(await verdict(BOTH, pair([65, 'A'], [65, 'A'], { Subtype: 'MMType1' }))).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    });
+
+    it('accepts two dictionaries that are the same font, whatever each is named', async () => {
+      expect(await verdict(BOTH, pair([65, 'A'], [65, 'A']))).toMatchObject(accepted);
+      expect(await verdict(BOTH, pair([65, 'A'], [65, 'A'], { Name: 'FB' }))).toMatchObject(accepted);
+    });
+
+    it('refuses the pair where a page sets only one of them: which pdf.js read is not told', async () => {
+      // pdf.js reads the one it meets first, and the check cannot say which
+      // that was: no producer writes two dictionaries that differ so.
+      expect(await verdict('BT /FB 300 Tf 100 300 Td (A) Tj ET', pair([65, 'A', 65, 'B'], [65, 'A', '65', 'B']))).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    });
+
+    it('accepts two dictionaries over one descriptor that differ where pdf.js tells them apart', async () => {
+      expect(await verdict('BT /FA 300 Tf 100 300 Td (A) Tj /FB 300 Tf (A) Tj ET', pair([65, 'A'], [65, 'B']))).toMatchObject(accepted);
+    });
+  });
+
   it('and a font whose descriptor names two font files is not read', async () => {
     const result = await verdict(show('<0001>'), (doc) => {
       const font = cidTrueTypeFont(doc, trueTypeFont([EMPTY, trueTypeBox()]));

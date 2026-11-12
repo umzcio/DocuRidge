@@ -76,7 +76,9 @@
  * in a known order, and pdf.js answers with the name it gave each (it keeps
  * one translated font per dictionary, and per descriptor for dictionaries
  * it treats as one). The page is read after every real page, so it changes
- * nothing pdf.js does for them.
+ * nothing pdf.js does for them. Dictionaries pdf.js treats as one are drawn
+ * with the encoding of the first it loaded, so they must be one font in
+ * everything a viewer reads (`sameFontDictionary`).
  *
  * Rule B, text that clips. Text shown in a clipping mode (`Tr` 4 to 7)
  * clips what follows to its glyphs' outlines. pdf.js has outlines only for
@@ -114,7 +116,8 @@
  */
 
 import {
-  PDFArray, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFRef, decodePDFRawStream, type PDFDocument, type PDFObject,
+  PDFArray, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString, decodePDFRawStream,
+  type PDFDocument, type PDFObject,
 } from 'pdf-lib';
 import { withPdfDecodeBudget } from './decode-limits';
 import { CffProgram } from './font-cff';
@@ -726,9 +729,16 @@ export class PdfjsFontCheck {
           }
           originals.set(stream, original);
         }
+        // Several dictionaries under one name: pdf.js draws them all as the
+        // one it loaded first.
+        const dicts = [...(dictionaries.get(name) ?? [])];
+        if (dicts.some((dict) => !sameFontDictionary(this.doc, dicts[0]!, dict))) {
+          this.find('font_glyph_differs', 'two font dictionaries that differ, which pdf.js draws as one font and other viewers as two');
+          return;
+        }
         try {
           if (original instanceof FontProgramError) throw original;
-          this.compareFont(use, original, [...(dictionaries.get(name) ?? [])]);
+          this.compareFont(use, original, dicts);
         } catch (err) {
           if (!(err instanceof FontProgramError)) throw err;
           this.find('font_glyph_unreadable', err.message);
@@ -839,6 +849,55 @@ export class PdfjsFontCheck {
       }
     }
   }
+}
+
+/** How deep `sameFontDictionary` follows two font dictionaries (a Type0 font's descendant, its descriptor, a CMap's own entries). */
+const MAX_FONT_DICTIONARY_DEPTH = 12;
+
+/**
+ * Whether two font dictionaries are one font: the same entries, each the
+ * same value by its type, references followed (the same widths in two
+ * arrays are the same widths), the obsolete /Name aside, which no viewer
+ * draws by.
+ *
+ * pdf.js keeps one translated font for every font dictionary over one
+ * /FontDescriptor whose digest is the same (`preEvaluateFont`, `loadFont`),
+ * and draws all of them with the encoding of the first it loaded. The
+ * digest reads less than a viewer does: a number and a name in
+ * /Differences are the same text to it and the entries are joined with
+ * commas, so `[65 /A 65 /B]` and `[65 /A /65 /B]` are one font to pdf.js,
+ * as are `[65 /B /A]` and `[65 /B,A]`; it does not read /Subtype, a
+ * descendant's /DW or which key of an /Encoding dictionary a name stands
+ * under. PDFium and poppler read each dictionary for itself. So the
+ * dictionaries pdf.js gives one name (the probe page says which) must be
+ * equal in everything.
+ */
+function sameFontDictionary(doc: PDFDocument, first: PDFDict, second: PDFDict): boolean {
+  const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
+  const bytesOf = (value: PDFString | PDFHexString) => Buffer.from(value.asBytes());
+  const same = (left: PDFObject | undefined, right: PDFObject | undefined, depth: number): boolean => {
+    const [a, b] = [resolve(left), resolve(right)];
+    if (a === b) return true;
+    if (a === undefined || b === undefined || depth > MAX_FONT_DICTIONARY_DEPTH) return false;
+    if (a instanceof PDFName) return b instanceof PDFName && a.decodeText() === b.decodeText();
+    if (a instanceof PDFNumber) return b instanceof PDFNumber && a.asNumber() === b.asNumber();
+    if (a instanceof PDFString || a instanceof PDFHexString) {
+      return (b instanceof PDFString || b instanceof PDFHexString) && bytesOf(a).equals(bytesOf(b));
+    }
+    if (a instanceof PDFArray) {
+      return b instanceof PDFArray && a.size() === b.size() && a.asArray().every((value, i) => same(value, b.get(i), depth + 1));
+    }
+    const sameEntries = (x: PDFDict, y: PDFDict, skip?: PDFName): boolean => {
+      const keys = x.keys().filter((key) => key !== skip);
+      return keys.length === y.keys().filter((key) => key !== skip).length && keys.every((key) => same(x.get(key), y.get(key), depth + 1));
+    };
+    if (a instanceof PDFStream) {
+      return b instanceof PDFRawStream && a instanceof PDFRawStream && sameEntries(a.dict, b.dict) && Buffer.from(a.contents).equals(Buffer.from(b.contents));
+    }
+    // Booleans and null are one object each, told by identity above.
+    return a instanceof PDFDict && b instanceof PDFDict && !(b instanceof PDFStream) && sameEntries(a, b, depth === 0 ? N('Name') : undefined);
+  };
+  return same(first, second, 0);
 }
 
 /**
