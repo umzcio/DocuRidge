@@ -186,6 +186,10 @@ describe('axial and radial shadings whose /Domain or /Background viewers read di
     ['a radial shading between two points that stand apart', shadingCase(radial({ Coords: [150, 200, 0, 250, 200, 0] }))],
     ['a /Domain past its function\'s', shadingCase(axialShading({ Domain: [0, 2], Function: exponential([1], [0.6]) }))],
     ['a /ShadingType that is not an integer', shadingCase(axialShading({ ShadingType: PDFNumber.of(2.5) }))],
+    // pdf.js paints a hot pink placeholder over the square; PDFium paints nothing.
+    ['a /ShadingType of 8, a kind there is none of', shadingCase(axialShading({ ShadingType: 8 }))],
+    ['a /ShadingType of 0', shadingCase(axialShading({ ShadingType: 0 }))],
+    ['a /ShadingType of 8 in a shading pattern', asPattern(axialShading({ ShadingType: 8 }))],
     ['the key /CS, which pdf.js reads ahead of /ColorSpace', shadingCase(axialShading({ CS: 'DeviceCMYK' }))],
   ])('%s', async (_name, build) => {
     expect(await upload(build)).toEqual(REFUSED);

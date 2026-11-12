@@ -103,8 +103,10 @@
  *     `sh` only when it is axial and extended both ways, where nothing
  *     shows it (`backgroundShownBySh`, held by page-content.ts, which reads
  *     the content). A /ShadingType that is not an integer is refused
- *     (PDFium truncates it), as is the key /CS, which pdf.js alone reads
- *     ahead of /ColorSpace;
+ *     (PDFium truncates it), as is one outside 1 to 7 (pdf.js paints a
+ *     placeholder, a hot pink, for a kind it does not know, and PDFium
+ *     nothing) and the key /CS, which pdf.js alone reads ahead of
+ *     /ColorSpace;
  *   - a mesh shading (/ShadingType 4 to 7) only with the /Decode, the bit
  *     sizes and the function PDFium checks and pdf.js only reads, no
  *     /Background, and no /BBox but one that holds the whole mesh
@@ -740,6 +742,8 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     // pdf.js reads /CS ahead of /ColorSpace in a shading; PDFium reads only /ColorSpace.
     if (dict.get(N('CS'), true) !== undefined) refuse('A shading has the key /CS, which only pdf.js reads');
     const shadingType = (type as PDFNumber).asNumber();
+    // A kind there is none of: pdf.js paints its placeholder, a hot pink, over all that the shading would, and PDFium nothing.
+    if (shadingType < 1 || shadingType > 7) refuse('A shading\'s /ShadingType is not one of the seven there are, for which only pdf.js paints');
     if (shadingType >= 4 && shadingType <= 7) return checkMesh(dict, shadingType, stream);
     if (shadingType !== 2 && shadingType !== 3) return;
     let [t0, t1] = [0, 1];
