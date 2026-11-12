@@ -287,13 +287,54 @@ interface PdfjsFont {
   missingFile?: boolean;
   isType3Font?: boolean;
   toFontChar?: Record<number, number>;
-  /** The character identifier of each code of a composite font, but for an identity CMap. */
-  cMap?: { _map?: Record<number, unknown> } | null;
+  /**
+   * A composite font's CMap: the character identifier of each code, but
+   * for an identity CMap; the codespace ranges it cuts a string into codes
+   * by, a low and a high end for each, those of one byte first, then of
+   * two, three and four; and a CMap it builds on, if any.
+   */
+  cMap?: { _map?: Record<number, unknown>; codespaceRanges?: unknown; numCodespaceRanges?: unknown; useCMap?: unknown } | null;
   /** What pdf.js takes each code to stand for: from /ToUnicode, or from the glyph name the encoding gives it. */
   toUnicode?: { _map?: Record<number, unknown> } | null;
   /** The glyph name each code of a simple font has: by /Differences, and by the encoding under them. */
   differences?: Record<number, unknown> | null;
   defaultEncoding?: Record<number, unknown> | null;
+}
+
+// Asked at every text operator; a font's CMap is one object for as long as the font is.
+const CODESPACE_FAULTS = new WeakMap<object, boolean>();
+/**
+ * Whether the composite font `font` has a CMap that pdf.js and PDFium do
+ * not cut a string into the same codes by. pdf.js tries one byte, then
+ * two, three and four against the codespace ranges of that length, by the
+ * code's value, and takes a string's next byte for code 0 when none
+ * holds it. PDFium reads a CMap with one range a byte or two bytes at a
+ * time, whatever the range holds; with more than one it takes a code for
+ * one of a range when its first byte is the first byte of the range's low
+ * end and it is as long as the range, whatever its other bytes are
+ * (`CheckFourByteCodeRange`). Under `<00> <7F>` and `<8140> <81A0>` the
+ * bytes 81 20 are code 0 and code 0x20 to pdf.js and code 0x8120 to
+ * PDFium, each with a glyph of its own. The two agree on every string
+ * under one range that holds every code of one byte, or every code of
+ * two: /Identity-H and /Identity-V, and a CMap written out that says the
+ * same. (A predefined CMap pdf.js cannot load at all, which is refused
+ * with the font; one that builds on another, by `usecmap`, PDFium reads
+ * without it.)
+ */
+function codespaceFault(font: PdfjsFont): boolean {
+  const cMap = font.cMap;
+  if (!cMap) return false;
+  let fault = CODESPACE_FAULTS.get(cMap);
+  if (fault === undefined) {
+    const ranges = Array.isArray(cMap.codespaceRanges) ? cMap.codespaceRanges as unknown[] : [];
+    const [one, two, three, four] = [0, 1, 2, 3].map((n) => (Array.isArray(ranges[n]) ? ranges[n] as unknown[] : undefined));
+    const whole = (range: unknown[] | undefined, high: number) => range?.length === 2 && range[0] === 0 && range[1] === high;
+    const none = (range: unknown[] | undefined) => range?.length === 0;
+    const alike = cMap.numCodespaceRanges === 1 && none(three) && none(four) && !cMap.useCMap
+      && ((whole(one, 0xff) && none(two)) || (whole(two, 0xffff) && none(one)));
+    CODESPACE_FAULTS.set(cMap, (fault = !alike));
+  }
+  return fault;
 }
 
 /** Where pdf.js keeps fonts and glyph outlines. */
@@ -1109,6 +1150,12 @@ export class PdfjsFontCheck {
     // (mode 3, a scan's text layer) no viewer draws.
     if (typeof value === 'string' && mode !== 3) {
       this.find('font_glyph_differs', `text shown in a font pdf.js could not load, and draws nothing for, where other viewers draw its glyphs [${value.slice(0, 120)}]`);
+      return false;
+    }
+    // And a composite font whose CMap the two cut a string into codes by
+    // in ways of their own (`codespaceFault`), where a viewer draws the text.
+    if (font !== null && mode !== 3 && codespaceFault(font)) {
+      this.find('font_glyph_differs', 'text shown in a composite font whose CMap cuts a string into codes otherwise than by one range of every one-byte or every two-byte code, which pdf.js and PDFium read differently');
       return false;
     }
     const clips = !(mode === 0 || mode === 1 || mode === 2 || mode === 3);

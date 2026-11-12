@@ -954,6 +954,65 @@ describe('text in a font pdf.js could not load is refused where a viewer would d
   });
 });
 
+describe('a composite font whose codes or glyphs the two viewers find by different rules is refused', () => {
+  const object = (doc: PDFDocument, entries: Record<string, unknown>) => doc.context.register(doc.context.obj(entries as never));
+  const SMALL: readonly [number, number, number, number] = [100, 0, 300, 200];
+  /** A TrueType program of `count` glyphs, empty but for those of `boxes`. */
+  const glyphs = (count: number, boxes: Record<number, Uint8Array>) => trueTypeFont(Array.from({ length: count }, (_unused, i) => boxes[i] ?? EMPTY));
+  const descriptor = (doc: PDFDocument, file: Record<string, unknown>) => object(doc, {
+    Type: 'FontDescriptor', FontName: 'Fix', Flags: 4, FontBBox: [0, -200, 1000, 800], ItalicAngle: 0, Ascent: 800, Descent: -200, CapHeight: 700, StemV: 80, ...file,
+  });
+  /** A Type0 font over a TrueType program, with the /Encoding and /CIDToGIDMap given. */
+  const composite = (program: Uint8Array, over: { encoding?: (doc: PDFDocument) => unknown; map?: (doc: PDFDocument) => unknown }): Fonts => (doc) => ({
+    Font: {
+      F1: object(doc, {
+        Type: 'Font', Subtype: 'Type0', BaseFont: 'Fix', Encoding: over.encoding?.(doc) ?? 'Identity-H',
+        DescendantFonts: [object(doc, {
+          Type: 'Font', Subtype: 'CIDFontType2', BaseFont: 'Fix', DW: 1000, CIDToGIDMap: over.map?.(doc) ?? 'Identity',
+          CIDSystemInfo: { Registry: PDFString.of('Adobe'), Ordering: PDFString.of('Identity'), Supplement: 0 },
+          FontDescriptor: descriptor(doc, { FontFile2: doc.context.register(doc.context.stream(program)) }),
+        })],
+      }),
+    },
+  });
+  const cmap = (body: string) => (doc: PDFDocument) => doc.context.register(doc.context.stream(
+    '/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def '
+    + `/CMapName /Fix-H def /CMapType 1 def\n${body}\nendcmap CMapName currentdict /CMap defineresource pop end end`,
+    { Type: 'CMap', CMapName: 'Fix-H', CIDSystemInfo: { Registry: PDFString.of('Adobe'), Ordering: PDFString.of('Identity'), Supplement: 0 } } as never,
+  ));
+  const hex = (code: string) => `0 g BT /F1 100 Tf 1 0 0 1 100 500 Tm <${code}> Tj ET`;
+
+  // An embedded CMap whose codes are one byte or two. PDFium takes a
+  // two-byte code for one of a range as soon as its first byte is the
+  // range's, whatever the second; pdf.js compares the whole code, finds
+  // 0x8120 below the range, and reads the two bytes as two codes. The
+  // signer sees the glyph of code 0x20 and Chrome that of 0x8120.
+  const mixed = '2 begincodespacerange\n<00> <7F>\n<8140> <81A0>\nendcodespacerange\n2 begincidrange\n<00> <7F> 0\n<8100> <81FF> 200\nendcidrange';
+  const program300 = () => glyphs(300, { 0x20: trueTypeBox(), 232: trueTypeBox(SMALL), 280: trueTypeBox(SMALL) });
+  it.each<[string, string, Fonts]>([
+    ['a code below a two-byte range whose first byte is the range\'s', hex('8120'), composite(program300(), { encoding: cmap(mixed) })],
+    ['a code inside that range, in the same CMap', hex('8150'), composite(program300(), { encoding: cmap(mixed) })],
+    ['two ranges of two bytes', hex('0020'), composite(program300(), { encoding: cmap('2 begincodespacerange\n<0000> <7FFF>\n<8000> <FFFF>\nendcodespacerange\n1 begincidrange\n<0000> <FFFF> 0\nendcidrange') })],
+    ['one range of two bytes that leaves codes out', hex('0020'), composite(program300(), { encoding: cmap('1 begincodespacerange\n<0020> <FFFF>\nendcodespacerange\n1 begincidrange\n<0020> <FFFF> 32\nendcidrange') })],
+    ['a range of three bytes', hex('000020'), composite(program300(), { encoding: cmap('1 begincodespacerange\n<000000> <FFFFFF>\nendcodespacerange\n1 begincidrange\n<000000> <00FFFF> 0\nendcidrange') })],
+    ['no range at all', hex('0020'), composite(program300(), { encoding: cmap('1 begincidrange\n<0000> <FFFF> 0\nendcidrange') })],
+  ])('refuses text in a font whose CMap has %s', async (_name, content, fonts) => {
+    const result = await verdict(content, fonts);
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/cuts a string into codes/);
+    expect(await sealOne(await olderCopy(result.bytes)).catch((e: unknown) => e)).toBeInstanceOf(SealedContentStructureError);
+  });
+
+  it.each<[string, string, Fonts]>([
+    ['/Identity-H', hex('0020'), composite(program300(), {})],
+    ['an embedded CMap of every two-byte code', hex('0020'), composite(program300(), { encoding: cmap('1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 begincidrange\n<0000> <FFFF> 0\nendcidrange') })],
+    ['an embedded CMap of every one-byte code', hex('20'), composite(program300(), { encoding: cmap('1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 begincidrange\n<00> <FF> 0\nendcidrange') })],
+    ['the mixed CMap, where no viewer draws the text', `0 g BT 3 Tr /F1 100 Tf 100 500 Td <8120> Tj ET`, composite(program300(), { encoding: cmap(mixed) })],
+  ])('accepts text in a font under %s', async (_name, content, fonts) => {
+    expect(await verdict(content, fonts)).toMatchObject(accepted);
+  });
+});
+
 describe('each pdf.js font is traced to the program its dictionary embeds', () => {
   const deep = cffFont([[...type2Box(), 'endchar'], [-107, 'callsubr', 'endchar']], chain(11, 107, type2Box()));
 
