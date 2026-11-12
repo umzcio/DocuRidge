@@ -6,6 +6,8 @@ import { canonicalizeUploadedPdf } from './canonicalize';
 import {
   ccittFault, dctFault, faxDataReadsAsCoded, jpegFacts, jpxFacts, jpxFault, type CodecImage, type CodecParam, type JpxImage,
 } from './image-codec';
+import { SealedContentStructureError } from './page-tree';
+import { olderCopy, sealOne } from './__fixtures__/stored-copy';
 import {
   FAX_G3, FAX_G4, J2K_RGB, JP2_GRAY, JP2_GRAY_ALPHA, JP2_RGB, JP2_RGBA, JPEG_CMYK, JPEG_GRAY, JPEG_RGB, codecImagePdf, codecInlinePdf,
 } from './__fixtures__/codec-data';
@@ -350,6 +352,24 @@ describe('an upload whose image filter is handed something the viewers read diff
     ['a JPEG 2000 picture with a /Decode', () => jpx(JP2_RGB, { ColorSpace: 'DeviceRGB', Decode: [1, 0, 1, 0, 1, 0] })],
   ])('is refused: %s', async (_name, pdf) => {
     expect(await accepted(pdf())).toBe(false);
+  });
+});
+
+describe('a copy an earlier canonicalizer stored of such an image', () => {
+  // Version 5 copies were held to none of this, and the deployed canonicalizer accepts every one of these uploads.
+  it.each<[string, () => Promise<Uint8Array>]>([
+    ['a fax image whose /BlackIs1 is 0.5', () => codecImagePdf(FAX_G4, { BitsPerComponent: 1, ColorSpace: 'DeviceGray', Filter: 'CCITTFaxDecode', DecodeParms: { K: -1, Columns: 16, BlackIs1: 0.5 } })],
+    ['an RGB JPEG under /DeviceCMYK', () => codecImagePdf(JPEG_RGB, { BitsPerComponent: 8, ColorSpace: 'DeviceCMYK', Filter: 'DCTDecode' })],
+    ['a JPEG taller than its /Height', () => codecImagePdf(JPEG_RGB, { BitsPerComponent: 8, ColorSpace: 'DeviceRGB', Filter: 'DCTDecode', Height: 8 })],
+    ['a JPEG 2000 picture of three colours under /DeviceGray', () => codecImagePdf(JP2_RGB, { ColorSpace: 'DeviceGray', Filter: 'JPXDecode' })],
+  ])('is refused at the seal: %s', async (_name, pdf) => {
+    const sealed = await sealOne(await olderCopy(await pdf())).catch((err: unknown) => err);
+    expect(sealed).toBeInstanceOf(SealedContentStructureError);
+  });
+
+  it('seals where the picture and the dictionary agree', async () => {
+    const copy = await olderCopy(await codecImagePdf(JPEG_RGB, { BitsPerComponent: 8, ColorSpace: 'DeviceRGB', Filter: 'DCTDecode' }));
+    expect(await sealOne(copy)).toBeInstanceOf(Uint8Array);
   });
 });
 
