@@ -210,8 +210,11 @@ Flags:
   Profile and the Color LCD profile of a panel about sRGB's size. A phone
   photograph or a camera JPEG usually carries Display P3 or Adobe RGB, so
   an envelope already sent with one in it is among those `--recheck`
-  reports). Rules that read dictionaries alone run at every seal on
-  copies of any version: `/F`, `/DP`, `/FFilter` or `/FDecodeParms` on a
+  reports). Rules that read dictionaries, and at most the small streams
+  a dictionary names (a pattern's cell, a function's samples, a lookup
+  table, a profile), run at every seal on copies of any version; a mesh
+  shading's vertices are read with the stream data, when a copy is
+  written and at the seal of an older copy only. The dictionary rules: `/F`, `/DP`, `/FFilter` or `/FDecodeParms` on a
   stream, an LZW `/EarlyChange` other than 0 or 1, a `/BitsPerComponent`
   other than 1, 2, 4, 8 or 16, the numbers of patterns, forms, shadings,
   functions and Type3 fonts, a tiling pattern's cell that names resources

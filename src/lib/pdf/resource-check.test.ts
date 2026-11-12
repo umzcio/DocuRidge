@@ -126,8 +126,11 @@ describe('assertResourcesDrawAlike: tiling patterns', () => {
     expect(await refusal((doc) => ({ XObject: { F1: form(doc, { Group: { S: 'Transparency', ...flags(doc) } }) } }))).toBe(expected);
   });
 
-  it('leaves a shading pattern alone', async () => {
-    expect(await refusal((doc) => ({ Pattern: { P1: { PatternType: 2, Shading: {} } } }))).toBe('ok');
+  it('leaves a shading pattern alone, whose shading the colour rules hold', async () => {
+    const shading = { ShadingType: 2, ColorSpace: 'DeviceGray', Coords: [0, 0, 1, 0], Function: { FunctionType: 2, Domain: [0, 1], C0: [0], C1: [1], N: 1 } };
+    expect(await refusal(() => ({ Pattern: { P1: { PatternType: 2, Shading: shading } } }))).toBe('ok');
+    // A shading of no kind: pdf.js paints its placeholder, PDFium nothing (colour-check.ts).
+    expect(await refusal(() => ({ Pattern: { P1: { PatternType: 2, Shading: {} } } }))).toBe('draw');
   });
 });
 

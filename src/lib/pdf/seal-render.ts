@@ -219,8 +219,9 @@ export async function renderSealedEnvelope(
     await sourceStep(async () => assertCanonicalPages(source), CANONICAL_STRUCTURE_MESSAGE);
     // And it must be drawn alike by pdf.js, which the signers reviewed it
     // in, and by the viewers the sealed file will be opened in
-    // (copy-checks.ts). The dictionary rules decode next to nothing and run
-    // on every copy, so one added since a copy was stored still reaches it
+    // (copy-checks.ts). The dictionary rules decode only the small streams
+    // their rules name (never an image or a mesh's vertices) and run on
+    // every copy, so one added since a copy was stored still reaches it
     // (copies made before they existed hold patterns, XObjects, soft masks
     // and XObject /OC as uploaded). The rest decode the whole copy: its
     // content, its stream and image data, and pdf.js's own reading of every

@@ -22,8 +22,11 @@
  *
  *   1. dictionaries (resource-check.ts, and through it geometry-check.ts,
  *      pattern-resources.ts and colour-check.ts). Nothing is decoded but
- *      pattern cells, sampled functions, ICC profiles and calculator
- *      programs, which are small;
+ *      pattern cells, a soft mask's /G that has no /Resources, sampled
+ *      functions, lookup tables, ICC profiles and calculator programs,
+ *      which are small in what real tools write and bounded by the decode
+ *      limits in what they are not. Nothing whose size grows with a
+ *      picture is read here: a mesh's vertices are step 3's;
  *   2. content: every content stream is decoded and lexed once
  *      (`CopyContent`, page-content.ts) for its graphics state and operands
  *      (content-lexer.ts), then for how many operators pdf.js would run in
@@ -32,7 +35,9 @@
  *      inline images, whose data is read as both viewers read it
  *      (stream-data-check.ts);
  *   3. stream data: every other stream that is not an image, read both ways
- *      (stream-data-check.ts);
+ *      (stream-data-check.ts), and the vertices of each mesh shading that
+ *      has a function, against that function (colour-check.ts,
+ *      `assertMeshFunctionsDrawAlike`);
  *   4. images, read both ways (resource-check.ts): the most data by far;
  *   5. pdf.js itself, over every page, the fonts it draws from, and what
  *      its operator lists paint at a size or in a place the viewers part on
@@ -60,6 +65,7 @@
 
 import type { PDFDocument } from 'pdf-lib';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
+import { assertMeshFunctionsDrawAlike } from './colour-check';
 import { type CopyCheckResult, type CopyFault } from './copy-fault';
 import { sealedMaxParseObjects } from './page-tree';
 
@@ -113,8 +119,9 @@ async function step(fault: CopyFault, check: () => Promise<void>): Promise<void>
 }
 
 /**
- * The dictionary rules (step 1 of the module comment). They decode next to
- * nothing, so they run on every canonical copy at every seal, whatever
+ * The dictionary rules (step 1 of the module comment). They decode little
+ * (the small streams that step lists, never a mesh's vertices or an
+ * image), so they run on every canonical copy at every seal, whatever
  * version wrote it: a rule added here reaches stored copies at once.
  * Throws `CopyCheckError`, a limit error, or `SourcePolicyError` for
  * optional content that would hide something.
@@ -148,6 +155,7 @@ export async function assertCopyContentDrawsAlike(
   });
   await step('draws_differently', () => assertInlineImagesReadAlike(doc, content));
   await step('draws_differently', () => assertStreamsReadAlike(doc));
+  await step('draws_differently', () => withPdfDecodeBudget(async () => assertMeshFunctionsDrawAlike(doc)));
   await step('draws_differently', () => assertImagesDecodeAlike(doc, options.imageBudget));
   await step('stops_drawing', () => assertPdfjsDrawsAllContent(bytes, doc));
 }

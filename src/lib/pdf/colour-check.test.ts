@@ -9,7 +9,9 @@
 import { describe, expect, it } from 'vitest';
 import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
-import { assertColourResourcesDrawAlike, colourSpaceShape, removeTransferFunctions, rewriteIccBasedColourSpaces } from './colour-check';
+import {
+  assertColourResourcesDrawAlike, assertMeshFunctionsDrawAlike, colourSpaceShape, removeTransferFunctions, rewriteIccBasedColourSpaces,
+} from './colour-check';
 import { colourOperandFault, colourProgram, type OperandSpace } from './content-lexer';
 import { assertColourOperandsAgree, assertShadingBackgroundsAgree } from './page-content';
 import { SealedContentStructureError } from './page-tree';
@@ -36,6 +38,16 @@ function ok(result: CanonicalizeResult): Extract<CanonicalizeResult, { ok: true 
 const drawsAlike = async (build: ColourCase): Promise<'ok' | string> => {
   try {
     assertResourcesDrawAlike(await colourDocument(build));
+  } catch (err) {
+    if (err instanceof ResourceDrawError) return err.message;
+    throw err;
+  }
+  return 'ok';
+};
+/** The same for the reading of every mesh's vertices against its function, one of the checks of a copy's data. */
+const meshesDrawAlike = async (build: ColourCase): Promise<'ok' | string> => {
+  try {
+    assertMeshFunctionsDrawAlike(await colourDocument(build));
   } catch (err) {
     if (err instanceof ResourceDrawError) return err.message;
     throw err;
@@ -346,7 +358,9 @@ describe('mesh shadings (/ShadingType 4 to 7) pdf.js paints and PDFium does not,
     ['a mesh with a function of one result for /DeviceGray', shadingCase(meshShading([[0]], { Function: BLACK_FN }))],
     ['a mesh with a function of three results for /DeviceRGB', shadingCase(meshShading([[0]], { ColorSpace: 'DeviceRGB', Function: exponential([0, 0, 0], [0, 0, 0]) }))],
     ['a mesh with a function for each component', shadingCase(meshShading([[0]], { ColorSpace: 'DeviceRGB', Function: [BLACK_FN, BLACK_FN, BLACK_FN] }))],
-    ['a mesh in an /Indexed space with no function', shadingCase((doc) => meshShading([[0]], { ColorSpace: ['Indexed', 'DeviceGray', 1, stream(doc, new Uint8Array([0, 255]))] })(doc))],
+    ['a mesh in an /Indexed space with no function, its vertices whole indices', shadingCase((doc) => meshShading([[0]], {
+      ColorSpace: ['Indexed', 'DeviceGray', 1, stream(doc, new Uint8Array([0, 255]))], Decode: [0, 600, 0, 800, 0, 255],
+    })(doc))],
     ['a mesh whose /BBox holds all of it', shadingCase(meshShading([[0]], { BBox: [0, 0, 600, 800] }))],
     ['a mesh whose /BBox holds it with its corners reversed', shadingCase(meshShading([[0]], { BBox: [700, 900, -10, -10] }))],
     ['a lattice mesh', shadingCase(typed(5))],
@@ -416,7 +430,9 @@ describe('a mesh shading\'s function must be a straight line between the vertice
     ['patches that do not fill whole bytes', shadingCase(meshShading(ENDS, { Function: RAMP, BitsPerFlag: 4 }, 6)), /do not fill whole bytes/],
   ])('refuses %s', async (_name, build, message) => {
     expect(await upload(build)).toEqual(REFUSED);
-    expect(await drawsAlike(build)).toMatch(message);
+    expect(await meshesDrawAlike(build)).toMatch(message);
+    // The vertices are data: the dictionary rules, which every seal runs, do not read them.
+    expect(await drawsAlike(build)).toBe('ok');
     expect(await sealRefused(await colourPdf(build))).toBe(true);
   });
 
@@ -433,6 +449,103 @@ describe('a mesh shading\'s function must be a straight line between the vertice
   ])('accepts %s', async (_name, build) => {
     expect((await upload(build)).ok).toBe(true);
     expect(await sealRefused(await colourPdf(build))).toBe(false);
+  });
+});
+
+// A colour that comes from somewhere other than an operand (a shading's
+// function, a mesh's /Decode, a /Background, an uncoloured pattern's
+// colour) is held to what an operand in the same space is held to. Each
+// attack was drawn in pdf.js 4.10.38 in Chromium and in PDFium.
+describe('a shading\'s colours are held to what its colour space takes', () => {
+  /** A spot colour whose tint transform squares the tint: -1 is white to pdf.js, and black once PDFium has brought it to 0. */
+  const SQUARED = separation({ ...exponential([0], [1]), N: 2 });
+  const SRGB = calRgb();
+  const INDEXED = (doc: PDFDocument) => ['Indexed', 'DeviceGray', 1, stream(doc, new Uint8Array([0, 255]))];
+  const LAB = ['Lab', { WhitePoint: [0.9505, 1, 1.089] }];
+  /** An axial pattern that reaches nowhere: all of the square is the /Background `colour`, in a space of `components` components. */
+  const background = (space: unknown, components: number, colour: unknown) => shadingPatternCase((doc) => axialShading({
+    ColorSpace: typeof space === 'function' ? (space as (d: PDFDocument) => unknown)(doc) : space,
+    Coords: [0, 0, 1, 0], Extend: [PDFBool.False, PDFBool.False], Background: colour,
+    Function: exponential(Array<number>(components).fill(0), Array<number>(components).fill(0)),
+  })(doc));
+
+  it.each<[string, ColourCase, RegExp]>([
+    // A function's results.
+    ['an axial shading whose function gives a /Separation space the tint -1', shadingPatternCase(axialShading({ ColorSpace: SQUARED, Function: exponential([-1], [-1]) })), /function gives a colour outside/],
+    ['one that gives it a tint of 1.5 at its far end', shadingCase(axialShading({ ColorSpace: SQUARED, Function: exponential([0], [1.5]) })), /function gives a colour outside/],
+    ['one that gives a /CalRGB space components past 0 to 1', shadingCase(axialShading({ ColorSpace: SRGB, Function: exponential([3, -2, 0.5], [3, -2, 0.5]) })), /function gives a colour outside/],
+    ['a function for each component, one of them past 1', shadingCase(axialShading({ ColorSpace: SRGB, Function: [exponential([0], [1]), exponential([0], [2]), exponential([0], [1])] })), /function gives a colour outside/],
+    ['an axial shading in an /Indexed space, in which PDFium paints none', shadingCase((doc) => axialShading({ ColorSpace: INDEXED(doc), Function: exponential([1], [1]) })(doc)), /Indexed colour space, in which PDFium paints none/],
+    ['a mesh whose function gives a /Separation space the tint -1', shadingCase(meshShading([[0]], { ColorSpace: SQUARED, Function: exponential([-1], [-1]) })), /function gives a colour outside/],
+    // A mesh's /Decode.
+    ['a mesh whose /Decode gives a /Separation space the tint -1', shadingCase(meshShading([[0]], { ColorSpace: SQUARED, Decode: [0, 600, 0, 800, -1, 0] })), /Decode gives a colour outside/],
+    ['a mesh whose /Decode gives a /CalRGB space components past 0 to 1', shadingCase(meshShading([[0, 0, 0]], { ColorSpace: SRGB, Decode: [0, 600, 0, 800, 3, 3, -2, -2, 0.5, 0.5] })), /Decode gives a colour outside/],
+    ['a mesh whose /Decode makes fractions of an /Indexed space\'s indices', shadingCase((doc) => meshShading([[128]], { ColorSpace: INDEXED(doc), Decode: [0, 600, 0, 800, 0, 1] })(doc)), /makes fractions of its indices/],
+    // pdf.js bounds a colour at each vertex and shades between, PDFium shades and bounds each pixel.
+    ['a mesh whose function is a straight line from 0 to 20 in /DeviceGray', shadingCase(meshShading([[0], [255]], { Function: exponential([0], [20]) })), /function gives a colour outside/],
+    ['one from -10 to 1', shadingCase(meshShading([[0], [255]], { Function: exponential([-10], [1]) })), /function gives a colour outside/],
+    ['one that ends at 1.2', shadingCase(meshShading([[0], [255]], { Function: exponential([0], [1.2]) })), /function gives a colour outside/],
+    ['the same in /DeviceRGB, under a /Range that takes it in', shadingCase(meshShading([[0], [255]], { ColorSpace: 'DeviceRGB', Function: { ...exponential([0, 0, 0], [20, 20, 20]), Range: [0, 20, 0, 20, 0, 20] } })), /function gives a colour outside/],
+    ['a sampled function whose /Range runs to 20', shadingCase((doc) => meshShading([[0], [255]], {
+      Function: stream(doc, new Uint8Array([0, 255]), { FunctionType: 0, BitsPerSample: 8, Domain: [0, 1], Range: [0, 20], Size: [2] }),
+    })(doc)), /function gives a colour outside/],
+    ['a mesh with no function whose /Decode runs to 20', shadingCase(meshShading([[0], [255]], { Decode: [0, 600, 0, 800, 0, 20] })), /Decode gives a colour outside/],
+    // A /Background is never an operand.
+    ['a /Background of the tint -1 in a /Separation space', background(SQUARED, 1, [-1]), /Background is a colour outside/],
+    ['a /Background past 0 to 1 in a /CalRGB space', background(SRGB, 3, [3, -2, 0.5]), /Background is a colour outside/],
+    ['a /Background of one number in /DeviceRGB, red to pdf.js and none to PDFium', background('DeviceRGB', 3, [1]), /Background is not a number for each component/],
+    ['an empty /Background', background('DeviceRGB', 3, []), /Background is not a number for each component/],
+    ['a /Background of three numbers in /DeviceCMYK', background('DeviceCMYK', 4, [0, 0, 0]), /Background is not a number for each component/],
+    ['a /Background that holds a name', background('DeviceGray', 1, [PDFName.of('x')]), /Background is not a number for each component/],
+    ['a /Lab /Background the two paint far apart', background(LAB, 3, [50, 0, -300]), /Background is a \/Lab colour/],
+    ['a /Lab /Background past a narrow /Range', background(['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [0, 0, 0, 0] }], 3, [50, 120, 0]), /Background is a \/Lab colour/],
+    // A shading of no kind: pdf.js paints its hot-pink placeholder, PDFium nothing.
+    ['a shading with no /ShadingType, painted with `sh`', shadingCase(axialShading({ ShadingType: undefined })), /has no \/ShadingType/],
+    ['one whose /ShadingType is a null', shadingCase(axialShading({ ShadingType: null })), /has no \/ShadingType/],
+    ['one that a pattern paints with', shadingPatternCase(axialShading({ ShadingType: undefined })), /has no \/ShadingType/],
+    ['one with none of a shading\'s keys', shadingPatternCase(() => ({})), /has no \/ShadingType/],
+  ])('refuses %s', async (_name, build, message) => {
+    expect(await upload(build)).toEqual(REFUSED);
+    expect(await drawsAlike(build)).toMatch(message);
+    // Each is a dictionary rule: it reaches a stored copy of any version, at every seal.
+    expect(await sealRefused(await colourPdf(build))).toBe(true);
+  });
+
+  it.each<[string, ColourCase]>([
+    ['an axial shading in a /Separation space, its tints from 0 to 1', shadingCase(axialShading({ ColorSpace: SQUARED, Function: exponential([0], [1]) }))],
+    ['one in a /CalRGB space, its components from 0 to 1', shadingCase(axialShading({ ColorSpace: SRGB, Function: exponential([0, 0, 0], [1, 1, 1]) }))],
+    ['a function past 0 to 1 in a device space, where both bound each pixel', shadingCase(axialShading({ Function: exponential([-1], [2]) }))],
+    ['a mesh in a /Separation space with the default /Decode', shadingCase(meshShading([[0]], { ColorSpace: SQUARED }))],
+    ['a mesh whose function runs from 0 to 1', shadingCase(meshShading([[0], [255]], { Function: exponential([0], [1]) }))],
+    ['a /Background of a gray', background('DeviceGray', 1, [0.5])],
+    ['a /Background of a tint from 0 to 1', background(SQUARED, 1, [1])],
+    ['a /Lab /Background both paint alike', background(LAB, 3, [50, 10, 10])],
+  ])('accepts %s', async (_name, build) => {
+    expect((await upload(build)).ok).toBe(true);
+    expect(await drawsAlike(build)).toBe('ok');
+  });
+});
+
+describe('a mesh\'s function in a profile\'s gray or RGB, as a copy of an earlier version keeps it', () => {
+  const ENDS = [[0], [255]];
+  const inProfile = (profile: () => Uint8Array, components: number, fn: unknown): ColourCase =>
+    shadingCase((doc) => meshShading(ENDS, { ColorSpace: iccBased(doc, profile(), components), Function: fn })(doc));
+  // An upload's profile becomes the device space before any check; a
+  // stored copy of version 5 keeps it, and a profile that passes shifts a
+  // straight line of colours no more than it shifts a flat fill.
+  it.each<[string, ColourCase]>([
+    ['a straight line in an sRGB profile\'s space', inProfile(() => rgbProfile(), 3, exponential([0, 0, 0], [1, 1, 1]))],
+    ['a straight line in a gray profile\'s space', inProfile(() => grayProfile(), 1, exponential([0], [1]))],
+  ])('takes %s', async (_name, build) => {
+    expect(await meshesDrawAlike(build)).toBe('ok');
+    expect((await upload(build)).ok).toBe(true);
+    expect(await sealRefused(await colourPdf(build))).toBe(false);
+  });
+
+  it('still holds a function that bends, and a straight line in a CMYK profile\'s space', async () => {
+    const tent = { FunctionType: 3, Domain: [0, 1], Bounds: [0.5], Encode: [0, 1, 0, 1], Functions: [exponential([1], [0]), exponential([0], [1])] };
+    expect(await meshesDrawAlike(inProfile(() => grayProfile(), 1, tent))).toMatch(/runs at the vertices alone/);
+    expect(await meshesDrawAlike(inProfile(() => cmykProfile(), 4, exponential([0, 0, 0, 0], [0, 0, 0, 1])))).toMatch(/runs at the vertices alone/);
   });
 });
 
