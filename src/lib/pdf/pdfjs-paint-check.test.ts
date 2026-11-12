@@ -57,6 +57,10 @@ describe('dashFault', () => {
     ['a dash of no length with square caps', [0, 4], UNIT, 2, 1, true],
     ['one with round caps, enlarged a thousand times under a hairline', [0, 0.3], scaled(1000), 1, 0.0001, false],
     ['one with round caps, enlarged a thousand times under a line as wide', [0, 3], scaled(1000), 1, 1, true],
+    // An SVG's dotted line (`stroke-dasharray="0 0.8"`, round caps) shown seven and a half times larger.
+    ['one with round caps under a line three times as wide as PDFium\'s tenth, enlarged', [0, 0.8], scaled(7.5), 1, 0.3, true],
+    ['one with round caps under a line as wide as PDFium\'s tenth, enlarged', [0, 0.5], scaled(7.5), 1, 0.1, true],
+    ['one with round caps under a line half as wide as PDFium\'s tenth, enlarged', [0, 0.5], scaled(7.5), 1, 0.05, false],
   ])('%s', (_name, dash, ctm, cap, width, accepted) => {
     expect(dashFault(dash, ctm, cap, width) === undefined).toBe(accepted);
   });

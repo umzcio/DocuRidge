@@ -40,7 +40,10 @@
  *     nothing to the signer, so the gap after such a dash must be long
  *     enough that PDFium's tenth is a twentieth of the line at most; with
  *     round or square caps, the way dotted lines are written, the tenth
- *     must be small beside the dot or under a quarter of a point;
+ *     must be no longer than the dot is wide (PDFium then draws each dot
+ *     of the signer's line up to twice as long, a dotted line in both, as
+ *     for the `stroke-dasharray="0 0.8"` of an SVG shown several times its
+ *     size), or under a quarter of a point;
  *   - text stroked under a dash pattern, unless pdf.js draws its glyphs at
  *     the scale the dashes are measured in: pdf.js strokes text on a canvas
  *     scaled by the text matrix and by the font size it could not ask the
@@ -103,7 +106,7 @@ const FINE_DASH_SHARE = 0.25;
 const PDFIUM_ZERO_DASH = 0.1;
 /** The most of a line PDFium's zero-length dashes may come to, where pdf.js draws none. */
 const ZERO_DASH_SHARE = 0.05;
-/** How long, in points, or what share of the line width, PDFium's zero-length dash may be beside the dot pdf.js draws. */
+/** How long, in points, PDFium's zero-length dash may be beside the dot pdf.js draws, whatever the line's width. */
 const ZERO_DASH_LENGTH = 0.25;
 /** The font sizes pdf.js asks the browser for as they are; it scales the canvas for any other. */
 const BROWSER_FONT_SIZES = [16, 100] as const;
@@ -149,7 +152,7 @@ export function dashFault(dash: readonly unknown[], ctm: Matrix, cap: number, wi
     return PDFIUM_ZERO_DASH <= ZERO_DASH_SHARE * (PDFIUM_ZERO_DASH + gap) ? undefined : 'a dash of no length, which only PDFium draws';
   }
   const drawn = PDFIUM_ZERO_DASH * most;
-  return drawn <= ZERO_DASH_LENGTH || drawn <= ZERO_DASH_LENGTH * Math.abs(width) * least
+  return drawn <= ZERO_DASH_LENGTH || drawn <= Math.abs(width) * least
     ? undefined : 'a dash of no length, which PDFium draws longer than the dot pdf.js makes of it';
 }
 
