@@ -308,10 +308,15 @@ export function backgroundShownBySh(doc: PDFDocument, dict: PDFDict): boolean {
 const RADIAL_TOUCHING = 1e-6;
 /**
  * The least an axial shading's axis may be long, and a cone's wider circle
- * across, in the shading's own units: sixteen times what Skia, which draws
- * the signing page's canvas, takes for no length at all (2^-15).
+ * across, in the shading's own units: three times what Skia, which draws
+ * the signing page's canvas, takes for no length at all (2^-15), and twice
+ * the length from which the two viewers were seen to paint alike
+ * (0.00005; at 0.00002 pdf.js paints one colour all over). Chrome writes
+ * an SVG's gradient in the SVG's own units, with the scale in the
+ * pattern's /Matrix: an axis of 0.0002 for a drawing in metres, three
+ * points long on the page.
  */
-const MIN_SHADING_EXTENT = 5e-4;
+const MIN_SHADING_EXTENT = 1e-4;
 /** And the least for each unit of its largest coordinate: 32 steps of the float the canvas keeps a coordinate in. */
 const MIN_SHADING_EXTENT_SHARE = 2 ** -18;
 /** How far above 0 a /CalRGB space's /BlackPoint may be: pdf.js then moves no colour by half a step of 255 for it, and PDFium never reads it. */

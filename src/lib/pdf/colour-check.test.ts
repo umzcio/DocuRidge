@@ -151,8 +151,9 @@ describe('axial and radial shadings whose /Domain or /Background viewers read di
     return doc.context.obj(dict as never);
   };
   /** The square filled with a shading pattern of the shading `shading` gives. */
-  const asPattern = (shading: (doc: PDFDocument) => unknown): ColourCase => (doc) => ({
-    content: `/Pattern cs /P0 scn ${FILL_SQUARE}`, resources: { Pattern: { P0: { PatternType: 2, Shading: shading(doc) } } },
+  const asPattern = (shading: (doc: PDFDocument) => unknown, matrix?: number[]): ColourCase => (doc) => ({
+    content: `/Pattern cs /P0 scn ${FILL_SQUARE}`,
+    resources: { Pattern: { P0: { PatternType: 2, Shading: shading(doc), ...(matrix ? { Matrix: matrix } : {}) } } },
   });
   it.each<[string, ColourCase]>([
     ['an axial /Domain [1 0], which pdf.js paints nothing for', shadingCase(axialShading({ Domain: [1, 0] }))],
@@ -203,6 +204,16 @@ describe('axial and radial shadings whose /Domain or /Background viewers read di
     ['a cone between circles that stand apart, extended past the second only', shadingCase(radial({ Coords: [140, 200, 30, 260, 200, 300], Extend: [PDFBool.False, PDFBool.True] }))],
   ])('accepts a radial shading between %s', async (_name, build) => {
     expect((await upload(build)).ok).toBe(true);
+  });
+
+  // Chrome and Firefox write an SVG's gradient in the SVG's own units and put the scale in the pattern's
+  // /Matrix: an axis a few ten-thousandths of a unit long is points long on the page, and both paint it alike.
+  it.each<[string, ColourCase]>([
+    ['0.0002 of a unit long, as Chrome writes a gradient of a drawing in metres', asPattern(axialShading({ Coords: [0.00100000005, 0, 0.00120000006, 0] }), [14999.998, 0, 0, -14999.998, 42.75, 697.5])],
+    ['0.0001 long, as it writes one a ten-thousandth of its box wide', asPattern(axialShading({ Coords: [0.5, 0, 0.50010002, 0] }), [97.5, 0, 0, -60, 100, 300])],
+  ])('accepts an axial shading whose axis is %s', async (_name, build) => {
+    expect((await upload(build)).ok).toBe(true);
+    expect(await drawsAlike(build)).toBe('ok');
   });
 
   // What `sh` makes of a /Background is a rule of the content that runs it.
