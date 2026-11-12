@@ -191,6 +191,39 @@ describe('assertResourcesDrawAlike: soft masks', () => {
     expect(await refusal(softMask(mask))).toBe(expected);
   });
 
+  // pdf.js runs a /G that has no /Resources against those of the content
+  // that set the mask; PDFium against the page's own, which in a canonical
+  // copy list only the form that holds the page's content.
+  describe('a /G with no /Resources of its own', () => {
+    const group = (doc: PDFDocument, content: string, extra: Record<string, unknown> = {}) =>
+      stream(doc, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 10, 10], Group: { S: 'Transparency' }, ...extra }, content);
+    it.each<[string, string, string]>([
+      ['paths in a device colour', '1 g 0 0 10 10 re f', 'ok'],
+      ['nothing', '', 'ok'],
+      ['a form', '/W Do', 'draw'],
+      ['an image', 'q 10 0 0 10 0 0 cm /Im0 Do Q', 'draw'],
+      ['a shading', '/Sh sh', 'draw'],
+      ['an ExtGState', '/GS1 gs 1 g 0 0 10 10 re f', 'draw'],
+      ['a colour space', '/CS0 cs 1 sc 0 0 10 10 re f', 'draw'],
+      ['a pattern', '/Pattern cs /P0 scn 0 0 10 10 re f', 'draw'],
+      ['a font', 'BT /F1 12 Tf (a) Tj ET', 'draw'],
+      ['text in the font set before it', 'BT (a) Tj ET', 'draw'],
+      ['an inline image in a named colour space', 'BI /W 1 /H 1 /BPC 8 /CS /CS0 ID x EI', 'draw'],
+      ['an operand of the wrong kind, where pdf.js stops reading', '(1) g /W Do', 'draw'],
+    ])('that runs %s', async (_name, content, expected) => {
+      expect(await refusal(softMask((doc) => ({ S: 'Luminosity', G: group(doc, content) })))).toBe(expected);
+    });
+
+    it('accepts the same names when the /G has a /Resources dictionary, where both look and nowhere else', async () => {
+      expect(await refusal(softMask((doc) => ({ S: 'Luminosity', G: group(doc, '/W Do', { Resources: {} }) })))).toBe('ok');
+      expect(await refusal(softMask((doc) => ({ S: 'Luminosity', G: group(doc, '/W Do', { Resources: { XObject: { W: form(doc) } } }) })))).toBe('ok');
+    });
+
+    it('refuses a /Resources that is no dictionary, which pdf.js takes for one', async () => {
+      expect(await refusal(softMask((doc) => ({ S: 'Luminosity', G: group(doc, '1 g 0 0 10 10 re f', { Resources: 'x' }) })))).toBe('draw');
+    });
+  });
+
   it('finds a soft mask in a soft mask\'s /G resources', async () => {
     expect(await refusal(softMask((doc) => ({
       S: 'Alpha',

@@ -30,7 +30,9 @@
  *     /S /Alpha or /Luminosity (pdf.js drops the whole `gs` without one);
  *     /G a Form XObject with a /Group dictionary of /S /Transparency
  *     (pdf.js paints a group-less /G as content and masks nothing, PDFium
- *     masks with it); a group colour space (/CS) only /DeviceGray,
+ *     masks with it), which without a /Resources dictionary of its own
+ *     names no resource (pdf.js would look in those of the content that
+ *     set the mask, PDFium in the page's); a group colour space (/CS) only /DeviceGray,
  *     /DeviceRGB or /DeviceCMYK, the spaces both read the same way; a
  *     backdrop (/BC) only of numbers, one per component of that space, or,
  *     with no /CS, all zero (pdf.js reads it as RGB, PDFium ignores it and
@@ -77,7 +79,8 @@
  * visited, so resources of forms, patterns, Type3 fonts and soft masks are
  * checked as well as a page's. `assertResourcesDrawAlike` decodes only
  * tiling pattern cells (with the forms and glyphs that run against their
- * resources), sampled functions, ICC profiles and calculator programs,
+ * resources), the /G of a soft mask that has no /Resources, sampled
+ * functions, ICC profiles and calculator programs,
  * which are small (run it under a decode budget);
  * `assertImagesDecodeAlike` decodes images, and runs where that is paid for.
  * copy-checks.ts says where each runs, and in what order with the other
@@ -96,7 +99,7 @@ import { assertColourResourcesDrawAlike } from './colour-check';
 import { predictorUndoneAlike } from './content-lexer';
 import { PdfDecodeLimitError, withPdfDecodeBudgetUsage } from './decode-limits';
 import { geometryFault } from './geometry-check';
-import { tilingCellResourceFault, type CategoryCache } from './pattern-resources';
+import { categoriesOf, tilingCellResourceFault, type CategoryCache } from './pattern-resources';
 import { ResourceDrawError, decodedAsPdfjs, dictionaryOf, everyDictionary, isPdfWhiteSpace, isPlainDict } from './pdf-values';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { SourcePolicyError } from './source-policy';
@@ -1005,6 +1008,25 @@ export function assertResourcesDrawAlike(doc: PDFDocument): void {
     const group = resolve(g.dict.get(N('Group')));
     if (!isPlainDict(group) || resolve(group.get(N('S'))) !== N('Transparency')) {
       throw new ResourceDrawError('A soft mask\'s /G has no transparency group');
+    }
+    // A /G with no /Resources of its own. pdf.js runs it against the
+    // resources of the content that set the mask; PDFium, which draws the
+    // mask apart, against the page's own. In a canonical copy those are
+    // not the same dictionary: the page's content sits in a form of its
+    // own (page-content.ts, `isolatePageContents`) and the page lists only
+    // that form, so a /G that runs `/W Do`, with /W a white form of the
+    // uploaded page, masks nothing for the signer and everything in
+    // Chrome, in the copy alone. Nor are they the same where the mask is
+    // set inside any form that has resources. So such a /G may name no
+    // resource (and show no text, in a font it would have to be handed);
+    // one with a /Resources dictionary is read against that by both.
+    const own = g.dict.get(N('Resources'), true);
+    if (own === undefined) {
+      const named = categoriesOf(doc, g, cellCategories);
+      if (!named) throw new ResourceDrawError('A soft mask\'s /G cannot be read as pdf.js reads it');
+      if (named.size > 0) throw new ResourceDrawError('A soft mask\'s /G names resources but has no /Resources of its own');
+    } else if (!isPlainDict(resolve(own))) {
+      throw new ResourceDrawError('A soft mask\'s /G has a /Resources that is not a dictionary');
     }
     let components: number | undefined;
     if (group.get(N('CS')) !== undefined) {

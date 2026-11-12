@@ -418,6 +418,52 @@ describe('a tiling pattern cell that names the page\'s resources is refused (pat
   });
 });
 
+describe('a soft mask whose /G has no /Resources may name none (resource-check.ts)', () => {
+  /** The black square under a luminosity mask whose /G runs `group` against `own` (no /Resources at all when undefined). */
+  const masked = (group: string, own: ((doc: PDFDocument) => Record<string, unknown>) | undefined, page: (doc: PDFDocument) => Record<string, unknown>) =>
+    (doc: PDFDocument): Scene => ({
+      content: `/GS0 gs ${BLACK_SQUARE}`,
+      resources: { ...page(doc), ExtGState: { GS0: softMaskState(doc, group, own ? { Resources: own(doc) } : {}) } },
+    });
+  const whitePage = (doc: PDFDocument) => formOf(doc, '1 g 0 0 600 800 re f');
+  /** A white pixel as an Image XObject. */
+  const whitePixel = (doc: PDFDocument) => streamOf(doc, new Uint8Array([255]), {
+    Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8,
+  });
+
+  it.each<[string, (doc: PDFDocument) => Scene]>([
+    // pdf.js finds /W among the resources of the content that set the mask
+    // and shows the square; PDFium looks in the page's own, which in the
+    // copy list only the form holding the page's content, and masks it out.
+    ['a white form only the page lists', masked('/W Do', undefined, (doc) => ({ XObject: { W: whitePage(doc) } }))],
+    ['a white image only the page lists', masked('q 600 0 0 800 0 0 cm /Im0 Do Q', undefined, (doc) => ({ XObject: { Im0: whitePixel(doc) } }))],
+  ])('refuses a /G that runs %s, at upload and at any seal', async (_name, build) => {
+    const attack = await scenePdf(build);
+    expect(await squareInk(attack)).toBeGreaterThan(0.99);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
+  });
+
+  it('refuses the reverse, a /G that hides in pdf.js what PDFium shows', async () => {
+    // A white fill, then a black form only the page lists: all masked to pdf.js, nothing masked to PDFium.
+    const attack = await scenePdf(masked(`${MASK_ALL} /B Do`, undefined, (doc) => ({ XObject: { B: formOf(doc, '0 g 0 0 600 800 re f') } })));
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+  });
+
+  it('refuses a /G that sets an ExtGState of the page\'s', async () => {
+    const attack = await scenePdf(masked(`/GS1 gs ${MASK_ALL}`, undefined, () => ({ ExtGState: { GS1: { Type: 'ExtGState', ca: 0 } } })));
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+  });
+
+  it('accepts a /G that runs a form of its own /Resources, and one that names nothing', async () => {
+    const own = ok(await upload(masked('/W Do', (doc) => ({ XObject: { W: whitePage(doc) } }), () => ({}))));
+    expect(await squareInk(own.bytes)).toBeGreaterThan(0.99);
+    expect(await sealRefuses(own.bytes, true)).toBe(false);
+    const plain = ok(await upload(masked(MASK_ALL, undefined, () => ({}))));
+    expect(await squareInk(plain.bytes)).toBeGreaterThan(0.99);
+  });
+});
+
 describe('a soft mask set inside a text object may not run a text object of its own (page-content.ts)', () => {
   // pdf.js runs a soft mask's /G in line at the `gs` that sets it, on the
   // caller's canvas state: a `BT ... ET` in it applies, and uses up, the

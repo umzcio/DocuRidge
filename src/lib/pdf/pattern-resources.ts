@@ -35,7 +35,7 @@ const RESOURCES = N('Resources');
 export type CategoryCache = Map<PDFStream, Set<ResourceCategory> | undefined>;
 
 /** The categories `stream`'s content names, or undefined when it cannot be decoded or read as pdf.js does. */
-function categoriesOf(doc: PDFDocument, stream: PDFStream, cache: CategoryCache): Set<ResourceCategory> | undefined {
+export function categoriesOf(doc: PDFDocument, stream: PDFStream, cache: CategoryCache): Set<ResourceCategory> | undefined {
   if (cache.has(stream)) return cache.get(stream);
   const bytes = decodedAsPdfjs(doc, stream);
   const categories = bytes && resourceCategoriesUsed(bytes);
