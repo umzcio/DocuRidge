@@ -8,7 +8,7 @@
  * (pypdfium2); the reader tests (font-*.test.ts) pin it.
  */
 import { describe, expect, it } from 'vitest';
-import { PDFArray, PDFDict, PDFDocument, PDFName, type PDFRef } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFString, type PDFRef } from 'pdf-lib';
 import { canonicalizeUploadedPdf } from './canonicalize';
 import { SealedContentStructureError } from './page-tree';
 import { PDFJS_CHARSTRING_OPERANDS_SHORT, PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
@@ -894,6 +894,63 @@ describe('text in an embedded font pdf.js falls back from is refused where the p
   it('accepts such a font that shows no text', async () => {
     const fonts: Fonts = (doc) => ({ Font: { F1: simpleTrueTypeFont(doc, withLocFormat(program({ 0x31: 1 }, [trueTypeBox()]), 2, true)), F2: boxTextFont(doc) } });
     expect(await verdict('BT /F1 100 Tf /F2 100 Tf 100 500 Td (A) Tj ET', fonts)).toMatchObject(accepted);
+  });
+});
+
+describe('text in a font pdf.js could not load is refused where a viewer would draw it', () => {
+  // When pdf.js cannot make a font of a dictionary at all it draws nothing
+  // for text in it, and only warns; PDFium draws the glyphs of the embedded
+  // program. The signer reads a blank where Chrome shows a line.
+  const object = (doc: PDFDocument, entries: Record<string, unknown>) => doc.context.register(doc.context.obj(entries as never));
+  const program = () => trueTypeFont([EMPTY, trueTypeBox()], { cmap: { 65: 1 } });
+  const composite = (encoding: unknown, ordering: string, extra: Record<string, unknown> = {}): Fonts => (doc) => {
+    const descendant = object(doc, {
+      Type: 'Font', Subtype: 'CIDFontType2', BaseFont: 'FixTT', DW: 1000, CIDToGIDMap: 'Identity',
+      CIDSystemInfo: { Registry: PDFString.of('Adobe'), Ordering: PDFString.of(ordering), Supplement: 2 },
+      FontDescriptor: object(doc, {
+        Type: 'FontDescriptor', FontName: 'FixTT', Flags: 4, FontBBox: [0, -200, 1000, 800], ItalicAngle: 0, Ascent: 800, Descent: -200,
+        CapHeight: 700, StemV: 80, FontFile2: doc.context.register(doc.context.stream(program())),
+      }),
+    });
+    return { Font: { F1: object(doc, { Type: 'Font', Subtype: 'Type0', BaseFont: 'FixTT', Encoding: encoding, DescendantFonts: [descendant], ...extra }) } };
+  };
+  // A simple TrueType font with no /BaseFont and no /FontName: "invalid font name" to pdf.js, a font like any other to PDFium.
+  const nameless: Fonts = (doc) => {
+    const font = simpleTrueTypeFont(doc, program());
+    const dict = doc.context.lookup(font, PDFDict);
+    dict.delete(PDFName.of('BaseFont'));
+    doc.context.lookup(dict.get(PDFName.of('FontDescriptor')), PDFDict).delete(PDFName.of('FontName'));
+    return { Font: { F1: font } };
+  };
+  const hex = (operators = '') => `0 g BT ${operators} /F1 100 Tf 1 0 0 1 100 500 Tm <0001> Tj ET`;
+
+  it.each<[string, string, Fonts]>([
+    // The signing page gives pdf.js no CMap files, so a predefined CMap is one it cannot load.
+    ['a composite font under the predefined CMap /UniGB-UCS2-H', hex(), composite('UniGB-UCS2-H', 'GB1')],
+    // And without a /ToUnicode it asks for the collection's own, to tell the characters.
+    ['an /Identity-H font of the Adobe-Korea1 collection with no /ToUnicode', hex(), composite('Identity-H', 'Korea1')],
+    ['one of the Adobe-Japan1 collection', hex(), composite('Identity-H', 'Japan1')],
+    ['a simple TrueType font with no name', show('(A)'), nameless],
+    ['such text stroked', hex('1 Tr'), composite('UniGB-UCS2-H', 'GB1')],
+    ['such text as a clip', `q ${hex('7 Tr')} 0 0 600 800 re f Q`, composite('UniGB-UCS2-H', 'GB1')],
+  ])('refuses %s', async (_name, content, fonts) => {
+    const result = await verdict(content, fonts);
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/a font pdf\.js could not load/);
+    expect(await sealOne(await olderCopy(result.bytes)).catch((e: unknown) => e)).toBeInstanceOf(SealedContentStructureError);
+  });
+
+  it.each<[string, string, Fonts]>([
+    // A scan's text layer: no viewer draws it, in whatever font it is.
+    ['invisible text in such a font, as a scan\'s text layer is', hex('3 Tr'), composite('UniGB-UCS2-H', 'GB1')],
+    ['such a font that no text is shown in', '0 g 100 100 200 200 re f', composite('UniGB-UCS2-H', 'GB1')],
+    ['the same collection with a /ToUnicode, which pdf.js loads', hex(), (doc) => composite('Identity-H', 'Japan1', {
+      ToUnicode: doc.context.register(doc.context.stream('/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Adobe-Identity-UCS def /CMapType 2 def\n'
+        + '1 begincodespacerange <0000> <FFFF> endcodespacerange\n1 beginbfchar\n<0001> <0041>\nendbfchar\nendcmap end end')),
+    })(doc)],
+    ['the simple font with its names', show('(A)'), (doc) => ({ Font: { F1: simpleTrueTypeFont(doc, program()) } })],
+  ])('accepts %s', async (_name, content, fonts) => {
+    expect(await verdict(content, fonts)).toMatchObject(accepted);
   });
 });
 

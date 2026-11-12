@@ -1100,6 +1100,17 @@ export class PdfjsFontCheck {
     const hasOutlines = font !== null && !font.isType3Font && !font.missingFile && font.data instanceof Uint8Array && font.data.length > 0;
     // Any mode but fill, stroke, both or neither adds the text to the clip in pdf.js.
     const { mode } = state;
+    // A font pdf.js could not make of its dictionary at all (a predefined
+    // CMap it has no file for, a composite font whose characters it
+    // cannot tell without one, a font with no name): the worker hands the
+    // page the error's text in the font's place, and no glyph for any
+    // code, so nothing is drawn and nothing clipped to, where PDFium
+    // draws the program's glyphs, or a font of its own. Invisible text
+    // (mode 3, a scan's text layer) no viewer draws.
+    if (typeof value === 'string' && mode !== 3) {
+      this.find('font_glyph_differs', `text shown in a font pdf.js could not load, and draws nothing for, where other viewers draw its glyphs [${value.slice(0, 120)}]`);
+      return false;
+    }
     const clips = !(mode === 0 || mode === 1 || mode === 2 || mode === 3);
     if (clips && font?.isType3Font) {
       this.find('clip_text_without_outlines', `text shown in clipping mode ${String(mode)} in a Type3 font`);
