@@ -459,6 +459,70 @@ describe('a shown code pdf.js has no glyph for is refused when the font program 
   });
 });
 
+// Both viewers find a simple TrueType font's glyphs through its `cmap`,
+// each by rules of its own: which subtable, and under which key. Each case
+// here was drawn by PDFium (pypdfium2) as told, and by pdf.js 4.10.38 in
+// Chromium the other way.
+describe('a code of a simple TrueType font must find one glyph in pdf.js and in PDFium', () => {
+  const SMALL = [100, 0, 300, 200] as const;
+  const BIG = trueTypeBox();
+  type Subtables = NonNullable<Parameters<typeof trueTypeFont>[1]>['subtables'];
+  const font = (glyphs: Uint8Array[], subtables: Subtables, over: Parameters<typeof simpleTrueTypeFont>[2] = {}, names?: Record<number, string>): Fonts => (doc) =>
+    ({ Font: { F1: simpleTrueTypeFont(doc, trueTypeFont(glyphs, { subtables, ...(names ? { names } : {}) }), over) } });
+  const SYMBOLIC = { flags: 4, encoding: null };
+
+  it.each<[string, string, Fonts, RegExp]>([
+    // PDFium reads a symbol subtable under the code in F100 and F200 as well as F000; pdf.js folds only F000.
+    ['a symbolic font whose glyph is at F100 + the code', '(A)', font([EMPTY, BIG], [{ platform: 3, encoding: 0, map: { 0xf141: 1 } }], SYMBOLIC), /no glyph for a shown code/],
+    ['one whose glyph is at F200 + the code', '(A)', font([EMPTY, BIG], [{ platform: 3, encoding: 0, map: { 0xf241: 1 } }], SYMBOLIC), /no glyph for a shown code/],
+    // Both read a Macintosh subtable under the Mac OS Roman code of the name's character: 0x8E for eacute, which is unmapped, so PDFium draws glyph 0.
+    ['a font whose Macintosh subtable holds an empty glyph at the code and none at the name\'s', '(\\351)',
+      font([BIG, EMPTY], [{ platform: 1, encoding: 0, map: { 0xe9: 1 } }]), /no glyph for a shown code/],
+    // The name's glyph is not in the subtable: PDFium reads it again under what /ToUnicode gives the code.
+    ['a font whose /ToUnicode leads PDFium to a glyph the name does not', '(A)',
+      font([EMPTY, BIG], [{ platform: 3, encoding: 1, map: { 0x42: 1 } }], { toUnicode: { 0x41: 0x42 } }), /no glyph for a shown code/],
+    // A symbolic font that names /WinAnsiEncoding: pdf.js reads the subtable under the code, PDFium under the name's character.
+    ['a symbolic font in /WinAnsiEncoding with an empty glyph at the code and another at the name\'s character', '(\\200)',
+      font([EMPTY, BIG, EMPTY], [{ platform: 3, encoding: 1, map: { 0x80: 2, 0x20ac: 1 } }], { flags: 4 }), /no glyph for a shown code/],
+    ['the same with a small glyph at the code and a large one at the name\'s character', '(\\200)',
+      font([EMPTY, BIG, trueTypeBox(SMALL)], [{ platform: 3, encoding: 1, map: { 0x80: 2, 0x20ac: 1 } }], { flags: 4 }), /PDFium's own lookup finds another glyph/],
+    ['the same the other way round', '(\\200)',
+      font([EMPTY, BIG, trueTypeBox(SMALL)], [{ platform: 3, encoding: 1, map: { 0x80: 1, 0x20ac: 2 } }], { flags: 4 }), /PDFium's own lookup finds another glyph/],
+    // FreeType makes a Unicode subtable of the glyph names of a program that has none, and PDFium reads that one.
+    ['a font whose glyph names give the code another glyph than its Macintosh subtable', '(A)',
+      font([EMPTY, BIG, trueTypeBox(SMALL)], [{ platform: 1, encoding: 0, map: { 0x41: 1 } }], {}, { 2: 'A' }), /PDFium's own lookup finds another glyph/],
+    // PDFium reads a TrueType program under another /Subtype by that kind of font's rules.
+    ['a TrueType program in a /Type1 font dictionary', '(A)', font([EMPTY, BIG], [{ platform: 3, encoding: 1, map: { 0x41: 1 } }], { subtype: 'Type1' }), /not \/TrueType/],
+  ])('refuses %s', async (_name, text, resources, detail) => {
+    const result = await verdict(show(text), resources);
+    expect(result).toMatchObject(refused);
+    expect(result.detail).toMatch(detail);
+    expect(await sealOne(await olderCopy(result.bytes)).catch((e: unknown) => e)).toBeInstanceOf(SealedContentStructureError);
+  });
+
+  it.each<[string, string, Fonts]>([
+    ['a symbolic font whose glyph is at F000 + the code, which both fold', '(A)', font([EMPTY, BIG], [{ platform: 3, encoding: 0, map: { 0xf041: 1 } }], SYMBOLIC)],
+    ['a symbolic font whose glyph is at the code', '(A)', font([EMPTY, BIG], [{ platform: 3, encoding: 0, map: { 0x41: 1 } }], SYMBOLIC)],
+    ['a font whose Macintosh subtable holds the glyph at the name\'s Mac OS Roman code', '(\\351)', font([EMPTY, BIG], [{ platform: 1, encoding: 0, map: { 0x8e: 1 } }])],
+    // macOS writes these: /MacRomanEncoding over a Macintosh subtable, the glyphs named in `post`.
+    ['a font in /MacRomanEncoding whose glyph names and Macintosh subtable agree', '(A\\216)',
+      font([EMPTY, BIG, trueTypeBox(SMALL)], [{ platform: 1, encoding: 0, map: { 0x41: 1, 0x8e: 2 } }], { encoding: 'MacRomanEncoding' }, { 1: 'A', 2: 'eacute' })],
+    ['a font whose /ToUnicode gives the code the character its name stands for', '(A)',
+      font([EMPTY, BIG], [{ platform: 3, encoding: 1, map: { 0x41: 1 } }], { toUnicode: { 0x41: 0x41 } })],
+    ['a font with no glyph for the code, by its name or by /ToUnicode, and an empty glyph 0', '(AB)',
+      font([EMPTY, BIG], [{ platform: 3, encoding: 1, map: { 0x41: 1 } }], { toUnicode: { 0x41: 0x41, 0x42: 0x43 } })],
+    ['a symbolic font in /WinAnsiEncoding whose code and name\'s character give one glyph', '(\\200A)',
+      font([EMPTY, BIG], [{ platform: 3, encoding: 1, map: { 0x80: 1, 0x20ac: 1, 0x41: 1 } }], { flags: 4 })],
+    ['two glyphs of one outline where the two viewers part', '(\\200)',
+      font([EMPTY, BIG, BIG], [{ platform: 3, encoding: 1, map: { 0x80: 2, 0x20ac: 1 } }], { flags: 4 })],
+    ['a symbolic font with no /Encoding and a Unicode subtable, read under the code by both', '(A)', font([EMPTY, BIG], [{ platform: 3, encoding: 1, map: { 0x41: 1 } }], SYMBOLIC)],
+    ['a nonsymbolic font with /Differences that name the glyph', '(A)',
+      font([EMPTY, BIG], [{ platform: 3, encoding: 1, map: { 0x20ac: 1 } }], { encoding: { Type: 'Encoding', BaseEncoding: 'WinAnsiEncoding', Differences: [65, 'Euro'] } })],
+  ])('accepts %s', async (_name, text, resources) => {
+    expect(await verdict(show(text), resources)).toMatchObject(accepted);
+  });
+});
+
 describe('painting under a clip of text in a font pdf.js has no outlines for is refused', () => {
   /** Clip to a large glyph, then fill the page: pdf.js clips everything away, PDFium fills the glyph. */
   const CLIP = 'q BT 7 Tr /F1 600 Tf 1 0 0 1 20 200 Tm (W) Tj ET 0 g 0 0 600 800 re f Q';

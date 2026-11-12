@@ -63,12 +63,20 @@ export function trueTypeComposite(component: number, contours = -1): Uint8Array 
  * - `cmap` maps character codes to glyphs, for use as a simple font; a
  *   CID-keyed font needs none. `macCmap` adds a Macintosh subtable
  *   (format 0) with a mapping of its own.
+ * - `subtables` writes the `cmap` out subtable by subtable instead, in the
+ *   order given: each a platform, an encoding and a mapping (format 4, or
+ *   format 0 for platform 1).
+ * - `names` names glyphs in a `post` table of format 2 (the rest are
+ *   `.notdef`); without it the table is of format 3, which names none.
  * - `bearings` replaces the left side bearings, which are otherwise each
  *   glyph's `xMin`, as font tools write them.
  */
 export function trueTypeFont(
   glyphs: Uint8Array[],
-  options: { loca?: number[]; cmap?: Record<number, number>; macCmap?: Record<number, number>; bearings?: number[] } = {},
+  options: {
+    loca?: number[]; cmap?: Record<number, number>; macCmap?: Record<number, number>; bearings?: number[];
+    subtables?: Array<{ platform: number; encoding: number; map: Record<number, number> }>; names?: Record<number, string>;
+  } = {},
 ): Uint8Array {
   const padded = glyphs.map((glyph) => bytes(glyph, new Array<number>((4 - (glyph.length % 4)) % 4).fill(0)));
   const offsets = [0];
@@ -92,20 +100,39 @@ export function trueTypeFont(
     glyf: bytes(...padded),
     post: bytes(u32(0x00030000), new Array<number>(28).fill(0)),
   };
-  if (options.cmap) {
-    // One format 4 subtable for Windows Unicode: a segment per code, then the closing one.
-    const codes = Object.keys(options.cmap).map(Number).sort((a, b) => a - b);
-    const segments = [...codes.map((code) => ({ code, delta: (options.cmap![code]! - code) & 0xffff })), { code: 0xffff, delta: 1 }];
+  // A format 4 subtable: a segment per code, then the closing one.
+  const format4 = (map: Record<number, number>) => {
+    const codes = Object.keys(map).map(Number).sort((a, b) => a - b);
+    const segments = [...codes.map((code) => ({ code, delta: (map[code]! - code) & 0xffff })), { code: 0xffff, delta: 1 }];
     const n = segments.length;
-    const subtable = bytes(
+    return bytes(
       u16(4), u16(16 + n * 8), u16(0), u16(n * 2), u16(0), u16(0), u16(0),
       segments.flatMap((s) => u16(s.code)), u16(0),
       segments.flatMap((s) => u16(s.code)),
       segments.flatMap((s) => u16(s.delta)),
       segments.flatMap(() => u16(0)),
     );
+  };
+  const format0 = (map: Record<number, number>) => bytes(u16(0), u16(262), u16(0), Array.from({ length: 256 }, (_, code) => map[code] ?? 0));
+  if (options.names) {
+    const own = Object.values(options.names);
+    const indices = Array.from({ length: count }, (_, glyph) => (options.names![glyph] === undefined ? 0 : 258 + own.indexOf(options.names![glyph]!)));
+    tables.post = bytes(u32(0x00020000), new Array<number>(28).fill(0), u16(count), indices.flatMap(u16), own.flatMap((name) => [name.length, ...ascii(name)]));
+  }
+  if (options.subtables) {
+    const data = options.subtables.map((subtable) => (subtable.platform === 1 ? format0(subtable.map) : format4(subtable.map)));
+    let at = 4 + 8 * data.length;
+    const records = options.subtables.flatMap((subtable, i) => {
+      const record = [...u16(subtable.platform), ...u16(subtable.encoding), ...u32(at)];
+      at += data[i]!.length;
+      return record;
+    });
+    tables.cmap = bytes(u16(0), u16(data.length), records, ...data);
+  } else if (options.cmap) {
+    // One format 4 subtable for Windows Unicode.
+    const subtable = format4(options.cmap);
     if (options.macCmap) {
-      const mac = bytes(u16(0), u16(262), u16(0), Array.from({ length: 256 }, (_, code) => options.macCmap![code] ?? 0));
+      const mac = format0(options.macCmap);
       tables.cmap = bytes(u16(0), u16(2), u16(1), u16(0), u32(20), u16(3), u16(1), u32(20 + mac.length), mac, subtable);
     } else {
       tables.cmap = bytes(u16(0), u16(1), u16(3), u16(1), u32(12), subtable);
@@ -378,11 +405,24 @@ export function cidTrueTypeFont(doc: Doc, program: Uint8Array, cidToGid?: number
   return object(doc, { Type: 'Font', Subtype: 'Type0', BaseFont: 'FixTT', Encoding: 'Identity-H', DescendantFonts: [descendant] });
 }
 
-/** A simple font over a TrueType program with a `cmap`: the code of a mapped character shows its glyph. */
-export function simpleTrueTypeFont(doc: Doc, program: Uint8Array): PDFRef {
+/**
+ * A simple font over a TrueType program with a `cmap`: the code of a mapped
+ * character shows its glyph. Nonsymbolic and in /WinAnsiEncoding, unless
+ * `over` gives other /Flags, another /Encoding (`null` for none) or a
+ * /ToUnicode that maps codes to characters.
+ */
+export function simpleTrueTypeFont(
+  doc: Doc, program: Uint8Array, over: { flags?: number; encoding?: unknown; toUnicode?: Record<number, number>; subtype?: string } = {},
+): PDFRef {
+  const hex = (value: number, digits: number) => value.toString(16).toUpperCase().padStart(digits, '0');
+  const pairs = Object.entries(over.toUnicode ?? {}).map(([code, unicode]) => `<${hex(Number(code), 2)}> <${hex(unicode, 4)}>`);
+  const toUnicode = `/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Adobe-Identity-UCS def /CMapType 2 def\n`
+    + `1 begincodespacerange <00> <FF> endcodespacerange\n${pairs.length} beginbfchar\n${pairs.join('\n')}\nendbfchar\nendcmap end end`;
   return object(doc, {
-    Type: 'Font', Subtype: 'TrueType', BaseFont: 'FixTT', FirstChar: 32, LastChar: 126, Widths: new Array<number>(95).fill(1000),
-    Encoding: 'WinAnsiEncoding', FontDescriptor: descriptor(doc, 'FixTT', 32, { FontFile2: fontFile(doc, program) }),
+    Type: 'Font', Subtype: over.subtype ?? 'TrueType', BaseFont: 'FixTT', FirstChar: 0, LastChar: 255, Widths: new Array<number>(256).fill(1000),
+    ...(over.encoding === null ? {} : { Encoding: over.encoding ?? 'WinAnsiEncoding' }),
+    ...(over.toUnicode ? { ToUnicode: fontFile(doc, new TextEncoder().encode(toUnicode)) } : {}),
+    FontDescriptor: descriptor(doc, 'FixTT', over.flags ?? 32, { FontFile2: fontFile(doc, program) }),
   });
 }
 

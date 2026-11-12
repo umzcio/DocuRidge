@@ -52,7 +52,11 @@
  *   anything its author drew (`unmappedCodeDrawn`). The other way round,
  *   pdf.js draws the first glyph of a Type 1 program that has no `.notdef`
  *   for a code that names none, where FreeType draws an empty glyph of its
- *   own, so such a code is refused as well.
+ *   own, so such a code is refused as well;
+ * - and in a simple TrueType font, where each viewer finds a code's glyph
+ *   through the `cmap` by rules of its own, the glyph PDFium finds
+ *   (font-pdfium-glyph.ts) must be the one pdf.js drew, or one of the same
+ *   outline, and for a code pdf.js has no glyph for, one with no outline.
  *
  * The tolerances are fractions of an em, so each is held to the size a
  * glyph is shown at (GLYPH_TOLERANCE_SIZE): the walk follows the matrix
@@ -137,6 +141,7 @@ import {
   FONT_READ_STEP_BUDGET, FontProgramError, OP_CUBIC, OP_LINE, OP_MOVE, OP_QUAD, pathBox, type FontReadBudget, type GlyphBox,
   type GlyphPath, type Matrix,
 } from './font-outline';
+import { pdfiumSimpleTrueTypeGlyphs } from './font-pdfium-glyph';
 import { TrueTypeProgram, sfntFlavour, sfntGlyphCount, sfntTable, sfntUnitsPerEm } from './font-truetype';
 import { Type1Program } from './font-type1';
 import { latin1, withIncrementalUpdate, type UpdateObject } from './pdf-update';
@@ -1084,6 +1089,15 @@ export class PdfjsFontCheck {
       emptied: (gid) => (written ??= new TrueTypeProgram(data)).glyphOutline(gid, this.budget).path.length === 0,
       emptiedAny: () => (emptiedAny ??= repairEmptiedGlyphs(original.program, (written ??= new TrueTypeProgram(data)), this.budget)),
     };
+    // In a simple TrueType font PDFium finds a code's glyph by rules of its
+    // own (font-pdfium-glyph.ts): the glyph it draws must be the one pdf.js
+    // draws, or one of the same outline.
+    const pdfiumGlyph = original.kind === 'truetype' ? pdfiumGlyphs(this.doc, dicts, use.font, original.program) : undefined;
+    const sameOutline = (first: number, second: number): boolean => {
+      if (original.kind !== 'truetype' || first === second) return true;
+      const [a, b] = [original.program.glyphPath(first, this.budget), original.program.glyphPath(second, this.budget)];
+      return a.length === b.length && a.every((value, i) => value === b[i]);
+    };
     for (const { glyph, path, accentPath, asText, asPath, size } of use.glyphs.values()) {
       // How many times larger than GLYPH_TOLERANCE_SIZE the glyph is shown:
       // lengths are held to their tolerance divided by it, areas by its square.
@@ -1098,6 +1112,11 @@ export class PdfjsFontCheck {
           : dicts.map((dict) => unmappedCodeDrawn(this.doc, dict, use.font, original, glyph.originalCharCode, this.budget, repair)).find((what) => what !== null);
         if (drawnElsewhere) {
           this.find('font_glyph_differs', `pdf.js has no glyph for a shown code of a ${original.kind} font, where other viewers draw ${drawnElsewhere}`);
+          return;
+        }
+        // And the glyph PDFium finds for the code by its own rules must be one it draws nothing for, glyph 0 too.
+        if (pdfiumGlyph && !sameOutline(pdfiumGlyph(glyph.originalCharCode), -1)) {
+          this.find('font_glyph_differs', 'pdf.js has no glyph for a shown code of a truetype font, where PDFium draws the glyph its own lookup finds');
           return;
         }
         continue;
@@ -1126,7 +1145,11 @@ export class PdfjsFontCheck {
         glyphId = glyphIdOf(String.fromCodePoint(composed));
       }
       if (drawn === undefined) throw new FontProgramError('pdf.js built an outline that is not a path');
-      const { path: outline, matrix, browserShift, flex1AsPdfjs: variant } = source(glyphId);
+      const { path: outline, matrix, browserShift, flex1AsPdfjs: variant, index } = source(glyphId);
+      if (pdfiumGlyph && index !== undefined && !sameOutline(pdfiumGlyph(glyph.originalCharCode), index)) {
+        this.find('font_glyph_differs', `glyph ${index} of a truetype font: pdf.js draws it for a shown code for which PDFium's own lookup finds another glyph`);
+        return;
+      }
       const expected = bounded(pathBox(outline, matrix));
       const drawnBox = pathBox(drawn, IDENTITY);
       this.compared.glyphs++;
@@ -1395,6 +1418,31 @@ function unmappedCodeDrawn(
   return gid >= 0 && inked(gid) ? 'the glyph of the code\'s character identifier' : null;
 }
 
+/**
+ * For a simple TrueType font, the glyph PDFium draws for each code
+ * (font-pdfium-glyph.ts); undefined for a composite font, where the code's
+ * character identifier names the glyph in every viewer. `dicts` are the
+ * font dictionaries pdf.js draws as the font `font`, which are one font in
+ * everything a viewer reads.
+ */
+function pdfiumGlyphs(doc: PDFDocument, dicts: PDFDict[], font: PdfjsFont, program: TrueTypeProgram): ((code: number) => number) | undefined {
+  const dict = dicts[0];
+  if (!dict) throw new FontProgramError('a font dictionary that cannot be traced');
+  const subtype = dict.get(N('Subtype'));
+  const resolved = subtype instanceof PDFRef ? doc.context.lookup(subtype) : subtype;
+  if (resolved === N('Type0')) return undefined;
+  // PDFium reads a TrueType program under any other /Subtype by the rules of that kind of font, which are not worked out here.
+  if (resolved !== N('TrueType')) throw new FontProgramError('a TrueType font program in a font dictionary that is not /TrueType');
+  const subtables = subtablesOf(program.data);
+  if (!subtables) throw new FontProgramError('a TrueType font program with a cmap this reader does not follow');
+  const mapped = (code: number): number | undefined => {
+    const value = font.toUnicode?._map?.[code];
+    return typeof value === 'string' && value !== '' ? value.codePointAt(0) : undefined;
+  };
+  // Asked only of a font with a /ToUnicode, where pdf.js's map is the dictionary's own.
+  return pdfiumSimpleTrueTypeGlyphs(doc, dict, program.data, { subtables, glyphCount: program.glyphCount, toUnicode: mapped });
+}
+
 /** What pdf.js's repair of a TrueType program emptied, of the glyphs FreeType draws from the original. */
 interface Repair {
   /** Whether glyph `gid`, one with an outline in the original, has none in the font pdf.js wrote. */
@@ -1408,6 +1456,8 @@ interface SourceGlyph {
   path: GlyphPath;
   matrix: Matrix;
   browserShift: number;
+  /** The glyph's index in a TrueType program. */
+  index?: number;
   /** A CFF glyph's outline with `flex1` read as pdf.js's outline builder reads it. */
   flex1AsPdfjs?: () => GlyphPath;
 }
@@ -1437,6 +1487,7 @@ function glyphSource(original: Original, rewritten: Uint8Array, budget: FontRead
       path: program.glyphPath(originalGlyph(glyphId), budget),
       matrix,
       browserShift: -written.glyphOutline(glyphId, budget).origin / written.unitsPerEm,
+      index: originalGlyph(glyphId),
     });
   }
   if (original.kind === 'cff') {
