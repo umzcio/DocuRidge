@@ -198,6 +198,8 @@ const PDFJS_CONTENT_ERRORS: Record<PdfjsContentError['kind'], string> = {
   font_glyph_differs: 'pdf.js draws a glyph otherwise than its font program does in other viewers',
   font_glyph_unreadable: 'a glyph pdf.js draws cannot be compared with its font program',
   clip_text_without_outlines: 'pdf.js clips to text it has no outlines for otherwise than other viewers do',
+  dash_drawn_differently: 'pdf.js draws a dash pattern otherwise than other viewers do',
+  tiling_pattern_out_of_reach: 'pdf.js paints a tiling pattern at a size other viewers do not',
 };
 
 /** What `assertPdfjsDrawsAllContent` reports for an uncoloured pattern painted with no colour. */
@@ -457,20 +459,26 @@ async function settleDependencies(
   page: Awaited<ReturnType<Awaited<ReturnType<Pdfjs['getDocument']>['promise']>['getPage']>>,
   list: OperatorListIR,
   dependency: number,
-): Promise<OperatorListIR[]> {
+): Promise<Array<OperatorListIR & { type3Font: string }>> {
+  const ids: string[] = [];
   const settled: Promise<unknown>[] = [];
   list.fnArray.forEach((fn, i) => {
     if (fn !== dependency) return;
     for (const id of list.argsArray[i] as string[]) {
       const pool = id.startsWith('g_') ? page.commonObjs : page.objs;
+      ids.push(id);
       settled.push(pool.has(id) ? Promise.resolve(pool.get(id)) : new Promise((resolve) => pool.get(id, resolve)));
     }
   });
-  const glyphLists: OperatorListIR[] = [];
-  for (const object of await Promise.all(settled)) {
+  // Each glyph's list with the name of its font, by which the font rules
+  // find how large the page shows it.
+  const glyphLists: Array<OperatorListIR & { type3Font: string }> = [];
+  (await Promise.all(settled)).forEach((object, i) => {
     const glyphs = (object as { charProcOperatorList?: Record<string, OperatorListIR> } | null)?.charProcOperatorList;
-    if (glyphs) glyphLists.push(...Object.values(glyphs));
-  }
+    for (const glyph of glyphs ? Object.values(glyphs) : []) {
+      glyphLists.push({ fnArray: glyph.fnArray, argsArray: glyph.argsArray, type3Font: ids[i]! });
+    }
+  });
   return glyphLists;
 }
 

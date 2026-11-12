@@ -247,9 +247,12 @@ describe('a glyph the two fill differently inside one control box is refused', (
   });
 
   it('nor for text pdf.js draws from its own outline, which is where it reads the curve so', async () => {
-    const clip = 'q BT 7 Tr /F1 100 Tf 1 0 0 1 100 500 Tm (B) Tj ET 0 g 0 0 600 800 re f Q';
-    expect(await verdict(clip, cff(lifted(8)))).toMatchObject({ kind: 'font_glyph_differs', ...refused });
-    expect(await verdict(clip, cff(lifted(8, 0)))).toMatchObject(accepted);
+    const clip = (size: number) => `q BT 7 Tr /F1 ${size} Tf 1 0 0 1 100 500 Tm (B) Tj ET 0 g 0 0 600 800 re f Q`;
+    expect(await verdict(clip(100), cff(lifted(8)))).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    // The sliver alone, 0.008 em across, is on the page there: accepted at
+    // text size, where it is a twelfth of a point, and not at 100 points.
+    expect(await verdict(clip(10), cff(lifted(8, 0)))).toMatchObject(accepted);
+    expect(await verdict(clip(100), cff(lifted(8, 0)))).toMatchObject({ kind: 'font_glyph_differs', ...refused });
   });
 
   it('but not thin slats that add up to more than a sliver', async () => {
@@ -274,6 +277,57 @@ describe('a glyph the two fill differently inside one control box is refused', (
     expect(result.detail).toMatch(/fill different shapes, 0\.09\d* of an em square apart/);
     expect(await verdict(content, cff(tall('hintmask', Uint8Array.of(0xff))))).toMatchObject(accepted);
     expect(await verdict(content, cff([...type2Box(TALL), 'endchar']))).toMatchObject(accepted);
+  });
+});
+
+describe('a difference is measured at the size the glyph is shown', () => {
+  // The tolerances are fractions of an em. A hole 0.03 em a side, which
+  // pdf.js cuts and FreeType does not (see above), is inside them: a third
+  // of a point across at 10 points, and 90 points across at 3000.
+  const stems = new Array<number>(8).fill(10);
+  const holed: Charstring = [...stems, 'hstemhm', ...stems, 'hintmask', Uint8Array.of(0xff), ...type2Box(), 1, 2, 'hintmask', Uint8Array.of(14, 14),
+    300, -400, 'rmoveto', 0, 30, 'rlineto', 30, 0, 'rlineto', 0, -30, 'rlineto', 'endchar'];
+  const form = (doc: PDFDocument, content: string, extra: Record<string, unknown> = {}) => fontPageStream(doc, content, {
+    Type: 'XObject', Subtype: 'Form', BBox: [-10000, -10000, 10000, 10000], Resources: cff(holed)(doc), ...extra,
+  });
+  const fonts: Fonts = (doc) => ({
+    ...cff(holed)(doc),
+    XObject: { Fx: form(doc, 'BT /F1 10 Tf (B) Tj ET', { Matrix: [250, 0, 0, 250, 0, 0] }), Fy: form(doc, 'BT /F1 10 Tf (B) Tj ET') },
+    Pattern: { P0: fontPageStream(doc, 'BT /F1 10 Tf (B) Tj ET', {
+      Type: 'Pattern', PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 10, 10], XStep: 10, YStep: 10, Matrix: [250, 0, 0, 250, 0, 0], Resources: cff(holed)(doc),
+    }) },
+    ExtGState: { G1: { Type: 'ExtGState', Font: [(cff(holed)(doc).Font as { F1: PDFRef }).F1, 3000] } },
+  });
+
+  it('accepts the glyph at 10 points', async () => {
+    expect(await verdict('0 g BT /F1 10 Tf 1 0 0 1 100 500 Tm (B) Tj ET', fonts)).toMatchObject(accepted);
+  });
+
+  it.each([
+    ['at 3000 points', '0 g BT /F1 3000 Tf 1 0 0 1 -1000 -600 Tm (B) Tj ET'],
+    ['at 10 points through a text matrix that enlarges it 300 times', '0 g BT /F1 10 Tf 300 0 0 300 -1000 -600 Tm (B) Tj ET'],
+    ['at 10 points under a `cm` that enlarges it', '0 g 300 0 0 300 0 0 cm BT /F1 10 Tf (B) Tj ET'],
+    ['at 10 points under a `cm` that enlarges it one way only', '0 g 1 0 0 300 0 0 cm BT /F1 10 Tf (B) Tj ET'],
+    ['at 10 points stretched 300 times by `Tz`', '0 g BT 30000 Tz /F1 10 Tf (B) Tj ET'],
+    ['at 10 points in a form whose /Matrix enlarges it', '0 g /Fx Do'],
+    ['at 10 points in a form drawn under a `cm` that enlarges it', '0 g q 300 0 0 300 0 0 cm /Fy Do Q'],
+    ['at 10 points in a pattern cell whose /Matrix enlarges it', '/Pattern cs /P0 scn 0 0 600 800 re f'],
+    ['at a size an ExtGState sets', '0 g /G1 gs BT 1 0 0 1 -1000 -600 Tm (B) Tj ET'],
+    ['at one size it passes at and then at one it does not', '0 g BT /F1 10 Tf (B) Tj /F1 3000 Tf 1 0 0 1 -1000 -600 Tm (B) Tj ET'],
+  ])('refuses it %s', async (_name, content) => {
+    const result = await verdict(content, fonts);
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/fill different shapes/);
+  });
+
+  it('accepts a glyph both read alike at any size', async () => {
+    expect(await verdict('0 g BT /F1 3000 Tf 1 0 0 1 -1000 -600 Tm (A) Tj ET', fonts)).toMatchObject(accepted);
+    expect(await verdict('0 g 300 0 0 300 0 0 cm BT /F1 10 Tf (A) Tj ET', fonts)).toMatchObject(accepted);
+  });
+
+  it('accepts the glyph shown small under a `cm` that a `Q` has dropped', async () => {
+    expect(await verdict('0 g q 300 0 0 300 0 0 cm Q BT /F1 10 Tf 1 0 0 1 100 500 Tm (B) Tj ET', fonts)).toMatchObject(accepted);
+    expect(await verdict('0 g BT /F1 10 Tf 300 0 0 300 0 0 Tm ET BT 1 0 0 1 100 500 Tm (B) Tj ET', fonts)).toMatchObject(accepted);
   });
 });
 

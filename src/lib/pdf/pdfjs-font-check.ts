@@ -130,6 +130,7 @@ import {
 import { TrueTypeProgram, sfntFlavour, sfntGlyphCount, sfntTable, sfntUnitsPerEm } from './font-truetype';
 import { Type1Program } from './font-type1';
 import { latin1, withIncrementalUpdate, type UpdateObject } from './pdf-update';
+import { dashFault, dashedTextFault, matrixScales, tilingCellFault } from './pdfjs-paint-check';
 
 /** How far apart, in ems, a side of two control boxes may be. */
 export const GLYPH_BOX_TOLERANCE = 0.02;
@@ -184,9 +185,25 @@ export const GLYPH_SLIVER_AREA = 0.02;
  */
 export const GLYPH_FLEX1_AREA = 0.1;
 
+/**
+ * The size, in points on the page, up to which a glyph is held to the
+ * tolerances above as they stand. They are fractions of an em, and what a
+ * fraction of an em can show grows with the em: the hole GLYPH_AREA_TOLERANCE
+ * lets pdf.js cut where FreeType cuts none is a third of a point across at
+ * 10 points and 95 points across at 3000. So a glyph shown larger is held
+ * to what the tolerances come to at this size, in points: each length
+ * divided by how many times larger the glyph is shown, each area by its
+ * square. A font the two read alike, point for point, passes at any size;
+ * what is given up is the slack for a font they read a little differently,
+ * shown large.
+ */
+export const GLYPH_TOLERANCE_SIZE = 10;
+/** The largest size a glyph is taken to be shown at, where the size cannot be followed: no page is as large. */
+const MAX_SHOWN_SIZE = 20_000;
+
 /** What a font rule found. */
 export interface FontFinding {
-  kind: 'font_glyph_differs' | 'font_glyph_unreadable' | 'clip_text_without_outlines';
+  kind: 'font_glyph_differs' | 'font_glyph_unreadable' | 'clip_text_without_outlines' | 'dash_drawn_differently' | 'tiling_pattern_out_of_reach';
   /** For logs and tests; never shown to users. */
   detail: string;
 }
@@ -243,6 +260,8 @@ interface GlyphUse {
   asText: boolean;
   /** Shown where the signing page draws from pdf.js's own outline: text that clips, or is painted with a pattern. */
   asPath: boolean;
+  /** The largest size it is shown at, in points on the page: the font size through the text matrix and every `cm` above it. */
+  size: number;
 }
 
 interface FontUse {
@@ -266,6 +285,17 @@ interface TextState {
   font: string | null;
   /** The font size, as `Tf` or an ExtGState gave it; unknown (not 0) before either. */
   size: number;
+  /** The matrix content is drawn through (every `cm`, and each form's /Matrix), and the text matrix `Tm` set. */
+  ctm: Matrix;
+  textMatrix: Matrix;
+  /** Horizontal scaling (`Tz`), as a factor. */
+  stretch: number;
+  /** The matrix a tiling pattern's own is set through: the one in force where the innermost form began. */
+  base: Matrix;
+  /** The dash array, line cap and line width a stroke is drawn with (pdfjs-paint-check.ts). */
+  dash: readonly unknown[];
+  cap: number;
+  width: number;
   mode: unknown;
   patternFill: boolean;
   patternStroke: boolean;
@@ -389,6 +419,22 @@ export function pdfjsGlyphPath(path: string): GlyphPath | undefined {
 
 const IDENTITY: Matrix = [1, 0, 0, 1, 0, 0];
 
+/** `m` then `n`, as `cm` puts `m` before the matrix in force. */
+const concatenated = (m: Matrix, n: Matrix): Matrix => [
+  m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3],
+  m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
+  m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5],
+];
+
+/** The six numbers of a matrix among an operator's arguments, or undefined. */
+function matrixOf(value: unknown): Matrix | undefined {
+  const numbers = Array.isArray(value) || ArrayBuffer.isView(value) ? Array.from(value as ArrayLike<unknown>) : undefined;
+  return numbers?.length === 6 && numbers.every((n) => typeof n === 'number') ? numbers as unknown as Matrix : undefined;
+}
+
+/** The most a matrix stretches a length. No number for a matrix that holds none. */
+const largestScale = (m: Matrix): number => matrixScales(m)[1];
+
 /** The control box of the outline pdf.js sent for a glyph, by the rule of `pathBox`; `undefined` when it is not a path. */
 export function pdfjsPathBox(path: string): GlyphBox | null | undefined {
   const outline = pdfjsGlyphPath(path);
@@ -485,8 +531,11 @@ export class PdfjsFontCheck {
   readonly compared = { fonts: 0, glyphs: 0, largestDifference: 0 };
 
   private readonly showOps: Set<number>;
+  private readonly strokeOps: Set<number>;
   private readonly notPainting: Set<number>;
   private readonly used = new Map<string, FontUse>();
+  /** The largest scale each Type3 font's glyph space is drawn at on the page being read. */
+  private readonly glyphSpaceScale = new Map<string, number>();
   private probes: Probe[] = [];
   private realPages: number | null = null;
   private readonly budget: FontReadBudget = { steps: FONT_READ_STEP_BUDGET };
@@ -494,6 +543,7 @@ export class PdfjsFontCheck {
   /** `ops` is pdf.js's `OPS` table; `doc` the document as pdf-lib loaded it, which is read, never changed. */
   constructor(private readonly ops: Record<string, number>, private readonly doc: PDFDocument) {
     this.showOps = new Set([ops.showText!, ops.showSpacedText!, ops.nextLineShowText!, ops.nextLineSetSpacingShowText!]);
+    this.strokeOps = new Set([ops.stroke!, ops.closeStroke!, ops.fillStroke!, ops.eoFillStroke!, ops.closeFillStroke!, ops.closeEOFillStroke!]);
     this.notPainting = new Set(Object.entries(ops).filter(([name]) => name.startsWith('set') || NOT_PAINTING.includes(name)).map(([, fn]) => fn));
   }
 
@@ -566,10 +616,16 @@ export class PdfjsFontCheck {
    * need: note every glyph shown in a font with a program, and refuse text
    * that clips in a font without outlines.
    */
-  readPage(page: PdfjsPage, lists: OperatorListIR[]): void {
+  readPage(page: PdfjsPage, lists: Array<OperatorListIR & { type3Font?: string }>): void {
     // A glyph's procedure runs in the state of the text that shows it, which
-    // may paint with a pattern.
-    lists.forEach((list, i) => this.readList(page.commonObjs, list, i > 0));
+    // may paint with a pattern, at the scale that text is shown at: the
+    // page's own list is read first, and says how large each Type3 font is
+    // shown. A glyph of a font it never shows is read as shown at any size.
+    this.glyphSpaceScale.clear();
+    lists.forEach((list, i) => {
+      const scale = i === 0 ? 1 : (list.type3Font !== undefined ? this.glyphSpaceScale.get(list.type3Font) : undefined) ?? Infinity;
+      this.readList(page.commonObjs, list, i > 0, [scale, 0, 0, scale, 0, 0]);
+    });
   }
 
   /**
@@ -577,11 +633,17 @@ export class PdfjsFontCheck {
    * and text that fills. A form runs inside its caller's list and state; a
    * Type3 glyph and a pattern cell have lists of their own. `patterned`
    * says the caller may be painting with a pattern, which a glyph's
-   * procedure inherits on the canvas.
+   * procedure inherits on the canvas, and `through` the matrix the list's
+   * own units are drawn through. The line style starts as a canvas's: a
+   * solid line, which a glyph's procedure is taken to start with as well.
    */
-  private readList(objs: CommonObjs, list: OperatorListIR, patterned: boolean): void {
+  private readList(objs: CommonObjs, list: OperatorListIR, patterned: boolean, through: Matrix): void {
     const { ops } = this;
-    let state: TextState = { font: null, size: NaN, mode: 0, patternFill: patterned, patternStroke: patterned, emptyClip: false };
+    let state: TextState = {
+      font: null, size: NaN, ctm: through, textMatrix: IDENTITY, stretch: 1, base: through, dash: [], cap: 0, width: 1, mode: 0,
+      patternFill: patterned, patternStroke: patterned, emptyClip: false,
+    };
+    const number = (value: unknown, fallback: number) => (typeof value === 'number' ? value : fallback);
     const stack: TextState[] = [];
     // Text shown as a clip in the text object still open.
     const pending: PendingClip = { emptyClip: false, shown: false, added: false };
@@ -597,8 +659,30 @@ export class PdfjsFontCheck {
         pending.emptyClip = pending.shown = pending.added = false;
       } else if (fn === ops.save || fn === ops.paintFormXObjectBegin) {
         stack.push({ ...state });
+        // A form is drawn through its /Matrix.
+        const matrix = fn === ops.paintFormXObjectBegin ? matrixOf(args?.[0]) : undefined;
+        if (matrix) state.ctm = concatenated(matrix, state.ctm);
+        // And a pattern set inside it is set through the matrix in force here.
+        if (fn === ops.paintFormXObjectBegin) state.base = state.ctm;
+      } else if (this.strokeOps.has(fn)) {
+        const fault = dashFault(state.dash, state.ctm, state.cap, state.width);
+        if (fault) return this.find('dash_drawn_differently', `a path stroked with ${fault}`);
+      } else if (fn === ops.setDash) {
+        state.dash = Array.isArray(args?.[0]) ? args[0] as unknown[] : [NaN];
+      } else if (fn === ops.setLineCap) {
+        state.cap = number(args?.[0], 0);
+      } else if (fn === ops.setLineWidth) {
+        state.width = number(args?.[0], 1);
       } else if (fn === ops.restore || fn === ops.paintFormXObjectEnd) {
         state = stack.pop() ?? state;
+      } else if (fn === ops.transform) {
+        state.ctm = concatenated(matrixOf(args) ?? [NaN, NaN, NaN, NaN, 0, 0], state.ctm);
+      } else if (fn === ops.beginText) {
+        state.textMatrix = IDENTITY;
+      } else if (fn === ops.setTextMatrix) {
+        state.textMatrix = matrixOf(args) ?? [NaN, NaN, NaN, NaN, 0, 0];
+      } else if (fn === ops.setHScale) {
+        state.stretch = typeof args?.[0] === 'number' ? Math.abs(args[0]) / 100 : NaN;
       } else if (fn === ops.setFont) {
         state.font = typeof args?.[0] === 'string' ? args[0] : null;
         state.size = typeof args?.[1] === 'number' ? args[1] : NaN;
@@ -606,22 +690,43 @@ export class PdfjsFontCheck {
         state.mode = args?.[0];
       } else if (fn === ops.setGState) {
         for (const entry of (args?.[0] as unknown[] | undefined) ?? []) {
-          if (Array.isArray(entry) && entry[0] === 'Font' && Array.isArray(entry[1])) {
+          if (!Array.isArray(entry)) continue;
+          if (entry[0] === 'Font' && Array.isArray(entry[1])) {
             state.font = typeof entry[1][0] === 'string' ? entry[1][0] : null;
             state.size = typeof entry[1][1] === 'number' ? entry[1][1] : NaN;
+          } else if (entry[0] === 'D') {
+            state.dash = Array.isArray(entry[1]) && Array.isArray(entry[1][0]) ? entry[1][0] as unknown[] : [NaN];
+          } else if (entry[0] === 'LC') {
+            state.cap = number(entry[1], 0);
+          } else if (entry[0] === 'LW') {
+            state.width = number(entry[1], 1);
           }
         }
       } else if (fn === ops.setFillColorN || fn === ops.setStrokeColorN) {
         if (fn === ops.setFillColorN) state.patternFill = true;
         else state.patternStroke = true;
-        // A tiling pattern carries its cell's operator list, drawn on a canvas of its own.
+        // A tiling pattern carries its cell's operator list, drawn on a
+        // canvas of its own through the pattern's /Matrix, from the units
+        // of the form it is set in (pdfjs-paint-check.ts holds the cell to
+        // sizes both viewers tile).
         const cell = Array.isArray(args) && args[0] === 'TilingPattern' ? args[2] as OperatorListIR | undefined : undefined;
-        if (cell && Array.isArray(cell.fnArray) && Array.isArray(cell.argsArray)) this.readList(objs, cell, false);
+        if (cell && Array.isArray(cell.fnArray) && Array.isArray(cell.argsArray)) {
+          const placed = concatenated(matrixOf(args![3]) ?? IDENTITY, state.base);
+          const fault = tilingCellFault(Array.isArray(args![4]) ? args![4] as unknown[] : [], args![5], args![6], placed);
+          if (fault) return this.find('tiling_pattern_out_of_reach', fault);
+          this.readList(objs, cell, false, placed);
+          if (this.finding) return;
+        }
       } else if (fn === ops.setFillRGBColor || fn === ops.setFillTransparent) {
         state.patternFill = false;
       } else if (fn === ops.setStrokeRGBColor || fn === ops.setStrokeTransparent) {
         state.patternStroke = false;
       } else if (this.showOps.has(fn)) {
+        // Text that strokes (modes 1, 2, 5 and 6) is stroked with the dash in force.
+        if ((state.mode === 1 || state.mode === 2 || state.mode === 5 || state.mode === 6) && state.dash.some((length) => length !== 0)) {
+          const fault = dashedTextFault(state.size, state.textMatrix, state.stretch) ?? dashFault(state.dash, state.ctm, state.cap, state.width);
+          if (fault) return this.find('dash_drawn_differently', fault.startsWith('text') ? fault : `text stroked with ${fault}`);
+        }
         if (this.readText(objs, state, Array.isArray(args?.[0]) ? args[0] as unknown[] : [], pending)) pending.emptyClip = true;
       }
     }
@@ -647,6 +752,17 @@ export class PdfjsFontCheck {
       this.find('clip_text_without_outlines', `text shown in clipping mode ${String(mode)} in a Type3 font`);
       return false;
     }
+    // The size the text is shown at, in points on the page; where it
+    // cannot be followed, the largest there is.
+    const through = largestScale(concatenated(state.textMatrix, state.ctm)) * Math.max(1, state.stretch);
+    const followed = Math.abs(state.size) * through;
+    const size = followed <= MAX_SHOWN_SIZE ? followed : MAX_SHOWN_SIZE;
+    if (font?.isType3Font && name !== null) {
+      // Its glyphs' own lists are read at the scale their space is drawn at.
+      const matrix = matrixOf((font as { fontMatrix?: unknown }).fontMatrix) ?? [0.001, 0, 0, 0.001, 0, 0];
+      const glyphSpace = followed * largestScale(matrix);
+      this.glyphSpaceScale.set(name, Math.max(this.glyphSpaceScale.get(name) ?? 0, Number.isNaN(glyphSpace) ? Infinity : glyphSpace));
+    }
     if (!hasOutlines || name === null) return clips;
     const asPath = clips || state.patternFill || state.patternStroke;
     let use = this.used.get(name);
@@ -666,10 +782,11 @@ export class PdfjsFontCheck {
         };
         noted = {
           glyph, path: outline(glyph.fontChar), accentPath: glyph.accent ? outline(glyph.accent.fontChar) : undefined,
-          asText: false, asPath: false,
+          asText: false, asPath: false, size: 0,
         };
         use.glyphs.set(key, noted);
       }
+      if (size > noted.size) noted.size = size;
       if (asPath) noted.asPath = true;
       else noted.asText = true;
       if (clips) {
@@ -767,7 +884,11 @@ export class PdfjsFontCheck {
       emptied: (gid) => (written ??= new TrueTypeProgram(data)).glyphOutline(gid, this.budget).path.length === 0,
       emptiedAny: () => (emptiedAny ??= repairEmptiedGlyphs(original.program, (written ??= new TrueTypeProgram(data)), this.budget)),
     };
-    for (const { glyph, path, accentPath, asText, asPath } of use.glyphs.values()) {
+    for (const { glyph, path, accentPath, asText, asPath, size } of use.glyphs.values()) {
+      // How many times larger than GLYPH_TOLERANCE_SIZE the glyph is shown:
+      // lengths are held to their tolerance divided by it, areas by its square.
+      const enlarged = Math.max(1, size / GLYPH_TOLERANCE_SIZE);
+      const pointTolerance = GLYPH_POINT_TOLERANCE / enlarged;
       if (!glyph.isInFont) {
         // pdf.js draws nothing for a code it has no glyph for: a code no
         // viewer has a glyph for, only when the glyph the program gives the
@@ -811,11 +932,17 @@ export class PdfjsFontCheck {
       this.compared.glyphs++;
       // The browser moves a glyph of the font pdf.js rewrote as FreeType
       // moves one of the original; pdf.js's own outline stays where it is.
+      // Where pdf.js draws its own outline, unmoved, a bearing within the
+      // point tolerance moves the whole glyph by that and nothing in it:
+      // it is compared as moved, at any size (Ghostscript's subsets are a
+      // unit off). A larger one is compared unmoved, and so refused.
       const shifts: number[] = [];
       if (asText) shifts.push(browserShift);
-      if (asPath && !(asText && browserShift === 0)) shifts.push(0);
+      if (asPath && !(asText && Math.abs(browserShift) <= GLYPH_POINT_TOLERANCE)) shifts.push(Math.abs(browserShift) <= GLYPH_POINT_TOLERANCE ? browserShift : 0);
       for (const shift of shifts) {
         const view = moved(drawnBox, shift);
+        // The boxes tell a glyph from another at any size; what is held
+        // to the size it is shown at is how the two outlines fill them.
         if (boxesDiffer(view, expected)) {
           this.find(
             'font_glyph_differs',
@@ -826,20 +953,24 @@ export class PdfjsFontCheck {
         // The boxes agree; what the outlines fill must too. Nearly always
         // they are the same segments, each point within a font unit of its
         // twin; when they are not, the area between them is measured.
-        if (samePath(drawn, shift, outline, matrix, GLYPH_POINT_TOLERANCE)) continue;
+        if (samePath(drawn, shift, outline, matrix, pointTolerance)) continue;
         const edges = outlineEdges(outline, matrix);
         const drawnEdges = outlineEdges(drawn, IDENTITY, shift);
-        if (sameEdges(drawnEdges, edges, GLYPH_POINT_TOLERANCE)) continue;
-        const { area: difference, wide } = coverageDifference(drawnEdges, edges, this.budget, GLYPH_SLIVER_WIDTH);
+        if (sameEdges(drawnEdges, edges, pointTolerance)) continue;
+        const sliverWidth = GLYPH_SLIVER_WIDTH / enlarged;
+        const areaTolerance = GLYPH_AREA_TOLERANCE / enlarged ** 2;
+        const { area: difference, wide } = coverageDifference(drawnEdges, edges, this.budget, sliverWidth);
         if (difference > this.compared.largestDifference) this.compared.largestDifference = difference;
         // Past the plain allowance, only a sliver passes: thin across, one way or the other, and small in all.
-        const sliver = difference <= GLYPH_SLIVER_AREA && Math.min(
-          wide, wide <= GLYPH_AREA_TOLERANCE ? 0 : coverageDifference(transposed(drawnEdges), transposed(edges), this.budget, GLYPH_SLIVER_WIDTH).wide,
-        ) <= GLYPH_AREA_TOLERANCE;
-        // Or pdf.js's reading of `flex1`, proven to be that and no more.
+        const sliver = difference <= GLYPH_SLIVER_AREA / enlarged ** 2 && Math.min(
+          wide, wide <= areaTolerance ? 0 : coverageDifference(transposed(drawnEdges), transposed(edges), this.budget, sliverWidth).wide,
+        ) <= areaTolerance;
+        // Or pdf.js's reading of `flex1`, proven to be that and no more:
+        // the browser draws the font pdf.js rewrote, and reads the curve
+        // as FreeType does, so this difference is on no page at any size.
         const flexed = !sliver && !asPath && difference <= GLYPH_FLEX1_AREA && variant !== undefined
-          && readsFlex1AsPdfjs(drawnEdges, variant(), outline, matrix);
-        if (difference > GLYPH_AREA_TOLERANCE && !sliver && !flexed) {
+          && readsFlex1AsPdfjs(drawnEdges, variant(), outline, matrix, pointTolerance);
+        if (difference > areaTolerance && !sliver && !flexed) {
           this.find(
             'font_glyph_differs',
             `glyph ${glyphId} of a ${original.kind} font: pdf.js and the font program fill different shapes, ${difference.toFixed(4)} of an em square apart`,
@@ -909,8 +1040,8 @@ function sameFontDictionary(doc: PDFDocument, first: PDFDict, second: PDFDict): 
  * and FreeType part, so one contour ends short of its start); pdf.js's own
  * outline may also hold a line of no length, so it is compared as edges.
  */
-function readsFlex1AsPdfjs(drawnEdges: number[], variant: GlyphPath, outline: GlyphPath, matrix: Matrix): boolean {
-  if (!sameEdges(drawnEdges, outlineEdges(variant, matrix), GLYPH_POINT_TOLERANCE)) return false;
+function readsFlex1AsPdfjs(drawnEdges: number[], variant: GlyphPath, outline: GlyphPath, matrix: Matrix, pointTolerance: number): boolean {
+  if (!sameEdges(drawnEdges, outlineEdges(variant, matrix), pointTolerance)) return false;
   const [a, b, c, d, e, f] = matrix;
   const inEms = variant.slice();
   for (let i = 0; i < inEms.length;) {

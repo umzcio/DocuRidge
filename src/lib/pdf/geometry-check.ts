@@ -30,8 +30,9 @@
  *     and some area between the two (pdf.js drops the pattern at a box of no
  *     area and reorders a reversed one, PDFium tiles the reversed box
  *     otherwise); its `/XStep` and `/YStep`: direct numbers other than 0;
- *     a cell no larger and steps no smaller, on the page, than both tile
- *     (MAX_TILING_CELL_SIDE, MIN_TILING_STEP);
+ *     a cell no larger and steps no smaller than any use of the pattern
+ *     could bring within what both tile (MAX_TILING_CELL_SIDE,
+ *     MIN_TILING_STEP; pdfjs-paint-check.ts measures them on the page);
  *     its `/TilingType`: a direct integer (pdf.js drops the pattern without
  *     one and paints with the colour set before, PDFium never reads it);
  *   - a Form XObject's `/BBox` and `/Matrix`, if present: four and six
@@ -788,21 +789,20 @@ function patternMatrixFault(matrix: readonly number[], tiling: boolean): string 
 }
 
 /**
- * The longest a side of a tiling pattern's cell may be, in the units of
- * the page (its /BBox through its /Matrix). PDFium paints no pattern whose
- * cell, in pixels, is more than a 32-bit integer counts, 46341 squared at
- * 100% and a fifth of that a side at Chrome's closest zoom; pdf.js paints
- * it, or, for a cell of a thousand million, never finishes the page. A
- * cell this size is 113 inches a side.
+ * The longest a side of a tiling pattern's cell may be, and the shortest
+ * its step, through the pattern's own /Matrix. PDFium paints no pattern
+ * whose cell, in pixels, is more than a 32-bit integer counts, where pdf.js
+ * paints it or, for a cell of a thousand million, never finishes the page;
+ * and steps of a thousandth of a point are minutes of work to both. How
+ * large the cell and the steps are on the page depends on the matrix the
+ * pattern is set through as well (Ghostscript writes a page at ten units
+ * to the point, inside a form drawn at a tenth), which only the check that
+ * follows the content knows: pdfjs-paint-check.ts holds them to what both
+ * viewers tile there, when a copy is written. These are the bounds no such
+ * matrix makes good, held at every seal.
  */
-const MAX_TILING_CELL_SIDE = 8192;
-/**
- * The shortest a tiling pattern's step may be, in the units of the page.
- * Steps of a few thousandths of a pixel are no pattern to PDFium, which
- * leaves the fill bare where pdf.js paints it, and both spend minutes on
- * steps not far above that.
- */
-const MIN_TILING_STEP = 0.05;
+const MAX_TILING_CELL_SIDE = 2 ** 20;
+const MIN_TILING_STEP = 1e-4;
 
 /** What is wrong with a tiling pattern's own numbers, or undefined (see the module comment). */
 function tilingFault(doc: PDFDocument, dict: PDFDict): string | undefined {

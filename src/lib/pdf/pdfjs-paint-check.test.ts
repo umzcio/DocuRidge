@@ -1,0 +1,92 @@
+/**
+ * The rules pdfjs-paint-check.ts gives the operator-list walk: a dash
+ * pattern and a tiling pattern's cell, by the size they come to on the
+ * page. What each viewer draws for these was measured with pdf.js 4.10.38
+ * in Chromium and with PDFium (pypdfium2); the upload-level tests are in
+ * canonical-graphics.test.ts.
+ */
+import { describe, expect, it } from 'vitest';
+import { dashFault, dashedTextFault, matrixScales, tilingCellFault } from './pdfjs-paint-check';
+import type { Matrix } from './font-outline';
+
+const UNIT: Matrix = [1, 0, 0, 1, 0, 0];
+const scaled = (x: number, y = x): Matrix => [x, 0, 0, y, 0, 0];
+
+describe('matrixScales', () => {
+  it('gives the least and the most a matrix stretches a length', () => {
+    expect(matrixScales(UNIT)).toEqual([1, 1]);
+    expect(matrixScales(scaled(3, 0.5))).toEqual([0.5, 3]);
+    const [least, most] = matrixScales([0, 2, -2, 0, 7, 9]);
+    expect(least).toBeCloseTo(2);
+    expect(most).toBeCloseTo(2);
+    expect(matrixScales([1, 2, 2, 4, 0, 0])[0]).toBeCloseTo(0);
+    expect(matrixScales([NaN, 0, 0, 1, 0, 0]).every(Number.isNaN)).toBe(true);
+  });
+});
+
+describe('dashFault', () => {
+  it.each<[string, unknown[], Matrix, number, number, boolean]>([
+    ['no dashes', [], UNIT, 0, 1, true],
+    ['zeros, a solid line to both', [0, 0], UNIT, 0, 1, true],
+    ['3 and 2', [3, 2], UNIT, 0, 1, true],
+    ['a pattern half a point long', [0.25, 0.25], UNIT, 0, 1, true],
+    ['one a little shorter', [0.2, 0.2], UNIT, 0, 1, false],
+    ['3 and 2 drawn a tenth of the size', [3, 2], scaled(0.1), 0, 1, true],
+    ['3 and 2 drawn a hundredth of the size', [3, 2], scaled(0.01), 0, 1, false],
+    ['3 and 2 shrunk one way only', [3, 2], scaled(1, 0.01), 0, 1, false],
+    ['thousandths drawn a thousand times the size', [0.001, 0.001], scaled(1000), 0, 1, true],
+    ['an odd number of lengths', [2, 1, 4], UNIT, 0, 1, true],
+    ['a name', [{ name: 'x' }, 5000], UNIT, 0, 1, false],
+    ['a negative length', [-3, 2], UNIT, 0, 1, false],
+    ['a matrix that holds no number', [3, 2], [NaN, 0, 0, 1, 0, 0], 0, 1, false],
+    ['a dash of no length before a gap of 5, butt caps', [0, 5], UNIT, 0, 1, true],
+    ['a dash of no length before a gap of a fifth, butt caps', [0, 0.2], UNIT, 0, 1, false],
+    ['a dash of no length among an odd number, butt caps', [0, 1, 3], UNIT, 0, 1, false],
+    ['a gap of no length, which is no dash', [3, 0], UNIT, 0, 1, true],
+    ['a dash of no length with round caps', [0, 4], UNIT, 1, 1, true],
+    ['a dash of no length with square caps', [0, 4], UNIT, 2, 1, true],
+    ['one with round caps, enlarged a thousand times under a hairline', [0, 0.3], scaled(1000), 1, 0.0001, false],
+    ['one with round caps, enlarged a thousand times under a line as wide', [0, 3], scaled(1000), 1, 1, true],
+  ])('%s', (_name, dash, ctm, cap, width, accepted) => {
+    expect(dashFault(dash, ctm, cap, width) === undefined).toBe(accepted);
+  });
+});
+
+describe('dashedTextFault', () => {
+  it.each<[string, number, Matrix, number, boolean]>([
+    ['at 60 points', 60, UNIT, 1, true],
+    ['at 16 and at 100, the sizes pdf.js asks the browser for as they are', 16, [1, 0, 0, 1, 50, 50], 1, true],
+    ['at a negative size', -100, UNIT, 1, true],
+    ['at 12 points', 12, UNIT, 1, false],
+    ['at 150 points', 150, UNIT, 1, false],
+    ['through a text matrix that enlarges', 60, scaled(2), 1, false],
+    ['through one that shears', 60, [1, 0, 0.5, 1, 0, 0], 1, false],
+    ['stretched by Tz', 60, UNIT, 1.5, false],
+    ['at a size that is no number', NaN, UNIT, 1, false],
+  ])('%s', (_name, size, textMatrix, stretch, accepted) => {
+    expect(dashedTextFault(size, textMatrix, stretch) === undefined).toBe(accepted);
+  });
+});
+
+describe('tilingCellFault', () => {
+  it.each<[string, unknown[], unknown, unknown, Matrix, boolean]>([
+    ['a cell of 200 stepped by 200', [0, 0, 200, 200], 200, 200, UNIT, true],
+    ['a hatching cell larger than its step, as TikZ writes one', [-1, -1, 4, 4], 3, 3, UNIT, true],
+    ['a cell of a point', [0, 0, 1, 1], 1, 1, UNIT, true],
+    ['a cell the size of a poster', [0, 0, 5000, 8000], 5000, 8000, UNIT, true],
+    ['a long thin cell', [0, 0, 1000000, 10], 1000000, 10, UNIT, true],
+    ['a cell of 49 units enlarged 980 times in a form drawn at a tenth, as Ghostscript writes one', [-36.7, -11, 12.3, 61], 51, 74, [98, 0, 0, 1, 51, 293], true],
+    ['a cell of 100000', [0, 0, 100000, 100000], 400, 400, UNIT, false],
+    ['a cell of 200 drawn 300 times the size', [0, 0, 200, 200], 200, 200, scaled(300), false],
+    ['an image a pixel across in a cell with a gap of two units, as cairo and Firefox place one', [0, 0, 1.33333588, 1.33331299], 3.3333359, 3.333313, scaled(0.75), true],
+    ['steps of a thousandth', [0, 0, 200, 200], 0.001, 0.001, UNIT, false],
+    ['a cell of 200 drawn a hundred-thousandth of the size', [0, 0, 200, 200], 200, 200, scaled(0.00001), false],
+    ['a step of a thousandth one way only', [0, 0, 200, 200], 200, 0.001, UNIT, false],
+    ['cells of 200 stepped by 400', [0, 0, 200, 200], 400, 400, UNIT, true],
+    ['a negative step', [0, 0, 200, 200], -200, 200, UNIT, true],
+    ['a box that is not numbers', [0, 0, 'x', 200], 200, 200, UNIT, false],
+    ['a matrix that holds no number', [0, 0, 200, 200], 200, 200, [NaN, 0, 0, 1, 0, 0], false],
+  ])('%s', (_name, bbox, xStep, yStep, matrix, accepted) => {
+    expect(tilingCellFault(bbox, xStep, yStep, matrix) === undefined).toBe(accepted);
+  });
+});

@@ -133,10 +133,28 @@ describe('a pattern\'s numbers pdf.js and PDFium read differently are refused (g
     ['a cell enlarged 500 times by its /Matrix', { Matrix: [500, 0, 0, 500, 0, 0] }],
     // Both spend minutes on these.
     ['steps of a thousandth of a point', { XStep: 0.001, YStep: 0.001 }],
-  ])('refuses a tiling pattern with %s, at upload and at any seal', async (_name, over) => {
+  ])('refuses a tiling pattern with %s, at upload and when a copy of an earlier version is sealed', async (_name, over) => {
     const attack = await scenePdf((doc) => whiteTile(doc, over));
     expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
-    expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
+    expect(await sealRefuses(await olderCopy(attack))).toBe(true);
+  });
+
+  it('measures a tiling pattern\'s cell where it is set: through the matrix of the form that sets it', async () => {
+    const inForm = (scale: number, tile: Record<string, unknown>) => scenePdf((doc) => ({
+      content: `q ${scale} 0 0 ${scale} 0 0 cm /Fx Do Q`,
+      resources: {
+        XObject: {
+          Fx: formOf(doc, `0 g 0 0 ${600 / scale} ${800 / scale} re f /Pattern cs /P1 scn 0 0 ${600 / scale} ${800 / scale} re f`, {
+            BBox: [0, 0, 600 / scale, 800 / scale], Resources: { Pattern: { P1: tilingOf(doc, '1 g 0 0 2000 2000 re f', { Matrix: undefined, ...tile }) } },
+          }),
+        },
+      },
+    }));
+    // A cell of 200 units drawn 300 times larger: 60000 points a side, which PDFium does not paint.
+    expect(await canonicalizeUploadedPdf(await inForm(300, { XStep: 200, YStep: 200 }))).toEqual(REFUSED);
+    // Ghostscript's way round: a cell enlarged ten times by its /Matrix, in a form drawn at a tenth.
+    const { bytes } = ok(await canonicalizeUploadedPdf(await inForm(0.1, { BBox: [0, 0, 2000, 2000], XStep: 2000, YStep: 2000, Matrix: [10, 0, 0, 10, 0, 0] })));
+    expect(await squareInk(bytes)).toBe(0);
   });
 
   it('accepts a tiling pattern whose cell is larger than the page', async () => {
@@ -361,6 +379,78 @@ describe('operands pdf.js and PDFium pair with operators differently are refused
     const { bytes } = ok(await canonicalizeUploadedPdf(await page(`0 g xyz 100 100 200 200 re f`)));
     expect(await squareInk(bytes)).toBe(1);
     expect(await sealRefuses(await olderCopy(await page(`0 g xyz 100 100 200 200 re f`)))).toBe(false);
+  });
+});
+
+describe('a dash pattern the viewers draw differently for its size on the page is refused (pdfjs-paint-check.ts)', () => {
+  const page = (content: string, resources: (doc: PDFDocument) => Record<string, unknown> = () => ({})) =>
+    scenePdf((doc) => ({ content, resources: { Font: { F1: helvetica(doc) }, ...resources(doc) } }));
+  /** A line 200 wide across the square. */
+  const BAR = '200 w 100 200 m 300 200 l S';
+
+  it.each<[string, string]>([
+    // PDFium strokes a solid bar once dashes and gaps come to less than a tenth of a pixel; pdf.js draws next to nothing.
+    ['dashes of a thousandth of a point', `0 G [0.001 0.001] 0 d ${BAR}`],
+    ['dashes of three hundredths', `0 G [0.03 0.03] 0 d ${BAR}`],
+    ['dashes of 30 units under a `cm` that makes them three hundredths of a point', '0 G 0.001 0 0 0.001 0 0 cm [30 30] 0 d 200000 w 100000 200000 m 300000 200000 l S'],
+    ['the same under a `cm` that shrinks one way only', '0 G 1 0 0 0.001 0 0 cm [30 30] 0 d 200 w 100 200000 m 300 200000 l S'],
+    ['a strike-through of such dashes, solid in Chrome and faint dots to the signer', `0 g BT /F1 60 Tf 110 180 Td (TERMS) Tj ET 0 G [0.001 0.001] 0 d 8 w 100 200 m 300 200 l S`],
+    ['a path that is filled and stroked', '0 G 1 g [0.01 0.01] 0 d 20 w 100 100 200 200 re B'],
+    // PDFium draws a dash of no length a tenth of a unit long; pdf.js, with butt caps, not at all.
+    ['dashes of no length with butt caps and short gaps', `0 G [0 0.2] 0 d ${BAR}`],
+    ['the same in an array of one', `0 G [0] 0 d [0 0 0.3] 0 d ${BAR}`],
+    ['dashes of no length with round caps, enlarged a thousand times', '0 G 1000 0 0 1000 0 0 cm 1 J [0 0.3] 0 d 0.0001 w 0.1 0.2 m 0.3 0.2 l S'],
+  ])('refuses %s', async (_name, content) => {
+    const attack = await page(content);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await olderCopy(attack))).toBe(true);
+  });
+
+  it('refuses such dashes set by an ExtGState, in a form drawn smaller, and in a pattern\'s cell', async () => {
+    expect(await canonicalizeUploadedPdf(await page(`0 G /GS1 gs ${BAR}`, () => ({ ExtGState: { GS1: { Type: 'ExtGState', D: [[0.001, 0.001], 0] } } })))).toEqual(REFUSED);
+    expect(await canonicalizeUploadedPdf(await page('/Fx Do', (doc) => ({
+      XObject: { Fx: formOf(doc, '0 G [30 30] 0 d 200000 w 100000 200000 m 300000 200000 l S', { BBox: [0, 0, 600000, 800000], Matrix: [0.001, 0, 0, 0.001, 0, 0] }) },
+    })))).toEqual(REFUSED);
+    expect(await canonicalizeUploadedPdf(await scenePdf((doc) => patternFill(tilingOf(doc, '0 G [0.001 0.001] 0 d 200 w 0 100 m 200 100 l S')))))
+      .toEqual(REFUSED);
+  });
+
+  it.each<[string, string, number | undefined]>([
+    ['dashes of 3 and 2', `0 G [3 2] 0 d ${BAR}`, 0.6],
+    ['a solid line, by an empty array', `0 G [] 0 d ${BAR}`, 1],
+    ['a solid line, by zeros (which this canvas throws on)', `0 G [0 0] 0 d ${BAR}`, undefined],
+    ['dashes of a thousandth of a unit under a `cm` that makes them a point', '0 G 1000 0 0 1000 0 0 cm [0.001 0.001] 0 d 0.2 w 0.1 0.2 m 0.3 0.2 l S', 0.5],
+    ['a short dash and a long gap', `0 G [0.05 1] 0 d ${BAR}`, undefined],
+    ['a dotted line: dashes of no length with round caps', '0 G 1 J [0 4] 0 d 2 w 100 200 m 300 200 l S', undefined],
+    ['dashes of no length with butt caps and long gaps, of which PDFium draws a fiftieth', `0 G [0 5] 0 d ${BAR}`, undefined],
+    ['such dashes set and never stroked with', `0 G [0.001 0.001] 0 d 0 g 100 100 200 200 re f`, 1],
+    ['such dashes dropped by a `Q` before the stroke', `0 G q [0.001 0.001] 0 d Q ${BAR}`, 1],
+  ])('accepts %s', async (_name, content, ink) => {
+    const { bytes } = ok(await canonicalizeUploadedPdf(await page(content)));
+    if (ink !== undefined) expect(await squareInk(bytes)).toBeCloseTo(ink, 1);
+  });
+
+  // pdf.js strokes text on a canvas scaled by the text matrix, and by the
+  // font size when the browser is asked for another (below 16 or above
+  // 100): its dashes are that much longer or shorter than PDFium's.
+  it.each<[string, string]>([
+    ['at 150 points', '0 G [5 5] 0 d 4 w BT /F1 150 Tf 1 Tr 110 130 Td (HI) Tj ET'],
+    ['at 12 points', '0 G [2 2] 0 d 0.5 w BT /F1 12 Tf 1 Tr 110 130 Td (HI) Tj ET'],
+    ['through a text matrix that enlarges it', '0 G [5 5] 0 d 4 w BT /F1 30 Tf 1 Tr 5 0 0 5 110 130 Tm (HI) Tj ET'],
+    ['filled and stroked', '0 G [5 5] 0 d 4 w BT /F1 150 Tf 2 Tr 110 130 Td (HI) Tj ET'],
+    ['with dashes too fine for any size', '0 G [0.001 0.001] 0 d 4 w BT /F1 60 Tf 1 Tr 110 130 Td (HI) Tj ET'],
+  ])('refuses text stroked under a dash pattern %s', async (_name, content) => {
+    const attack = await page(content);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await olderCopy(attack))).toBe(true);
+  });
+
+  it.each<[string, string]>([
+    ['text stroked under dashes at a size pdf.js draws as it is', '0 G [5 5] 0 d 2 w BT /F1 60 Tf 1 Tr 110 130 Td (HI) Tj ET'],
+    ['text stroked with a solid line at any size', '0 G 4 w BT /F1 150 Tf 1 Tr 110 130 Td (HI) Tj ET'],
+    ['text that fills while a dash is set', '0 g [5 5] 0 d BT /F1 150 Tf 110 130 Td (HI) Tj ET'],
+  ])('accepts %s', async (_name, content) => {
+    expect(await squareInk(ok(await canonicalizeUploadedPdf(await page(content))).bytes)).toBeGreaterThan(0.01);
   });
 });
 
