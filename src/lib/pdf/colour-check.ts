@@ -131,8 +131,16 @@
  * colour the two viewers paint no more than a shade apart, where content
  * is followed (`ColourSpaceShape`; page-content.ts,
  * `assertColourOperandsAgree`). A /Lab colour that does not come from an
- * operand (an image's samples, a shading's function, an /Indexed table, a
- * tint transform's results) is not held to that.
+ * operand is held to the same here, wherever it can be read
+ * (`labResultsFar`, `labBoxFar`): every result a tint transform or a
+ * shading's function can give the space (pdf.js brings a* and b* within
+ * the /Range and PDFium does not, so results past it are one colour on
+ * the signing page and many in Chrome), every entry of an /Indexed table
+ * over it, and every colour a mesh's /Decode can name. Not held: the
+ * samples of a /Lab image. A real picture in /Lab has colours the two
+ * paint further apart than that (31 of the 24,250 in one tiff2pdf made
+ * of a photograph, up to 22 levels), and a JPEG's samples, or those
+ * written with a /Predictor, are not decoded here at all.
  * Decodes ICC profiles and Type 4 programs, which are small: run under a
  * decode budget.
  *
@@ -145,10 +153,11 @@ import {
   PDFArray, PDFBool, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRef, PDFStream, PDFString, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
 import { calRgbFault } from './calrgb-space';
-import { functionCounts, functionJumps, sampledReadingsFault, stitchedEndsFault } from './geometry-check';
+import { LAB_VIEWERS_APART, labViewersApart } from './content-lexer';
+import { functionCounts, functionJumps, functionOutputs, outputBounds, sampledReadingsFault, stitchedEndsFault } from './geometry-check';
 import { iccProfileFault } from './icc-profile';
 import { ResourceDrawError, decodedAsPdfjs, dictionaryOf, directNumbers, everyContainer, isPlainDict } from './pdf-values';
-import { postScriptFunctionFault } from './ps-function';
+import { postScriptFunctionFault, postScriptFunctionSpan } from './ps-function';
 
 const N = (name: string) => PDFName.of(name);
 const DEVICE_COMPONENTS = new Map([['DeviceGray', 1], ['DeviceRGB', 3], ['DeviceCMYK', 4]]);
@@ -355,6 +364,28 @@ function labDictionaryFault(parameters: PDFDict, resolve: (value: PDFObject | un
   return labRange(parameters, resolve) ? undefined : 'has a /Range that is not two pairs of numbers, each in order';
 }
 
+/** How many values along each of L*, a* and b* stand for a box of /Lab colours that cannot be followed more closely. */
+const LAB_GRID = 9;
+/** How many stretches the inputs of a calculator function are cut into, in all, to follow its results into a /Lab space. */
+const LAB_CALCULATOR_STRETCHES = 4096;
+
+/** Whether the two viewers paint the /Lab colour `l a b` of the space `lab` more than a shade apart (content-lexer.ts, `labViewersApart`). */
+const labFar = (l: number, a: number, b: number, lab: readonly number[]) => !(labViewersApart(l, a, b, lab) <= LAB_VIEWERS_APART);
+
+/**
+ * Whether any colour of the box `bounds` (a low and a high end for L*, a*
+ * and b*) is one the viewers paint more than a shade apart, by a grid of
+ * LAB_GRID values along each: for the colours a function gives that cannot
+ * be followed (a calculator function, a function of several inputs, an
+ * array of functions) and those a mesh's /Decode names. It is the whole
+ * box that is held, so a wide one, as a /Range of all of Lab is, fails.
+ */
+function labBoxFar(bounds: readonly number[] | undefined, lab: readonly number[], grid = LAB_GRID): boolean {
+  if (!bounds || bounds.length < 6 || bounds.slice(0, 6).some((end) => !Number.isFinite(end))) return true;
+  const along = (i: number) => Array.from({ length: grid }, (_unused, k) => bounds[2 * i]! + (k / (grid - 1)) * (bounds[2 * i + 1]! - bounds[2 * i]!));
+  return along(0).some((l) => along(1).some((a) => along(2).some((b) => labFar(l, a, b, lab))));
+}
+
 /** The transfer functions that set nothing in any viewer: the two names, not an array of them. */
 const isNoTransfer = (value: PDFObject | undefined) => value === N('Identity') || value === N('Default');
 
@@ -439,6 +470,49 @@ function functionReaders(doc: PDFDocument) {
 export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
   const { resolve, refuse, isType4, calculator, checkCalculatorUse } = functionReaders(doc);
 
+  /**
+   * Whether the one-input function `fn`, run over `from` to `to`, gives a
+   * /Lab colour the viewers paint more than a shade apart: each result it
+   * can give is worked out (`functionOutputs`), or, for a function that
+   * cannot be followed, the whole box its results lie in.
+   */
+  const labResultsFar = (fn: PDFObject | undefined, from: number, to: number, lab: readonly number[]): boolean => {
+    const target = resolve(fn);
+    if (isType4(target)) return labCalculatorFar(target, [from, to], lab);
+    const results = functionOutputs(doc, fn, from, to);
+    if (!results) return labBoxFar(outputBounds(doc, fn), lab);
+    return results.some((result) => result.length < 3 || labFar(result[0]!, result[1]!, result[2]!, lab));
+  };
+  /**
+   * The same for a calculator function, of any number of inputs, each
+   * anywhere in its pair of `over`: the inputs are cut into stretches,
+   * LAB_CALCULATOR_STRETCHES in all, and the box the results of each lie
+   * in (ps-function.ts follows the program on ranges), held to the
+   * function's /Range as both viewers hold a result, is worked out at its
+   * corners and between them.
+   */
+  const labCalculatorFar = (fn: PDFStream, over: readonly number[], lab: readonly number[]): boolean => {
+    const program = decodedAsPdfjs(doc, fn);
+    const range = directNumbers(resolve(fn.dict.get(N('Range'))));
+    const inputs = over.length / 2;
+    if (!program || !range || range.length < 6) return true;
+    const cuts = Math.max(2, Math.floor(LAB_CALCULATOR_STRETCHES ** (1 / inputs)));
+    if (cuts ** inputs > 4 * LAB_CALCULATOR_STRETCHES) return labBoxFar(range, lab);
+    const stretch = Array<number>(inputs).fill(0);
+    for (;;) {
+      const domain = stretch.flatMap((k, i) => {
+        const [low, high] = [over[2 * i]!, over[2 * i + 1]!];
+        return [low + (k / cuts) * (high - low), low + ((k + 1) / cuts) * (high - low)];
+      });
+      const span = postScriptFunctionSpan(program, domain, range.length / 2);
+      const held = span?.slice(0, 6).map((end, i) => Math.min(Math.max(end, range[i - (i % 2)]!), range[i - (i % 2) + 1]!));
+      if (!held || labBoxFar(held, lab, 3)) return true;
+      let i = 0;
+      while (i < inputs && ++stretch[i]! === cuts) stretch[i++] = 0;
+      if (i === inputs) return false;
+    }
+  };
+
   const profiles = new Map<PDFStream, string | undefined>();
   const checkIccBased = (space: PDFArray) => {
     const profile = space.size() > 1 ? resolve(space.get(1)) : undefined;
@@ -472,8 +546,15 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
    * PDFium paints nothing unless the results are as many as the space
    * takes, and clamps the input.
    */
-  const checkShadingFunctions = (raw: PDFObject | undefined, components: number | undefined, t0: number, t1: number, mesh: boolean) => {
+  const checkShadingFunctions = (raw: PDFObject | undefined, components: number | undefined, t0: number, t1: number, mesh: boolean, lab?: readonly number[]) => {
     const functions = raw instanceof PDFArray ? raw.asArray().map(resolve) : [raw];
+    // In a /Lab space: every colour the function can give, over what it is run over.
+    if (lab && raw !== undefined) {
+      const far = raw instanceof PDFArray
+        ? labBoxFar(functions.flatMap((fn) => outputBounds(doc, fn)?.slice(0, 2) ?? [NaN, NaN]), lab)
+        : labResultsFar(raw, t0, t1, lab);
+      if (far) refuse('A shading\'s function gives its /Lab space a colour the two viewers paint more than a shade apart');
+    }
     const outputs = raw instanceof PDFArray ? 1 : components;
     const unfit = (): never => refuse('A shading\'s function does not take one number and give one for each component of its colour space');
     for (const fn of functions) {
@@ -556,7 +637,11 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
         && Math.min(box[1]!, box[3]!) <= Math.min(decode[2]!, decode[3]!) && Math.max(decode[2]!, decode[3]!) <= Math.max(box[1]!, box[3]!);
       if (!holds) refuse('A mesh shading has a /BBox that does not hold the whole mesh, which only PDFium clips to');
     }
-    if (fn !== undefined) checkShadingFunctions(fn, space.components, Math.min(decode[4]!, decode[5]!), Math.max(decode[4]!, decode[5]!), true);
+    if (fn !== undefined) checkShadingFunctions(fn, space.components, Math.min(decode[4]!, decode[5]!), Math.max(decode[4]!, decode[5]!), true, space.lab);
+    // A mesh in a /Lab space with no function: its vertices name the colours, anywhere in what /Decode gives.
+    else if (space.lab && labBoxFar(decode.slice(4).map((end, i, ends) => (i % 2 === 0 ? Math.min(end, ends[i + 1]!) : Math.max(end, ends[i - 1]!))), space.lab)) {
+      refuse('A mesh shading\'s /Decode gives its /Lab space colours the two viewers paint more than a shade apart');
+    }
   };
 
   const checkShading = (dict: PDFDict, isStream: boolean) => {
@@ -609,7 +694,8 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       if (!nested && dict.get(N('Background'), true) !== undefined) refuse('A shading has a /Background that viewers paint differently');
     }
     const space = colourSpaceShape(doc, dict.get(N('ColorSpace')));
-    checkShadingFunctions(resolve(dict.get(N('Function'))), space && space !== 'pattern' ? space.components : undefined, t0, t1, false);
+    const plain = space && space !== 'pattern' ? space : undefined;
+    checkShadingFunctions(resolve(dict.get(N('Function'))), plain?.components, t0, t1, false, plain?.lab);
   };
 
   // What `sampledReadingsFault` found for each tint transform of several inputs.
@@ -648,6 +734,17 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     }
     if (size === undefined) refuse('An /Indexed colour space has a lookup table that cannot be decoded as pdf.js decodes it');
     if (size! < (shape.high + 1) * base.components) refuse('An /Indexed colour space has a lookup table shorter than its highest index needs');
+    // Over a /Lab space: each entry is a colour, its three bytes spread over 0 to 100 and the /Range by both viewers.
+    if (base.lab) {
+      const table = lookup instanceof PDFStream ? decodedAsPdfjs(doc, lookup)! : (lookup as PDFString | PDFHexString).asBytes();
+      const [, , aMin, aMax, bMin, bMax] = base.lab as [number, number, number, number, number, number];
+      for (let i = 0; i <= shape.high; i++) {
+        const [l, a, b] = [table[3 * i]! / 255, table[3 * i + 1]! / 255, table[3 * i + 2]! / 255];
+        if (labFar(100 * l, aMin + a * (aMax - aMin), bMin + b * (bMax - bMin), base.lab)) {
+          refuse('An /Indexed colour space over a /Lab space holds a colour the two viewers paint more than a shade apart');
+        }
+      }
+    }
   };
 
   // No transfer function, even one both viewers build. pdf.js applies one
@@ -758,6 +855,14 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
           }
         }
         if (!shape) refuse(`A /${family} colour space is not one viewers build alike`);
+        // Over a /Lab space: every colour the tint transform can give it. A
+        // sampled transform of several inks is not followed tint by tint,
+        // and is held to the whole box of its results.
+        if (alternate && alternate !== 'pattern' && alternate.lab) {
+          const far = isType4(transform) ? labCalculatorFar(transform, Array.from({ length: inputs }, () => [0, 1]).flat(), alternate.lab)
+            : inputs === 1 ? labResultsFar(transform, 0, 1, alternate.lab) : labBoxFar(outputBounds(doc, transform), alternate.lab);
+          if (far) refuse('A tint transform gives its /Lab alternate space a colour the two viewers paint more than a shade apart');
+        }
       }
       continue;
     }

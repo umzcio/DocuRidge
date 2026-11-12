@@ -970,6 +970,91 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     });
   });
 
+  // The same colours reach a /Lab space without an operand: as the results
+  // of a tint transform or of a shading's function, as the entries of an
+  // /Indexed table, as a mesh's vertices, as an image's samples. pdf.js
+  // brings a* and b* within the /Range and PDFium does not, so results past
+  // it are one colour on the signing page and many in Chrome: text in tint
+  // 1 on a square in tint 0 of `/C0 [50 0 0] /C1 [50 80 0]` over a /Range
+  // of [0 0 0 0] is gray on gray for the signer and magenta on gray there.
+  describe('a /Lab colour that does not come from an operand is held to the same', () => {
+    const D50 = { WhitePoint: [0.964296, 1, 0.825105], Range: [-125, 125, -125, 125] };
+    const D65 = { WhitePoint: [0.950456, 1, 1.089058], Range: [-125, 125, -125, 125] };
+    const NARROW = { WhitePoint: [0.9505, 1, 1.089], Range: [0, 0, 0, 0] };
+    const spot = (space: Record<string, unknown>, c0: number[], c1: number[], extra: Record<string, unknown> = {}): ColourCase =>
+      spaceFill(() => separation({ ...exponential(c0, c1), ...extra }, ['Lab', space]), '/CS0 cs 1 scn');
+    const labShading = (space: Record<string, unknown>, fn: unknown, extra: Record<string, unknown> = {}) =>
+      shadingCase(axialShading({ ColorSpace: ['Lab', space], Function: fn, ...extra }));
+    /** A table of /Lab colours as an /Indexed space or an image holds them: a byte for L*, a* and b*, over 0 to 100 and a /Range of -125 to 125. */
+    const bytes = (...colours: number[][]) => colours.flatMap(([l, a, b]) => [Math.round((l! / 100) * 255), Math.round(((a! + 125) / 250) * 255), Math.round(((b! + 125) / 250) * 255)]);
+    const sampled = (doc: PDFDocument, samples: number[], dict: Record<string, unknown>) =>
+      stream(doc, new Uint8Array(samples), { FunctionType: 0, BitsPerSample: 8, ...dict });
+    const WHITE = [100, 0, 0];
+    const BLUE = [55.4, 23.4, -73.0];
+    const FAR = [50, 65, -112.583302];
+
+    it.each<[string, ColourCase, RegExp]>([
+      // pdf.js (0, 148, 255) for every tint; PDFium (0, 255, 255) for tint 1 on (0, 157, 255).
+      ['a tint transform whose b* runs past the default /Range', spot({ WhitePoint: [0.9505, 1, 1.089] }, [60, 0, -100], [60, 0, -500]), /tint transform gives/],
+      // pdf.js (109, 109, 109) for every tint; PDFium (234, 0, 121) for tint 1.
+      ['one whose a* runs past a /Range of [0 0 0 0]', spot(NARROW, [50, 0, 0], [50, 80, 0]), /tint transform gives/],
+      ['one inside the /Range that ends on lch(50% 130 300)', spot(D50, WHITE, FAR), /tint transform gives/],
+      ['one that reaches such a colour only at its far end, by a high power', spot(D50, WHITE, FAR, { N: 500 }), /tint transform gives/],
+      ['a stitched one with such a colour between two parts', spaceFill(() => separation({
+        FunctionType: 3, Domain: [0, 1], Bounds: [0.5], Encode: [0, 1, 0, 1], Functions: [exponential(WHITE, FAR), exponential(FAR, WHITE)],
+      }, ['Lab', D50]), '/CS0 cs 1 scn'), /tint transform gives/],
+      ['a sampled one with such a colour among its samples', spaceFill((doc) => separation(
+        sampled(doc, bytes(WHITE, FAR, WHITE), { Domain: [0, 1], Range: [0, 100, -125, 125, -125, 125], Size: [3] }), ['Lab', D50],
+      ), '/CS0 cs 1 scn'), /tint transform gives/],
+      // A transform of two inks is not followed tint by tint: the whole box of its results is held.
+      ['a tint transform of two inks whose results may be anywhere in Lab', spaceFill((doc) => ['DeviceN', ['A', 'B'], ['Lab', D65],
+        sampled(doc, bytes(WHITE, WHITE, WHITE, WHITE), { Domain: [0, 1, 0, 1], Range: [0, 100, -125, 125, -125, 125], Size: [2, 2] })], '/CS0 cs 1 1 scn'), /tint transform gives/],
+      ['a calculator tint transform that ends on such a colour', spaceFill((doc) => separation(
+        calculator(doc, '{dup 50 mul 100 exch sub exch dup 65 mul exch -112.583302 mul }', 3, 1, { Range: [0, 100, -125, 125, -125, 125] }), ['Lab', D50],
+      ), '/CS0 cs 1 scn'), /tint transform gives/],
+      ['a calculator tint transform of two inks, one of which is such a colour', spaceFill((doc) => ['DeviceN', ['A', 'B'], ['Lab', D50],
+        calculator(doc, '{exch dup 50 mul 100 exch sub exch dup 65 mul exch -112.583302 mul 4 -1 roll pop }', 3, 2, { Range: [0, 100, -125, 125, -125, 125] })], '/CS0 cs 1 1 scn'), /tint transform gives/],
+      // pdf.js paints (109, 109, 109) across; PDFium a gradient up to (190, 82, 120).
+      ['an axial shading whose function runs past a /Range of [0 0 0 0]', labShading(NARROW, exponential([50, 0, 0], [50, 90, 0])), /shading's function gives/],
+      ['an axial shading that ends on lch(50% 130 300)', labShading(D50, exponential(WHITE, FAR)), /shading's function gives/],
+      ['a shading with a function for each of L*, a* and b*', labShading(D50, [exponential([50], [50]), exponential([0], [65]), exponential([0], [-112])]), /shading's function gives/],
+      ['a mesh whose function gives such a colour', shadingCase(meshShading([[0]], { ColorSpace: ['Lab', D50], Function: exponential(WHITE, FAR) })), /shading's function gives/],
+      ['a mesh whose /Decode names all of Lab', shadingCase(meshShading([[128, 128, 128]], { ColorSpace: ['Lab', D50], Decode: [0, 600, 0, 800, 0, 100, -125, 125, -125, 125] })), /mesh shading's \/Decode gives/],
+      ['an /Indexed table with such a colour', spaceFill(() => ['Indexed', ['Lab', D50], 1, PDFHexString.of(Buffer.from(bytes(WHITE, FAR)).toString('hex'))], '/CS0 cs 1 sc'), /Indexed colour space over a \/Lab space/],
+    ])('refuses %s', async (_name, build, message) => {
+      expect(await upload(build)).toEqual(REFUSED);
+      expect(await drawsAlike(build)).toMatch(message);
+      expect(await sealRefused(await colourPdf(build))).toBe(true);
+    });
+
+    it.each<[string, ColourCase]>([
+      // A spot colour as Adobe's applications write one: white at no ink, the colour at full.
+      ['a spot colour from white to Tailwind\'s blue-500', spot(D65, WHITE, BLUE, { Range: [0, 100, -128, 127, -128, 127] })],
+      ['a spot colour from white to a mid gray, under D50', spot(D50, WHITE, [50, 0, 0])],
+      ['a stitched tint transform through colours both paint alike', spaceFill(() => separation({
+        FunctionType: 3, Domain: [0, 1], Bounds: [0.5], Encode: [0, 1, 0, 1], Functions: [exponential(WHITE, BLUE), exponential(BLUE, [0, 0, 0])],
+      }, ['Lab', D65]), '/CS0 cs 1 scn')],
+      ['a sampled tint transform of such colours', spaceFill((doc) => separation(
+        sampled(doc, bytes(WHITE, BLUE, [0, 0, 0]), { Domain: [0, 1], Range: [0, 100, -125, 125, -125, 125], Size: [3] }), ['Lab', D65],
+      ), '/CS0 cs 1 scn')],
+      ['an axial shading from white to that blue', labShading(D65, exponential(BLUE, BLUE))],
+      ['a mesh whose /Decode names grays alone', shadingCase(meshShading([[0, 128, 128]], { ColorSpace: ['Lab', D50], Decode: [0, 600, 0, 800, 0, 100, 0, 0, 0, 0] }))],
+      ['an /Indexed table of such colours', spaceFill(() => ['Indexed', ['Lab', D65], 2, PDFHexString.of(Buffer.from(bytes(WHITE, BLUE, [0, 0, 0])).toString('hex'))], '/CS0 cs 1 sc')],
+      // PANTONE 185 C as Ghostscript writes its tint transform: white at no ink, the red at full.
+      ['a spot colour whose tint transform is a calculator function, as Ghostscript writes one', spaceFill((doc) => separation(
+        calculator(doc, '{dup 52 mul 100 exch sub exch dup 76 mul exch 54 mul }', 3, 1, { Range: [0, 100, -128, 127, -128, 127] }),
+        ['Lab', { WhitePoint: [0.9642, 1, 0.8249], Range: [-128, 127, -128, 127] }], 'PANTONE 185 C',
+      ), '/CS0 cs 1 scn')],
+      ['a calculator tint transform of two inks through colours both paint alike', spaceFill((doc) => ['DeviceN', ['A', 'B'], ['Lab', D65],
+        calculator(doc, '{exch dup 45 mul 100 exch sub exch dup 23 mul exch -73 mul 4 -1 roll pop }', 3, 2, { Range: [0, 100, -125, 125, -125, 125] })], '/CS0 cs 1 1 scn')],
+      // Not held: a picture's samples. A real one in /Lab has colours the two paint further apart.
+      ['an image, whatever its samples', spaceImage(() => ['Lab', D50], Array.from({ length: 64 }, () => bytes(FAR)).flat())],
+    ])('accepts %s', async (_name, build) => {
+      expect((await upload(build)).ok).toBe(true);
+      expect(await sealRefused(await colourPdf(build))).toBe(false);
+    });
+  });
+
   // PDFium does not build a /Separation or /DeviceN space over an alternate
   // that is itself one, or an /Indexed space, and keeps the colour it had:
   // pdf.js (0, 0, 0), PDFium (255, 255, 255).

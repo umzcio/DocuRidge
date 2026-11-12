@@ -145,6 +145,10 @@ const computed = (lo: number, hi: number, err: number, min: number, max: number)
   lo, hi, err: err + rounding(Math.max(Math.abs(lo), Math.abs(hi)) + err), min: sureLow(min), max: sureHigh(max),
 });
 
+/** Whether `pairs` are a low and a high end, in order, of numbers small enough to follow. */
+const bounded = (pairs: readonly number[]) => pairs.length >= 2 && pairs.length % 2 === 0 &&
+  pairs.every((v, i) => Number.isFinite(v) && Math.abs(v) <= MAX_MAGNITUDE && (i % 2 === 0 || pairs[i - 1]! <= v));
+
 /**
  * Why pdf.js and PDFium cannot be shown to compute the same values from
  * `program` (a /FunctionType 4 stream's decoded data) for every input in
@@ -154,9 +158,35 @@ const computed = (lo: number, hi: number, err: number, min: number, max: number)
 export function postScriptFunctionFault(
   program: Uint8Array, domain: readonly number[], range: readonly number[],
 ): string | undefined {
-  const bounded = (pairs: readonly number[]) => pairs.length >= 2 && pairs.length % 2 === 0 &&
-    pairs.every((v, i) => Number.isFinite(v) && Math.abs(v) <= MAX_MAGNITUDE && (i % 2 === 0 || pairs[i - 1]! <= v));
   if (!bounded(domain) || !bounded(range)) return 'a /Domain or /Range that is not pairs of numbers in order';
+  const stack = followed(program, domain);
+  if (typeof stack === 'string') return stack;
+  const outputs = range.length / 2;
+  if (stack.length < outputs) return 'fewer values left than the function has outputs';
+  for (let i = 0; i < outputs; i++) {
+    const value = stack[stack.length - outputs + i]!;
+    const width = Math.max(1, range[2 * i + 1]! - range[2 * i]!);
+    if (!(value.err <= TOLERANCE * width)) return 'values the two viewers round too differently';
+  }
+  return undefined;
+}
+
+/**
+ * A low and a high end for each of the `outputs` values `program` gives,
+ * as pdf.js computes them before it holds them to the function's /Range,
+ * for inputs anywhere in `domain`; undefined for a program that cannot be
+ * followed. Over a narrow `domain` the ends are close: colour-check.ts
+ * follows a tint transform's results stretch by stretch with it.
+ */
+export function postScriptFunctionSpan(program: Uint8Array, domain: readonly number[], outputs: number): number[] | undefined {
+  if (!bounded(domain)) return undefined;
+  const stack = followed(program, domain);
+  if (typeof stack === 'string' || stack.length < outputs) return undefined;
+  return stack.slice(stack.length - outputs).flatMap((value) => [value.lo, value.hi]);
+}
+
+/** `program` run once for every input in `domain` at once: the stack it leaves, or why it cannot be followed. */
+function followed(program: Uint8Array, domain: readonly number[]): Value[] | string {
   const words = tokens(program);
   if (!words) return 'a byte its two readers split differently';
   if (words.length < 2 || words[0] !== '{' || words[words.length - 1] !== '}') return 'no braces around the whole program';
@@ -170,7 +200,6 @@ export function postScriptFunctionFault(
     // the function's use gives pdf.js none outside (colour-check.ts).
     stack.push({ lo, hi, err: 2 * rounding(Math.max(Math.abs(lo), Math.abs(hi))), min: sureLow(lo), max: sureHigh(hi) });
   }
-  const outputs = range.length / 2;
   let fault: string | undefined;
   const pop = (): Value => {
     const value = stack.pop();
@@ -349,12 +378,5 @@ export function postScriptFunctionFault(
           : `the word ${word.slice(0, 16)}, outside the operators both viewers compute alike`;
     }
   }
-  if (fault) return fault;
-  if (stack.length < outputs) return 'fewer values left than the function has outputs';
-  for (let i = 0; i < outputs; i++) {
-    const value = stack[stack.length - outputs + i]!;
-    const width = Math.max(1, range[2 * i + 1]! - range[2 * i]!);
-    if (!(value.err <= TOLERANCE * width)) return 'values the two viewers round too differently';
-  }
-  return undefined;
+  return fault ?? stack;
 }

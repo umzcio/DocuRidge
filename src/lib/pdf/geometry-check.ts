@@ -454,6 +454,87 @@ function resultsAt(doc: PDFDocument, value: PDFObject | undefined, x: number, de
   return undefined;
 }
 
+/** How many steps a straight run of results is followed in, and the most points `functionOutputs` gives. */
+const OUTPUT_STEPS = 32;
+const MAX_OUTPUT_POINTS = 200_000;
+
+/**
+ * Points that follow, closely, every result the one-input function `value`
+ * gives for an input from `from` to `to`, in the order it gives them;
+ * undefined when that is not worked out here (as for `resultsAt`), or would
+ * take more points than are followed. For colour-check.ts, which holds the
+ * colours a function gives a /Lab space to what both viewers paint alike.
+ *
+ * An exponential function's results lie on the straight line between
+ * `/C0` and `/C1`, so the line between its results at the two ends (and at
+ * 0, where its power turns) is followed in OUTPUT_STEPS steps, whatever
+ * its `/N`. A sampled function is straight between its samples: each one
+ * in reach is taken, with the points between it and the next. A stitching
+ * function gives what its parts give over what `/Encode` makes of the
+ * stretch each covers; a part of no width is never run.
+ */
+export function functionOutputs(doc: PDFDocument, value: PDFObject | undefined, from: number, to: number, depth = 0): number[][] | undefined {
+  const target = value instanceof PDFRef ? doc.context.lookup(value) : value;
+  const fn = dictionaryOf(target);
+  if (!fn || depth > MAX_FUNCTION_DEPTH || !(from <= to)) return undefined;
+  const type = kindNumber(doc, fn, 'FunctionType');
+  if (functionFault(doc, fn, target instanceof PDFStream ? target : undefined, depth) !== undefined) return undefined;
+  const points: number[][] = [];
+  // The straight run from the results at one input to those at another.
+  const run = (a: number, b: number, steps: number): boolean => {
+    const [first, last] = [resultsAt(doc, value, a, depth), resultsAt(doc, value, b, depth)];
+    if (!first || !last || first.length !== last.length || points.length + steps + 1 > MAX_OUTPUT_POINTS) return false;
+    for (let k = 0; k <= steps; k++) points.push(first.map((low, i) => low + (k / steps) * (last[i]! - low)));
+    return true;
+  };
+  if (type === 2) {
+    const turns = from < 0 && to > 0 ? [from, 0, to] : [from, to];
+    for (let i = 1; i < turns.length; i++) if (!run(turns[i - 1]!, turns[i]!, OUTPUT_STEPS)) return undefined;
+    return points;
+  }
+  const domain = numbersOf(doc, fn, 'Domain') as number[];
+  const [low, high] = [Math.min(Math.max(from, domain[0]!), domain[1]!), Math.min(Math.max(to, domain[0]!), domain[1]!)];
+  if (type === 0 && target instanceof PDFStream) {
+    const size = numbersOf(doc, fn, 'Size') as number[];
+    if (size.length !== 1) return undefined;
+    const encode = numbersOf(doc, fn, 'Encode');
+    const [e0, e1] = encode === 'absent' ? [0, size[0]! - 1] : (encode as number[]);
+    // The inputs at which the function reads a sample as it is, between the two ends.
+    const stops = [low];
+    if (domain[1]! > domain[0]! && e1 !== e0) {
+      const sample = (x: number) => e0! + ((x - domain[0]!) * (e1! - e0!)) / (domain[1]! - domain[0]!);
+      const [first, last] = [Math.min(sample(low), sample(high)), Math.max(sample(low), sample(high))];
+      const inReach: number[] = [];
+      for (let k = Math.max(0, Math.ceil(first)); k <= Math.min(size[0]! - 1, Math.floor(last)); k++) {
+        if (inReach.length > MAX_OUTPUT_POINTS) return undefined;
+        inReach.push(domain[0]! + ((k - e0!) * (domain[1]! - domain[0]!)) / (e1! - e0!));
+      }
+      stops.push(...(e1! < e0! ? inReach.reverse() : inReach).filter((x) => x > low && x < high));
+    }
+    stops.push(high);
+    for (let i = 1; i < stops.length; i++) if (!run(stops[i - 1]!, stops[i]!, stops.length > 64 ? 2 : OUTPUT_STEPS)) return undefined;
+    return points;
+  }
+  if (type === 3) {
+    const raw = fn.get(N('Functions'));
+    const functions = (raw instanceof PDFRef ? doc.context.lookup(raw) : raw) as PDFArray;
+    const encode = numbersOf(doc, fn, 'Encode') as number[];
+    const edges = [domain[0]!, ...(numbersOf(doc, fn, 'Bounds') as number[]), domain[1]!];
+    for (let i = 0; i < functions.size(); i++) {
+      const [start, end] = [edges[i]!, edges[i + 1]!];
+      // A part of no width, or out of reach.
+      if (!(end > start) || end < low || start > high) continue;
+      const through = (x: number) => encode[2 * i]! + ((x - start) * (encode[2 * i + 1]! - encode[2 * i]!)) / (end - start);
+      const [a, b] = [through(Math.max(start, low)), through(Math.min(end, high))];
+      const part = functionOutputs(doc, functions.get(i), Math.min(a, b), Math.max(a, b), depth + 1);
+      if (!part || points.length + part.length > MAX_OUTPUT_POINTS) return undefined;
+      for (const point of part) points.push(point);
+    }
+    return points.length > 0 ? points : undefined;
+  }
+  return undefined;
+}
+
 // What `functionJumps` found for a function's dictionary.
 const jumpsFound = new WeakMap<PDFDict, boolean>();
 
@@ -654,7 +735,7 @@ export function functionCounts(doc: PDFDocument, value: PDFObject | undefined, d
  * `/Range` by both viewers; an exponential one runs between the values
  * `exponentialSpan` gives; a stitching one gives what its parts give.
  */
-function outputBounds(doc: PDFDocument, value: PDFObject | undefined, depth = 0): number[] | undefined {
+export function outputBounds(doc: PDFDocument, value: PDFObject | undefined, depth = 0): number[] | undefined {
   const fn = functionDict(doc, value);
   if (!fn || depth > MAX_FUNCTION_DEPTH) return undefined;
   const known = boundsFound.get(fn);
