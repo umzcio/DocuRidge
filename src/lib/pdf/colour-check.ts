@@ -88,6 +88,10 @@
  *     the content). A /ShadingType that is not an integer is refused
  *     (PDFium truncates it), as is the key /CS, which pdf.js alone reads
  *     ahead of /ColorSpace;
+ *   - a mesh shading (/ShadingType 4 to 7) only with the /Decode, the bit
+ *     sizes and the function PDFium checks and pdf.js only reads, no
+ *     /Background, and no /BBox but one that holds the whole mesh
+ *     (`checkMesh`);
  *   - no ExtGState transfer function: /TR2 only /Default or /Identity, and
  *     then no /TR function (PDFium reads /TR2 and ignores /TR beside it,
  *     pdf.js reads only /TR); /TR only /Identity, /Default or an array of
@@ -415,12 +419,112 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     if (fault !== undefined) refuse(`An /ICCBased colour space has a profile that ${fault}`);
   };
 
-  const checkShading = (dict: PDFDict) => {
+  /**
+   * The function, or array of functions, `raw` of a shading whose colour
+   * space has `components` components, run over `t0` to `t1`: one function
+   * of a result for each component, or an array of as many functions of
+   * one, each taking one number; `t0` to `t1` inside the /Domain of each;
+   * and none that jumps where its input can be named (`mesh`, whose
+   * vertices name it) or at an end (`stitchedEndsFault`). pdf.js paints
+   * with whatever numbers it is given (black, for the components a function
+   * leaves out) and evaluates an exponential function past its /Domain;
+   * PDFium paints nothing unless the results are as many as the space
+   * takes, and clamps the input.
+   */
+  const checkShadingFunctions = (raw: PDFObject | undefined, components: number | undefined, t0: number, t1: number, mesh: boolean) => {
+    const functions = raw instanceof PDFArray ? raw.asArray().map(resolve) : [raw];
+    const outputs = raw instanceof PDFArray ? 1 : components;
+    const unfit = (): never => refuse('A shading\'s function does not take one number and give one for each component of its colour space');
+    for (const fn of functions) {
+      const domain = directNumbers(resolve(dictionaryOf(fn)?.get(N('Domain'))));
+      if (domain && domain.length >= 2 && !(domain[0]! <= t0 && t1 <= domain[1]!)) {
+        refuse(mesh ? 'A mesh shading\'s /Decode runs past its function\'s /Domain' : 'A shading\'s /Domain runs past its function\'s');
+      }
+      if (isType4(fn)) {
+        checkCalculatorUse(fn, 1, outputs, t0, t1);
+      } else if (fn !== undefined && outputs !== undefined) {
+        // Results past the last component are read by neither.
+        const counts = functionCounts(doc, fn);
+        if (counts?.inputs !== 1 || counts.outputs < outputs) unfit();
+      } else if (mesh) {
+        unfit();
+      }
+      if (mesh) {
+        // A vertex names the input, as a tint names a tint transform's.
+        if (functionJumps(doc, fn)) refuse('A mesh shading runs a function that jumps between inputs a float cannot tell apart');
+      } else {
+        // A gradient's hard stops: only between the ends, never at one.
+        const jump = stitchedEndsFault(doc, fn, t0, t1);
+        if (jump) refuse(jump);
+      }
+    }
+    if (raw instanceof PDFArray && components !== undefined && functions.length !== components) unfit();
+  };
+
+  /**
+   * A mesh shading (/ShadingType 4 to 7). PDFium checks what pdf.js only
+   * reads, and paints nothing of a mesh that fails: it must be a stream; a
+   * /Decode of two numbers for each coordinate and for each colour value
+   * (one value with a function, else one for each component of the space);
+   * a /BitsPerCoordinate, /BitsPerComponent and, where vertices carry a
+   * flag (types 4, 6 and 7), /BitsPerFlag it reads, where pdf.js unpacks
+   * any number of bits (and never ends on a mesh with no flag bits); a
+   * lattice's /VerticesPerRow of 2 or more; no function with an /Indexed
+   * space; and a function as `checkShadingFunctions` holds it, run over
+   * the values /Decode gives (pdf.js evaluates an exponential function at
+   * a value below its /Domain, PDFium brings the value inside first).
+   *
+   * Two entries the viewers apply differently. A /Background: through a
+   * pattern PDFium paints it over all that is filled and pdf.js only
+   * inside the mesh's own bounds, and for `sh` only pdf.js paints it. And
+   * a /BBox: PDFium clips the mesh to it, and pdf.js 4.10 clips a mesh to
+   * nothing (its canvas reads the box from the wrong place), so a white
+   * mesh under `/BBox [0 0 1 1]` covers a clause for the signer alone. The
+   * mesh lies inside the rectangle its /Decode maps coordinates to, so a
+   * /BBox that holds that rectangle clips nothing in either.
+   */
+  const checkMesh = (dict: PDFDict, shadingType: number, isStream: boolean) => {
+    if (!isStream) return refuse('A mesh shading (/ShadingType 4 to 7) is not a stream');
+    const space = colourSpaceShape(doc, dict.get(N('ColorSpace')));
+    if (!space || space === 'pattern') return refuse('A mesh shading\'s colour space is not one viewers build alike');
+    const fn = resolve(dict.get(N('Function')));
+    if (fn !== undefined && space.high !== undefined) refuse('A mesh shading has an /Indexed colour space and a function, with which PDFium paints nothing');
+    const values = fn !== undefined ? 1 : space.components;
+    const decode = directNumbers(resolve(dict.get(N('Decode'))));
+    if (!decode || decode.length !== 4 + 2 * values) {
+      return refuse('A mesh shading\'s /Decode is not two numbers for each coordinate and each colour value');
+    }
+    const bits = (key: string, allowed: readonly number[]) => {
+      const value = dict.get(N(key));
+      if (!(value instanceof PDFNumber) || !allowed.includes(value.asNumber())) {
+        refuse(`A mesh shading\'s /${key} is not a size both viewers read`);
+      }
+    };
+    bits('BitsPerCoordinate', [1, 2, 4, 8, 12, 16, 24, 32]);
+    bits('BitsPerComponent', [1, 2, 4, 8, 12, 16]);
+    if (shadingType !== 5) bits('BitsPerFlag', [2, 4, 8]);
+    const perRow = dict.get(N('VerticesPerRow'));
+    if (shadingType === 5 && !(perRow instanceof PDFNumber && Number.isInteger(perRow.asNumber()) && perRow.asNumber() >= 2)) {
+      refuse('A lattice mesh shading\'s /VerticesPerRow is not a direct integer of 2 or more');
+    }
+    if (dict.get(N('Background'), true) !== undefined) refuse('A mesh shading has a /Background, which viewers paint differently');
+    if (dict.get(N('BBox')) !== undefined) {
+      const box = directNumbers(resolve(dict.get(N('BBox'))));
+      const holds = box?.length === 4
+        && Math.min(box[0]!, box[2]!) <= Math.min(decode[0]!, decode[1]!) && Math.max(decode[0]!, decode[1]!) <= Math.max(box[0]!, box[2]!)
+        && Math.min(box[1]!, box[3]!) <= Math.min(decode[2]!, decode[3]!) && Math.max(decode[2]!, decode[3]!) <= Math.max(box[1]!, box[3]!);
+      if (!holds) refuse('A mesh shading has a /BBox that does not hold the whole mesh, which only PDFium clips to');
+    }
+    if (fn !== undefined) checkShadingFunctions(fn, space.components, Math.min(decode[4]!, decode[5]!), Math.max(decode[4]!, decode[5]!), true);
+  };
+
+  const checkShading = (dict: PDFDict, isStream: boolean) => {
     const type = resolve(dict.get(N('ShadingType')));
     if (!(type instanceof PDFNumber) || !Number.isInteger(type.asNumber())) refuse('A shading\'s /ShadingType is not an integer');
     // pdf.js reads /CS ahead of /ColorSpace in a shading; PDFium reads only /ColorSpace.
     if (dict.get(N('CS'), true) !== undefined) refuse('A shading has the key /CS, which only pdf.js reads');
     const shadingType = (type as PDFNumber).asNumber();
+    if (shadingType >= 4 && shadingType <= 7) return checkMesh(dict, shadingType, isStream);
     if (shadingType !== 2 && shadingType !== 3) return;
     let [t0, t1] = [0, 1];
     const rawDomain = resolve(dict.get(N('Domain')));
@@ -439,33 +543,8 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       const nested = r0! >= 0 && r1! >= 0 && Math.hypot(x1! - x0!, y1! - y0!) + Math.min(r0!, r1!) < Math.max(r0!, r1!);
       if (!nested) refuse('A shading has a /Background that viewers paint differently');
     }
-    const raw = resolve(dict.get(N('Function')));
-    const functions = raw instanceof PDFArray ? raw.asArray().map(resolve) : [raw];
     const space = colourSpaceShape(doc, dict.get(N('ColorSpace')));
-    const components = space && space !== 'pattern' ? space.components : undefined;
-    const outputs = raw instanceof PDFArray ? 1 : components;
-    // One function of a result for each component, or an array of as many
-    // functions of one: pdf.js paints with whatever numbers it is given
-    // (black, for the components a function leaves out), PDFium nothing
-    // unless they are as many as the space takes.
-    const unfit = (): never => refuse('A shading\'s function does not take one number and give one for each component of its colour space');
-    for (const fn of functions) {
-      const domain = directNumbers(resolve(dictionaryOf(fn)?.get(N('Domain'))));
-      if (domain && domain.length >= 2 && !(domain[0]! <= t0 && t1 <= domain[1]!)) {
-        refuse('A shading\'s /Domain runs past its function\'s');
-      }
-      if (isType4(fn)) {
-        checkCalculatorUse(fn, 1, outputs, t0, t1);
-      } else if (fn !== undefined && outputs !== undefined) {
-        // Results past the last component are read by neither.
-        const counts = functionCounts(doc, fn);
-        if (counts?.inputs !== 1 || counts.outputs < outputs) unfit();
-      }
-      // A gradient's hard stops: only between the ends, never at one.
-      const jump = stitchedEndsFault(doc, fn, t0, t1);
-      if (jump) refuse(jump);
-    }
-    if (raw instanceof PDFArray && components !== undefined && functions.length !== components) unfit();
+    checkShadingFunctions(resolve(dict.get(N('Function'))), space && space !== 'pattern' ? space.components : undefined, t0, t1, false);
   };
 
   // What `sampledReadingsFault` found for each tint transform of several inputs.
@@ -620,7 +699,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     const shadingType = resolve(dict.get(N('ShadingType')));
     const functionBased = shadingType instanceof PDFNumber && shadingType.asNumber() === 1;
     for (const [key, value] of dict.entries()) noteUse(value, functionBased && key === N('Function'));
-    if (dict.get(N('ShadingType')) !== undefined) checkShading(dict);
+    if (dict.get(N('ShadingType')) !== undefined) checkShading(dict, stream !== undefined);
     if (stream && resolve(dict.get(N('Subtype'))) === N('Image')) checkImage(dict);
     const states = resolve(dict.get(N('ExtGState')));
     if (isPlainDict(states)) {

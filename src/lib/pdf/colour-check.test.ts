@@ -20,8 +20,8 @@ import { inkFraction, rasterPage } from './__fixtures__/raster';
 import { SQUARE_REGION } from './__fixtures__/divergence-pdf';
 import {
   FILL_SQUARE, SHADE_SQUARE, SWAPPED_PRIMARIES, TONE, axialShading, calRgb, calculator, cmykProfile, colourDocument, colourPdf,
-  exponential, grayProfile, iccBased, rgbProfile, separation, shadingCase, spaceFill, spaceImage, stateCase, stream,
-  type ColourCase,
+  exponential, grayProfile, iccBased, meshShading, rgbProfile, separation, shadingCase, shadingPatternCase, spaceFill, spaceImage,
+  stateCase, stream, type ColourCase,
 } from './__fixtures__/colour-pdf';
 import { type3Font } from './__fixtures__/graphics-pdf';
 import { olderCopy, sealOne } from './__fixtures__/stored-copy';
@@ -224,6 +224,86 @@ describe('axial and radial shadings whose /Domain or /Background viewers read di
   it('refuses a copy made before the rule at the seal', async () => {
     expect(await sealRefused(await colourPdf(shadingCase(axialShading({ Domain: [1, 0] }))))).toBe(true);
     expect(await sealRefused(await colourPdf(shadingCase(axialShading({ Domain: [0, 1] }))))).toBe(false);
+  });
+});
+
+describe('mesh shadings (/ShadingType 4 to 7) pdf.js paints and PDFium does not, or paints otherwise, are refused', () => {
+  const BLACK_FN = exponential([0], [0]);
+  const sampledFn = (doc: PDFDocument, samples: number[], dict: Record<string, unknown>) =>
+    stream(doc, new Uint8Array(samples), { FunctionType: 0, BitsPerSample: 8, ...dict });
+  /** A lattice mesh (type 5) or a Coons patch mesh (type 6) over the square. */
+  const typed = (type: 5 | 6, extra: Record<string, unknown> = {}) => meshShading([[0]], extra, type);
+
+  // Each: black in pdf.js; nothing in PDFium, which checks what pdf.js only reads.
+  it.each<[string, ColourCase, RegExp]>([
+    ['a function of one result for /DeviceRGB', shadingCase(meshShading([[0]], { ColorSpace: 'DeviceRGB', Function: BLACK_FN })), /function does not take one number/],
+    ['the same through a pattern', shadingPatternCase(meshShading([[0]], { ColorSpace: 'DeviceRGB', Function: BLACK_FN })), /function does not take one number/],
+    ['a function of two inputs', shadingCase((doc) => meshShading([[0]], {
+      Function: sampledFn(doc, [0, 0, 0, 0], { Domain: [0, 1, 0, 1], Range: [0, 1], Size: [2, 2] }),
+    })(doc)), /function does not take one number/],
+    ['an array of two functions for /DeviceGray', shadingCase(meshShading([[0]], { Function: [BLACK_FN, BLACK_FN] })), /function does not take one number/],
+    ['an /Indexed space with a function', shadingCase((doc) => meshShading([[0]], {
+      ColorSpace: ['Indexed', 'DeviceGray', 1, stream(doc, new Uint8Array([0, 255]))], Function: BLACK_FN,
+    })(doc)), /Indexed colour space and a function/],
+    ['a lattice mesh (type 5) with such a function', shadingCase(typed(5, { ColorSpace: 'DeviceRGB', Function: BLACK_FN })), /function does not take one number/],
+    ['a Coons patch mesh (type 6) with such a function, through a pattern', shadingPatternCase(typed(6, { ColorSpace: 'DeviceRGB', Function: BLACK_FN })), /function does not take one number/],
+    ['a /Decode with a pair too many', shadingCase(meshShading([[0]], { Decode: [0, 600, 0, 800, 0, 1, 0, 1] })), /\/Decode/],
+    ['a /Decode of one colour pair for /DeviceRGB', shadingCase(meshShading([[0, 0, 0]], { ColorSpace: 'DeviceRGB', Decode: [0, 600, 0, 800, 0, 1] })), /\/Decode/],
+    ['a /Decode of the coordinates alone', shadingCase(meshShading([[0]], { Decode: [0, 600, 0, 800] })), /\/Decode/],
+    ['no /Decode', shadingCase(meshShading([[0]], { Decode: undefined })), /\/Decode/],
+    ['a /Decode with a name for a number', shadingCase(meshShading([[0]], { Decode: [0, 600, 0, 800, 0, 'x'] })), /\/Decode/],
+    ['a Coons patch mesh with a /Decode pair too many', shadingCase(typed(6, { Decode: [0, 600, 0, 800, 0, 1, 0, 1] })), /\/Decode/],
+    ['a /BitsPerComponent of 3', shadingCase(meshShading([[0]], { BitsPerComponent: 3 })), /\/BitsPer/],
+    ['a /BitsPerComponent of 5', shadingCase(meshShading([[0]], { BitsPerComponent: 5 })), /\/BitsPer/],
+    ['a /BitsPerComponent of 24', shadingCase(meshShading([[0]], { BitsPerComponent: 24 })), /\/BitsPer/],
+    ['a /BitsPerCoordinate of 20', shadingCase(meshShading([[0]], { BitsPerCoordinate: 20 })), /\/BitsPer/],
+    ['a /BitsPerFlag of 16', shadingCase(meshShading([[0]], { BitsPerFlag: 16 })), /\/BitsPer/],
+    ['no /BitsPerFlag', shadingCase(meshShading([[0]], { BitsPerFlag: undefined })), /\/BitsPer/],
+    ['a lattice mesh with no /VerticesPerRow', shadingCase(typed(5, { VerticesPerRow: undefined })), /\/VerticesPerRow/],
+    ['a lattice mesh with a /VerticesPerRow of 1', shadingCase(typed(5, { VerticesPerRow: 1 })), /\/VerticesPerRow/],
+    // pdf.js evaluates (-1)^2, white; PDFium brings -1 to the /Domain's 0, black.
+    ['a function run below its /Domain, to which only PDFium clamps', shadingCase(meshShading([[0]], {
+      Decode: [0, 600, 0, 800, -1, 0], Function: { FunctionType: 2, Domain: [0, 1], C0: [0], C1: [1], N: 2 },
+    })), /\/Decode runs past its function/],
+    ['a function run above its /Domain', shadingCase(meshShading([[255]], { Decode: [0, 600, 0, 800, 0, 3], Function: BLACK_FN })), /\/Decode runs past its function/],
+    ['a function that jumps where a vertex can name the input', shadingCase(meshShading([[0]], {
+      Function: { FunctionType: 3, Domain: [0, 1], Bounds: [0.5], Encode: [0, 1, 0, 1], Functions: [BLACK_FN, exponential([1], [1])] },
+    })), /function that jumps/],
+    // PDFium paints a pattern's /Background over all that is filled, pdf.js only inside the mesh's own bounds.
+    ['a /Background, through a pattern', shadingPatternCase(meshShading([[0]], { Background: [0] })), /\/Background/],
+    ['a /Background, painted with sh', shadingCase(meshShading([[0]], { Background: [0] })), /\/Background/],
+    ['a Coons patch mesh with a /Background', shadingPatternCase(typed(6, { Background: [1] })), /\/Background/],
+    // PDFium clips a mesh to its /BBox; pdf.js 4.10 hands the canvas the /Background in its place and clips to nothing.
+    ['a /BBox that leaves the mesh out', shadingCase(meshShading([[0]], { BBox: [0, 0, 1, 1] })), /\/BBox/],
+    ['a /BBox that cuts the mesh, through a pattern', shadingPatternCase(meshShading([[0]], { BBox: [0, 0, 600, 200] })), /\/BBox/],
+    ['a mesh that is no stream', shadingCase(() => ({ ShadingType: 4, BitsPerCoordinate: 16, BitsPerComponent: 8, BitsPerFlag: 8, ColorSpace: 'DeviceGray', Decode: [0, 600, 0, 800, 0, 1] })), /not a stream/],
+  ])('refuses %s', async (_name, build, message) => {
+    expect(await upload(build)).toEqual(REFUSED);
+    expect(await drawsAlike(build)).toMatch(message);
+    expect(await sealRefused(await colourPdf(build))).toBe(true);
+  });
+
+  it('pins what pdf.js paints for the mesh PDFium leaves out', async () => {
+    expect(await ink(await colourPdf(shadingCase(meshShading([[0]], { ColorSpace: 'DeviceRGB', Function: BLACK_FN }))))).toBeGreaterThan(0.99);
+    expect(await ink(await colourPdf(shadingCase(meshShading([[0]], { Decode: [0, 600, 0, 800, 0, 1, 0, 1] }))))).toBeGreaterThan(0.99);
+    expect(await ink(await colourPdf(shadingCase(meshShading([[0]], { BBox: [0, 0, 1, 1] }))))).toBeGreaterThan(0.99);
+  });
+
+  it.each<[string, ColourCase]>([
+    ['a gray mesh', shadingCase(meshShading([[0]]))],
+    ['a gray mesh through a pattern', shadingPatternCase(meshShading([[0]]))],
+    ['an RGB mesh, as matplotlib writes Gouraud shading', shadingCase(meshShading([[0, 0, 0]], { ColorSpace: 'DeviceRGB', Decode: [0, 600, 0, 800, 0, 1, 0, 1, 0, 1] }))],
+    ['a mesh of 16 bits a colour value', shadingCase(meshShading([[0, 0]], { BitsPerComponent: 16 }))],
+    ['a mesh with a function of one result for /DeviceGray', shadingCase(meshShading([[0]], { Function: BLACK_FN }))],
+    ['a mesh with a function of three results for /DeviceRGB', shadingCase(meshShading([[0]], { ColorSpace: 'DeviceRGB', Function: exponential([0, 0, 0], [0, 0, 0]) }))],
+    ['a mesh with a function for each component', shadingCase(meshShading([[0]], { ColorSpace: 'DeviceRGB', Function: [BLACK_FN, BLACK_FN, BLACK_FN] }))],
+    ['a mesh in an /Indexed space with no function', shadingCase((doc) => meshShading([[0]], { ColorSpace: ['Indexed', 'DeviceGray', 1, stream(doc, new Uint8Array([0, 255]))] })(doc))],
+    ['a mesh whose /BBox holds all of it', shadingCase(meshShading([[0]], { BBox: [0, 0, 600, 800] }))],
+    ['a mesh whose /BBox holds it with its corners reversed', shadingCase(meshShading([[0]], { BBox: [700, 900, -10, -10] }))],
+    ['a lattice mesh', shadingCase(typed(5))],
+    ['a Coons patch mesh through a pattern', shadingPatternCase(typed(6))],
+  ])('accepts %s', async (_name, build) => {
+    expect(await ink(ok(await upload(build)).bytes)).toBeGreaterThan(0.99);
   });
 });
 

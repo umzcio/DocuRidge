@@ -72,6 +72,50 @@ export const axialShading = (extra: Record<string, unknown> = {}) => (doc: PDFDo
   ShadingType: 2, ColorSpace: 'DeviceGray', Coords: [100, 0, 300, 0], Extend: [PDFBool.True, PDFBool.True],
   Function: exponential([0], [0]), ...extra,
 } as never);
+/**
+ * A mesh shading over the square, 16 bits a coordinate and 8 a colour
+ * value, in DeviceGray unless `extra` says otherwise: two free-form
+ * triangles (/ShadingType 4), or with `type` 5 a lattice of two rows of two
+ * vertices, or with 6 one Coons patch. `values` are the colour values of a
+ * vertex, used for every vertex in turn.
+ */
+export const meshShading = (values: number[][] = [[0]], extra: Record<string, unknown> = {}, type: 4 | 5 | 6 = 4) => (doc: PDFDocument): PDFRef => {
+  const bytes: number[] = [];
+  const point = (x: number, y: number) => {
+    const [X, Y] = [Math.round((x / 600) * 65535), Math.round((y / 800) * 65535)];
+    bytes.push(X >> 8, X & 255, Y >> 8, Y & 255);
+  };
+  const value = (i: number) => bytes.push(...values[i % values.length]!);
+  if (type === 4) {
+    [[100, 100], [300, 100], [300, 300], [100, 100], [300, 300], [100, 300]].forEach(([x, y], i) => {
+      bytes.push(0);
+      point(x!, y!);
+      value(i);
+    });
+  } else if (type === 5) {
+    [[100, 100], [300, 100], [100, 300], [300, 300]].forEach(([x, y], i) => {
+      point(x!, y!);
+      value(i);
+    });
+  } else {
+    // The twelve control points, round the square from its lower-left corner, then the four corner colours.
+    bytes.push(0);
+    for (const [x, y] of [
+      [100, 100], [100, 167], [100, 233], [100, 300], [167, 300], [233, 300], [300, 300], [300, 233], [300, 167], [300, 100], [233, 100], [167, 100],
+    ]) point(x!, y!);
+    for (let i = 0; i < 4; i++) value(i);
+  }
+  const dict: Record<string, unknown> = {
+    ShadingType: type, BitsPerCoordinate: 16, BitsPerComponent: 8, ...(type === 5 ? { VerticesPerRow: 2 } : { BitsPerFlag: 8 }),
+    ColorSpace: 'DeviceGray', Decode: [0, 600, 0, 800, 0, 1], ...extra,
+  };
+  for (const key of Object.keys(dict)) if (dict[key] === undefined) delete dict[key];
+  return stream(doc, new Uint8Array(bytes), dict);
+};
+/** The square filled with a pattern whose shading is the one `shading` gives. */
+export const shadingPatternCase = (shading: (doc: PDFDocument) => unknown): ColourCase => (doc) => ({
+  content: `/Pattern cs /P0 scn ${FILL_SQUARE}`, resources: { Pattern: { P0: { Type: 'Pattern', PatternType: 2, Shading: shading(doc) } } },
+});
 /** The square painted with `sh` and the shading `shading` gives. */
 export const shadingCase = (shading: (doc: PDFDocument) => unknown): ColourCase => (doc) =>
   ({ content: SHADE_SQUARE, resources: { Shading: { Sh0: shading(doc) } } });
