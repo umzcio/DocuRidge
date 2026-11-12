@@ -844,6 +844,59 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     });
   });
 
+  describe('a tint transform that jumps between tints a float cannot tell apart is refused', () => {
+    const stitchedTint = (bounds: number[], parts: unknown[]) => separation({
+      FunctionType: 3, Domain: [0, 1], Bounds: bounds, Encode: parts.flatMap(() => [0, 1]), Functions: parts,
+    });
+    const BLACK = exponential([0], [0]);
+    const WHITE = exponential([1], [1]);
+
+    it.each<[string, ColourCase, 'black' | 'white']>([
+      // pdf.js compares the tint with the bound as doubles; PDFium reads both as one float.
+      ['a bound a float\'s rounding above the tint', spaceFill(() => stitchedTint([0.50000001], [BLACK, WHITE]), '/CS0 cs 0.5 scn'), 'black'],
+      ['the parts the other way round', spaceFill(() => stitchedTint([0.50000001], [WHITE, BLACK]), '/CS0 cs 0.5 scn'), 'white'],
+      ['a tint a float\'s rounding below a bound a float holds', spaceFill(() => stitchedTint([0.5], [BLACK, WHITE]), '/CS0 cs 0.49999999 scn'), 'black'],
+      ['a part of no width between the two', spaceFill(() => stitchedTint([0.5, 0.5], [BLACK, exponential([0], [1]), WHITE]), '/CS0 cs 0.49999999 scn'), 'black'],
+    ])('refuses %s', async (_name, build, pdfjs) => {
+      expect(await ink(await colourPdf(build))).toBe(pdfjs === 'black' ? 1 : 0);
+      expect(await upload(build)).toEqual(REFUSED);
+      expect(await drawsAlike(build)).toMatch(/tint transform jumps/);
+      expect(await sealRefused(await colourPdf(build))).toBe(true);
+    });
+
+    it('refuses a Type 2 tint transform whose power makes most of 1 from a tint a float reads as 0', async () => {
+      const build = spaceFill(() => separation({ FunctionType: 2, Domain: [0, 1], C0: [1], C1: [0], N: 0.001 }), `/CS0 cs 0.${'0'.repeat(45)}1 scn`);
+      expect(await ink(await colourPdf(build))).toBe(1);
+      expect(await upload(build)).toEqual(REFUSED);
+    });
+
+    it('accepts a stitched tint transform whose parts meet at their bound', async () => {
+      const build = spaceFill(() => stitchedTint([0.5], [exponential([1], [0.5]), exponential([0.5], [0])]), '/CS0 cs 1 scn');
+      expect(await ink(ok(await upload(build)).bytes)).toBe(1);
+    });
+
+    it('accepts a gradient with a hard stop, as WeasyPrint writes one and as Chrome does', async () => {
+      const gradient = (bounds: number[]) => shadingCase(axialShading({
+        Function: { FunctionType: 3, Domain: [0, 1], Bounds: bounds, Encode: [0, 1, 0, 1, 0, 1], Functions: [BLACK, exponential([0], [1]), WHITE] },
+      }));
+      for (const bounds of [[0.5, 0.5], [0.5, 0.50001001]]) {
+        const { bytes } = ok(await upload(gradient(bounds)));
+        // Black up to the middle of the square, white after it.
+        expect(await inkFraction(await rasterPage(bytes), { ...SQUARE_REGION, width: 95 })).toBeGreaterThan(0.99);
+        expect(await inkFraction(await rasterPage(bytes), { ...SQUARE_REGION, x: SQUARE_REGION.x + 105, width: 95 })).toBe(0);
+      }
+    });
+
+    it('refuses a shading whose /Domain ends a float\'s rounding from its function\'s jump', async () => {
+      const build = shadingCase(axialShading({
+        Domain: [0, 0.49999999],
+        Function: { FunctionType: 3, Domain: [0, 1], Bounds: [0.5], Encode: [0, 1, 0, 1], Functions: [BLACK, WHITE] },
+      }));
+      expect(await upload(build)).toEqual(REFUSED);
+      expect(await drawsAlike(build)).toMatch(/shading runs a function that jumps/);
+    });
+  });
+
   it.each<[string, ColourCase]>([
     ['a /Lab colour', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 5 0 0 sc')],
     ['a /Lab image with no /Decode', spaceImage(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], Array.from({ length: 192 }, (_, i) => (i % 3 === 0 ? 0 : 128)))],

@@ -350,6 +350,14 @@ function exponentialFault(doc: PDFDocument, dict: PDFDict): string | undefined {
   }
   const exponent = directNumber(dict, 'N');
   if (exponent === undefined || !(exponent >= 0)) return 'A Type 2 function\'s /N is not a direct number of 0 or more';
+  // A power that turns a float's rounding of the input into another colour
+  // (see `functionJumps`): steepest at the top of the /Domain for a large
+  // /N, and at 0 for a small one, where an input PDFium's float holds as 0
+  // and pdf.js's double does not is 0 to one and most of 1 to the other.
+  const steepest = exponent * Math.max(1, domain[1]!) ** exponent;
+  if ((exponent > 0 && exponent < MIN_EXPONENT) || !(steepest <= MAX_EXPONENT_SLOPE)) {
+    return 'A Type 2 function\'s /N is a power that jumps between inputs a float cannot tell apart';
+  }
   const span = exponentialSpan(doc, dict);
   if (!span) return 'A Type 2 function\'s /C0 and /C1 are not numbers, as many in each';
   const { from, to, range } = span;
@@ -358,6 +366,215 @@ function exponentialFault(doc: PDFDocument, dict: PDFDict): string | undefined {
   const holds = from.every((value, i) =>
     range[2 * i]! - RANGE_SLACK <= Math.min(value, to[i]!) && Math.max(value, to[i]!) <= range[2 * i + 1]! + RANGE_SLACK);
   return holds ? undefined : 'A Type 2 function\'s /Range does not hold the values it gives between its /C0 and /C1';
+}
+
+/**
+ * How far apart, in a function's result, two inputs that a 32-bit float
+ * cannot tell apart may land: three steps of 255 (SAMPLED_READING_TOLERANCE),
+ * for each unit of the result's /Range.
+ */
+const JUMP_TOLERANCE = 3 / 255;
+/** How far apart two inputs can be that PDFium's float reads as one: a rounding each way, for each unit of their size. */
+const FLOAT_ROUNDING = 1.2e-7;
+/**
+ * The least a Type 2 function's /N may be, other than 0: below it an input
+ * too small for a float (PDFium's 0) is raised to more than JUMP_TOLERANCE.
+ */
+const MIN_EXPONENT = 0.05;
+/** The most a Type 2 function's /N times the largest power it raises to may be: a float's rounding of the input then moves the result by a tenth of JUMP_TOLERANCE. */
+const MAX_EXPONENT_SLOPE = 1e4;
+/**
+ * How narrow a part of a stitching function may be, for each unit of its
+ * bounds, before it counts as no part at all: narrower, and a float's
+ * rounding of an input crosses a good share of it. Chrome writes a hard
+ * colour stop as a part a hundred-thousandth wide, which stays one.
+ */
+const THIN_PART = 4e-6;
+/** How steep a sampled function may be: samples to each unit of an input, at the least a float's rounding moves one a tenth of the way to the next. */
+const MAX_SAMPLE_DENSITY = 1e5;
+
+/**
+ * The results of the function `value` at the input `x`, as pdf.js computes
+ * them in doubles; undefined when that is not worked out here (a function
+ * of several inputs, a calculator function, a function `functionFault`
+ * refuses). For `functionJumps`, which asks only at the ends of a
+ * stitching function's parts.
+ */
+function resultsAt(doc: PDFDocument, value: PDFObject | undefined, x: number, depth = 0): number[] | undefined {
+  const target = value instanceof PDFRef ? doc.context.lookup(value) : value;
+  const fn = dictionaryOf(target);
+  if (!fn || depth > MAX_FUNCTION_DEPTH || !Number.isFinite(x)) return undefined;
+  const type = kindNumber(doc, fn, 'FunctionType');
+  if (functionFault(doc, fn, target instanceof PDFStream ? target : undefined, depth) !== undefined) return undefined;
+  const domain = numbersOf(doc, fn, 'Domain') as number[];
+  const range = numbersOf(doc, fn, 'Range');
+  const held = (results: number[]) => (range === 'absent' || !range
+    ? results : results.map((result, i) => Math.min(Math.max(result, range[2 * i]!), range[2 * i + 1]!)));
+  if (type === 2) {
+    const span = exponentialSpan(doc, fn);
+    const first = numbersOf(doc, fn, 'C0');
+    const second = numbersOf(doc, fn, 'C1');
+    const c0 = first === 'absent' ? [0] : first!;
+    const c1 = second === 'absent' ? [1] : second!;
+    const power = x ** directNumber(fn, 'N')!;
+    return span && Number.isFinite(power) ? c0.map((low, i) => low + power * (c1[i]! - low)) : undefined;
+  }
+  if (type === 0 && target instanceof PDFStream) {
+    const size = numbersOf(doc, fn, 'Size') as number[];
+    if (size.length !== 1) return undefined;
+    const outputs = (range as number[]).length / 2;
+    const encode = numbersOf(doc, fn, 'Encode');
+    const decode = numbersOf(doc, fn, 'Decode');
+    const [e0, e1] = encode === 'absent' ? [0, size[0]! - 1] : (encode as number[]);
+    const samples = decodedAsPdfjs(doc, target);
+    if (!samples) return undefined;
+    const read = sampleReader(samples, directNumber(fn, 'BitsPerSample')!);
+    const held0 = Math.min(Math.max(x, domain[0]!), domain[1]!);
+    const at = Math.min(Math.max(e0! + ((held0 - domain[0]!) * (e1! - e0!)) / (domain[1]! - domain[0]!), 0), size[0]! - 1);
+    const [below, above] = [Math.floor(at), Math.min(Math.floor(at) + 1, size[0]! - 1)];
+    return held(Array.from({ length: outputs }, (_unused, j) => {
+      const sample = read(below * outputs + j) + (at - below) * (read(above * outputs + j) - read(below * outputs + j));
+      const [low, high] = decode === 'absent' ? [(range as number[])[2 * j]!, (range as number[])[2 * j + 1]!] : [(decode as number[])[2 * j]!, (decode as number[])[2 * j + 1]!];
+      return low + sample * (high - low);
+    }));
+  }
+  if (type === 3) {
+    const functions = (fn.get(N('Functions')) instanceof PDFRef ? doc.context.lookup(fn.get(N('Functions'))) : fn.get(N('Functions'))) as PDFArray;
+    const bounds = numbersOf(doc, fn, 'Bounds') as number[];
+    const encode = numbersOf(doc, fn, 'Encode') as number[];
+    const input = Math.min(Math.max(x, domain[0]!), domain[1]!);
+    let i = 0;
+    while (i < bounds.length && !(input < bounds[i]!)) i++;
+    const [low, high] = [i > 0 ? bounds[i - 1]! : domain[0]!, i < bounds.length ? bounds[i]! : domain[1]!];
+    const [from, to] = [encode[2 * i]!, encode[2 * i + 1]!];
+    const results = resultsAt(doc, functions.get(i), low === high ? from : from + ((input - low) * (to - from)) / (high - low), depth + 1);
+    return results && held(results);
+  }
+  return undefined;
+}
+
+// What `functionJumps` found for a function's dictionary.
+const jumpsFound = new WeakMap<PDFDict, boolean>();
+
+/**
+ * Whether the function `value` can give two inputs that a 32-bit float
+ * cannot tell apart results more than JUMP_TOLERANCE apart, or cannot be
+ * shown not to. pdf.js computes with the input as a double and PDFium as a
+ * float, so where a function jumps the content can name an input the two
+ * put on different sides of the jump:
+ *
+ *   - a stitching function picks its part by comparing the input with
+ *     /Bounds. With `/Bounds [0.50000001]` over a part that gives 0 and one
+ *     that gives 1, the tint 0.5 is the first part to pdf.js and the second
+ *     to PDFium, whose float reads both numbers as one: black to the signer
+ *     and white in Chrome. Rounding the bound does not help (`/Bounds
+ *     [0.5]` and the tint 0.49999999 part the same way). What matters is
+ *     that the parts on either side of a bound give the same result there,
+ *     and a part too narrow to count (THIN_PART; none at all between two
+ *     equal bounds, the way WeasyPrint writes a hard colour stop)
+ *     is skipped, with the parts next to it held to its results as well;
+ *   - a sampled function whose samples lie closer together than a float's
+ *     rounding of the input (a /Domain a millionth wide).
+ *
+ * A Type 2 function's power is held to the same by `exponentialFault`, and
+ * a calculator function by ps-function.ts. A function that jumps is no
+ * tint transform (colour-check.ts refuses it there, where content chooses
+ * the input), and a shading may run one only between ends that lie clear
+ * of the jump (`stitchedEndsFault`): the hard stops of a gradient fall
+ * where they are drawn, a pixel's width at most apart in the two viewers.
+ * Decodes sampled functions: run it under a decode budget.
+ */
+export function functionJumps(doc: PDFDocument, value: PDFObject | undefined, depth = 0): boolean {
+  const target = value instanceof PDFRef ? doc.context.lookup(value) : value;
+  const fn = dictionaryOf(target);
+  if (!fn) return false;
+  if (depth > MAX_FUNCTION_DEPTH) return true;
+  const known = jumpsFound.get(fn);
+  if (known !== undefined) return known;
+  const type = kindNumber(doc, fn, 'FunctionType');
+  let jumps = false;
+  if (type === 0) {
+    const domain = numbersOf(doc, fn, 'Domain');
+    const size = numbersOf(doc, fn, 'Size');
+    jumps = domain === 'absent' || size === 'absent' || !domain || !size || size.some((count, i) => {
+      const [low, high] = [domain[2 * i]!, domain[2 * i + 1]!];
+      return !((count - 1) * Math.max(1, Math.abs(low), Math.abs(high)) <= MAX_SAMPLE_DENSITY * (high - low));
+    });
+  } else if (type === 3) {
+    jumps = stitchingJumps(doc, fn, depth);
+  }
+  jumpsFound.set(fn, jumps);
+  return jumps;
+}
+
+/** `functionJumps` for a stitching function `stitchingFault` passes; true, too, for one it refuses. */
+function stitchingJumps(doc: PDFDocument, fn: PDFDict, depth: number): boolean {
+  if (stitchingFault(doc, fn, depth) !== undefined) return true;
+  const raw = fn.get(N('Functions'));
+  const functions = (raw instanceof PDFRef ? doc.context.lookup(raw) : raw) as PDFArray;
+  const domain = numbersOf(doc, fn, 'Domain') as number[];
+  const encode = numbersOf(doc, fn, 'Encode') as number[];
+  const range = numbersOf(doc, fn, 'Range');
+  const edges = [domain[0]!, ...(numbersOf(doc, fn, 'Bounds') as number[]), domain[1]!];
+  const count = functions.size();
+  const thin = (i: number) => !(edges[i + 1]! - edges[i]! > THIN_PART * Math.max(1, Math.abs(edges[i]!), Math.abs(edges[i + 1]!)));
+  // Bounds out of order leave parts no input reaches in one viewer or the other.
+  if (edges.some((edge, i) => i > 0 && edge < edges[i - 1]!)) return true;
+  for (let i = 0; i < count; i++) if (functionJumps(doc, functions.get(i), depth + 1)) return true;
+  // Each run of thin parts, with the end of the part before it and the
+  // start of the part after: every result there must be one result.
+  for (let i = 0; i <= count;) {
+    let next = i;
+    while (next < count && thin(next)) next++;
+    const results: Array<number[] | undefined> = [];
+    if (i > 0) results.push(resultsAt(doc, functions.get(i - 1), encode[2 * i - 1]!, depth + 1));
+    for (let part = i; part < next; part++) {
+      results.push(resultsAt(doc, functions.get(part), encode[2 * part]!, depth + 1), resultsAt(doc, functions.get(part), encode[2 * part + 1]!, depth + 1));
+    }
+    if (next < count) results.push(resultsAt(doc, functions.get(next), encode[2 * next]!, depth + 1));
+    i = next + 1;
+    // One end of the first or the last part: no bound there.
+    if (results.length < 2) continue;
+    const first = results[0];
+    if (!first || results.some((result) => result?.length !== first.length)) return true;
+    for (let j = 0; j < first.length; j++) {
+      const values = results.map((result) => result![j]!);
+      const unit = range !== 'absent' && range ? Math.max(1, range[2 * j + 1]! - range[2 * j]!) : 1;
+      if (!(Math.max(...values) - Math.min(...values) <= JUMP_TOLERANCE * unit)) return true;
+    }
+  }
+  return false;
+}
+
+/** How far, for each unit of a bound, the ends of a shading's /Domain must lie from a bound its function jumps at, and how wide that /Domain must be. */
+const CLEAR_OF_BOUND = 1e-5;
+const MIN_STITCHED_DOMAIN = 1e-3;
+
+/**
+ * What is wrong with running the function `value` over `t0` to `t1`, the
+ * /Domain of an axial or radial shading, or undefined. A function that
+ * does not jump (`functionJumps`) can be run over anything. One that does,
+ * a gradient with hard colour stops, is drawn alike while its jumps fall
+ * between the ends, where each viewer puts them a pixel's width at most
+ * from the other. An end within a float's rounding of a jump is another
+ * matter: both viewers paint everything past an extended end with the
+ * colour there, and `/Domain [0 0.49999999]` over `/Bounds [0.5]` is the
+ * first part's colour to pdf.js and the second's to PDFium, across the
+ * page. Nor may the /Domain be so narrow that a float's rounding covers
+ * it. A stitching function inside the one named may not jump at all.
+ */
+export function stitchedEndsFault(doc: PDFDocument, value: PDFObject | undefined, t0: number, t1: number): string | undefined {
+  if (!functionJumps(doc, value)) return undefined;
+  const fn = functionDict(doc, value)!;
+  const refusal = 'A shading runs a function that jumps where a float cannot tell its inputs apart';
+  if (kindNumber(doc, fn, 'FunctionType') !== 3 || stitchingFault(doc, fn) !== undefined) return refusal;
+  const raw = fn.get(N('Functions'));
+  const functions = (raw instanceof PDFRef ? doc.context.lookup(raw) : raw) as PDFArray;
+  if (functions.asArray().some((part) => functionJumps(doc, part, 1))) return refusal;
+  if (!(t1 - t0 >= MIN_STITCHED_DOMAIN * Math.max(1, Math.abs(t0), Math.abs(t1)))) return refusal;
+  const bounds = numbersOf(doc, fn, 'Bounds') as number[];
+  const clear = [t0, t1].every((end) => bounds.every((bound) => Math.abs(end - bound) >= CLEAR_OF_BOUND * Math.max(1, Math.abs(bound))));
+  return clear ? undefined : refusal;
 }
 
 /** How many values a function takes and gives. */

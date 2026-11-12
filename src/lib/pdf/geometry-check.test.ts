@@ -391,7 +391,61 @@ describe('geometry arrays: functions', () => {
       range: 'A Type 3 function\'s /Range does not hold the values its functions give',
       parts: 'A Type 3 function runs functions that do not each take one value and give as many as each other',
     };
-    expect(await verdict(tinting(() => stitching(over)))).toBe(messages[expected]);
+    // As a shading's function: these two parts jump at their bound, which a tint transform may not.
+    expect(await verdict(() => ({ Shading: { Sh0: axialShading({ Function: stitching(over) }) } }))).toBe(messages[expected]);
+  });
+
+  // pdf.js compares the input with /Bounds as a double, PDFium as a float:
+  // a tint a float's rounding from a bound is one part to the signer and
+  // the next in Chrome.
+  describe('a function that jumps between inputs a float cannot tell apart', () => {
+    const JUMPS = 'A tint transform jumps between tints a float cannot tell apart';
+    const flat = (value: number) => exponential({ C0: [value], C1: [value] });
+    const ramp = (from: number, to: number) => exponential({ C0: [from], C1: [to] });
+    const parts = (functions: unknown[], bounds: number[], over: Record<string, unknown> = {}) =>
+      ({ FunctionType: 3, Domain: [0, 1], Functions: functions, Bounds: bounds, Encode: functions.flatMap(() => [0, 1]), ...over });
+
+    it.each<[string, (doc: PDFDocument) => unknown, string]>([
+      ['two parts that meet at their bound', () => parts([ramp(0, 0.5), ramp(0.5, 1)], [0.5]), 'ok'],
+      ['two parts a tone apart at their bound', () => parts([ramp(0, 0.5), ramp(0.51, 1)], [0.5]), 'ok'],
+      ['a hard stop as Chrome writes it, a ramp a hundred-thousandth wide', () => parts([flat(0), ramp(0, 1), flat(1)], [0.5, 0.50001001]), 'ok'],
+      ['one part', () => parts([ramp(0, 1)], []), 'ok'],
+      ['a part that gives 0 and one that gives 1', () => parts([flat(0), flat(1)], [0.5]), JUMPS],
+      ['the same at a bound no float holds', () => parts([flat(0), flat(1)], [0.50000001]), JUMPS],
+      ['a hard stop as WeasyPrint writes it, a part of no width', () => parts([flat(0), ramp(0, 1), flat(1)], [0.5, 0.5]), JUMPS],
+      ['a part a ten-millionth wide', () => parts([flat(0), ramp(0, 1), flat(1)], [0.5, 0.5000001]), JUMPS],
+      ['a part of no width at the start of the /Domain', () => parts([ramp(1, 0), flat(0)], [0]), JUMPS],
+      ['a pair run backwards, so the parts no longer meet', () => parts([ramp(0, 0.5), ramp(0.5, 1)], [0.5], { Encode: [1, 0, 0, 1] }), JUMPS],
+      ['a stitching function inside that jumps', () => parts([parts([flat(0), flat(1)], [0.5]), flat(1)], [0.5]), JUMPS],
+      ['bounds out of order', () => parts([ramp(0, 0.5), ramp(0.5, 0.5), ramp(0.5, 1)], [0.6, 0.4]), JUMPS],
+      ['sampled parts that meet', (doc) => parts([sampled(doc, {}, new Uint8Array([0, 128])), sampled(doc, {}, new Uint8Array([128, 255]))], [0.5]), 'ok'],
+      ['sampled parts that do not', (doc) => parts([sampled(doc, {}, new Uint8Array([0, 0])), sampled(doc, {}, new Uint8Array([255, 255]))], [0.5]), JUMPS],
+      ['a sampled function whose /Domain is a millionth wide', (doc) => sampled(doc, { Domain: [0.5, 0.500001] }, new Uint8Array([0, 255])), JUMPS],
+    ])('as a tint transform: %s', async (_name, fn, expected) => {
+      expect(await verdict(tinting(fn))).toBe(expected);
+    });
+
+    it.each<[string, Record<string, unknown>, boolean]>([
+      ['between the ends of the shading, a gradient\'s hard stop', {}, true],
+      ['over a /Domain that ends well short of the jump', { Domain: [0, 0.4] }, true],
+      ['over a /Domain that ends a float\'s rounding short of the jump', { Domain: [0, 0.49999999] }, false],
+      ['over a /Domain that starts on the jump', { Domain: [0.5, 1] }, false],
+      ['over a /Domain a float\'s rounding wide', { Domain: [0.49999999, 0.50000001] }, false],
+    ])('as a shading\'s function: %s', async (_name, over, accepted) => {
+      const result = await verdict(() => ({ Shading: { Sh0: axialShading({ Function: parts([flat(0), ramp(0, 1), flat(1)], [0.5, 0.5]), ...over }) } }));
+      expect(result).toBe(accepted ? 'ok' : 'A shading runs a function that jumps where a float cannot tell its inputs apart');
+    });
+
+    it.each<[string, number, boolean]>([
+      ['0, a constant', 0, true],
+      ['a twentieth', 0.05, true],
+      ['a thousand', 1000, true],
+      ['a hundredth, most of 1 for an input a float reads as 0', 0.01, false],
+      ['a million, which a float\'s rounding of an input near 1 changes', 1e6, false],
+    ])('a Type 2 function\'s /N of %s', async (_name, exponent, accepted) => {
+      const result = await verdict(tinting(() => exponential({ N: exponent })));
+      expect(result).toBe(accepted ? 'ok' : 'A Type 2 function\'s /N is a power that jumps between inputs a float cannot tell apart');
+    });
   });
 
   it('refuses a stitching function that runs one of two inputs, and one that runs itself', async () => {

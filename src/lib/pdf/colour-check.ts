@@ -37,7 +37,12 @@
  *     `functionCounts`): PDFium sets no colour from a function of other
  *     counts, pdf.js paints with what it gets. A sampled tint transform of
  *     several inks must also be one both interpolate alike between its
- *     samples (`sampledReadingsFault`);
+ *     samples (`sampledReadingsFault`). And a tint transform may not jump
+ *     between two tints a float cannot tell apart, as a stitching function
+ *     does at a bound whose two sides differ (`functionJumps`): pdf.js
+ *     computes with the tint as a double, PDFium as a float. A shading may
+ *     run such a function, a gradient with hard stops, between ends that
+ *     lie clear of its jumps (`stitchedEndsFault`);
  *   - an /ICCBased space only with /N 1, 3 or 4, an /Alternate that is
  *     absent or the device space of /N, and a profile icc-profile.ts
  *     passes;
@@ -115,7 +120,7 @@ import {
   PDFArray, PDFBool, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRef, PDFStream, PDFString, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
 import { calRgbFault } from './calrgb-space';
-import { functionCounts, sampledReadingsFault } from './geometry-check';
+import { functionCounts, functionJumps, sampledReadingsFault, stitchedEndsFault } from './geometry-check';
 import { iccProfileFault } from './icc-profile';
 import { ResourceDrawError, decodedAsPdfjs, dictionaryOf, directNumbers, everyContainer, isPlainDict } from './pdf-values';
 import { postScriptFunctionFault } from './ps-function';
@@ -456,6 +461,9 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
         const counts = functionCounts(doc, fn);
         if (counts?.inputs !== 1 || counts.outputs < outputs) unfit();
       }
+      // A gradient's hard stops: only between the ends, never at one.
+      const jump = stitchedEndsFault(doc, fn, t0, t1);
+      if (jump) refuse(jump);
     }
     if (raw instanceof PDFArray && components !== undefined && functions.length !== components) unfit();
   };
@@ -592,6 +600,9 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
           if (counts?.inputs !== inputs || outputs === undefined || counts.outputs < outputs) {
             refuse('A tint transform does not take a number for each colorant and give one for each component of its alternate space');
           }
+          // Content names the tint: one a float's rounding from a jump is
+          // one colour to pdf.js's double and another to PDFium's float.
+          if (functionJumps(doc, transform)) refuse('A tint transform jumps between tints a float cannot tell apart');
           // The one use in which both viewers evaluate a function of several
           // inputs: a sampled one must then read alike in both between its samples.
           if (inputs > 1 && transform instanceof PDFStream) {
