@@ -563,6 +563,40 @@ describe('an axial or radial shading\'s colour space is one both viewers build w
   });
 });
 
+describe('a shading\'s colours in a profile\'s space, as a copy of an earlier version keeps it', () => {
+  // An upload's /ICCBased space becomes the device space before any check,
+  // where both viewers bound a colour alike. A stored copy of version 5
+  // keeps the profile: PDFium runs a colour past 0 to 1 through it as it
+  // is (1.5 comes out mid-gray, -1 yellow), pdf.js bounds it first.
+  const inProfile = (extra: Record<string, unknown>): ColourCase =>
+    shadingCase((doc) => axialShading({ ColorSpace: iccBased(doc, rgbProfile(), 3), ...extra })(doc));
+  const asBackground = (colour: number[]): ColourCase => shadingPatternCase((doc) => axialShading({
+    ColorSpace: iccBased(doc, rgbProfile(), 3), Coords: [0, 0, 1, 0], Extend: [PDFBool.False, PDFBool.False], Background: colour,
+    Function: exponential([0, 0, 0], [0, 0, 0]),
+  })(doc));
+  it.each<[string, ColourCase, RegExp]>([
+    ['a function that gives 1.5 for each component', inProfile({ Function: exponential([1.5, 1.5, 1.5], [1.5, 1.5, 1.5]) }), /function gives a colour outside/],
+    ['one that gives -1', inProfile({ Function: exponential([-1, -1, -1], [-1, -1, -1]) }), /function gives a colour outside/],
+    ['one that ends at 1.004', inProfile({ Function: exponential([1, 1, 1], [1.004, 1.004, 1.004]) }), /function gives a colour outside/],
+    ['a function for each component, one of them past 1', inProfile({ Function: [exponential([0], [1]), exponential([0], [1.25]), exponential([0], [1])] }), /function gives a colour outside/],
+    ['a /Background of 1.5', asBackground([1.5, 1.5, 1.5]), /Background is a colour outside/],
+    ['a gray profile\'s space given 1.5', shadingCase((doc) => axialShading({ ColorSpace: iccBased(doc, grayProfile(), 1), Function: exponential([1.5], [1.5]) })(doc)), /function gives a colour outside/],
+  ])('refuses %s in a stored copy, at every seal', async (_name, build, message) => {
+    expect(await drawsAlike(build)).toMatch(message);
+    expect(await sealRefused(await colourPdf(build))).toBe(true);
+    // The upload is taken: its copy holds the device space.
+    expect((await upload(build)).ok).toBe(true);
+  });
+
+  it.each<[string, ColourCase]>([
+    ['a function from 0 to 1', inProfile({ Function: exponential([0, 0, 0], [1, 1, 1]) })],
+    ['a /Background of a mid-gray', asBackground([0.5, 0.5, 0.5])],
+  ])('seals a copy with %s', async (_name, build) => {
+    expect(await drawsAlike(build)).toBe('ok');
+    expect(await sealRefused(await colourPdf(build))).toBe(false);
+  });
+});
+
 // An uncoloured tiling pattern is painted in a colour of the space under
 // its /Pattern space, given before the pattern's name. pdf.js converts it
 // as it is; PDFium bounds a tint and drops an index that is none.

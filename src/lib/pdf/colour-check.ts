@@ -195,7 +195,11 @@ const nameOf = (value: unknown): string | undefined => (value instanceof PDFName
  * operands are held to what both viewers paint nearly alike; or
  * `'pattern'`.
  */
-export type ColourSpaceShape = { components: number; tint: boolean; high?: number; bounds?: readonly number[]; lab?: readonly number[] } | 'pattern';
+export type ColourSpaceShape = {
+  components: number; tint: boolean; high?: number; bounds?: readonly number[]; lab?: readonly number[];
+  /** An /ICCBased space: one a copy of an earlier version still holds (a new copy's is rewritten to the device space). */
+  profile?: boolean;
+} | 'pattern';
 
 const UNIT_BOUNDS: readonly number[] = [0, 1, 0, 1, 0, 1];
 
@@ -256,7 +260,7 @@ export function colourSpaceShape(doc: PDFDocument, value: PDFObject | undefined,
     case 'ICCBased': {
       const profile = space.size() > 1 ? resolve(space.get(1)) : undefined;
       const n = profile instanceof PDFStream ? resolve(profile.dict.get(N('N'))) : undefined;
-      return n instanceof PDFNumber && DEVICE_BY_COMPONENTS[n.asNumber()] ? plain(n.asNumber()) : undefined;
+      return n instanceof PDFNumber && DEVICE_BY_COMPONENTS[n.asNumber()] ? { components: n.asNumber(), tint: false, profile: true } : undefined;
     }
     case 'Indexed': {
       // An /Indexed base under an /Indexed space: pdf.js builds it, PDFium does not.
@@ -714,12 +718,17 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
    * it is in pdf.js and is brought within the transform's /Domain by
    * PDFium (-1 through a transform that squares it is white on the
    * signing page and black in Chrome); a /CalRGB component past 0 to 1 is
-   * brought back by pdf.js alone; in a device space, with `unit`, the two
+   * brought back by pdf.js alone; a component past 0 to 1 in a profile's
+   * space (/ICCBased, which only a copy of an earlier version holds) is
+   * bounded by pdf.js, which paints in the device space, and run through
+   * the profile as it is by PDFium (1.5 in an sRGB profile comes out a
+   * mid-gray there, -1 yellow); in a device space, with `unit`, the two
    * bound a colour at different points of their work (a mesh's vertices
-   * in pdf.js, its pixels in PDFium).
+   * in pdf.js, its pixels in PDFium). An operand in a profile's space both
+   * bound alike, and is not held to this.
    */
   const checkColourBox = (space: Exclude<ColourSpaceShape, 'pattern'>, box: readonly number[] | undefined, what: string, unit = false) => {
-    const bounds = space.tint || unit ? Array.from({ length: space.components }, () => [0, 1]).flat() : space.bounds;
+    const bounds = space.tint || space.profile || unit ? Array.from({ length: space.components }, () => [0, 1]).flat() : space.bounds;
     if (!bounds) return;
     const within = box !== undefined && box.length >= bounds.length
       && bounds.every((bound, i) => (i % 2 === 0 ? box[i]! >= bound - COLOUR_BOUND_SLACK : box[i]! <= bound + COLOUR_BOUND_SLACK));
@@ -765,7 +774,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
   ) => {
     const functions = raw instanceof PDFArray ? raw.asArray().map(resolve) : [raw];
     // In a space that bounds its colours: every colour the function can give, over what it is run over.
-    if (space && raw !== undefined && (space.tint || space.bounds)) {
+    if (space && raw !== undefined && (space.tint || space.bounds || space.profile)) {
       const box = raw instanceof PDFArray
         ? functions.flatMap((fn) => resultBox(fn, t0, t1)?.slice(0, 2) ?? [NaN, NaN])
         : resultBox(raw, t0, t1);
