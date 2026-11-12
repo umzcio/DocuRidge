@@ -460,6 +460,24 @@ describe('a dash pattern the viewers draw differently for its size on the page i
   ])('accepts %s', async (_name, content) => {
     expect(await squareInk(ok(await canonicalizeUploadedPdf(await page(content))).bytes)).toBeGreaterThan(0.01);
   });
+
+  // The same fine patterns on a line a point wide at most, as real pages hold them once they are
+  // printed two or four to a sheet: no such line covers anything, solid or dashed.
+  it.each<[string, string]>([
+    ['LibreOffice\'s dotted underline of 12-point type, two to a sheet', 'q 0.376 0 0 0.376 50 50 cm 0 G 0.6 w [0.6] 0 d 100 500 m 600 500 l S Q'],
+    ['a dashed chart line of LibreOffice Calc, two to a sheet', 'q 0.354 0 0 0.354 50 50 cm 0 G 0.75 w [0.25457 0.25457] 0 d 100 500 m 600 500 l S Q'],
+    ['matplotlib\'s finest grid', 'q 0.862 0 0 0.862 20 20 cm 0 G 0.15 w [0.15 0.15] 0 d 100 500 m 600 500 l S Q'],
+    ['TikZ\'s `dotted`, two to a sheet', 'q 0.354 0 0 0.354 50 50 cm 0 G 0.4 w [0.09962 0.99628] 0 d 100 500 m 600 500 l S Q'],
+    ['a hairline dotted border', 'q 0.75 0 0 0.75 0 0 cm 0 G 1 J 0.1 w [0 0.2] 0 d 100 500 m 600 500 l S Q'],
+  ])('accepts %s', async (_name, content) => {
+    ok(await canonicalizeUploadedPdf(await page(content)));
+  });
+
+  it('still refuses such a pattern on anything wider, and a finer one on any line', async () => {
+    expect(await canonicalizeUploadedPdf(await page('q 0.376 0 0 0.376 50 50 cm 0 G 60 w [0.6] 0 d 100 500 m 600 500 l S Q'))).toEqual(REFUSED);
+    expect(await canonicalizeUploadedPdf(await page('0 G 0.5 w [0.001 0.001] 0 d 100 200 m 300 200 l S'))).toEqual(REFUSED);
+    expect(await canonicalizeUploadedPdf(await page('0 G 0.5 w [0.006 0.294] 0 d 100 200 m 300 200 l S'))).toEqual(REFUSED);
+  });
 });
 
 describe('numbers PDFium loses to a 32-bit integer or a float are refused (content-lexer.ts, resource-check.ts, pdfjs-paint-check.ts)', () => {

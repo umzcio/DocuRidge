@@ -33,7 +33,24 @@
  *     page (`[0.004 0.396]`), and the floor stays where it was. The sum is
  *     the array's as written, though an array of an odd number of lengths
  *     repeats in twice that: PDFium strokes `[0.05] 0 d` solid at 100%,
- *     where `[0.05 0.05] 0 d` is still dashes;
+ *     where `[0.05 0.05] 0 d` is still dashes. All of that is about what
+ *     a solid stroke covers that a faint one does not, and a line of
+ *     THIN_DASHED_LINE or less covers nothing: wherever PDFium strokes
+ *     its pattern solid, the line is a pixel wide at most, which one
+ *     viewer draws in full and the other in the share of gray its dashes
+ *     come to (measured on lines from a twentieth of a point to a point
+ *     wide: pdf.js's ink is the dashes' share of PDFium's, to within a
+ *     quarter, for patterns down to a five-hundredth of a point at 100%,
+ *     and it stops drawing some of them a hundred times finer than the
+ *     least taken here). So such a line is taken by what the signer is
+ *     left with (THIN_DASH_TIERS): half of it dashes from a twentieth of
+ *     a point, a quarter from an eighth, where PDFium still draws dashes
+ *     at 100%, and a twentieth, as TikZ's `dotted` has them, from
+ *     FINE_DASH_PERIOD, where PDFium draws them at every zoom Chrome has.
+ *     With round or square caps a dash is as much longer as the line is
+ *     wide. That is what LibreOffice's dotted underlines and dashed chart
+ *     lines, matplotlib's grids and a browser's hairline borders come to
+ *     once a page is printed two or four to a sheet;
  *   - a dash of no length. PDFium draws it a tenth of a unit long, pdf.js
  *     not at all (with butt caps) or as a dot (with round or square ones).
  *     With butt caps `[0 0.2]` is a third of a solid line in Chrome and
@@ -152,6 +169,17 @@ export const MIN_DASH_PERIOD = 0.5;
 export const FINE_DASH_PERIOD = 0.3;
 /** The least share of a pattern shorter than MIN_DASH_PERIOD that its dashes may be. */
 const FINE_DASH_SHARE = 0.25;
+/** The widest a line may be on the page, in points, to count as one that covers nothing whether it is stroked solid or in dashes. */
+export const THIN_DASHED_LINE = 1;
+/**
+ * What the lengths of such a line's dash array must come to on the page,
+ * in points, and the least share of them its dashes may then be: the
+ * finer the pattern, and so the sooner PDFium strokes it solid, the more
+ * of the line pdf.js must still draw.
+ */
+const THIN_DASH_TIERS: ReadonlyArray<readonly [period: number, share: number]> = [[FINE_DASH_PERIOD, 0.05], [0.12, FINE_DASH_SHARE], [0.05, 0.5]];
+/** How far under a share a pattern written to it may fall by the rounding of its numbers (a quarter as `0.07491 0.22473`). */
+const SHARE_ROUNDING = 1e-3;
 /** How long PDFium draws a dash of no length, in the units the dash is given in. */
 const PDFIUM_ZERO_DASH = 0.1;
 /** The most of a line PDFium's zero-length dashes may come to, where pdf.js draws none. */
@@ -194,7 +222,11 @@ export function dashFault(dash: readonly unknown[], ctm: Matrix, cap: number, wi
   const odd = dash.length % 2 === 1;
   const share = odd ? 0.5 : dash.reduce((sum, length, i) => (i % 2 === 0 ? sum + length : sum), 0) / written;
   const fine = written * least >= FINE_DASH_PERIOD && share >= FINE_DASH_SHARE;
-  if (!(written * least >= MIN_DASH_PERIOD) && !fine) return 'a dash pattern that repeats in less than viewers draw alike';
+  // A line a point wide at most: by what its dashes come to with their caps.
+  const thin = Math.abs(width) * most <= THIN_DASHED_LINE;
+  const capped = cap === 0 || odd ? share : Math.min(1, share + (dash.length / 2) * Math.abs(width) / written);
+  const fineThin = thin && THIN_DASH_TIERS.some(([period, drawn]) => written * least >= period && capped >= drawn - SHARE_ROUNDING);
+  if (!(written * least >= MIN_DASH_PERIOD) && !fine && !fineThin) return 'a dash pattern that repeats in less than viewers draw alike';
   const zeroDash = dash.some((length, i) => length === 0 && (odd || i % 2 === 0));
   if (!zeroDash) return undefined;
   if (cap === 0) {
