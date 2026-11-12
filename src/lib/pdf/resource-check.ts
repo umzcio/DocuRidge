@@ -40,6 +40,12 @@
  *   - an ExtGState /D only as the array of numbers of 0 or more and the
  *     phase that `d` takes in content (pdf.js strokes a solid line for any
  *     other array, PDFium the dashes it reads);
+ *   - an ExtGState's /CA and /ca only as numbers from 0 to 1, its /LC and
+ *     /LJ as 0, 1 or 2, its /LW as a number and its /ML as one above 0 (the
+ *     canvas pdf.js draws on keeps the value it had when handed any other,
+ *     PDFium clamps it or reads it as 0), and its /BM as a name, or an
+ *     array of names that starts with a blend mode (pdf.js takes the first
+ *     name it knows, PDFium the first entry, and a string by its text);
  *   - optional content judged as a viewer judges it in a file without
  *     /OCProperties, which a canonical copy never has: every group ON. pdf.js
  *     then shows everything, while PDFium still hides a group whose
@@ -123,6 +129,11 @@ const IMAGE = N('Image');
 const OC = N('OC');
 /** The group colour spaces a soft mask may name, by their component count. */
 const MASK_GROUP_SPACES = new Map([[N('DeviceGray'), 1], [N('DeviceRGB'), 3], [N('DeviceCMYK'), 4]]);
+/** The blend modes pdf.js and PDFium both know by name (/Compatible is /Normal to both). */
+const BLEND_MODES = new Set([
+  'Normal', 'Compatible', 'Multiply', 'Screen', 'Overlay', 'Darken', 'Lighten', 'ColorDodge', 'ColorBurn', 'HardLight', 'SoftLight',
+  'Difference', 'Exclusion', 'Hue', 'Saturation', 'Color', 'Luminosity',
+]);
 /** Nesting accepted in a /VE visibility expression (pdf.js's own limit). */
 const MAX_EXPRESSION_NESTING = 10;
 
@@ -1156,6 +1167,51 @@ export function assertResourcesDrawAlike(doc: PDFDocument): void {
     }
   };
 
+  // The values an ExtGState hands the canvas as they are written. A
+  // canvas ignores a value it does not take (an alpha outside 0 to 1, a
+  // cap or join it has no name for, a width that is no number, a miter
+  // limit of 0 or less) and keeps the one it had; PDFium clamps an alpha
+  // into 0 to 1, takes the integer part of a cap or join and a butt cap
+  // past 2, reads what is no number as 0, and takes a miter limit of 0 or
+  // less as it finds it. A null counts as a value: the canvas reads it as 0.
+  const checkExtGStateValues = (state: PDFDict) => {
+    const numberOf = (key: string): number | undefined => {
+      const raw = state.get(N(key), true);
+      if (raw === undefined) return undefined;
+      const value = resolve(raw);
+      return value instanceof PDFNumber && Number.isFinite(value.asNumber()) ? value.asNumber() : NaN;
+    };
+    for (const key of ['CA', 'ca']) {
+      const alpha = numberOf(key);
+      if (alpha !== undefined && !(alpha >= 0 && alpha <= 1)) {
+        throw new ResourceDrawError(`An ExtGState's /${key} is not a number from 0 to 1`);
+      }
+    }
+    for (const key of ['LC', 'LJ']) {
+      const style = numberOf(key);
+      if (style !== undefined && style !== 0 && style !== 1 && style !== 2) {
+        throw new ResourceDrawError(`An ExtGState's /${key} is not 0, 1 or 2`);
+      }
+    }
+    if (Number.isNaN(numberOf('LW'))) throw new ResourceDrawError('An ExtGState\'s /LW is not a number');
+    const miter = numberOf('ML');
+    if (miter !== undefined && !(miter > 0)) throw new ResourceDrawError('An ExtGState\'s /ML is not a number above 0');
+    // A blend mode: pdf.js takes a name, or of an array the first name it
+    // knows, passing over a reference, a number or an array there, and
+    // reads a string as /Normal; PDFium takes an array's first entry
+    // whatever it is, through a reference, and a string by its text. A
+    // name neither knows is /Normal to both. So: a name, or an array of
+    // names written out whose first is one both know.
+    const rawMode = state.get(N('BM'), true);
+    if (rawMode !== undefined) {
+      const mode = resolve(rawMode);
+      const names = mode instanceof PDFArray ? mode.asArray() : undefined;
+      const alike = mode instanceof PDFName
+        || (names !== undefined && names.every((name) => name instanceof PDFName) && BLEND_MODES.has((names[0] as PDFName | undefined)?.decodeText() ?? ''));
+      if (!alike) throw new ResourceDrawError('An ExtGState\'s /BM is neither a name nor an array of names that starts with a blend mode');
+    }
+  };
+
   const checkExtGState = (state: PDFDict) => {
     if (extGStates.has(state)) return;
     extGStates.add(state);
@@ -1173,6 +1229,7 @@ export function assertResourcesDrawAlike(doc: PDFDocument): void {
         throw new ResourceDrawError('An ExtGState\'s /D is not an array of numbers of 0 or more and a phase');
       }
     }
+    checkExtGStateValues(state);
     const raw = state.get(N('SMask'));
     if (raw === undefined) return;
     const mask = resolve(raw);

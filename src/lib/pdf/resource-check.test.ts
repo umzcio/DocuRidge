@@ -291,6 +291,98 @@ describe('assertResourcesDrawAlike: an ExtGState\'s dash pattern', () => {
   });
 });
 
+describe('assertResourcesDrawAlike: an ExtGState\'s opacity, blend mode and line values', () => {
+  const state = (entries: (doc: PDFDocument) => Record<string, unknown>): Build => (doc) => ({ ExtGState: { GS0: { Type: 'ExtGState', ...entries(doc) } } });
+  const ref = (doc: PDFDocument, value: unknown) => doc.context.register(doc.context.obj(value as never));
+
+  // pdf.js hands /ca and /CA to the canvas as written, and a canvas
+  // ignores an alpha outside 0 to 1 or one that is no number, keeping the
+  // alpha it had; PDFium clamps a number into 0 to 1 and reads anything
+  // else as 0. A white cover under `/ca -1` hides a clause from the signer
+  // alone; text under `/ca 0` then `/ca 2` shows in Chrome alone.
+  it.each<[string, (doc: PDFDocument) => Record<string, unknown>, string]>([
+    ['/ca 0.5 and /CA 1', () => ({ ca: 0.5, CA: 1 }), 'ok'],
+    ['/ca 0', () => ({ ca: 0 }), 'ok'],
+    ['/ca by reference', (doc) => ({ ca: ref(doc, 0.5) }), 'ok'],
+    ['/ca -1', () => ({ ca: -1 }), 'draw'],
+    ['/ca 2', () => ({ ca: 2 }), 'draw'],
+    ['/ca 1.004', () => ({ ca: 1.004 }), 'draw'],
+    ['/ca as a name', () => ({ ca: 'x' }), 'draw'],
+    ['/ca as a string', () => ({ ca: PDFString.of('1') }), 'draw'],
+    ['/ca as a boolean', () => ({ ca: PDFBool.True }), 'draw'],
+    ['/ca null', () => ({ ca: PDFNull }), 'draw'],
+    ['/CA -1', () => ({ CA: -1 }), 'draw'],
+    ['/CA 7', () => ({ CA: 7 }), 'draw'],
+    ['/CA as an array', () => ({ CA: [1] }), 'draw'],
+  ])('%s', async (_name, entries, expected) => {
+    expect(await refusal(state(entries))).toBe(expected);
+  });
+
+  // pdf.js takes a /BM name, or the first name it knows of an array,
+  // skipping a reference, a number or an array there, and reads a string as
+  // /Normal; PDFium takes an array's first entry whatever it is, following
+  // a reference, and reads a string's text. `[/Foo /Multiply]` multiplies
+  // for the signer alone, `(Multiply)` and `[7 0 R]` in Chrome alone.
+  it.each<[string, (doc: PDFDocument) => Record<string, unknown>, string]>([
+    ['/Multiply', () => ({ BM: 'Multiply' }), 'ok'],
+    ['/Normal', () => ({ BM: 'Normal' }), 'ok'],
+    ['a name neither knows, /Normal to both', () => ({ BM: 'Foo' }), 'ok'],
+    ['a name by reference', (doc) => ({ BM: ref(doc, PDFName.of('Multiply')) }), 'ok'],
+    ['[/Multiply]', () => ({ BM: ['Multiply'] }), 'ok'],
+    ['[/Normal /Multiply]', () => ({ BM: ['Normal', 'Multiply'] }), 'ok'],
+    ['[/Multiply /Foo]', () => ({ BM: ['Multiply', 'Foo'] }), 'ok'],
+    ['an array by reference', (doc) => ({ BM: ref(doc, ['Multiply']) }), 'ok'],
+    ['an array whose first name neither knows', () => ({ BM: ['Foo', 'Multiply'] }), 'draw'],
+    ['an array holding a reference', (doc) => ({ BM: [ref(doc, PDFName.of('Multiply'))] }), 'draw'],
+    ['an array whose first entry is a number', () => ({ BM: [1, 'Multiply'] }), 'draw'],
+    ['an array holding an array', () => ({ BM: [['Multiply']] }), 'draw'],
+    ['an array holding a string', () => ({ BM: [PDFString.of('Multiply')] }), 'draw'],
+    ['an empty array', () => ({ BM: [] }), 'draw'],
+    ['a string', () => ({ BM: PDFString.of('Multiply') }), 'draw'],
+    ['a number', () => ({ BM: 1 }), 'draw'],
+    ['a null', () => ({ BM: PDFNull }), 'draw'],
+  ])('/BM %s', async (_name, entries, expected) => {
+    expect(await refusal(state(entries))).toBe(expected);
+  });
+
+  // The canvas keeps the line cap, join, width or miter limit it had when
+  // it is handed one it does not know (a cap of 1.7, 5 or /x, a width that
+  // is no number, a miter limit of 0); PDFium takes the integer part of a
+  // cap or join, a butt cap past 2, 0 for what is no number, and a miter
+  // limit of 0 or less as it finds it.
+  it.each<[string, (doc: PDFDocument) => Record<string, unknown>, string]>([
+    ['/LC 0, 1 and 2', () => ({ LC: 1 }), 'ok'],
+    ['/LJ 2', () => ({ LJ: 2 }), 'ok'],
+    ['/LW 0', () => ({ LW: 0 }), 'ok'],
+    ['/LW 2.5', () => ({ LW: 2.5 }), 'ok'],
+    ['/LW by reference', (doc) => ({ LW: ref(doc, 3) }), 'ok'],
+    ['/ML 10', () => ({ ML: 10 }), 'ok'],
+    ['/ML 0.5', () => ({ ML: 0.5 }), 'ok'],
+    ['/LC 1.7', () => ({ LC: 1.7 }), 'draw'],
+    ['/LC 5', () => ({ LC: 5 }), 'draw'],
+    ['/LC -1', () => ({ LC: -1 }), 'draw'],
+    ['/LC as a name', () => ({ LC: 'x' }), 'draw'],
+    ['/LJ 1.7', () => ({ LJ: 1.7 }), 'draw'],
+    ['/LJ 5', () => ({ LJ: 5 }), 'draw'],
+    ['/LJ as a name', () => ({ LJ: 'x' }), 'draw'],
+    ['/LW as a name', () => ({ LW: 'x' }), 'draw'],
+    ['/LW as a string', () => ({ LW: PDFString.of('x') }), 'draw'],
+    ['/LW as a boolean', () => ({ LW: PDFBool.True }), 'draw'],
+    ['/LW as an array', () => ({ LW: [5] }), 'draw'],
+    ['/LW null', () => ({ LW: PDFNull }), 'draw'],
+    ['/ML 0', () => ({ ML: 0 }), 'draw'],
+    ['/ML -1', () => ({ ML: -1 }), 'draw'],
+    ['/ML as a name', () => ({ ML: 'x' }), 'draw'],
+  ])('%s', async (_name, entries, expected) => {
+    expect(await refusal(state(entries))).toBe(expected);
+  });
+
+  it('finds them in an ExtGState listed nowhere', async () => {
+    expect(await refusal((doc) => ({ Properties: { X: ref(doc, { Type: 'ExtGState', ca: -1 }) } }))).toBe('draw');
+    expect(await refusal((doc) => ({ Properties: { X: ref(doc, { Type: 'ExtGState', BM: PDFString.of('Multiply') }) } }))).toBe('draw');
+  });
+});
+
 describe('assertResourcesDrawAlike: whole numbers past what PDFium reads', () => {
   // pdf-lib writes a whole number without a point, and PDFium reads such a
   // token as a 32-bit integer, 0 when it does not fit; pdf.js reads its value.
