@@ -93,7 +93,7 @@
  * way is compared unmoved, and so refused when its bearing would move it
  * further than the tolerance, or further on the page than
  * GLYPH_BEARING_SHIFT: a bearing a unit off is nothing at the size of
- * text and a hundred points at 50000.
+ * text, under a point in the largest heading, and fifty points at 50000.
  *
  * Which program a pdf.js font came from is asked of pdf.js itself. Its
  * font objects carry no reference to the PDF's, and their names
@@ -239,8 +239,20 @@ export const GLYPH_FLEX1_AREA = 0.1;
  * shown large.
  */
 export const GLYPH_TOLERANCE_SIZE = 10;
-/** How far, in points on the page, a bearing may move a glyph that pdf.js draws from its own outline, which it does not move. */
-const GLYPH_BEARING_SHIFT = 0.25;
+/**
+ * How far, in points on the page, a bearing may move a glyph that pdf.js
+ * draws from its own outline, which it does not move: a point. Ghostscript
+ * writes a bearing one unit off for every glyph that starts left of its
+ * origin, which is 0.39 of a point in a heading of 390 points set in a
+ * font of 1000 units to the em and 0.68 at 675, the largest such headings
+ * found (a gradient- or pattern-filled SVG heading from Chrome or
+ * WeasyPrint, distilled); rendered, the two viewers then differ in the
+ * antialiasing of the glyph's edges alone. A quarter of a point, the
+ * bound this once was, refused those from 250 points up. What a point
+ * leaves is a sliver along the glyph's side less than a point wide, in
+ * which one viewer clips or fills and the other does not.
+ */
+const GLYPH_BEARING_SHIFT = 1;
 /** The largest size a glyph is taken to be shown at, where the size cannot be followed: no page is as large. */
 const MAX_SHOWN_SIZE = 20_000;
 
@@ -1379,11 +1391,11 @@ export class PdfjsFontCheck {
       // point tolerance moves the whole glyph by that and nothing in it:
       // it is compared as moved (Ghostscript's subsets are a unit off),
       // while what it moves the glyph by on the page stays under
-      // GLYPH_BEARING_SHIFT: a unit of 512 to the em is nothing at 12
-      // points, a tenth of a point in a heading, and 98 points of the
-      // page at 50000, where pdf.js clips or fills the glyph that far
-      // from where PDFium does. A larger bearing is compared unmoved, and
-      // so refused.
+      // GLYPH_BEARING_SHIFT: a unit of 1000 to the em is nothing at 12
+      // points, two thirds of a point in a heading of 675, and 50 points
+      // of the page at 50000, where pdf.js clips or fills the glyph that
+      // far from where PDFium does. A larger bearing is compared unmoved,
+      // and so refused.
       const slight = Math.abs(browserShift) <= GLYPH_POINT_TOLERANCE && !(Math.abs(browserShift) * size > GLYPH_BEARING_SHIFT);
       const shifts: number[] = [];
       if (asText) shifts.push(browserShift);

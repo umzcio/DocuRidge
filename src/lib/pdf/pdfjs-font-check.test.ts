@@ -748,6 +748,26 @@ describe('a bearing a unit off moves a glyph pdf.js draws from its own outline b
   it('still accepts the same text filled plainly at any size: the browser moves the glyph as FreeType does', async () => {
     expect(await verdict('0 g BT /F1 50000 Tf -5000 -100 Td <0001> Tj ET', unitOff)).toMatchObject(accepted);
   });
+
+  // Ghostscript's subset of a font of 1000 units to the em, as it distils a heading Chrome or WeasyPrint
+  // filled with a gradient or a pattern: one unit, 0.39 of a point at 390 points and 0.68 at 675. The two
+  // viewers then differ in the antialiasing of the glyph's edges and in nothing a reader sees.
+  const oneOff: Fonts = (doc) => ({ ...unitOff(doc), Font: { F1: cidTrueTypeFont(doc, trueTypeFont([EMPTY, trueTypeBox()], { bearings: [0, 101] })) } });
+  it.each([
+    ['text that clips, at 390 points', 'q BT 7 Tr /F1 390 Tf 100 300 Td <0001> Tj ET Q'],
+    ['text filled with a pattern, at 390 points', '/Pattern cs /P1 scn BT /F1 390 Tf 100 300 Td <0001> Tj ET'],
+    ['text filled with a pattern, at 675 points', '/Pattern cs /P1 scn BT /F1 675 Tf 0 100 Td <0001> Tj ET'],
+    ['text filled with a pattern, at 900 pixels through a `cm`', 'q 0.75 0 0 0.75 0 0 cm /Pattern cs /P1 scn BT /F1 900 Tf 0 100 Td <0001> Tj ET Q'],
+  ])('accepts a bearing one unit of a thousand off under %s, less than a point of the page', async (_name, content) => {
+    expect(await verdict(content, oneOff)).toMatchObject(accepted);
+  });
+
+  it.each([
+    ['a bearing one unit off at 1200 points', 'q BT 7 Tr /F1 1200 Tf -200 -100 Td <0001> Tj ET Q', oneOff],
+    ['a bearing two units off at 675 points', '/Pattern cs /P1 scn BT /F1 675 Tf 0 100 Td <0001> Tj ET', unitOff],
+  ])('refuses %s, more than a point of the page', async (_name, content, fonts) => {
+    expect(await verdict(content, fonts)).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+  });
 });
 
 // A simple Type 1 or CFF font finds a glyph by the name its encoding gives
