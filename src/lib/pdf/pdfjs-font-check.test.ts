@@ -818,6 +818,65 @@ describe('a code of a simple Type 1 font must find one glyph in pdf.js and in PD
   });
 });
 
+// pdf.js makes no font of some programs FreeType reads, and then shows the
+// text in a system font by its characters, where the other viewers draw
+// the program's glyphs, whatever they are.
+describe('text in an embedded font pdf.js falls back from is refused where the program draws it', () => {
+  /** The program with `indexToLocFormat` set to `format` and, with `extra`, one more `loca` entry than it has glyphs. */
+  const withLocFormat = (program: Uint8Array, format: number, extra: boolean): Uint8Array => {
+    const view = new DataView(program.buffer, program.byteOffset, program.byteLength);
+    const tables = new Map<string, { at: number; offset: number; length: number }>();
+    for (let i = 0; i < view.getUint16(4); i++) {
+      const at = 12 + 16 * i;
+      tables.set(Buffer.from(program.subarray(at, at + 4)).toString('latin1'), { at, offset: view.getUint32(at + 8), length: view.getUint32(at + 12) });
+    }
+    const out = extra ? new Uint8Array(Buffer.concat([program, new Uint8Array(4)])) : Uint8Array.from(program);
+    const edit = new DataView(out.buffer);
+    edit.setUint16(tables.get('head')!.offset + 50, format);
+    if (extra) {
+      // `loca` moved to the end, with its last entry written once more.
+      const loca = tables.get('loca')!;
+      const last = view.getUint32(loca.offset + loca.length - 4);
+      const moved = new Uint8Array(loca.length + 4);
+      moved.set(program.subarray(loca.offset, loca.offset + loca.length));
+      new DataView(moved.buffer).setUint32(loca.length, last);
+      const grown = new Uint8Array(program.length + moved.length);
+      grown.set(out.subarray(0, program.length));
+      grown.set(moved, program.length);
+      const grownView = new DataView(grown.buffer);
+      grownView.setUint32(loca.at + 8, program.length);
+      grownView.setUint32(loca.at + 12, moved.length);
+      return grown;
+    }
+    return out;
+  };
+  const program = (cmap: Record<number, number>, glyphs: Uint8Array[]) => trueTypeFont([EMPTY, ...glyphs], { cmap });
+  const TEXT = 'BT /F1 100 Tf 100 500 Td (1X) Tj ET';
+
+  it('refuses a program whose `indexToLocFormat` is 2, which FreeType reads as long and pdf.js gives up on', async () => {
+    // `1` is a box and `X` nothing in the program; the signer reads the two characters in a system font.
+    const fonts: Fonts = (doc) => ({ Font: { F1: simpleTrueTypeFont(doc, withLocFormat(program({ 0x31: 1 }, [trueTypeBox()]), 2, true)) } });
+    const result = await verdict(TEXT, fonts);
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/fell back from/);
+  });
+
+  it('accepts the same program where pdf.js makes a font of it', async () => {
+    const fonts: Fonts = (doc) => ({ Font: { F1: simpleTrueTypeFont(doc, withLocFormat(program({ 0x31: 1, 0x58: 1 }, [trueTypeBox()]), 1, false)) } });
+    expect(await verdict(TEXT, fonts)).toMatchObject(accepted);
+  });
+
+  it('accepts text in such a font for which the program draws nothing either', async () => {
+    const fonts: Fonts = (doc) => ({ Font: { F1: simpleTrueTypeFont(doc, withLocFormat(program({ 0x31: 1 }, [EMPTY]), 2, true)) } });
+    expect(await verdict(TEXT, fonts)).toMatchObject(accepted);
+  });
+
+  it('accepts such a font that shows no text', async () => {
+    const fonts: Fonts = (doc) => ({ Font: { F1: simpleTrueTypeFont(doc, withLocFormat(program({ 0x31: 1 }, [trueTypeBox()]), 2, true)), F2: boxTextFont(doc) } });
+    expect(await verdict('BT /F1 100 Tf /F2 100 Tf 100 500 Td (A) Tj ET', fonts)).toMatchObject(accepted);
+  });
+});
+
 describe('each pdf.js font is traced to the program its dictionary embeds', () => {
   const deep = cffFont([[...type2Box(), 'endchar'], [-107, 'callsubr', 'endchar']], chain(11, 107, type2Box()));
 

@@ -139,9 +139,13 @@
  * Not covered: hinting. FreeType runs a TrueType font's instructions when
  * it hints, and PDFium hints small text, so a glyph program can still move
  * points there that pdf.js, which runs none, leaves in place. Nor a font
- * pdf.js falls back from: the signing page then shows the text in a system
- * font, by its Unicode values, where other viewers draw the embedded
- * glyphs.
+ * pdf.js falls back from whose program the readers here do not read (a
+ * TrueType collection, which WeasyPrint embeds for some families, or a
+ * program one of them stops at): the signing page then shows the text in
+ * a system font, by its Unicode values, where other viewers draw the
+ * embedded glyphs. And in a simple Type 1 or CFF font where pdf.js does
+ * find a glyph for a code, PDFium is taken to find the same one: by the
+ * name, or by the program's own encoding.
  *
  * Worker-side like pdfjs-content-check.ts: pdf-lib and the readers, no
  * file reads.
@@ -239,6 +243,9 @@ export const GLYPH_TOLERANCE_SIZE = 10;
 const GLYPH_BEARING_SHIFT = 0.25;
 /** The largest size a glyph is taken to be shown at, where the size cannot be followed: no page is as large. */
 const MAX_SHOWN_SIZE = 20_000;
+
+/** The codes noted of the text shown in one font pdf.js has no program for: every code a simple font has, and as many of a composite one's. */
+const MAX_FALLBACK_CODES = 256;
 
 /** What a rule of the walk found: a font rule, or one of pdfjs-paint-check.ts's. */
 export interface FontFinding {
@@ -638,6 +645,8 @@ export class PdfjsFontCheck {
   private readonly fillOps: Set<number>;
   private readonly notPainting: Set<number>;
   private readonly used = new Map<string, FontUse>();
+  /** The fonts pdf.js has no program for (one not embedded, or one it fell back from), with the codes shown in each. */
+  private readonly unloaded = new Map<string, { font: PdfjsFont; codes: Set<number> }>();
   /** The largest scale each Type3 font's glyph space is drawn at on the page being read. */
   private readonly glyphSpaceScale = new Map<string, number>();
   private probes: Probe[] = [];
@@ -1099,6 +1108,15 @@ export class PdfjsFontCheck {
       const glyphSpace = followed * largestScale(matrix);
       this.glyphSpaceScale.set(name, Math.max(this.glyphSpaceScale.get(name) ?? 0, Number.isNaN(glyphSpace) ? Infinity : glyphSpace));
     }
+    if (font !== null && !font.isType3Font && !hasOutlines && name !== null) {
+      // Text in a font pdf.js draws from the system: noted, for the case
+      // that the font dictionary embeds a program after all (`compare`).
+      let shownIn = this.unloaded.get(name);
+      if (!shownIn) this.unloaded.set(name, (shownIn = { font, codes: new Set() }));
+      for (const item of shown) {
+        if (item !== null && typeof item === 'object' && shownIn.codes.size < MAX_FALLBACK_CODES) shownIn.codes.add((item as PdfjsGlyph).originalCharCode);
+      }
+    }
     if (!hasOutlines || name === null) return clips;
     const asPath = clips || state.patternFill || state.patternStroke;
     let use = this.used.get(name);
@@ -1142,7 +1160,7 @@ export class PdfjsFontCheck {
    * of the document pdf.js was given.
    */
   async compare(getPage: (pageNumber: number) => Promise<PdfjsPage>): Promise<void> {
-    if (this.finding || this.used.size === 0) return;
+    if (this.finding || (this.used.size === 0 && this.unloaded.size === 0)) return;
     const programs = new Map<string, Set<PDFRawStream>>();
     const dictionaries = new Map<string, Set<PDFDict>>();
     if (this.realPages !== null) {
@@ -1165,6 +1183,50 @@ export class PdfjsFontCheck {
     }
     const originals = new Map<PDFRawStream, Original | FontProgramError>();
     await withPdfDecodeBudget(async () => {
+      // A font pdf.js fell back from: its dictionary embeds a program, and
+      // pdf.js, which could not make a font of it, shows the text in a
+      // system font by its characters, where PDFium and every viewer
+      // built on FreeType draw the program's glyphs, whatever they are.
+      // One byte does it (`indexToLocFormat` 2 in a TrueType `head`, which
+      // FreeType reads as 1): the signer then reads `1 X 1 X` in a
+      // sans-serif and Chrome shows what the program draws for those
+      // codes. So text may be shown in such a font only where the
+      // program draws nothing for it either, when the program is one the
+      // readers here read as FreeType does.
+      for (const [name, { font, codes }] of this.unloaded) {
+        const traced = programs.get(name);
+        if (!traced) continue;
+        const dicts = [...(dictionaries.get(name) ?? [])];
+        for (const stream of traced) {
+          try {
+            let original = originals.get(stream);
+            if (!original) {
+              const data = decodePDFRawStream(stream).decode();
+              // Bytes that are no font program to FreeType either: every viewer then draws from a font of its own.
+              if (!looksLikeFontProgram(data)) continue;
+              try {
+                original = readOriginal(data);
+              } catch (err) {
+                if (!(err instanceof FontProgramError)) throw err;
+                original = err;
+              }
+              originals.set(stream, original);
+            }
+            // A program the readers here do not read (a collection, as
+            // WeasyPrint embeds one for some families) is left as it was:
+            // see the module comment for what that leaves open.
+            if (original instanceof FontProgramError) continue;
+            const program = original;
+            if ([...codes].some((code) => dicts.some((dict) => fallbackCodeDrawn(this.doc, dict, dicts, font, program, code, this.budget)))) {
+              this.find('font_glyph_differs', 'text shown in a font pdf.js fell back from to a system font, where other viewers draw the glyphs of its embedded program');
+              return;
+            }
+          } catch (err) {
+            // What the program gives a shown code is not worked out: left as it was, like a program that is not read.
+            if (!(err instanceof FontProgramError)) throw err;
+          }
+        }
+      }
       for (const [name, use] of this.used) {
         const traced = programs.get(name);
         if (!traced || traced.size !== 1) {
@@ -1624,6 +1686,49 @@ function unmappedCodeDrawn(
     throw new FontProgramError('a composite font whose glyphs this reader cannot find by character identifier');
   }
   return gid >= 0 && inked(gid) ? 'the glyph of the code\'s character identifier' : null;
+}
+
+/**
+ * Whether `data` starts as a font program of a kind FreeType opens: an
+ * sfnt (TrueType, OpenType, a collection), a Type 1 program in text or in
+ * PFB segments, or a bare CFF table. Anything else is no font to FreeType,
+ * and PDFium, like pdf.js, draws the text from a font of its own.
+ */
+function looksLikeFontProgram(data: Uint8Array): boolean {
+  if (data.length < 4) return false;
+  const tag = ((data[0]! << 24) | (data[1]! << 16) | (data[2]! << 8) | data[3]!) >>> 0;
+  const text = String.fromCharCode(data[0]!, data[1]!, data[2]!, data[3]!);
+  if (tag === 0x00010000 || tag === 0x00020000 || text === 'OTTO' || text === 'true' || text === 'typ1' || text === 'ttcf') return true;
+  if (text.startsWith('%!') || (data[0] === 0x80 && data[1] === 0x01)) return true;
+  return data[0] === 1 && data[2]! >= 4 && data[3]! >= 1 && data[3]! <= 4;
+}
+
+/**
+ * Whether the viewers built on FreeType draw something for `code` of the
+ * font dictionary `dict` from the embedded program `original`, in a font
+ * pdf.js fell back from (and so draws from the system): the glyph of the
+ * code's character identifier in a composite font; in a simple TrueType
+ * font the glyph PDFium's own lookup finds, glyph 0 when it finds none;
+ * in a simple Type 1 or CFF font the glyph of the name pdf.js gives the
+ * code, else what PDFium finds by the name's character, else glyph 0.
+ */
+function fallbackCodeDrawn(
+  doc: PDFDocument, dict: PDFDict, dicts: PDFDict[], font: PdfjsFont, original: Original, code: number, budget: FontReadBudget,
+): boolean {
+  const subtype = dict.get(N('Subtype'));
+  if ((subtype instanceof PDFRef ? doc.context.lookup(subtype) : subtype) === N('Type0')) {
+    return unmappedCodeDrawn(doc, dict, font, original, code, budget) !== null;
+  }
+  if (original.kind === 'truetype') {
+    const gid = pdfiumGlyphs(doc, dicts, font, original.program)!(code);
+    return gid >= 0 && gid < original.program.glyphCount && original.program.glyphOutline(gid, budget).path.length > 0;
+  }
+  const { program } = original;
+  const inked = (gid: number) => pathBox(program.glyphPath(gid, budget), IDENTITY) !== null;
+  const name = glyphNameOf(font, code);
+  const named = name === undefined ? [] : program.glyphNames().filter(([, glyph]) => glyph === name).map(([gid]) => gid);
+  if (named.length > 0) return named.some(inked);
+  return glyphByCharacter(doc, dict, font, program, code, budget) !== null || inked(0);
 }
 
 /**
