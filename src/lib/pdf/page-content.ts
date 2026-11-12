@@ -888,14 +888,14 @@ export function assertContentRunBounded(doc: PDFDocument, content: CopyContent =
 }
 
 /** The colour space both viewers start a page, a pattern cell and a glyph in. */
-const INITIAL_SPACE: OperandSpace = { components: 1, tint: false };
+const INITIAL_SPACE: OperandSpace = { components: 1, tint: false, gray: true };
 /**
  * The same where a colour given too many operands is no difference between
  * the viewers (content-lexer.ts, `OperandSpace`): for a Type3 glyph, of
  * whose operands both take the first, and for the group of an /Alpha soft
  * mask as PDFium starts it, whose colours no viewer uses.
  */
-const SURPLUS_INITIAL_SPACE: OperandSpace = { components: 1, tint: false, startSurplus: true };
+const SURPLUS_INITIAL_SPACE: OperandSpace = { components: 1, tint: false, startSurplus: true, gray: true };
 /** Forms nested past this many `Do`s are not followed (`assertSealCost` refuses a copy long before). */
 const MAX_COLOUR_DEPTH = 256;
 
@@ -905,7 +905,8 @@ const MAX_COLOUR_DEPTH = 256;
  * differently (content-lexer.ts, `colourOperandFault`): `cs` naming a space
  * its resources do not hold as one both build, `sc` or `scn` with another
  * number of operands than the current space has components, a tint outside
- * 0 to 1, a /Lab colour the two paint more than a shade apart.
+ * 0 to 1, a /Lab colour the two paint more than a shade apart, `cs` given
+ * a whole number anywhere but in /DeviceGray.
  *
  * The current colour space is part of the graphics state, and a form runs
  * in its caller's: `/DeviceRGB cs /F Do` followed, in the form, by `1 sc`
@@ -949,7 +950,7 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
   };
   const spaceKey = (space: OperandSpace) =>
     (typeof space === 'string' ? space
-      : `${space.components}${space.tint ? 't' : ''}${space.startSurplus ? 'g' : ''}${space.underPattern ? 'p' : ''}${space.high ?? ''}${space.bounds ? `b${space.bounds.join(',')}` : ''}${space.lab ? `l${space.lab.join(',')}` : ''}`);
+      : `${space.components}${space.tint ? 't' : ''}${space.gray ? 'd' : ''}${space.startSurplus ? 'g' : ''}${space.underPattern ? 'p' : ''}${space.high ?? ''}${space.bounds ? `b${space.bounds.join(',')}` : ''}${space.lab ? `l${space.lab.join(',')}` : ''}`);
   const followed = new Set<string>();
   let visits = 0;
 
@@ -983,6 +984,13 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
         // A /Pattern space over another: an uncoloured pattern's colour is one of the space under it.
         const under = shape === 'pattern' ? patternBaseShape(doc, spaces.get(PDFName.of(name))) : undefined;
         return under ? { ...under, underPattern: true } : shape;
+      },
+      // Where PDFium looks a space up for this stream: its /ColorSpace
+      // resources, and for want of any the page's, which are not followed
+      // here; so a stream with none could find one anywhere.
+      holds: (name) => {
+        const spaces = resources?.lookup(PDFName.of('ColorSpace'));
+        return !isPlainDict(spaces) || spaces.get(PDFName.of(name), true) !== undefined;
       },
       xobject: (name, currentFill, currentStroke) => {
         const form = entry('XObject', name);

@@ -1181,10 +1181,14 @@ interface Operation {
  * numbers: `n` a number, `N` a name, `s` a string, `a` an array (a dash
  * pattern, or the strings and numbers of `TJ`; what it may hold is
  * `arrayOperandFault`'s), `p` a name or a dictionary (marked-content
- * properties), `i` an inline image.
+ * properties), `i` an inline image, `c` a colour space's name, or a whole
+ * number of 0 or more in its place: LaTeX's colorspace package writes
+ * `0 cs` for a spot colour at full tint, which both viewers take for no
+ * space at all, and which the colour rules allow only where that leaves
+ * the two in one space (`colourOperandFault`).
  */
 const OPERAND_KINDS: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
-  d: 'an', ri: 'N', gs: 'N', Tf: 'Nn', Tj: 's', TJ: 'a', "'": 's', '"': 'nns', CS: 'N', cs: 'N', sh: 'N', Do: 'N',
+  d: 'an', ri: 'N', gs: 'N', Tf: 'Nn', Tj: 's', TJ: 'a', "'": 's', '"': 'nns', CS: 'c', cs: 'c', sh: 'N', Do: 'N',
   MP: 'N', DP: 'Np', BMC: 'N', BDC: 'Np', EI: 'i',
 });
 
@@ -1196,6 +1200,7 @@ function isOperandKind(value: Value | undefined, kind: string): boolean {
     case 's': return typeof value === 'string';
     case 'a': return Array.isArray(value);
     case 'p': return value instanceof Name || value instanceof Map;
+    case 'c': return value instanceof Name || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
     default: return value instanceof InlineImage;
   }
 }
@@ -1817,7 +1822,11 @@ export function extGStatesSetInText(bytes: Uint8Array, options: { always?: boole
  * (`colourOperandFault`).
  */
 export type OperandSpace =
-  | { components: number; tint: boolean; high?: number; bounds?: readonly number[]; lab?: readonly number[]; startSurplus?: true; underPattern?: true }
+  | {
+    components: number; tint: boolean; high?: number; bounds?: readonly number[]; lab?: readonly number[]; startSurplus?: true; underPattern?: true;
+    /** /DeviceGray itself, in both viewers: the space a page starts in, or one `g`, `G` or `/DeviceGray cs` set. */
+    gray?: true;
+  }
   | 'pattern' | 'unknown';
 
 /**
@@ -1900,6 +1909,8 @@ const COLOUR_SPACE = 3;
 const COLOUR_SET = 4;
 const COLOUR_XOBJECT = 5;
 const COLOUR_STATE = 6;
+/** `cs` or `CS` given a whole number where a name belongs; its payload names the number as PDF writes it. */
+const COLOUR_SPACE_NUMBER = 7;
 /**
  * Bits of a COLOUR_SET's payload: the operand count (below COUNT_MASK + 1),
  * whether all are numbers, whether all lie in 0 to 1, a lone index plus one
@@ -1927,6 +1938,8 @@ const PDFJS_ONLY_SPACE_NAMES = new Set(['G', 'RGB', 'CMYK', 'DeviceRGBA']);
 const DEVICE_SPACE_NAMES: Record<string, number> = Object.assign(Object.create(null) as Record<string, number>, {
   DeviceGray: 1, DeviceRGB: 3, DeviceCMYK: 4,
 });
+/** /DeviceGray, as an operator of the stream's own sets it. */
+const DEVICE_GRAY: OperandSpace = { components: 1, tint: false, gray: true };
 
 /**
  * The operators of a content stream that bear on colour, as pdf.js runs
@@ -2114,7 +2127,8 @@ class FactsCollector {
         return;
       case 'cs': case 'CS':
         if (!(last instanceof Name) || !SPACES_WITHOUT_RESOURCES.has(last.name)) this.categories.add('ColorSpace');
-        this.emit(COLOUR_SPACE, operator === 'CS', first instanceof Name ? this.nameIndex(first.name) + 1 : 0);
+        if (typeof first === 'number') this.emit(COLOUR_SPACE_NUMBER, operator === 'CS', this.nameIndex(String(first)));
+        else this.emit(COLOUR_SPACE, operator === 'CS', first instanceof Name ? this.nameIndex(first.name) + 1 : 0);
         return;
       case 'BDC': case 'DP':
         if (last instanceof Name) this.categories.add('Properties');
@@ -2158,6 +2172,12 @@ export interface ColourContext {
   stroke: OperandSpace;
   /** The colour space the stream's resources give `name`, or undefined when pdf.js and PDFium would not both build one from it. */
   space(name: string): OperandSpace | undefined;
+  /**
+   * Whether PDFium could find a colour space under `name` where it looks
+   * one up for this stream: in the stream's /ColorSpace resources, or, for
+   * want of any, in the page's. Without it, it could.
+   */
+  holds?(name: string): boolean;
   /** Called at each `Do`, with the colour spaces then current. */
   xobject?(name: string, fill: OperandSpace, stroke: OperandSpace): void;
   /** Called at each `gs`, likewise. */
@@ -2175,8 +2195,17 @@ export type ColourFault = 'colour_space_unresolved' | 'colour_operands';
  *     resources do not hold as one both viewers build (pdf.js then paints
  *     in /DeviceGray, PDFium keeps the space it had), or names /G, /RGB,
  *     /CMYK or /DeviceRGBA, which pdf.js reads as device spaces without
- *     looking at the resources (a `cs` given anything but a name is
- *     unreadable to `Preprocessor`, before this);
+ *     looking at the resources; or is given a whole number where a name
+ *     belongs (a `cs` given anything else is unreadable to `Preprocessor`,
+ *     before this) anywhere but in /DeviceGray. pdf.js builds no space
+ *     from a number and goes on in /DeviceGray; PDFium looks the number up
+ *     as the empty name, and for want of a space under it keeps the space
+ *     it had. In /DeviceGray itself (`gray`) the two are then in one space
+ *     with one colour, as LaTeX's colorspace package leaves them when it
+ *     writes `0 cs 0 CS 1 sc 1 SC` after `0 g 0 G`; after `1 0 0 rg` the
+ *     same `1 sc` is white to pdf.js and leaves PDFium's red. And only
+ *     where the resources PDFium looks in hold no space under the empty
+ *     name, nor under the number written as one (`holds`);
  *   - `'colour_operands'`: `sc`, `SC`, `scn` or `SCN` in a space that is
  *     not a pattern space, or the colour an uncoloured pattern is given in
  *     the space under one (`[/Pattern /DeviceRGB]`: the numbers before the
@@ -2283,12 +2312,18 @@ export function colourOperandFault(program: ColourProgram, context: ColourContex
       }
       continue;
     } else if (code === COLOUR_DEVICE) {
-      space = { components: payload, tint: false };
+      space = payload === 1 ? DEVICE_GRAY : { components: payload, tint: false };
+    } else if (code === COLOUR_SPACE_NUMBER) {
+      const current = forStroke ? stroke : fill;
+      const inGray = typeof current === 'object' && current.gray === true;
+      const found = context.holds === undefined || context.holds('') || context.holds(program.names[payload]!);
+      if (!inGray || found) return 'colour_space_unresolved';
+      space = DEVICE_GRAY;
     } else {
       const name = payload === 0 ? undefined : program.names[payload - 1]!;
       if (name === undefined || PDFJS_ONLY_SPACE_NAMES.has(name)) return 'colour_space_unresolved';
       const device = DEVICE_SPACE_NAMES[name];
-      space = device !== undefined ? { components: device, tint: false } : name === 'Pattern' ? 'pattern' : context.space(name);
+      space = device === 1 ? DEVICE_GRAY : device !== undefined ? { components: device, tint: false } : name === 'Pattern' ? 'pattern' : context.space(name);
       if (space === undefined) return 'colour_space_unresolved';
     }
     if (forStroke) stroke = space;

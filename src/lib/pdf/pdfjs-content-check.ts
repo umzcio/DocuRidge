@@ -134,6 +134,16 @@ export const PDFJS_IMAGE_DROPPED = /^Unable to decode image "([^"]*)": "/;
 export const PDFJS_COLOUR_SPACE_REPLACED =
   /^(?:Unrecognized ColorSpace: |Unrecognized ColorSpace object: |Unimplemented ColorSpace object: |parseColorSpace - ignoring ColorSpace: ")/;
 /**
+ * The one such warning that is no difference: `cs` or `CS` given a whole
+ * number where a name belongs, in /DeviceGray, where PDFium's keeping the
+ * space it had and pdf.js's going on in /DeviceGray come to the same
+ * (content-lexer.ts, `colourOperandFault`, which refuses such an operand
+ * in any other space before pdf.js is run, and with it a name the
+ * resources hold a number under; colour-check.ts refuses a number where a
+ * shading, or a space built on another, names its colour space).
+ */
+export const PDFJS_COLOUR_SPACE_NUMBER = /^Unrecognized ColorSpace object: \d+$/;
+/**
  * pdf.js 4.10's warning when setting an ExtGState throws (a /TR that is
  * not a function it can build or evaluate, a soft mask it cannot read): it
  * drops the whole dictionary, its opacity, blend mode and soft mask with
@@ -247,7 +257,7 @@ export async function assertPdfjsDrawsAllContent(bytes: Uint8Array, doc: PDFDocu
     if (PDFJS_STREAM_CUT_SHORT.test(warning)) throw new PdfjsContentError('stream_cut_short', warning);
     if (PDFJS_TYPE3_GLYPH_DROPPED.test(warning)) throw new PdfjsContentError('type3_glyph_dropped', warning);
     if (PDFJS_TILING_PATTERN_DROPPED.test(warning)) throw new PdfjsContentError('tiling_pattern_dropped', warning);
-    if (PDFJS_COLOUR_SPACE_REPLACED.test(warning)) throw new PdfjsContentError('colour_space_replaced', warning);
+    if (PDFJS_COLOUR_SPACE_REPLACED.test(warning) && !PDFJS_COLOUR_SPACE_NUMBER.test(warning)) throw new PdfjsContentError('colour_space_replaced', warning);
     if (PDFJS_EXT_GSTATE_DROPPED.test(warning)) throw new PdfjsContentError('ext_gstate_dropped', warning);
   }
   if (uncolouredWithoutColour) {

@@ -642,6 +642,46 @@ describe('a shading\'s colours in a profile\'s space, as a copy of an earlier ve
   });
 });
 
+describe('a whole number where `cs` takes a name, as LaTeX\'s colorspace package writes a spot colour at full tint', () => {
+  // `\color{P185C!100}` comes out as `0 cs 0 CS 1 sc 1 SC` after `0 g 0 G`:
+  // both viewers paint the rule white. Inside `\color{red}` the same bug
+  // comes out as `1 cs 1 CS 1 sc 1 SC` after `1 0 0 rg 1 0 0 RG`: white to
+  // pdf.js, red in PDFium, with the text after it.
+  const SPOT = (doc: PDFDocument) => ({ ColorSpace: { 'PANTONE P185C': separation(calculator(doc, '{ dup 0 mul exch dup 0.87 mul exch dup 0.85 mul exch 0 mul }', 4), 'DeviceCMYK') } });
+  const page = (operators: string, resources: (doc: PDFDocument) => Record<string, unknown> = SPOT): ColourCase => (doc) =>
+    ({ content: `${operators} ${FILL_SQUARE}`, resources: resources(doc) });
+
+  it.each<[string, ColourCase]>([
+    ['after `0 g 0 G`', page('0 g 0 G 0 cs 0 CS 1 sc 1 SC')],
+    ['at the start of a page', page('0 cs 0 CS 1 sc 1 SC')],
+    ['in a form run in /DeviceGray', (doc) => ({
+      content: '0 g /F0 Do',
+      resources: { XObject: { F0: stream(doc, `0 cs 1 sc ${FILL_SQUARE}`, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Resources: SPOT(doc) }) } },
+    })],
+  ])('accepts it %s, and paints white as PDFium does', async (_name, build) => {
+    const { bytes } = ok(await upload(build));
+    expect(await ink(bytes)).toBe(0);
+    expect(await sealRefused(await colourPdf(build))).toBe(false);
+  });
+
+  it.each<[string, ColourCase]>([
+    ['after `1 0 0 rg 1 0 0 RG`', page('1 0 0 rg 1 0 0 RG 1 cs 1 CS 1 sc 1 SC')],
+    ['after `0 0 0 1 k`', page('0 0 0 1 k 0 cs 1 sc')],
+    ['in a spot colour\'s space', page('/PANTONE#20P185C cs 1 scn 0 cs 1 sc')],
+    ['in a form run in /DeviceRGB', (doc) => ({
+      content: '0 0 1 rg /F0 Do',
+      resources: { XObject: { F0: stream(doc, `0 cs 1 sc ${FILL_SQUARE}`, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Resources: SPOT(doc) }) } },
+    })],
+    ['where the resources hold a space under the empty name, which PDFium finds', page('0 cs 1 sc', () => ({ ColorSpace: { '': 'DeviceRGB' } }))],
+    ['where the resources hold a space named /0', page('0 cs 1 sc', () => ({ ColorSpace: { 0: 'DeviceRGB' } }))],
+    ['in a page with no /ColorSpace resources to look in', page('0 cs 1 sc', () => ({}))],
+    ['as a fraction', page('0.5 cs 1 sc')],
+  ])('refuses it %s, at upload and where an older copy is sealed', async (_name, build) => {
+    expect(await upload(build)).toEqual(REFUSED);
+    expect(await sealRefused(await colourPdf(build))).toBe(true);
+  });
+});
+
 // An uncoloured tiling pattern is painted in a colour of the space under
 // its /Pattern space, given before the pattern's name. pdf.js converts it
 // as it is; PDFium bounds a tint and drops an index that is none.
@@ -943,9 +983,51 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
       })).toBe(expected);
     });
 
-    it('has no program for a stream whose `cs` is given something other than a name', () => {
+    it('has no program for a stream whose `cs` is given something other than a name or a whole number', () => {
       // The operand rules refuse such a stream as unreadable before any colour rule reads it.
-      expect(colourProgram(new TextEncoder().encode('5 cs'))).toBeUndefined();
+      for (const content of ['0.5 cs', '-1 cs', '(DeviceRGB) cs', 'true cs', '[0] cs', '<< >> CS']) {
+        expect(colourProgram(new TextEncoder().encode(content))).toBeUndefined();
+      }
+    });
+
+    // LaTeX's colorspace package writes `0 cs 0 CS 1 sc 1 SC` for a spot
+    // colour at full tint. pdf.js cannot build a space from a number and
+    // goes on in /DeviceGray; PDFium looks the number up as a name, finds
+    // none and keeps the space it had. In /DeviceGray both then are.
+    describe('a whole number given to `cs` or `CS`', () => {
+      const numbered = (content: string, held: string[] = []) =>
+        colourOperandFault(colourProgram(new TextEncoder().encode(content))!, {
+          fill: { components: 1, tint: false, gray: true }, stroke: { components: 1, tint: false, gray: true },
+          space: () => undefined, holds: (name) => held.includes(name),
+        });
+      it.each<[string, string, string[], ReturnType<typeof numbered>]>([
+        ['in the /DeviceGray a page starts in', '0 cs 0 CS 1 sc 1 SC', [], undefined],
+        ['after `g` and `G`, as LaTeX writes it', '0 g 0 G 0 cs 0 CS 1 sc 1 SC', [], undefined],
+        ['after `/DeviceGray cs`', '0 0 1 rg /DeviceGray cs 1 cs 0.5 sc', [], undefined],
+        ['twice over', '0 cs 1 cs 1 sc', [], undefined],
+        ['after a `Q` that brings /DeviceGray back', 'q 1 0 0 rg Q 0 cs 1 sc', [], undefined],
+        // PDFium keeps the colour space it had: red stays red there, and is white to pdf.js.
+        ['after `rg`, as LaTeX writes it inside a coloured group', '1 0 0 rg 1 0 0 RG 1 cs 1 CS 1 sc 1 SC', [], 'colour_space_unresolved'],
+        ['for stroking after `RG`, with the fill in gray', '0 g 1 0 0 RG 0 CS', [], 'colour_space_unresolved'],
+        ['after `k`', '0 0 0 1 k 0 cs', [], 'colour_space_unresolved'],
+        ['in a pattern space', '/Pattern cs 0 cs', [], 'colour_space_unresolved'],
+        ['in a space of the resources', '/CS0 cs 0 cs', [], 'colour_space_unresolved'],
+        ['then three operands, which /DeviceGray does not take', '0 cs 1 0 0 sc', [], 'colour_operands'],
+        // PDFium reads a number given for a name as the empty name, and finds a space the resources hold under it.
+        ['where the resources hold a space under the empty name', '0 cs 1 sc', [''], 'colour_space_unresolved'],
+        ['where the resources hold a space under the number as a name', '0 cs 1 sc', ['0'], 'colour_space_unresolved'],
+      ])('%s', (_name, content, held, expected) => {
+        expect(numbered(content, held)).toBe(expected);
+      });
+
+      it('is refused where the starting space is not known for /DeviceGray, or what the resources hold is not known', () => {
+        const program = colourProgram(new TextEncoder().encode('0 cs 1 sc'))!;
+        expect(colourOperandFault(program, { fill: { components: 1, tint: false }, stroke: { components: 1, tint: false }, space: () => undefined, holds: () => false }))
+          .toBe('colour_space_unresolved');
+        expect(colourOperandFault(program, { fill: { components: 1, tint: false, gray: true }, stroke: { components: 1, tint: false, gray: true }, space: () => undefined }))
+          .toBe('colour_space_unresolved');
+        expect(colourOperandFault(program, { fill: 'unknown', stroke: 'unknown', space: () => undefined, holds: () => false })).toBe('colour_space_unresolved');
+      });
     });
 
     it('hands the current spaces to each Do and gs', () => {

@@ -569,6 +569,12 @@ describe('operands pdf.js and PDFium pair with operators differently are unreada
     expect(glyph('1000 0 d0 0 0 1 1 re f')).toBe('balanced');
   });
 
+  it('takes a whole number for `cs` and `CS`, which the colour rules then hold to /DeviceGray', () => {
+    // LaTeX's colorspace package writes `0 cs 0 CS 1 sc 1 SC` (page-content.ts follows the space it is written in).
+    expect(balance('0 g 0 G 0 cs 0 CS 1 sc 1 SC')).toBe('balanced');
+    for (const content of ['0.5 cs', '-1 cs', '1e99 CS', '(0) cs', '[0] cs', 'true CS']) expect(balance(content)).toBe('unreadable');
+  });
+
   it('leaves the colour operators that take a varying number of operands as they are', () => {
     expect(balance('/Cs0 cs 1 0 0 sc 1 0 0 scn /P0 scn 0.5 /P0 scn 1 0 0 SC 1 0 0 SCN sc')).toBe('balanced');
   });
