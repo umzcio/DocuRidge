@@ -116,6 +116,63 @@ describe('geometry arrays: patterns', () => {
     expect(result).toBe(accepted ? 'ok' : 'A tiling pattern\'s /TilingType is not a direct integer');
   });
 
+  // A matrix with no inverse paints nothing in pdf.js (the canvas cannot
+  // turn it around); PDFium paints a shading through it all the same, and
+  // tiles through one that is nearly so with gaps pdf.js does not leave.
+  it.each<[string, number[], string]>([
+    ['all zeros', [0, 0, 0, 0, 0, 0], 'inverse'],
+    ['one row of zeros', [1, 0, 0, 0, 0, 0], 'inverse'],
+    ['two rows alike', [1, 2, 2, 4, 0, 0], 'inverse'],
+    ['two rows alike but for what a float drops', [1, 2, 2, 4.0000001, 0, 0], 'inverse'],
+    ['two rows a thousandth of a turn apart', [1, 2, 2, 4.001, 0, 0], 'inverse'],
+    ['a scale too small for a float', [1e-39, 0, 0, 1e-39, 0, 0], 'inverse'],
+    ['a scale of a thousand million', [1e9, 0, 0, 1e9, 0, 0], 'far'],
+    ['a move of ten thousand million', [1, 0, 0, 1, 1e10, 0], 'far'],
+  ])('refuses a shading pattern\'s /Matrix of %s', async (_name, matrix, why) => {
+    const result = await verdict((doc) => ({ Pattern: { P1: objectRef(doc, { Type: 'Pattern', PatternType: 2, Matrix: matrix, Shading: axialShading() }) } }));
+    expect(result).toBe(why === 'inverse' ? 'A pattern\'s /Matrix has no inverse, or next to none' : 'A pattern\'s /Matrix scales or moves further than viewers follow alike');
+  });
+
+  it.each<[string, number[]]>([
+    ['a turn', [0.866, 0.5, -0.5, 0.866, 100, 100]],
+    ['a flip', [1, 0, 0, -1, 0, 800]],
+    ['a shear', [1, 0, 0.5, 1, 0, 0]],
+    ['a scale of a thousandth', [0.001, 0, 0, 0.001, 0, 0]],
+    ['a scale of ten thousand', [10000, 0, 0, 10000, 0, 0]],
+    ['unlike scales', [100, 0, 0, 0.01, 0, 0]],
+  ])('accepts a pattern\'s /Matrix of %s', async (_name, matrix) => {
+    expect(await verdict((doc) => ({ Pattern: { P1: objectRef(doc, { Type: 'Pattern', PatternType: 2, Matrix: matrix, Shading: axialShading() }) } }))).toBe('ok');
+    // The same matrix on a tiling pattern, whose cell is sized to stay within what both tile.
+    const side = 100 / Math.hypot(matrix[0]!, matrix[1]!);
+    const cell = { BBox: [0, 0, side, side], XStep: side, YStep: side, Matrix: matrix };
+    expect(await verdict((doc) => ({ Pattern: { P1: tilingOf(doc, '', cell) } }))).toBe(matrix[3] === 0.01 ? 'A tiling pattern\'s cell is larger, or its steps smaller, than viewers tile alike' : 'ok');
+  });
+
+  it('refuses a tiling pattern whose /Matrix all but folds the cell flat, which PDFium tiles with gaps', async () => {
+    const skewed = (matrix: number[]) => verdict((doc) => ({ Pattern: { P1: tilingOf(doc, '', { Matrix: matrix }) } }));
+    expect(await skewed([1, 2, 2, 4.1, 0, 0])).toBe('A pattern\'s /Matrix has no inverse, or next to none');
+    expect(await skewed([1, 2, 2, 5, 0, 0])).toBe('A pattern\'s /Matrix has no inverse, or next to none');
+    expect(await skewed([1, 2, 0, 1, 0, 0])).toBe('ok');
+  });
+
+  // PDFium paints no pattern whose cell, as drawn, is more pixels than an
+  // integer counts (46341 squared at 100%, less zoomed in), nor one whose
+  // steps are next to nothing; pdf.js paints both, or never finishes.
+  it.each<[string, Record<string, unknown>, boolean]>([
+    ['a cell the size of a poster', { BBox: [0, 0, 5000, 8000], XStep: 5000, YStep: 8000 }, true],
+    ['a cell a tenth of a point across', { BBox: [0, 0, 0.1, 0.1], XStep: 0.1, YStep: 0.1 }, true],
+    ['a /BBox of a thousand million', { BBox: [0, 0, 1e9, 1e9] }, false],
+    ['a /BBox of 100000', { BBox: [0, 0, 100000, 100000] }, false],
+    ['a /BBox of 9000 across', { BBox: [0, 0, 9000, 200] }, false],
+    ['a /BBox of 200 enlarged 500 times', { Matrix: [500, 0, 0, 500, 0, 0] }, false],
+    ['steps of a thousandth', { XStep: 0.001, YStep: 0.001 }, false],
+    ['a step of 400 shrunk a million times', { Matrix: [1e-6, 0, 0, 1e-6, 0, 0] }, false],
+    ['a negative step of a thousandth', { XStep: -0.001 }, false],
+  ])('a tiling pattern with %s', async (_name, over, accepted) => {
+    const result = await verdict((doc) => ({ Pattern: { P1: tilingOf(doc, '', over) } }));
+    expect(result).toBe(accepted ? 'ok' : 'A tiling pattern\'s cell is larger, or its steps smaller, than viewers tile alike');
+  });
+
   it('finds a pattern in a form\'s own resources', async () => {
     const result = await verdict((doc) => ({
       XObject: { F1: formOf(doc, '', { Resources: { Pattern: { P1: tilingOf(doc, '', { Matrix: ['x', 0, 0, 1, 0, 0] }) } } }) },

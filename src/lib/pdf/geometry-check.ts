@@ -23,11 +23,15 @@
  * Type 2 function's `/N` by reference is no function to it), and no
  * producer writes one.
  *
- *   - a pattern's `/Matrix`, if present: six numbers;
+ *   - a pattern's `/Matrix`, if present: six numbers, of a matrix with an
+ *     inverse that both compute, neither scaled nor moved out of reach
+ *     (`patternMatrixFault`);
  *   - a tiling pattern's `/BBox`: four numbers, the lower-left corner first
  *     and some area between the two (pdf.js drops the pattern at a box of no
  *     area and reorders a reversed one, PDFium tiles the reversed box
  *     otherwise); its `/XStep` and `/YStep`: direct numbers other than 0;
+ *     a cell no larger and steps no smaller, on the page, than both tile
+ *     (MAX_TILING_CELL_SIDE, MIN_TILING_STEP);
  *     its `/TilingType`: a direct integer (pdf.js drops the pattern without
  *     one and paints with the colour set before, PDFium never reads it);
  *   - a Form XObject's `/BBox` and `/Matrix`, if present: four and six
@@ -526,16 +530,83 @@ function shadingFault(doc: PDFDocument, dict: PDFDict): string | undefined {
   return undefined;
 }
 
+/** The longest a side of a pattern's /Matrix, and the furthest its move, may be: a scale of a thousand million is no pattern to pdf.js. */
+const MAX_PATTERN_SCALE = 1e6;
+/** The shortest a side of a pattern's /Matrix may be: far above where a 32-bit float, which PDFium and the canvas compute in, loses it. */
+const MIN_PATTERN_SCALE = 1e-9;
+/**
+ * The least the sine of the angle between the two sides of a pattern's
+ * /Matrix may be: for a shading, ten times where pdf.js was seen to stop
+ * painting; for a tiling pattern, where PDFium's gaps between the cells
+ * were seen to darken a white fill by a seventh.
+ */
+const MIN_SHADING_PATTERN_SINE = 1e-3;
+const MIN_TILING_PATTERN_SINE = 0.1;
+
+/**
+ * What is wrong with the six numbers of a pattern's /Matrix, or undefined.
+ * A matrix with no inverse is nothing to pdf.js, whose canvas cannot turn
+ * it around to fill through it: the fill paints nothing. PDFium paints a
+ * shading pattern through `[1 0 0 0 0 0]` all the same (an extended
+ * shading covers what is filled), so a white cover hides a clause in
+ * Chrome alone. The two part the same way, each in the floats it computes
+ * with, for a matrix whose sides are nearly parallel (`[1 2 2 4.0000001 0
+ * 0]`), one scaled past a thousand million or moved as far, and one scaled
+ * below what a float holds; and through a matrix that all but folds a
+ * tiling pattern's cell flat PDFium tiles with gaps that pdf.js does not
+ * leave. The sides here are the matrix's two rows, the images of the
+ * pattern's x and y axes.
+ */
+function patternMatrixFault(matrix: readonly number[], tiling: boolean): string | undefined {
+  const [a, b, c, d, e, f] = matrix.map(Math.fround) as [number, number, number, number, number, number];
+  const [u, v] = [Math.hypot(a, b), Math.hypot(c, d)];
+  const sine = Math.abs(a * d - b * c) / (u * v);
+  if (!(u >= MIN_PATTERN_SCALE && v >= MIN_PATTERN_SCALE) || !(sine >= (tiling ? MIN_TILING_PATTERN_SINE : MIN_SHADING_PATTERN_SINE))) {
+    return 'A pattern\'s /Matrix has no inverse, or next to none';
+  }
+  if (!(u <= MAX_PATTERN_SCALE && v <= MAX_PATTERN_SCALE && Math.abs(e) <= MAX_PATTERN_SCALE && Math.abs(f) <= MAX_PATTERN_SCALE)) {
+    return 'A pattern\'s /Matrix scales or moves further than viewers follow alike';
+  }
+  return undefined;
+}
+
+/**
+ * The longest a side of a tiling pattern's cell may be, in the units of
+ * the page (its /BBox through its /Matrix). PDFium paints no pattern whose
+ * cell, in pixels, is more than a 32-bit integer counts, 46341 squared at
+ * 100% and a fifth of that a side at Chrome's closest zoom; pdf.js paints
+ * it, or, for a cell of a thousand million, never finishes the page. A
+ * cell this size is 113 inches a side.
+ */
+const MAX_TILING_CELL_SIDE = 8192;
+/**
+ * The shortest a tiling pattern's step may be, in the units of the page.
+ * Steps of a few thousandths of a pixel are no pattern to PDFium, which
+ * leaves the fill bare where pdf.js paints it, and both spend minutes on
+ * steps not far above that.
+ */
+const MIN_TILING_STEP = 0.05;
+
 /** What is wrong with a tiling pattern's own numbers, or undefined (see the module comment). */
 function tilingFault(doc: PDFDocument, dict: PDFDict): string | undefined {
   const box = numbersOf(doc, dict, 'BBox');
   if (box === 'absent' || box?.length !== 4 || !(box[0]! < box[2]! && box[1]! < box[3]!)) {
     return 'A tiling pattern\'s /BBox is not four numbers, the lower-left corner first, with some area';
   }
+  const steps: number[] = [];
   for (const key of ['XStep', 'YStep']) {
     const step = directNumber(dict, key);
     if (step === undefined || step === 0) return `A tiling pattern's /${key} is not a direct number other than 0`;
+    steps.push(Math.abs(step));
   }
+  // The cell and the steps as the page sees them: through the /Matrix,
+  // which `geometryFault` has held to six numbers with an inverse.
+  const matrix = numbersOf(doc, dict, 'Matrix');
+  const [a, b, c, d] = matrix === 'absent' || matrix?.length !== 6 ? [1, 0, 0, 1] : matrix;
+  const [u, v] = [Math.hypot(a!, b!), Math.hypot(c!, d!)];
+  const sized = (box[2]! - box[0]!) * u <= MAX_TILING_CELL_SIDE && (box[3]! - box[1]!) * v <= MAX_TILING_CELL_SIDE
+    && steps[0]! * u >= MIN_TILING_STEP && steps[1]! * v >= MIN_TILING_STEP;
+  if (!sized) return 'A tiling pattern\'s cell is larger, or its steps smaller, than viewers tile alike';
   const tilingType = directNumber(dict, 'TilingType');
   if (tilingType === undefined || !Number.isInteger(tilingType)) return 'A tiling pattern\'s /TilingType is not a direct integer';
   return undefined;
@@ -554,8 +625,11 @@ function tilingFault(doc: PDFDocument, dict: PDFDict): string | undefined {
 export function geometryFault(doc: PDFDocument, dict: PDFDict, stream?: PDFStream): string | undefined {
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
   const patternType = kindNumber(doc, dict, 'PatternType');
-  if ((patternType === 1 || patternType === 2) && !absentOrCount(doc, dict, 'Matrix', 6)) {
-    return 'A pattern\'s /Matrix is not six numbers';
+  if (patternType === 1 || patternType === 2) {
+    const matrix = numbersOf(doc, dict, 'Matrix');
+    if (matrix !== 'absent' && matrix?.length !== 6) return 'A pattern\'s /Matrix is not six numbers';
+    const fault = matrix === 'absent' ? undefined : patternMatrixFault(matrix!, patternType === 1);
+    if (fault) return fault;
   }
   if (stream && patternType === 1) {
     const fault = tilingFault(doc, dict);

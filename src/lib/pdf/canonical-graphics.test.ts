@@ -106,6 +106,44 @@ describe('a pattern\'s numbers pdf.js and PDFium read differently are refused (g
     await assertPdfjsDrawsAllContent(drawn, await PDFDocument.load(drawn));
   });
 
+  /** A white axial shading, as a pattern with `matrix`, filled over the black square. */
+  const whiteShadingPattern = (matrix: number[] | undefined) => (doc: PDFDocument): Scene => patternFill(objectRef(doc, {
+    Type: 'Pattern', PatternType: 2, ...(matrix ? { Matrix: matrix } : {}), Shading: axialShading({ Function: exponential({ C0: [1] }) }),
+  }));
+
+  it.each<[string, number[]]>([
+    ['of all zeros', [0, 0, 0, 0, 0, 0]],
+    ['with one row of zeros', [1, 0, 0, 0, 0, 0]],
+  ])('refuses a shading pattern whose /Matrix is six numbers %s, through which only PDFium paints', async (_name, matrix) => {
+    // pdf.js's canvas cannot fill through a matrix with no inverse and
+    // leaves the square black; PDFium paints the extended shading over it.
+    const attack = await scenePdf(whiteShadingPattern(matrix));
+    expect(await squareInk(attack)).toBe(1);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
+
+    const { bytes } = ok(await upload(whiteShadingPattern(undefined)));
+    expect(await squareInk(bytes)).toBe(0);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    // pdf.js paints the cell (or, at a thousand million, never finishes the page); PDFium paints no pattern at all.
+    ['a /BBox of 100000 and steps of 400', { BBox: [0, 0, 100000, 100000] }],
+    ['a /BBox of a thousand million', { BBox: [0, 0, 1e9, 1e9] }],
+    ['a cell enlarged 500 times by its /Matrix', { Matrix: [500, 0, 0, 500, 0, 0] }],
+    // Both spend minutes on these.
+    ['steps of a thousandth of a point', { XStep: 0.001, YStep: 0.001 }],
+  ])('refuses a tiling pattern with %s, at upload and at any seal', async (_name, over) => {
+    const attack = await scenePdf((doc) => whiteTile(doc, over));
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
+  });
+
+  it('accepts a tiling pattern whose cell is larger than the page', async () => {
+    const { bytes } = ok(await upload((doc) => whiteTile(doc, { BBox: [0, 0, 4000, 4000] })));
+    expect(await squareInk(bytes)).toBe(0);
+  });
+
   it('accepts a shading pattern with six numbers for its /Matrix, and a tiling pattern with none', async () => {
     ok(await upload((doc) => patternFill(objectRef(doc, { Type: 'Pattern', PatternType: 2, Matrix: [1, 0, 0, 1, 0, 0], Shading: axialShading() }))));
     ok(await upload((doc) => whiteTile(doc, { Matrix: undefined })));
