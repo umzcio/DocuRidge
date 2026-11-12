@@ -274,7 +274,9 @@ const LAB_WHITE_TOLERANCE = 0.02;
  * one lacks as no number, PDFium as 0); and a /BlackPoint, which pdf.js
  * alone compensates for, of nothing or next to it.
  */
-function calRgbDictionaryFault(parameters: PDFDict, resolve: (value: PDFObject | undefined) => PDFObject | undefined): string | undefined {
+function calRgbDictionaryFault(
+  parameters: PDFDict, resolve: (value: PDFObject | undefined) => PDFObject | undefined, measured: Map<string, boolean>,
+): string | undefined {
   const numbers = (key: string, count: number, fallback: number[]): number[] | undefined => {
     if (parameters.get(N(key)) === undefined) return fallback;
     const values = directNumbers(resolve(parameters.get(N(key))));
@@ -287,7 +289,13 @@ function calRgbDictionaryFault(parameters: PDFDict, resolve: (value: PDFObject |
   const gamma = numbers('Gamma', 3, [1, 1, 1]);
   const matrix = numbers('Matrix', 9, [1, 0, 0, 0, 1, 0, 0, 0, 1]);
   if (!gamma?.every((value) => value > 0) || !matrix) return 'has a /Gamma that is not three numbers above 0, or a /Matrix that is not nine';
-  return calRgbFault(white, gamma, matrix) === undefined ? undefined : 'is far from the device colours PDFium draws its images in';
+  // The measurement is by the numbers, and costs some 20 ms: a file that
+  // writes the same space out for every image (tiff2pdf does, for each
+  // strip and tile of a scan) has it measured once.
+  const written = [...white, ...gamma, ...matrix].join(' ');
+  let far = measured.get(written);
+  if (far === undefined) measured.set(written, far = calRgbFault(white, gamma, matrix) !== undefined);
+  return far ? 'is far from the device colours PDFium draws its images in' : undefined;
 }
 
 /**
@@ -550,13 +558,15 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
   // What `sampledReadingsFault` found for each tint transform of several inputs.
   const readings = new Map<PDFStream, string | undefined>();
 
-  // A /CalRGB or a /Lab space, by its dictionary (each is checked once).
+  // A /CalRGB or a /Lab space, by its dictionary (each is checked once),
+  // and what measuring a /CalRGB space's numbers found.
   const parameterFaults = new Map<PDFObject, string | undefined>();
+  const calRgbMeasured = new Map<string, boolean>();
   const checkParameters = (space: PDFArray, family: 'CalRGB' | 'Lab') => {
     const parameters = space.size() > 1 ? resolve(space.get(1)) : undefined;
     if (!isPlainDict(parameters)) return refuse(`A /${family} colour space has no dictionary`);
     if (!parameterFaults.has(parameters)) {
-      parameterFaults.set(parameters, (family === 'Lab' ? labDictionaryFault : calRgbDictionaryFault)(parameters, resolve));
+      parameterFaults.set(parameters, family === 'Lab' ? labDictionaryFault(parameters, resolve) : calRgbDictionaryFault(parameters, resolve, calRgbMeasured));
     }
     const fault = parameterFaults.get(parameters);
     if (fault !== undefined) refuse(`A /${family} colour space ${fault}`);

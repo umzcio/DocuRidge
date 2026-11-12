@@ -20,7 +20,7 @@ import { inkFraction, rasterPage } from './__fixtures__/raster';
 import { SQUARE_REGION } from './__fixtures__/divergence-pdf';
 import {
   FILL_SQUARE, SHADE_SQUARE, SWAPPED_PRIMARIES, TONE, axialShading, calRgb, calculator, cmykProfile, colourDocument, colourPdf,
-  exponential, grayProfile, iccBased, meshShading, rgbProfile, separation, shadingCase, shadingPatternCase, spaceFill, spaceImage,
+  exponential, grayProfile, iccBased, image, meshShading, rgbProfile, separation, shadingCase, shadingPatternCase, spaceFill, spaceImage,
   stateCase, stream, type ColourCase,
 } from './__fixtures__/colour-pdf';
 import { type3Font } from './__fixtures__/graphics-pdf';
@@ -770,6 +770,19 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
   // a space that is sRGB by its numbers is the same thing three times.
   describe('a /CalRGB space is refused unless it is sRGB by its numbers', () => {
     const picture = Array.from({ length: 192 }, (_, i) => [200, 100, 50][i % 3]!);
+
+    it('measures a space written out in many dictionaries once, as tiff2pdf writes one for every strip and tile', async () => {
+      // tiff2pdf gives each image a /CalRGB array of its own, all with the
+      // same numbers: 1,890 of them in a 30-page tiled scan, which took 40 s
+      // when each was measured again.
+      const doc = await colourDocument((doc2) => ({
+        content: '', resources: { XObject: Object.fromEntries(Array.from({ length: 600 }, (_unused, i) => [`Im${i}`, image(doc2, calRgb(), picture)])) },
+      }));
+      const start = performance.now();
+      assertColourResourcesDrawAlike(doc);
+      expect(performance.now() - start).toBeLessThan(2000);
+    });
+
     it.each<[string, ColourCase]>([
       // pdf.js (0, 0, 0), PDFium (255, 255, 255).
       ['a /BlackPoint, which only pdf.js compensates for', spaceFill(() => calRgb({ WhitePoint: [1, 1, 1], BlackPoint: [99.9, 99.9, 99.9] }), '/CS0 cs 0.995 0.995 0.995 sc')],
