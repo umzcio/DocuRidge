@@ -61,11 +61,18 @@
  * The tolerances are fractions of an em, so each is held to the size a
  * glyph is shown at (GLYPH_TOLERANCE_SIZE): the walk follows the matrix
  * content is drawn through and the text matrix, and notes the largest size
- * each glyph comes to on the page.
+ * each glyph comes to on the page, however large: a size that is followed
+ * is not capped, so a difference under the tolerance at the largest size
+ * a page holds is not passed at a million points.
  *
- * Only glyphs that are shown count, so a font pdf.js repairs elsewhere, and
- * one it falls back from altogether (it then has no outlines to compare,
- * and draws the text in a system font), stay accepted.
+ * Only glyphs that are shown count, so a font pdf.js repairs elsewhere
+ * stays accepted. So does one it falls back from altogether (it then has
+ * no outlines to compare, and draws the text in a system font), except
+ * where text is shown in it and the embedded program, read as FreeType
+ * reads it, draws something for that text: the signer then reads the
+ * text's characters in a system font, and PDFium draws the program's
+ * glyphs, whatever they are (one byte of a TrueType `head` makes pdf.js
+ * fall back from a program FreeType reads).
  *
  * Where a TrueType glyph is drawn has one more term. FreeType, like every
  * TrueType rasterizer, moves an outline so that its left side bearing
@@ -75,7 +82,9 @@
  * But pdf.js draws text that clips, and text filled or stroked with a
  * pattern, from its own outline, which it does not move; a glyph shown that
  * way is compared unmoved, and so refused when its bearing would move it
- * further than the tolerance.
+ * further than the tolerance, or further on the page than
+ * GLYPH_BEARING_SHIFT: a bearing a unit off is nothing at the size of
+ * text and a hundred points at 50000.
  *
  * Which program a pdf.js font came from is asked of pdf.js itself. Its
  * font objects carry no reference to the PDF's, and their names
@@ -217,6 +226,8 @@ export const GLYPH_FLEX1_AREA = 0.1;
  * shown large.
  */
 export const GLYPH_TOLERANCE_SIZE = 10;
+/** How far, in points on the page, a bearing may move a glyph that pdf.js draws from its own outline, which it does not move. */
+const GLYPH_BEARING_SHIFT = 0.25;
 /** The largest size a glyph is taken to be shown at, where the size cannot be followed: no page is as large. */
 const MAX_SHOWN_SIZE = 20_000;
 
@@ -1068,7 +1079,11 @@ export class PdfjsFontCheck {
     // cannot be followed, the largest there is.
     const through = largestScale(concatenated(state.textMatrix, state.ctm)) * Math.max(1, state.stretch);
     const followed = Math.abs(state.size) * through;
-    const size = followed <= MAX_SHOWN_SIZE ? followed : MAX_SHOWN_SIZE;
+    // A size that is followed is the size, however large: a glyph shown
+    // millions of points high is held to what a difference comes to
+    // there, and so to none. Only one that cannot be followed is taken
+    // for the largest a page holds.
+    const size = Number.isNaN(followed) ? MAX_SHOWN_SIZE : followed;
     if (font?.isType3Font && name !== null) {
       // Its glyphs' own lists are read at the scale their space is drawn at.
       const matrix = matrixOf((font as { fontMatrix?: unknown }).fontMatrix) ?? [0.001, 0, 0, 0.001, 0, 0];
@@ -1264,11 +1279,17 @@ export class PdfjsFontCheck {
       // moves one of the original; pdf.js's own outline stays where it is.
       // Where pdf.js draws its own outline, unmoved, a bearing within the
       // point tolerance moves the whole glyph by that and nothing in it:
-      // it is compared as moved, at any size (Ghostscript's subsets are a
-      // unit off). A larger one is compared unmoved, and so refused.
+      // it is compared as moved (Ghostscript's subsets are a unit off),
+      // while what it moves the glyph by on the page stays under
+      // GLYPH_BEARING_SHIFT: a unit of 512 to the em is nothing at 12
+      // points, a tenth of a point in a heading, and 98 points of the
+      // page at 50000, where pdf.js clips or fills the glyph that far
+      // from where PDFium does. A larger bearing is compared unmoved, and
+      // so refused.
+      const slight = Math.abs(browserShift) <= GLYPH_POINT_TOLERANCE && !(Math.abs(browserShift) * size > GLYPH_BEARING_SHIFT);
       const shifts: number[] = [];
       if (asText) shifts.push(browserShift);
-      if (asPath && !(asText && Math.abs(browserShift) <= GLYPH_POINT_TOLERANCE)) shifts.push(Math.abs(browserShift) <= GLYPH_POINT_TOLERANCE ? browserShift : 0);
+      if (asPath && !(asText && slight)) shifts.push(slight ? browserShift : 0);
       for (const shift of shifts) {
         const view = moved(drawnBox, shift);
         // The boxes tell a glyph from another at any size; what is held

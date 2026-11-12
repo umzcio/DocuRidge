@@ -320,6 +320,20 @@ describe('a difference is measured at the size the glyph is shown', () => {
     expect(result.detail).toMatch(/fill different shapes/);
   });
 
+  // The size is followed however large it is: past the largest a page holds the tolerances do not stop shrinking.
+  it('refuses a far smaller hole once the glyph is shown a million points high', async () => {
+    // A hole 0.015 of a unit a side, in 16.16 operands: under the tolerance at 20000 points, the most
+    // a glyph was once taken to be shown at, and 15 points across at a million.
+    const side = Uint8Array.of(255, 0, 0, 3, 215);
+    const back = Uint8Array.of(255, 255, 255, 252, 41);
+    const fine: Charstring = [...stems, 'hstemhm', ...stems, 'hintmask', Uint8Array.of(0xff), ...type2Box(), 1, 2, 'hintmask', Uint8Array.of(14, 14),
+      300, -400, 'rmoveto', 0, side, 'rlineto', side, 0, 'rlineto', 0, back, 'rlineto', 'endchar'];
+    expect(await verdict('0 g BT /F1 20000 Tf 1 0 0 1 -8000000 -8000000 Tm (B) Tj ET', cff(fine))).toMatchObject(accepted);
+    const result = await verdict('0 g BT /F1 1000000 Tf 1 0 0 1 -400000 -300000 Tm (B) Tj ET', cff(fine));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/fill different shapes/);
+  });
+
   it('accepts a glyph both read alike at any size', async () => {
     expect(await verdict('0 g BT /F1 3000 Tf 1 0 0 1 -1000 -600 Tm (A) Tj ET', fonts)).toMatchObject(accepted);
     expect(await verdict('0 g 300 0 0 300 0 0 cm BT /F1 10 Tf (A) Tj ET', fonts)).toMatchObject(accepted);
@@ -700,6 +714,39 @@ describe('a TrueType glyph is compared where each viewer puts it', () => {
     }));
     expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
     expect(result.detail).toMatch(/pdf\.js draws \[0\.100 .*the font program \[0\.400 /);
+  });
+});
+
+describe('a bearing a unit off moves a glyph pdf.js draws from its own outline by more the larger it is shown', () => {
+  // Ghostscript writes subsets whose `hmtx` bearing is a unit from the glyph's xMin. FreeType moves the
+  // glyph by it; pdf.js, where it clips to text or fills it with a pattern, does not: nothing at 100
+  // points, and half the page at 50000, where a clip or a fill then falls beside the one PDFium makes.
+  const unitOff: Fonts = (doc) => ({
+    Font: { F1: cidTrueTypeFont(doc, trueTypeFont([EMPTY, trueTypeBox()], { bearings: [0, 102] })) },
+    Pattern: {
+      P1: fontPageStream(doc, '0 g 0 0 1 1 re f', {
+        Type: 'Pattern', PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 2, 2], XStep: 2, YStep: 2, Resources: {},
+      }),
+    },
+  });
+
+  it.each([
+    ['text that clips', 'q BT 7 Tr /F1 100 Tf 100 500 Td <0001> Tj ET Q'],
+    ['text filled with a pattern', '/Pattern cs /P1 scn BT /F1 100 Tf 100 500 Td <0001> Tj ET'],
+  ])('accepts %s at 100 points, where two units of a thousand are a fifth of a point', async (_name, content) => {
+    expect(await verdict(content, unitOff)).toMatchObject(accepted);
+  });
+
+  it.each([
+    ['text that clips', 'q BT 7 Tr /F1 50000 Tf -5000 -100 Td <0001> Tj ET Q'],
+    ['text filled with a pattern', '/Pattern cs /P1 scn BT /F1 50000 Tf -5000 -100 Td <0001> Tj ET'],
+    ['text enlarged by a `cm`', 'q 500 0 0 500 0 0 cm /Pattern cs /P1 scn BT /F1 100 Tf -10 -1 Td <0001> Tj ET Q'],
+  ])('refuses %s at 50000 points, where they are a hundred points of the page', async (_name, content) => {
+    expect(await verdict(content, unitOff)).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+  });
+
+  it('still accepts the same text filled plainly at any size: the browser moves the glyph as FreeType does', async () => {
+    expect(await verdict('0 g BT /F1 50000 Tf -5000 -100 Td <0001> Tj ET', unitOff)).toMatchObject(accepted);
   });
 });
 
