@@ -1751,8 +1751,12 @@ export function extGStatesSetInText(bytes: Uint8Array, options: { always?: boole
  * the other computes with it as written), and for a /Lab space its white
  * point and /Range (`lab`: the white's X and Z, then the low and high end
  * for a* and for b*), by which the colour each viewer makes of the
- * operands is worked out; `'pattern'` (operands are a
- * pattern's, checked elsewhere) or `'unknown'` (not checked). `startSurplus`
+ * operands is worked out; `'pattern'` (a /Pattern space with no space
+ * under it: its operand is a pattern's name) or `'unknown'` (not checked).
+ * `underPattern` marks the space under a /Pattern space (`[/Pattern
+ * /DeviceRGB]`), in which an uncoloured tiling pattern is painted: the
+ * numbers before the pattern's name are a colour of that space, and are
+ * held to it as any colour is. `startSurplus`
  * marks the /DeviceGray a stream starts in where a colour given more
  * operands than that space takes is no difference between the viewers (a
  * Type3 glyph's, and in PDFium's reading an /Alpha soft mask's), for as
@@ -1761,7 +1765,7 @@ export function extGStatesSetInText(bytes: Uint8Array, options: { always?: boole
  * (`colourOperandFault`).
  */
 export type OperandSpace =
-  | { components: number; tint: boolean; high?: number; bounds?: readonly number[]; lab?: readonly number[]; startSurplus?: true }
+  | { components: number; tint: boolean; high?: number; bounds?: readonly number[]; lab?: readonly number[]; startSurplus?: true; underPattern?: true }
   | 'pattern' | 'unknown';
 
 /**
@@ -1857,6 +1861,8 @@ const INDEX_SHIFT = 8;
 const INDEX_MASK = 511;
 const SET_BY_SC = 1 << 17;
 const SET_VALUES_KEPT = 1 << 18;
+/** The last operand is a name, a pattern's: what the other flags say is said of the operands before it. */
+const SET_NAMED = 1 << 19;
 /** The most operands a colour may have for them to be kept: a /Lab or /CalRGB colour has three. */
 const VALUES_KEPT_UP_TO = 4;
 /** Colour operators by what they set: [stroke, components]; 0 components for `sc` and `scn`. */
@@ -2047,19 +2053,24 @@ class FactsCollector {
       this.emit(COLOUR_DEVICE, colour[0], colour[1]);
       return;
     }
-    if ((operator === 'scn' || operator === 'SCN') && last instanceof Name) this.categories.add('Pattern');
-    const numbers = operands.every((value) => typeof value === 'number' && Number.isFinite(value));
-    const unit = numbers && operands.every((value) => (value as number) >= 0 && (value as number) <= 1);
+    // `scn` with a pattern's name last: the operands before it are the
+    // colour an uncoloured pattern is painted in.
+    const named = (operator === 'scn' || operator === 'SCN') && last instanceof Name;
+    if (named) this.categories.add('Pattern');
+    const colours = named ? operands.slice(0, -1) : operands;
+    const numbers = colours.every((value) => typeof value === 'number' && Number.isFinite(value));
+    const unit = numbers && colours.every((value) => (value as number) >= 0 && (value as number) <= 1);
     // A lone integer from 0 to 255, as an /Indexed space takes: kept, plus one.
-    const index = operands.length === 1 && numbers && Number.isInteger(first) && (first as number) >= 0 && (first as number) <= 255
+    const index = colours.length === 1 && numbers && Number.isInteger(first) && (first as number) >= 0 && (first as number) <= 255
       ? (first as number) + 1 : 0;
     const bySc = operator === 'sc' || operator === 'SC';
-    const kept = numbers && !unit && operands.length <= VALUES_KEPT_UP_TO;
+    const kept = numbers && !unit && colours.length > 0 && colours.length <= VALUES_KEPT_UP_TO;
     this.emit(COLOUR_SET, colour[0],
-      operands.length | (numbers ? SET_NUMBERS : 0) | (unit ? SET_UNIT : 0) | (index << INDEX_SHIFT) | (bySc ? SET_BY_SC : 0) | (kept ? SET_VALUES_KEPT : 0));
+      operands.length | (numbers ? SET_NUMBERS : 0) | (unit ? SET_UNIT : 0) | (index << INDEX_SHIFT) | (bySc ? SET_BY_SC : 0) | (kept ? SET_VALUES_KEPT : 0)
+        | (named ? SET_NAMED : 0));
     if (kept) {
       this.codes.push(this.values.length);
-      for (const value of operands) this.values.push(value as number);
+      for (const value of colours) this.values.push(value as number);
     }
   }
 }
@@ -2090,7 +2101,9 @@ export type ColourFault = 'colour_space_unresolved' | 'colour_operands';
  *     looking at the resources (a `cs` given anything but a name is
  *     unreadable to `Preprocessor`, before this);
  *   - `'colour_operands'`: `sc`, `SC`, `scn` or `SCN` in a space that is
- *     not a pattern space comes with operands that are not numbers, one for
+ *     not a pattern space, or the colour an uncoloured pattern is given in
+ *     the space under one (`[/Pattern /DeviceRGB]`: the numbers before the
+ *     pattern's name), comes with operands that are not numbers, one for
  *     each component of the space (`/DeviceRGB cs 1 sc` is red to pdf.js,
  *     which reads the missing components as zero, and no change to PDFium),
  *     or, for a /Separation or /DeviceN space, with a tint outside 0 to 1
@@ -2146,12 +2159,21 @@ export function colourOperandFault(program: ColourProgram, context: ColourContex
       context.graphicsState?.(program.names[payload]!, fill, stroke);
       continue;
     } else if (code === COLOUR_SET) {
-      const count = payload & COUNT_MASK;
+      const named = (payload & SET_NAMED) !== 0;
       // The operands kept for this colour: the code after it says where.
       const valuesAt = (payload & SET_VALUES_KEPT) !== 0 ? program.codes[++at]! : undefined;
-      if (count > ((payload & SET_BY_SC) !== 0 ? PDFIUM_SC_OPERANDS_KEPT : PDFIUM_OPERANDS_KEPT)) return 'colour_operands';
+      if ((payload & COUNT_MASK) > ((payload & SET_BY_SC) !== 0 ? PDFIUM_SC_OPERANDS_KEPT : PDFIUM_OPERANDS_KEPT)) return 'colour_operands';
       const current = forStroke ? stroke : fill;
       if (current === 'pattern' || current === 'unknown') continue;
+      // The operands that are the colour: all of them, or those before a pattern's name.
+      const count = (payload & COUNT_MASK) - (named ? 1 : 0);
+      if (current.underPattern) {
+        // A pattern's name alone is a coloured pattern's, which takes no
+        // colour; and numbers with no name are not a pattern's colour.
+        if (!named || count === 0) continue;
+      } else if (named) {
+        return 'colour_operands';
+      }
       const numbers = (payload & SET_NUMBERS) !== 0;
       const unit = (payload & SET_UNIT) !== 0;
       const surplus = current.startSurplus === true && count > current.components && count <= START_SURPLUS_OPERANDS;
@@ -2170,10 +2192,17 @@ export function colourOperandFault(program: ColourProgram, context: ColourContex
         if (!within) return 'colour_operands';
       }
       // A /Lab colour: by how far apart the two paint it. Operands all
-      // within 0 to 1 are not kept, and are next to black in both.
-      if (current.lab && !surplus && !unit) {
-        const [l, a, b] = valuesAt === undefined ? [NaN, NaN, NaN] : program.values.slice(valuesAt, valuesAt + 3);
-        if (!(labViewersApart(l!, a!, b!, current.lab) <= LAB_VIEWERS_APART)) return 'colour_operands';
+      // within 0 to 1 are not kept: they are next to black in both where
+      // the /Range takes 0 to 1 in, and not where it does not (pdf.js
+      // brings a* and b* within a /Range of [-100 -100 -100 -100], and
+      // paints `1 0 0` blue where PDFium paints it black), so there the
+      // corners of what they can be are tried.
+      if (current.lab && !surplus) {
+        const lab = current.lab;
+        const colours: number[][] = unit
+          ? [0, 1].flatMap((l) => [0, 1].flatMap((a) => [0, 1].map((b) => [l, a, b])))
+          : [valuesAt === undefined ? [NaN, NaN, NaN] : program.values.slice(valuesAt, valuesAt + 3)];
+        if (colours.some(([l, a, b]) => !(labViewersApart(l!, a!, b!, lab) <= LAB_VIEWERS_APART))) return 'colour_operands';
       }
       continue;
     } else if (code === COLOUR_DEVICE) {

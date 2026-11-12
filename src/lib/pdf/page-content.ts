@@ -48,7 +48,7 @@ import {
   PDFArray, PDFContentStream, PDFDict, PDFName, PDFNull, PDFNumber, PDFRawStream, PDFRef, PDFStream, decodePDFRawStream,
   drawObject, type PDFDocument, type PDFObject,
 } from 'pdf-lib';
-import { backgroundShownBySh, colourSpaceShape } from './colour-check';
+import { backgroundShownBySh, colourSpaceShape, patternBaseShape } from './colour-check';
 import {
   colourOperandFault, contentFacts, graphicsStateBalance, readContent,
   type ContentFacts, type GraphicsStateBalance, type OperandSpace,
@@ -900,7 +900,7 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
   };
   const spaceKey = (space: OperandSpace) =>
     (typeof space === 'string' ? space
-      : `${space.components}${space.tint ? 't' : ''}${space.startSurplus ? 'g' : ''}${space.high ?? ''}${space.bounds ? `b${space.bounds.join(',')}` : ''}${space.lab ? `l${space.lab.join(',')}` : ''}`);
+      : `${space.components}${space.tint ? 't' : ''}${space.startSurplus ? 'g' : ''}${space.underPattern ? 'p' : ''}${space.high ?? ''}${space.bounds ? `b${space.bounds.join(',')}` : ''}${space.lab ? `l${space.lab.join(',')}` : ''}`);
   const followed = new Set<string>();
   let visits = 0;
 
@@ -929,7 +929,11 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
         // No resources of its own to hold it: see the comment above.
         if (!resources) return undefined;
         const spaces = resources.lookup(PDFName.of('ColorSpace'));
-        return isPlainDict(spaces) ? colourSpaceShape(doc, spaces.get(PDFName.of(name))) : undefined;
+        if (!isPlainDict(spaces)) return undefined;
+        const shape = colourSpaceShape(doc, spaces.get(PDFName.of(name)));
+        // A /Pattern space over another: an uncoloured pattern's colour is one of the space under it.
+        const under = shape === 'pattern' ? patternBaseShape(doc, spaces.get(PDFName.of(name))) : undefined;
+        return under ? { ...under, underPattern: true } : shape;
       },
       xobject: (name, currentFill, currentStroke) => {
         const form = entry('XObject', name);

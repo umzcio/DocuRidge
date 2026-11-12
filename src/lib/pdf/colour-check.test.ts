@@ -526,6 +526,44 @@ describe('a shading\'s colours are held to what its colour space takes', () => {
   });
 });
 
+// An uncoloured tiling pattern is painted in a colour of the space under
+// its /Pattern space, given before the pattern's name. pdf.js converts it
+// as it is; PDFium bounds a tint and drops an index that is none.
+describe('the colour an uncoloured tiling pattern is given is held to the space under its /Pattern space', () => {
+  const CELL = { Type: 'Pattern', PatternType: 1, PaintType: 2, TilingType: 1, BBox: [0, 0, 10, 10], XStep: 10, YStep: 10, Resources: {} };
+  const painted = (base: (doc: PDFDocument) => unknown, operands: string): ColourCase => (doc) => ({
+    content: `/CS0 cs ${operands} /P0 scn ${FILL_SQUARE}`,
+    resources: { ColorSpace: { CS0: ['Pattern', base(doc)] }, Pattern: { P0: stream(doc, '0 0 10 10 re f', CELL) } },
+  });
+  const SQUARED = () => separation({ ...exponential([0], [1]), N: 2 });
+
+  it.each<[string, ColourCase]>([
+    ['a tint of -1, white on the signing page and black in Chrome', painted(SQUARED, '-1')],
+    ['an index past an /Indexed space\'s highest', painted((doc) => ['Indexed', 'DeviceGray', 1, stream(doc, new Uint8Array([0, 255]))], '5')],
+    ['an index that is no whole number', painted((doc) => ['Indexed', 'DeviceGray', 1, stream(doc, new Uint8Array([0, 255]))], '0.6')],
+    ['a /Lab colour past a narrow /Range', painted(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [0, 0, 0, 0] }], '50 120 0')],
+    ['a /CalRGB colour past 0 to 1', painted(() => calRgb(), '3 -2 0.5')],
+    ['one number for /DeviceRGB', painted(() => 'DeviceRGB', '0.5')],
+    ['a name where a number belongs', painted(() => 'DeviceGray', '/x')],
+  ])('refuses %s', async (_name, build) => {
+    expect(await upload(build)).toEqual(REFUSED);
+    expect(await sealRefused(await colourPdf(build))).toBe(true);
+  });
+
+  it.each<[string, ColourCase]>([
+    ['a gray', painted(() => 'DeviceGray', '0.5')],
+    ['a tint from 0 to 1', painted(SQUARED, '0.5')],
+    ['three numbers for /DeviceRGB', painted(() => 'DeviceRGB', '1 0 0')],
+  ])('accepts %s', async (_name, build) => {
+    expect((await upload(build)).ok).toBe(true);
+  });
+
+  it('still refuses a pattern\'s name given a space that is no pattern space', async () => {
+    expect(await upload((doc) => ({ content: `/DeviceRGB cs 1 0 0 /P0 scn ${FILL_SQUARE}`, resources: { Pattern: { P0: stream(doc, '0 0 10 10 re f', CELL) } } })))
+      .toEqual(REFUSED);
+  });
+});
+
 describe('a mesh\'s function in a profile\'s gray or RGB, as a copy of an earlier version keeps it', () => {
   const ENDS = [[0], [255]];
   const inProfile = (profile: () => Uint8Array, components: number, fn: unknown): ColourCase =>
@@ -626,6 +664,10 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
     ['a /Lab colour whose a* lies outside the space\'s /Range', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [0, 0, 0, 0] }], '/CS0 cs 100 -500 200 sc')],
     ['a /Lab colour whose b* lies outside a narrow /Range', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [-10, 10, -10, 10] }], '/CS0 cs 60 5 -90 sc')],
     ['a /Lab colour far outside the default /Range', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 50 0 -180 sc')],
+    // Numbers all within 0 to 1 are next to black only where the /Range takes them in: pdf.js brings
+    // a* and b* to -100 here and paints (0, 49, 142), PDFium, which reads no /Range, (3, 3, 3).
+    ['a /Lab colour of numbers within 0 to 1 under a /Range that does not take them in', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [-100, -100, -100, -100] }], '/CS0 cs 1 0 0 sc')],
+    ['the same under a /Range of 100 alone', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [100, 100, 100, 100] }], '/CS0 cs 0 0 0 sc')],
     ['one that gives the space its full count of operands', (doc) => ({
       content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
       resources: { ColorSpace: { CS0: ['DeviceRGB'] }, Font: { F3: type3Font(doc, '1000 0 d0 /CS0 cs 0 0 0 sc 0 0 1000 1000 re f', { Widths: [1000], Resources: undefined }) } },

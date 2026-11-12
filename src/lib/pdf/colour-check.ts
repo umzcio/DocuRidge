@@ -285,6 +285,18 @@ export function colourSpaceShape(doc: PDFDocument, value: PDFObject | undefined,
   }
 }
 
+/**
+ * The shape of the space under the /Pattern space `value` (`[/Pattern
+ * /DeviceRGB]`), in which an uncoloured tiling pattern is given its
+ * colour; undefined for any other space, and for one with none under it.
+ */
+export function patternBaseShape(doc: PDFDocument, value: PDFObject | undefined): Exclude<ColourSpaceShape, 'pattern'> | undefined {
+  const space = value instanceof PDFRef ? doc.context.lookup(value) : value;
+  if (!(space instanceof PDFArray) || space.size() < 2 || colourSpaceShape(doc, space) !== 'pattern') return undefined;
+  const base = colourSpaceShape(doc, space.get(1), 1);
+  return base === 'pattern' ? undefined : base;
+}
+
 /** The component count of a device colour space given as a name or a one-element array, or undefined. */
 function deviceComponents(doc: PDFDocument, value: PDFObject | undefined): number | undefined {
   const shape = colourSpaceShape(doc, value);
