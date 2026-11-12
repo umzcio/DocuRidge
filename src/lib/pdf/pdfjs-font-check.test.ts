@@ -1011,6 +1011,59 @@ describe('a composite font whose codes or glyphs the two viewers find by differe
   ])('accepts text in a font under %s', async (_name, content, fonts) => {
     expect(await verdict(content, fonts)).toMatchObject(accepted);
   });
+
+  // A /CIDToGIDMap of an odd number of bytes: pdf.js makes a glyph index
+  // of the last byte alone (`byte << 8`), PDFium takes the identifier for
+  // one past the map and draws nothing.
+  const program260 = () => glyphs(260, { 256: trueTypeBox() });
+  const map = (bytes: number[]) => (doc: PDFDocument) => doc.context.register(doc.context.stream(Uint8Array.from(bytes)));
+  it('refuses text in a font whose /CIDToGIDMap has an odd number of bytes', async () => {
+    const result = await verdict(hex('0002'), composite(program260(), { map: map([0, 0, 0, 0, 1]) }));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/CIDToGIDMap of an odd number of bytes/);
+    expect(await sealOne(await olderCopy(result.bytes)).catch((e: unknown) => e)).toBeInstanceOf(SealedContentStructureError);
+    // Whatever is shown: the last identifier is one pdf.js alone has a glyph for.
+    expect(await verdict(hex('0001'), composite(glyphs(260, { 256: trueTypeBox(), 0: trueTypeBox() }), { map: map([0, 0, 0, 0, 1]) }))).toMatchObject(refused);
+  });
+
+  it('accepts the same map with its last byte', async () => {
+    expect(await verdict(hex('0002'), composite(program260(), { map: map([0, 0, 0, 0, 1, 0]) }))).toMatchObject(accepted);
+  });
+
+  // A /CIDToGIDMap stream belongs to a /CIDFontType2 font. On a
+  // /CIDFontType0 one pdf.js ignores it (over a name-keyed CFF program) or
+  // reads it the other way round (over a CID-keyed one); PDFium takes each
+  // identifier's glyph from it.
+  const cffComposite = (program: Uint8Array, cidToGid?: (doc: PDFDocument) => unknown): Fonts => (doc) => ({
+    Font: {
+      F1: object(doc, {
+        Type: 'Font', Subtype: 'Type0', BaseFont: 'Fix', Encoding: 'Identity-H',
+        DescendantFonts: [object(doc, {
+          Type: 'Font', Subtype: 'CIDFontType0', BaseFont: 'Fix', DW: 1000, ...(cidToGid ? { CIDToGIDMap: cidToGid(doc) } : {}),
+          CIDSystemInfo: { Registry: PDFString.of('Adobe'), Ordering: PDFString.of('Identity'), Supplement: 0 },
+          FontDescriptor: descriptor(doc, { FontFile3: doc.context.register(doc.context.stream(program, { Subtype: 'CIDFontType0C' } as never)) }),
+        })],
+      }),
+    },
+  });
+  const nameKeyed = () => cffFont([[...type2Box(), 'endchar'], [...type2Box(SMALL), 'endchar']]);
+  it.each<[string, Fonts]>([
+    ['a name-keyed CFF program', cffComposite(nameKeyed(), map([0, 0, 0, 2]))],
+    ['a CID-keyed CFF program', cffComposite(cidCffFont([[...type2Box(), 'endchar'], [...type2Box(SMALL), 'endchar']]), map([0, 0, 0, 2]))],
+    ['one that maps every identifier to itself', cffComposite(nameKeyed(), map([0, 0, 0, 1, 0, 2]))],
+  ])('refuses text in a /CIDFontType0 font with a /CIDToGIDMap stream, over %s', async (_name, fonts) => {
+    const result = await verdict(hex('0001'), fonts);
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/CIDToGIDMap stream on a font that is not \/CIDFontType2/);
+    expect(await sealOne(await olderCopy(result.bytes)).catch((e: unknown) => e)).toBeInstanceOf(SealedContentStructureError);
+  });
+
+  it.each<[string, Fonts]>([
+    ['no /CIDToGIDMap', cffComposite(nameKeyed())],
+    ['/CIDToGIDMap /Identity, which neither reads there', cffComposite(nameKeyed(), () => 'Identity')],
+  ])('accepts the font with %s', async (_name, fonts) => {
+    expect(await verdict(hex('0001'), fonts)).toMatchObject(accepted);
+  });
 });
 
 describe('each pdf.js font is traced to the program its dictionary embeds', () => {

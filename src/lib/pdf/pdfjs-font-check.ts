@@ -1287,6 +1287,11 @@ export class PdfjsFontCheck {
             // see the module comment for what that leaves open.
             if (original instanceof FontProgramError) continue;
             const program = original;
+            const mapped = dicts.map((dict) => compositeMapFault(this.doc, dict)).find((fault) => fault !== null);
+            if (mapped && codes.size > 0) {
+              this.find('font_glyph_differs', mapped);
+              return;
+            }
             if ([...codes].some((code) => dicts.some((dict) => fallbackCodeDrawn(this.doc, dict, dicts, font, program, code, this.budget)))) {
               this.find('font_glyph_differs', 'text shown in a font pdf.js fell back from to a system font, where other viewers draw the glyphs of its embedded program');
               return;
@@ -1319,6 +1324,11 @@ export class PdfjsFontCheck {
         const dicts = [...(dictionaries.get(name) ?? [])];
         if (dicts.some((dict) => !sameFontDictionary(this.doc, dicts[0]!, dict))) {
           this.find('font_glyph_differs', 'two font dictionaries that differ, which pdf.js draws as one font and other viewers as two');
+          return;
+        }
+        const mapped = dicts.map((dict) => compositeMapFault(this.doc, dict)).find((fault) => fault !== null);
+        if (mapped && use.glyphs.size > 0) {
+          this.find('font_glyph_differs', mapped);
           return;
         }
         try {
@@ -1585,6 +1595,37 @@ function namedIn(program: CffProgram | Type1Program): { characters: Map<number, 
     NAMED_CHARACTERS.set(program, (named = { characters: namedCharacters(names), names: new Set(names.map(([, name]) => name)) }));
   }
   return named;
+}
+
+/**
+ * What is wrong with the /CIDToGIDMap of the composite font `dict`, or
+ * `null`: for a font text is shown in, whose program pdf.js or PDFium
+ * draws from.
+ *
+ *   - A stream on a descendant that is not /CIDFontType2. The map belongs
+ *     to TrueType outlines. Over a CFF program pdf.js ignores it (a
+ *     name-keyed one) or reads it the other way round, glyph to
+ *     identifier (a CID-keyed one); PDFium takes each identifier's glyph
+ *     from it. /Identity, a name, neither reads there.
+ *   - A stream of an odd number of bytes. pdf.js makes a glyph index of
+ *     the last byte alone (`byte << 8`, for want of a second); PDFium
+ *     takes the identifier it stands for as one past the map, and draws
+ *     nothing. Tools write two bytes for every identifier.
+ */
+function compositeMapFault(doc: PDFDocument, dict: PDFDict): string | null {
+  const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
+  if (resolve(dict.get(N('Subtype'))) !== N('Type0')) return null;
+  const descendants = resolve(dict.get(N('DescendantFonts')));
+  const descendant = descendants instanceof PDFArray ? resolve(descendants.size() > 0 ? descendants.get(0) : undefined) : descendants;
+  if (!(descendant instanceof PDFDict)) return null;
+  const map = resolve(descendant.get(N('CIDToGIDMap')));
+  if (!(map instanceof PDFStream)) return null;
+  if (resolve(descendant.get(N('Subtype'))) !== N('CIDFontType2')) {
+    return 'text shown in a composite font with a /CIDToGIDMap stream on a font that is not /CIDFontType2, which pdf.js and PDFium read differently';
+  }
+  if (!(map instanceof PDFRawStream)) return 'text shown in a composite font whose /CIDToGIDMap cannot be read';
+  return decodedMap(map).length % 2 === 1
+    ? 'text shown in a composite font with a /CIDToGIDMap of an odd number of bytes, whose last pdf.js alone makes a glyph of' : null;
 }
 
 /**
