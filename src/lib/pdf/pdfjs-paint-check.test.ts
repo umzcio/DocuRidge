@@ -6,7 +6,7 @@
  * canonical-graphics.test.ts.
  */
 import { describe, expect, it } from 'vitest';
-import { dashFault, dashedTextFault, matrixScales, tilingCellFault } from './pdfjs-paint-check';
+import { boxThrough, boxesShared, dashFault, dashedTextFault, matrixScales, softMaskMisses, tilingCellFault, type Box } from './pdfjs-paint-check';
 import type { Matrix } from './font-outline';
 
 const UNIT: Matrix = [1, 0, 0, 1, 0, 0];
@@ -88,5 +88,33 @@ describe('tilingCellFault', () => {
     ['a matrix that holds no number', [0, 0, 200, 200], 200, 200, [NaN, 0, 0, 1, 0, 0], false],
   ])('%s', (_name, bbox, xStep, yStep, matrix, accepted) => {
     expect(tilingCellFault(bbox, xStep, yStep, matrix) === undefined).toBe(accepted);
+  });
+});
+
+describe('softMaskMisses', () => {
+  const SQUARE: Box = [100, 100, 300, 300];
+  it.each<[string, Box, Box, boolean]>([
+    ['a mask box that holds what is painted', SQUARE, [0, 0, 600, 800], false],
+    ['one that is what is painted', SQUARE, SQUARE, false],
+    ['one over half of it', SQUARE, [0, 0, 200, 800], false],
+    ['one that takes in a corner of it, 20 units a side', SQUARE, [280, 280, 400, 400], false],
+    ['one beside it', SQUARE, [350, 100, 550, 300], true],
+    ['one off the page', SQUARE, [1000, 1000, 1200, 1200], true],
+    ['one of no size, at a corner of it', SQUARE, [100, 100, 100, 100], true],
+    ['one that only touches it', SQUARE, [300, 100, 500, 300], true],
+    ['one that reaches a unit into it', SQUARE, [299, 100, 500, 300], true],
+    ['a hairline painted inside the mask box', [150, 150, 150.5, 250], [100, 100, 300, 300], false],
+    ['a hairline painted across its edge', [299.9, 150, 300.4, 250], [100, 100, 300, 300], true],
+    ['a line of no height, of which pdf.js masks nothing either way', [100, 200, 300, 200], [1000, 1000, 1200, 1200], false],
+  ])('%s', (_name, painted, mask, misses) => {
+    expect(softMaskMisses(painted, mask)).toBe(misses);
+  });
+
+  it('reads boxes through a matrix, and what two share', () => {
+    expect(boxThrough([0, 0, 10, 20], [2, 0, 0, -1, 5, 100])).toEqual([5, 80, 25, 100]);
+    expect(boxThrough([0, 0, 10, 10], [0, 1, -1, 0, 0, 0])).toEqual([-10, 0, 0, 10]);
+    expect(boxesShared([0, 0, 10, 10], [5, 5, 20, 20])).toEqual([5, 5, 10, 10]);
+    expect(boxesShared([0, 0, 10, 10], [10, 0, 20, 10])).toEqual([10, 0, 10, 10]);
+    expect(boxesShared([0, 0, 10, 10], [11, 0, 20, 10])).toBeUndefined();
   });
 });

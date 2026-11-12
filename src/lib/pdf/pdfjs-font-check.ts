@@ -130,7 +130,9 @@ import {
 import { TrueTypeProgram, sfntFlavour, sfntGlyphCount, sfntTable, sfntUnitsPerEm } from './font-truetype';
 import { Type1Program } from './font-type1';
 import { latin1, withIncrementalUpdate, type UpdateObject } from './pdf-update';
-import { dashFault, dashedTextFault, matrixScales, tilingCellFault } from './pdfjs-paint-check';
+import {
+  boxThrough, boxesShared, dashFault, dashedTextFault, matrixScales, softMaskMisses, tilingCellFault, type Box,
+} from './pdfjs-paint-check';
 
 /** How far apart, in ems, a side of two control boxes may be. */
 export const GLYPH_BOX_TOLERANCE = 0.02;
@@ -203,7 +205,8 @@ const MAX_SHOWN_SIZE = 20_000;
 
 /** What a font rule found. */
 export interface FontFinding {
-  kind: 'font_glyph_differs' | 'font_glyph_unreadable' | 'clip_text_without_outlines' | 'dash_drawn_differently' | 'tiling_pattern_out_of_reach';
+  kind: 'font_glyph_differs' | 'font_glyph_unreadable' | 'clip_text_without_outlines' | 'dash_drawn_differently' | 'tiling_pattern_out_of_reach'
+    | 'soft_mask_missed';
   /** For logs and tests; never shown to users. */
   detail: string;
 }
@@ -245,6 +248,8 @@ interface CommonObjs {
 
 /** The page of pdf.js the rules read. */
 interface PdfjsPage {
+  /** The page's box, in its own units. */
+  view?: number[];
   commonObjs: CommonObjs;
   getOperatorList(): Promise<OperatorListIR>;
   cleanup(): unknown;
@@ -296,6 +301,9 @@ interface TextState {
   dash: readonly unknown[];
   cap: number;
   width: number;
+  /** The box pdf.js keeps of the clip in force, and the box of the soft mask set, when it has one with no backdrop (pdfjs-paint-check.ts). */
+  clip: Box;
+  softMask: Box | null;
   mode: unknown;
   patternFill: boolean;
   patternStroke: boolean;
@@ -418,6 +426,9 @@ export function pdfjsGlyphPath(path: string): GlyphPath | undefined {
 }
 
 const IDENTITY: Matrix = [1, 0, 0, 1, 0, 0];
+/** A box that holds everything, for a canvas whose size is not known (a pattern's cell, a glyph), and one that holds nothing. */
+const EVERYWHERE: Box = [-Infinity, -Infinity, Infinity, Infinity];
+const NOWHERE: Box = [Infinity, Infinity, Infinity, Infinity];
 
 /** `m` then `n`, as `cm` puts `m` before the matrix in force. */
 const concatenated = (m: Matrix, n: Matrix): Matrix => [
@@ -532,6 +543,7 @@ export class PdfjsFontCheck {
 
   private readonly showOps: Set<number>;
   private readonly strokeOps: Set<number>;
+  private readonly fillOps: Set<number>;
   private readonly notPainting: Set<number>;
   private readonly used = new Map<string, FontUse>();
   /** The largest scale each Type3 font's glyph space is drawn at on the page being read. */
@@ -544,6 +556,7 @@ export class PdfjsFontCheck {
   constructor(private readonly ops: Record<string, number>, private readonly doc: PDFDocument) {
     this.showOps = new Set([ops.showText!, ops.showSpacedText!, ops.nextLineShowText!, ops.nextLineSetSpacingShowText!]);
     this.strokeOps = new Set([ops.stroke!, ops.closeStroke!, ops.fillStroke!, ops.eoFillStroke!, ops.closeFillStroke!, ops.closeEOFillStroke!]);
+    this.fillOps = new Set([ops.fill!, ops.eoFill!]);
     this.notPainting = new Set(Object.entries(ops).filter(([name]) => name.startsWith('set') || NOT_PAINTING.includes(name)).map(([, fn]) => fn));
   }
 
@@ -624,7 +637,8 @@ export class PdfjsFontCheck {
     this.glyphSpaceScale.clear();
     lists.forEach((list, i) => {
       const scale = i === 0 ? 1 : (list.type3Font !== undefined ? this.glyphSpaceScale.get(list.type3Font) : undefined) ?? Infinity;
-      this.readList(page.commonObjs, list, i > 0, [scale, 0, 0, scale, 0, 0]);
+      const view = i === 0 && page.view?.length === 4 && page.view.every((n) => typeof n === 'number') ? page.view as unknown as Box : EVERYWHERE;
+      this.readList(page.commonObjs, list, i > 0, [scale, 0, 0, scale, 0, 0], view);
     });
   }
 
@@ -637,13 +651,37 @@ export class PdfjsFontCheck {
    * own units are drawn through. The line style starts as a canvas's: a
    * solid line, which a glyph's procedure is taken to start with as well.
    */
-  private readList(objs: CommonObjs, list: OperatorListIR, patterned: boolean, through: Matrix): void {
+  private readList(objs: CommonObjs, list: OperatorListIR, patterned: boolean, through: Matrix, canvas: Box = EVERYWHERE): void {
     const { ops } = this;
     let state: TextState = {
-      font: null, size: NaN, ctm: through, textMatrix: IDENTITY, stretch: 1, base: through, dash: [], cap: 0, width: 1, mode: 0,
-      patternFill: patterned, patternStroke: patterned, emptyClip: false,
+      font: null, size: NaN, ctm: through, textMatrix: IDENTITY, stretch: 1, base: through, dash: [], cap: 0, width: 1,
+      clip: canvas, softMask: null, mode: 0, patternFill: patterned, patternStroke: patterned, emptyClip: false,
     };
     const number = (value: unknown, fallback: number) => (typeof value === 'number' ? value : fallback);
+    // The box of the path being built, as pdf.js keeps it; whether `W` has
+    // marked it as a clip; the canvases of the groups being drawn, a soft
+    // mask's /G among them; and the box of the last such /G drawn, which
+    // the `gs` that follows sets as the mask.
+    let path: Box | undefined;
+    let clipPending = false;
+    const groups: Array<{ box: Box; mask: boolean; plain: boolean }> = [];
+    let drawnMask: Box | null = null;
+    /** pdf.js has painted `painted` (the whole canvas when undefined): refused when the mask in force may miss it. */
+    const masked = (painted: Box | undefined): boolean => {
+      if (state.softMask === null || painted === undefined || !softMaskMisses(painted, state.softMask)) return false;
+      this.find('soft_mask_missed', 'content painted under a soft mask whose /G box does not meet it, which pdf.js then leaves unmasked');
+      return true;
+    };
+    /** The path is painted or ended: its box within the clip is what pdf.js takes for it, and a pending clip takes the path's box. */
+    const endPath = (painted: boolean): boolean => {
+      const box = path ? boxesShared(state.clip, path) : state.clip;
+      if (clipPending) state.clip = box ?? NOWHERE;
+      // pdf.js composes nothing at a path that is also a clip.
+      const refused = painted && !clipPending && path !== undefined && masked(box);
+      clipPending = false;
+      path = undefined;
+      return refused;
+    };
     const stack: TextState[] = [];
     // Text shown as a clip in the text object still open.
     const pending: PendingClip = { emptyClip: false, shown: false, added: false };
@@ -664,9 +702,50 @@ export class PdfjsFontCheck {
         if (matrix) state.ctm = concatenated(matrix, state.ctm);
         // And a pattern set inside it is set through the matrix in force here.
         if (fn === ops.paintFormXObjectBegin) state.base = state.ctm;
-      } else if (this.strokeOps.has(fn)) {
-        const fault = dashFault(state.dash, state.ctm, state.cap, state.width);
-        if (fault) return this.find('dash_drawn_differently', `a path stroked with ${fault}`);
+        // And it is clipped to its /BBox.
+        const formBox = fn === ops.paintFormXObjectBegin && Array.isArray(args?.[1]) && args[1].length === 4 ? args[1] as unknown as Box : undefined;
+        if (formBox) state.clip = boxesShared(state.clip, boxThrough(formBox, state.ctm)) ?? NOWHERE;
+      } else if (fn === ops.constructPath) {
+        // pdf.js keeps the path's box from the box of each run of segments
+        // (`minMax`), through the matrix as `Util.scaleMinMax` reads it: an
+        // upright one, or one turned by a quarter.
+        const minMax = Array.isArray(args?.[2]) || ArrayBuffer.isView(args?.[2]) ? Array.from(args![2] as ArrayLike<number>) : [];
+        const [a, b, c, d, e, f] = state.ctm;
+        const upright: Matrix = a !== 0 ? [a, 0, 0, d, e, f] : [0, b, c, 0, e, f];
+        const box = minMax.length === 4 ? boxThrough(minMax as unknown as Box, upright) : EVERYWHERE;
+        path = path ? [Math.min(path[0], box[0]), Math.min(path[1], box[1]), Math.max(path[2], box[2]), Math.max(path[3], box[3])] : box;
+      } else if (fn === ops.clip || fn === ops.eoClip) {
+        clipPending = true;
+      } else if (fn === ops.endPath) {
+        endPath(false);
+      } else if (this.fillOps.has(fn) || this.strokeOps.has(fn)) {
+        if (this.strokeOps.has(fn)) {
+          const fault = dashFault(state.dash, state.ctm, state.cap, state.width);
+          if (fault) return this.find('dash_drawn_differently', `a path stroked with ${fault}`);
+        }
+        if (endPath(true)) return;
+      } else if (fn === ops.shadingFill) {
+        // `sh`: pdf.js takes the clip's box for what it painted.
+        if (masked(state.clip)) return;
+      } else if (fn === ops.beginGroup) {
+        // A group is drawn on a canvas of its own, the size of its box on
+        // the one it is drawn onto, with no soft mask set.
+        const group = (args?.[0] ?? {}) as { matrix?: unknown; bbox?: unknown; smask?: { backdrop?: unknown } | null };
+        const matrix = matrixOf(group.matrix);
+        const bbox = Array.isArray(group.bbox) && group.bbox.length === 4 ? group.bbox as unknown as Box : undefined;
+        const onCanvas = groups.length > 0 ? groups[groups.length - 1]!.box : canvas;
+        const box = bbox ? boxesShared(boxThrough(bbox, matrix ? concatenated(matrix, state.ctm) : state.ctm), onCanvas) : undefined;
+        // A box that misses the canvas: pdf.js draws the group on one pixel at the canvas's corner.
+        groups.push({ box: box ?? [onCanvas[0], onCanvas[3], onCanvas[0], onCanvas[3]], mask: Boolean(group.smask), plain: !group.smask || Boolean(group.smask.backdrop) });
+        stack.push({ ...state });
+        state.clip = groups[groups.length - 1]!.box;
+        state.softMask = null;
+      } else if (fn === ops.endGroup) {
+        const group = groups.pop();
+        state = stack.pop() ?? state;
+        if (group?.mask) drawnMask = group.plain ? null : group.box;
+        // A transparency group is painted whole, once it is drawn.
+        else if (group && masked(group.box)) return;
       } else if (fn === ops.setDash) {
         state.dash = Array.isArray(args?.[0]) ? args[0] as unknown[] : [NaN];
       } else if (fn === ops.setLineCap) {
@@ -700,6 +779,10 @@ export class PdfjsFontCheck {
             state.cap = number(entry[1], 0);
           } else if (entry[0] === 'LW') {
             state.width = number(entry[1], 1);
+          } else if (entry[0] === 'SMask') {
+            // The /G just drawn becomes the mask, or the mask is taken off.
+            state.softMask = entry[1] ? drawnMask : null;
+            drawnMask = null;
           }
         }
       } else if (fn === ops.setFillColorN || fn === ops.setStrokeColorN) {

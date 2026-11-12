@@ -554,6 +554,66 @@ describe('a soft mask whose /G has no /Resources may name none (resource-check.t
   });
 });
 
+describe('a soft mask whose /G box does not meet what it masks is refused (pdfjs-paint-check.ts)', () => {
+  /** `content` under a luminosity mask that lets everything through inside the /G's /BBox `box`; `extra` adds to the /G or, as `mask`, to the mask. */
+  const under = (box: number[], content: string, extra: Record<string, unknown> = {}, mask: Record<string, unknown> = {}) => (doc: PDFDocument): Scene => {
+    const state = softMaskState(doc, MASK_ALL, { BBox: box, ...extra });
+    return {
+      content: `/GS0 gs ${content}`,
+      resources: { Font: { F1: helvetica(doc) }, ExtGState: { GS0: { ...state, SMask: { ...(state.SMask as object), ...mask } } }, XObject: { Fx: formOf(doc, BLACK_SQUARE) } },
+    };
+  };
+
+  it.each<[string, (doc: PDFDocument) => Scene]>([
+    // pdf.js draws the /G on a canvas the size of its box and masks by
+    // drawing that over what was painted: where the two do not meet it
+    // masks nothing, and the square stays. PDFium and poppler mask it out.
+    ['a /BBox of no size', under([0, 0, 0, 0], BLACK_SQUARE)],
+    ['a /BBox a unit across at the origin', under([0, 0, 1, 1], BLACK_SQUARE)],
+    ['a /BBox off the page', under([1000, 1000, 1200, 1200], BLACK_SQUARE)],
+    ['a /BBox beside the square', under([350, 100, 550, 300], BLACK_SQUARE)],
+    ['a /BBox off the page, on an /Alpha mask', under([1000, 1000, 1200, 1200], BLACK_SQUARE, {}, { S: 'Alpha' })],
+    ['a /Matrix that folds the /G to a point', under([0, 0, 600, 800], BLACK_SQUARE, { Matrix: [0, 0, 0, 0, 0, 0] })],
+    ['a /Matrix that shrinks the /G a thousand times', under([0, 0, 600, 800], BLACK_SQUARE, { Matrix: [0.001, 0, 0, 0.001, 0, 0] })],
+    ['a form painted under the mask', under([1000, 1000, 1200, 1200], '/Fx Do')],
+    ['the square painted with `sh` under a clip', (doc) => {
+      const scene = under([1000, 1000, 1200, 1200], 'q 100 100 200 200 re W n /Sh0 sh Q')(doc);
+      return { ...scene, resources: { ...scene.resources, Shading: { Sh0: axialShading({ Function: exponential({ C1: [0] }) }) } } };
+    }],
+    ['a stroked square', under([1000, 1000, 1200, 1200], '0 G 20 w 100 100 200 200 re S')],
+  ])('refuses a mask with %s, which masks nothing on the signing page', async (_name, build) => {
+    const attack = await scenePdf(build);
+    expect(await squareInk(attack)).toBeGreaterThan(0.1);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await olderCopy(attack))).toBe(true);
+  });
+
+  it('refuses a white cover such a mask removes in Chrome, over text the signer would not see', async () => {
+    const attack = await scenePdf(under([1000, 1000, 1200, 1200], WHITE_SQUARE));
+    expect(await canonicalizeUploadedPdf(await scenePdf((doc) => ({
+      ...under([1000, 1000, 1200, 1200], WHITE_SQUARE)(doc), content: `0 g BT /F1 150 Tf 110 130 Td (HI) Tj ET /GS0 gs ${WHITE_SQUARE}`,
+    })))).toEqual(REFUSED);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+  });
+
+  it.each<[string, (doc: PDFDocument) => Scene, number]>([
+    ['a /BBox the size of the page', under([0, 0, 600, 800], BLACK_SQUARE), 1],
+    ['a /BBox that is the square', under([100, 100, 300, 300], BLACK_SQUARE), 1],
+    ['a /BBox over half the square, which masks the other half in both', under([0, 0, 200, 800], BLACK_SQUARE), 0.5],
+    // pdf.js takes the whole page for what text and images paint, which a mask's canvas always meets: masked out in both.
+    ['text under a mask whose /BBox is off the page', under([1000, 1000, 1200, 1200], '0 g BT /F1 150 Tf 110 130 Td (HI) Tj ET'), 0],
+    // pdf.js fills a mask with a backdrop out past its box: white, so nothing is masked, in both.
+    ['a /BBox off the page on a mask with a white backdrop', under([1000, 1000, 1200, 1200], BLACK_SQUARE, {}, { BC: [1] }), 1],
+    ['a mask taken off again before anything is painted', (doc) => {
+      const scene = under([1000, 1000, 1200, 1200], '')(doc);
+      return { ...scene, content: `q /GS0 gs Q ${BLACK_SQUARE}` };
+    }, 1],
+  ])('accepts a mask with %s', async (_name, build, ink) => {
+    const { bytes } = ok(await upload(build));
+    expect(await squareInk(bytes)).toBeCloseTo(ink, 1);
+  });
+});
+
 describe('a soft mask set inside a text object may not run a text object of its own (page-content.ts)', () => {
   // pdf.js runs a soft mask's /G in line at the `gs` that sets it, on the
   // caller's canvas state: a `BT ... ET` in it applies, and uses up, the

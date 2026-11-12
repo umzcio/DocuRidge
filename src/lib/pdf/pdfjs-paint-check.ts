@@ -56,6 +56,25 @@
  * units, so the sizes alone do not tell the two apart: what does is how
  * many cells a fill takes in, which this does not follow.
  *
+ * Soft masks (`softMaskMissFault`). pdf.js draws a soft mask's /G on a
+ * canvas the size of the group's box, and masks what is painted next by
+ * drawing that canvas over the part of the page just painted. Where the
+ * two do not meet, there is nothing to draw, and pdf.js 4.10 then masks
+ * nothing at all: a mask whose /G box lies beside what it masks, off the
+ * page, or has no size, leaves the content as it was on the signing page,
+ * where PDFium and poppler mask it out (outside the box a mask lets
+ * nothing through). A clause under a white cover that such a mask removes
+ * in Chrome is covered for the signer; an outline it removes in Chrome is
+ * there for the signer. pdf.js takes the part just painted from the box of
+ * the path it filled or stroked within the clip in force, the clip alone
+ * for `sh`, and the box of a transparency group it has just drawn; for
+ * text and images it takes the whole page, which a mask's canvas always
+ * meets. So each of those boxes, painted while such a mask is set, must
+ * lie inside the mask's box or overlap it by SOFT_MASK_OVERLAP both ways:
+ * boxes that only touch meet or not by how the pixels fall. A mask with a
+ * backdrop (/BC) is filled out past its box by pdf.js too, and is not held
+ * to this.
+ *
  * Worker-side and pure: font-outline.ts's matrix type only.
  */
 
@@ -145,4 +164,42 @@ export function tilingCellFault(bbox: readonly unknown[], xStep: unknown, yStep:
   if (!(cell[0]! * cell[1]! <= MAX_TILING_CELL_AREA)) return 'a tiling pattern whose cell is larger on the page than PDFium paints';
   if (!steps.every((step) => step >= MIN_TILING_STEP)) return 'a tiling pattern whose steps are smaller on the page than viewers tile alike';
   return undefined;
+}
+
+/** A box on the page: [minX, minY, maxX, maxY]. */
+export type Box = readonly [number, number, number, number];
+
+/** How far, in points both ways, a painted box must reach into a soft mask's box that it does not lie inside. */
+export const SOFT_MASK_OVERLAP = 2;
+
+/** The box that holds `box` drawn through `matrix`. */
+export function boxThrough(box: Box, matrix: Matrix): Box {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (const [x, y] of [[box[0], box[1]], [box[2], box[1]], [box[0], box[3]], [box[2], box[3]]] as const) {
+    xs.push(matrix[0] * x + matrix[2] * y + matrix[4]);
+    ys.push(matrix[1] * x + matrix[3] * y + matrix[5]);
+  }
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
+/** What two boxes share, or undefined when they share nothing (boxes that only touch share a box of no size). */
+export function boxesShared(a: Box, b: Box): Box | undefined {
+  const shared: Box = [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3])];
+  return shared[0] <= shared[2] && shared[1] <= shared[3] ? shared : undefined;
+}
+
+/**
+ * Whether `painted`, the box pdf.js takes for what it has just painted,
+ * may fail to meet the canvas of the soft mask in force, whose /G box is
+ * `mask` on the page: true unless it lies inside the mask's box or
+ * overlaps it by SOFT_MASK_OVERLAP both ways (see the module comment). A
+ * box of no size paints nothing pdf.js masks, and is passed over.
+ */
+export function softMaskMisses(painted: Box, mask: Box): boolean {
+  if (!(painted[2] > painted[0] && painted[3] > painted[1])) return false;
+  const inside = mask[0] <= painted[0] && mask[1] <= painted[1] && painted[2] <= mask[2] && painted[3] <= mask[3];
+  if (inside) return false;
+  const shared = boxesShared(painted, mask);
+  return !(shared && shared[2] - shared[0] >= SOFT_MASK_OVERLAP && shared[3] - shared[1] >= SOFT_MASK_OVERLAP);
 }

@@ -200,6 +200,7 @@ const PDFJS_CONTENT_ERRORS: Record<PdfjsContentError['kind'], string> = {
   clip_text_without_outlines: 'pdf.js clips to text it has no outlines for otherwise than other viewers do',
   dash_drawn_differently: 'pdf.js draws a dash pattern otherwise than other viewers do',
   tiling_pattern_out_of_reach: 'pdf.js paints a tiling pattern at a size other viewers do not',
+  soft_mask_missed: 'pdf.js leaves unmasked what a soft mask hides in other viewers',
 };
 
 /** What `assertPdfjsDrawsAllContent` reports for an uncoloured pattern painted with no colour. */
