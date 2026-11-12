@@ -255,75 +255,181 @@ const codeTables = () => (tables ??= {
   white: codeTable(`${WHITE_RUNS} ${LONG_RUNS}`), black: codeTable(`${BLACK_RUNS} ${LONG_RUNS}`), modes: codeTable(MODES),
 });
 
-/** Fax data read a bit at a time, most significant first. */
-class FaxBits {
-  /** The next bit's offset. */
-  pos = 0;
-  readonly end: number;
-  constructor(private readonly data: Uint8Array) {
-    this.end = data.length * 8;
-  }
+const WINDOW_MASK = (1 << CODE_BITS) - 1;
+/** The least window that begins with a one, the vertical code of offset 0. */
+const VERTICAL_0 = 1 << (CODE_BITS - 1);
 
-  /** The next CODE_BITS bits, zeros past the end. */
-  peek(): number {
-    const at = this.pos >> 3;
-    const data = this.data;
-    const three = ((data[at] ?? 0) << 16) | ((data[at + 1] ?? 0) << 8) | (data[at + 2] ?? 0);
-    return (three >> (24 - CODE_BITS - (this.pos & 7))) & ((1 << CODE_BITS) - 1);
-  }
-
-  /** The code of `table` at the next bit, taken: its value, or -1 when none begins there or it runs past the end. */
-  code(table: Int32Array): number {
-    const entry = table[this.peek()]!;
-    const length = entry & 15;
-    if (length === 0 || this.pos + length > this.end) return -1;
-    this.pos += length;
-    return entry >> 4;
-  }
-
-  /** Take one bit: 0 or 1, or -1 at the end. */
-  bit(): number {
-    if (this.pos >= this.end) return -1;
-    const bit = (this.data[this.pos >> 3]! >> (7 - (this.pos & 7))) & 1;
-    this.pos++;
-    return bit;
-  }
-
-  /**
-   * Take an end-of-line code if one is next: eleven zeros or more, then a
-   * one (fill bits before the code count among the zeros). Nothing is
-   * taken, and false returned, when what is next is anything else.
-   */
-  endOfLine(): boolean {
-    let p = this.pos;
-    while (p < this.end && ((this.data[p >> 3]! >> (7 - (p & 7))) & 1) === 0) p++;
-    if (p >= this.end || p - this.pos < 11) return false;
-    this.pos = p + 1;
-    return true;
-  }
-
-  /** Move to the next byte's first bit; false when a bit stepped over is not zero. */
-  align(): boolean {
-    while (this.pos & 7) if (this.bit() !== 0) return false;
-    return true;
-  }
-}
-
-/** One run of one colour: make-up codes, then a terminating code. -1 when the codes are not that. */
-function faxRun(bits: FaxBits, table: Int32Array): number {
-  let run = 0;
-  for (;;) {
-    const part = bits.code(table);
-    if (part < 0) return -1;
-    run += part;
-    if (part < 64) return run;
-    // No run is longer than a line both viewers size (`MAX_FAX_COLUMNS`).
-    if (run > MAX_FAX_COLUMNS) return -1;
-  }
+/** The next CODE_BITS bits at bit `pos` of `data`, zeros past its end. */
+function windowAt(data: Uint8Array, pos: number): number {
+  const at = pos >> 3;
+  const three = ((data[at] ?? 0) << 16) | ((data[at + 1] ?? 0) << 8) | (data[at + 2] ?? 0);
+  return (three >> (24 - CODE_BITS - (pos & 7))) & WINDOW_MASK;
 }
 
 /** The widest fax row taken: well past any scanner's, and a bound on what one row's bookkeeping holds. */
 const MAX_FAX_COLUMNS = 1 << 16;
+
+/** What a row's reader hands back besides the bit it stopped at: how many changing elements it wrote. */
+let rowChanges = 0;
+
+/**
+ * One two-dimensional row (T.6, or a T.4 row so tagged) from bit `start`
+ * of `data`: the bit after it, or -1 when the codes are not such a row.
+ * `reference` holds the `referenceCount` changing elements of the row
+ * above, `current` is given this row's (`rowChanges` of them).
+ *
+ * This is where a scan's time goes: a halftone page of 600 dpi is some
+ * six million codes, and an upload may hold eight of those. So a code is
+ * read here with no call and no object: the next CODE_BITS bits straight
+ * from three bytes of the data (`windowAt`'s sum, without its checks
+ * while all three lie inside), then one look in the code's table.
+ */
+function twoDimensionalRow(
+  data: Uint8Array, start: number, columns: number, reference: Int32Array, referenceCount: number, current: Int32Array,
+  white: Int32Array, black: Int32Array, modes: Int32Array,
+): number {
+  const end = data.length * 8;
+  // Before this bit a window's three bytes all lie inside the data.
+  const inside = (data.length - 2) * 8;
+  let pos = start;
+  let count = 0;
+  // 0 while the run at a0 is white, 1 while it is black: which of the reference row's changes b1 is looked for among.
+  let colour = 0;
+  // a0 of the standard: before the first pixel at the start of a row.
+  let a0 = -1;
+  let b = 0;
+  // Past its last change the row above changes at the row's end, to either colour.
+  reference[referenceCount] = columns;
+  reference[referenceCount + 1] = columns;
+  reference[referenceCount + 2] = columns;
+  while (a0 < columns) {
+    // b1: the first change of the reference row to the right of a0 to
+    // the colour a0 does not have; b2 the change after it. A vertical
+    // mode to the left can leave an earlier one to the right of a0.
+    while (b > 0 && reference[b - 1]! > a0) b--;
+    // Changes to one colour are every other place of the list.
+    if ((b & 1) !== colour) b++;
+    while (reference[b]! <= a0) b += 2;
+    const b1 = reference[b]!;
+    let at = pos >> 3;
+    const next = pos < inside
+      ? (((data[at]! << 16) | (data[at + 1]! << 8) | data[at + 2]!) >> (24 - CODE_BITS - (pos & 7))) & WINDOW_MASK : windowAt(data, pos);
+    if (next >= VERTICAL_0) {
+      // A one is the vertical code of offset 0: a change right under the
+      // one above. A halftone repeats row after row, and most of such a
+      // page is runs of these, which are taken together: each next one
+      // lands on the reference row's next change, of the other colour and
+      // further right, with nothing to look for and nothing to refuse.
+      // (Past the data a window holds zeros, so every one is a bit that is there.)
+      let ones = Math.clz32(~(next << (32 - CODE_BITS)));
+      for (; ones > 0; ones--) {
+        const a1 = reference[b]!;
+        pos++;
+        a0 = a1;
+        // The row's end: what follows belongs to the next row.
+        if (a1 >= columns) break;
+        current[count++] = a1;
+        colour ^= 1;
+        b++;
+      }
+      continue;
+    }
+    let entry = modes[next]!;
+    let length = entry & 15;
+    if (length === 0 || pos + length > end) return -1;
+    pos += length;
+    const mode = entry >> 4;
+    if (mode !== MODE_PASS && mode !== MODE_HORIZONTAL) {
+      const a1 = b1 + (mode - MODE_VERTICAL);
+      if (a1 > columns || a1 <= a0) return -1;
+      if (a1 < columns) current[count++] = a1;
+      a0 = a1;
+      colour ^= 1;
+    } else if (mode === MODE_PASS) {
+      if (b1 >= columns) return -1;
+      a0 = reference[b + 1]!;
+    } else {
+      // Two runs, the first of a0's colour: make-up codes, then a terminating code, each.
+      let first = 0;
+      let table = colour === 0 ? white : black;
+      for (;;) {
+        at = pos >> 3;
+        entry = table[pos < inside
+          ? (((data[at]! << 16) | (data[at + 1]! << 8) | data[at + 2]!) >> (24 - CODE_BITS - (pos & 7))) & WINDOW_MASK : windowAt(data, pos)]!;
+        length = entry & 15;
+        if (length === 0 || pos + length > end) return -1;
+        pos += length;
+        first += entry >> 4;
+        if (entry >> 4 < 64) break;
+        // No run is longer than a line both viewers size.
+        if (first > MAX_FAX_COLUMNS) return -1;
+      }
+      let second = 0;
+      table = colour === 0 ? black : white;
+      for (;;) {
+        at = pos >> 3;
+        entry = table[pos < inside
+          ? (((data[at]! << 16) | (data[at + 1]! << 8) | data[at + 2]!) >> (24 - CODE_BITS - (pos & 7))) & WINDOW_MASK : windowAt(data, pos)]!;
+        length = entry & 15;
+        if (length === 0 || pos + length > end) return -1;
+        pos += length;
+        second += entry >> 4;
+        if (entry >> 4 < 64) break;
+        if (second > MAX_FAX_COLUMNS) return -1;
+      }
+      const a1 = (a0 < 0 ? 0 : a0) + first;
+      const a2 = a1 + second;
+      // Only a row's first run may be empty, and the second only at the row's end.
+      if (a2 > columns || (first === 0 && a0 >= 0) || (second === 0 && a1 < columns)) return -1;
+      if (a1 < columns) current[count++] = a1;
+      if (a2 < columns) current[count++] = a2;
+      a0 = a2;
+    }
+  }
+  rowChanges = count;
+  return pos;
+}
+
+/** One one-dimensional row (T.4) from bit `start` of `data`, as `twoDimensionalRow` reads one of its kind. */
+function oneDimensionalRow(data: Uint8Array, start: number, columns: number, current: Int32Array, white: Int32Array, black: Int32Array): number {
+  const end = data.length * 8;
+  let pos = start;
+  let count = 0;
+  let at = 0;
+  let isWhite = true;
+  while (at < columns) {
+    const table = isWhite ? white : black;
+    let run = 0;
+    for (;;) {
+      const entry = table[windowAt(data, pos)]!;
+      const length = entry & 15;
+      if (length === 0 || pos + length > end) return -1;
+      pos += length;
+      run += entry >> 4;
+      if (entry >> 4 < 64) break;
+      if (run > MAX_FAX_COLUMNS) return -1;
+    }
+    // Only a row's first run, the white one, may be empty.
+    if (at + run > columns || (run === 0 && at > 0)) return -1;
+    at += run;
+    if (at < columns) current[count++] = at;
+    isWhite = !isWhite;
+  }
+  rowChanges = count;
+  return pos;
+}
+
+/**
+ * The bit after an end-of-line code at bit `pos` of `data`: eleven zeros
+ * or more, then a one (fill bits before the code count among the zeros).
+ * `pos` itself when what is there is anything else.
+ */
+function afterEndOfLine(data: Uint8Array, pos: number): number {
+  const end = data.length * 8;
+  let p = pos;
+  while (p < end && ((data[p >> 3]! >> (7 - (p & 7))) & 1) === 0) p++;
+  return p >= end || p - pos < 11 ? pos : p + 1;
+}
 
 /**
  * Whether `data` is `rows` rows of `columns` pixels in the coding /K
@@ -340,76 +446,39 @@ const MAX_FAX_COLUMNS = 1 << 16;
 export function faxDataReadsAsCoded(data: Uint8Array, k: number, columns: number, rows: number, byteAlign: boolean): boolean {
   if (columns > MAX_FAX_COLUMNS) return false;
   const { white, black, modes } = codeTables();
-  const bits = new FaxBits(data);
+  const end = data.length * 8;
   // The changing elements of the reference row and of the one being read:
   // the pixels at which the colour changes, to black at even places of the
   // list and back to white at odd ones, each to the right of the one
-  // before. A row that starts black has its first at 0.
-  let reference = new Int32Array(columns + 1);
-  let current = new Int32Array(columns + 1);
+  // before. A row that starts black has its first at 0. Three places past
+  // a full row's are for the reader's own marks.
+  let reference = new Int32Array(columns + 3);
+  let current = new Int32Array(columns + 3);
   let referenceCount = 0;
+  let pos = 0;
   for (let row = 0; row < rows; row++) {
     let twoDimensional = k < 0;
     if (k >= 0) {
-      const marked = bits.endOfLine();
+      const after = afterEndOfLine(data, pos);
       if (k > 0) {
-        if (!marked) return false;
-        const tag = bits.bit();
-        if (tag < 0) return false;
-        twoDimensional = tag === 0;
+        // The code, then the bit that says which coding the row is in.
+        if (after === pos || after >= end) return false;
+        twoDimensional = ((data[after >> 3]! >> (7 - (after & 7))) & 1) === 0;
+        pos = after + 1;
+      } else {
+        pos = after;
       }
     }
-    let count = 0;
-    let isWhite = true;
-    if (!twoDimensional) {
-      let at = 0;
-      while (at < columns) {
-        const run = faxRun(bits, isWhite ? white : black);
-        // Only a row's first run, the white one, may be empty.
-        if (run < 0 || at + run > columns || (run === 0 && at > 0)) return false;
-        at += run;
-        if (at < columns) current[count++] = at;
-        isWhite = !isWhite;
-      }
-    } else {
-      // a0 of the standard: before the first pixel at the start of a row.
-      let a0 = -1;
-      let b = 0;
-      while (a0 < columns) {
-        // b1: the first change of the reference row to the right of a0 to
-        // the colour a0 does not have; b2 the change after it. A vertical
-        // mode to the left can leave an earlier one to the right of a0.
-        while (b > 0 && reference[b - 1]! > a0) b--;
-        while (b < referenceCount && (reference[b]! <= a0 || (b & 1) !== (isWhite ? 0 : 1))) b++;
-        const b1 = b < referenceCount ? reference[b]! : columns;
-        const b2 = b + 1 < referenceCount ? reference[b + 1]! : columns;
-        const mode = bits.code(modes);
-        if (mode < 0) return false;
-        if (mode === MODE_PASS) {
-          if (b1 >= columns) return false;
-          a0 = b2;
-        } else if (mode === MODE_HORIZONTAL) {
-          const first = faxRun(bits, isWhite ? white : black);
-          const second = first < 0 ? -1 : faxRun(bits, isWhite ? black : white);
-          const a1 = Math.max(a0, 0) + first;
-          const a2 = a1 + second;
-          // Only a row's first run may be empty, and the second only at the row's end.
-          if (second < 0 || a2 > columns || (first === 0 && a0 >= 0) || (second === 0 && a1 < columns)) return false;
-          if (a1 < columns) current[count++] = a1;
-          if (a2 < columns) current[count++] = a2;
-          a0 = a2;
-        } else {
-          const a1 = b1 + (mode - MODE_VERTICAL);
-          if (a1 > columns || a1 <= a0) return false;
-          if (a1 < columns) current[count++] = a1;
-          a0 = a1;
-          isWhite = !isWhite;
-        }
-      }
-    }
+    pos = twoDimensional
+      ? twoDimensionalRow(data, pos, columns, reference, referenceCount, current, white, black, modes)
+      : oneDimensionalRow(data, pos, columns, current, white, black);
+    if (pos < 0) return false;
     [reference, current] = [current, reference];
-    referenceCount = count;
-    if (byteAlign && !bits.align()) return false;
+    referenceCount = rowChanges;
+    // The next row starts on a byte, past bits that are zeros.
+    if (byteAlign) {
+      for (; pos & 7; pos++) if (pos >= end || ((data[pos >> 3]! >> (7 - (pos & 7))) & 1) !== 0) return false;
+    }
   }
   return true;
 }
