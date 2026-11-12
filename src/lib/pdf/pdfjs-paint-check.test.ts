@@ -30,7 +30,17 @@ describe('dashFault', () => {
     ['zeros, a solid line to both', [0, 0], UNIT, 0, 1, true],
     ['3 and 2', [3, 2], UNIT, 0, 1, true],
     ['a pattern half a point long', [0.25, 0.25], UNIT, 0, 1, true],
-    ['one a little shorter', [0.2, 0.2], UNIT, 0, 1, false],
+    // Shorter than half a point, down to three tenths: only with dashes that are a quarter of it or more.
+    ['one of four tenths, half of it dashes, as matplotlib writes a fine grid', [0.2, 0.2], UNIT, 0, 0.2, true],
+    ['TikZ\'s `densely dotted` drawn at three tenths of its size', [0.3985, 0.99628], scaled(0.29764), 0, 0.4, true],
+    ['an SVG chart\'s `2 2` drawn at a ninth of its size', [2, 2], scaled(0.1125), 0, 1, true],
+    ['one of three tenths', [0.15, 0.15], UNIT, 0, 1, true],
+    ['one of four tenths whose dashes are a hundredth of it', [0.004, 0.396], UNIT, 0, 1, false],
+    ['one of four tenths whose dashes are a fifth of it', [0.08, 0.32], UNIT, 0, 1, false],
+    ['one a little shorter than three tenths', [0.14, 0.14], UNIT, 0, 1, false],
+    // An array of an odd number of lengths repeats in twice their sum, but PDFium measures the sum as written.
+    ['LibreOffice\'s dotted underline at 8 points, an array of one length', [0.4], UNIT, 0, 0.4, true],
+    ['an array of one length of two tenths, which PDFium strokes solid as soon as one of two tenths and none', [0.2], UNIT, 0, 1, false],
     ['3 and 2 drawn a tenth of the size', [3, 2], scaled(0.1), 0, 1, true],
     ['3 and 2 drawn a hundredth of the size', [3, 2], scaled(0.01), 0, 1, false],
     ['3 and 2 shrunk one way only', [3, 2], scaled(1, 0.01), 0, 1, false],

@@ -392,6 +392,8 @@ describe('a dash pattern the viewers draw differently for its size on the page i
     // PDFium strokes a solid bar once dashes and gaps come to less than a tenth of a pixel; pdf.js draws next to nothing.
     ['dashes of a thousandth of a point', `0 G [0.001 0.001] 0 d ${BAR}`],
     ['dashes of three hundredths', `0 G [0.03 0.03] 0 d ${BAR}`],
+    ['dashes of a hundredth in a pattern of four tenths, next to nothing for the signer and solid in a small view', `0 G [0.004 0.396] 0 d ${BAR}`],
+    ['an array of one length of five hundredths, solid in Chrome at 100%', `0 G [0.05] 0 d ${BAR}`],
     ['dashes of 30 units under a `cm` that makes them three hundredths of a point', '0 G 0.001 0 0 0.001 0 0 cm [30 30] 0 d 200000 w 100000 200000 m 300000 200000 l S'],
     ['the same under a `cm` that shrinks one way only', '0 G 1 0 0 0.001 0 0 cm [30 30] 0 d 200 w 100 200000 m 300 200000 l S'],
     ['a strike-through of such dashes, solid in Chrome and faint dots to the signer', `0 g BT /F1 60 Tf 110 180 Td (TERMS) Tj ET 0 G [0.001 0.001] 0 d 8 w 100 200 m 300 200 l S`],
@@ -421,6 +423,10 @@ describe('a dash pattern the viewers draw differently for its size on the page i
     ['a solid line, by zeros (which this canvas throws on)', `0 G [0 0] 0 d ${BAR}`, undefined],
     ['dashes of a thousandth of a unit under a `cm` that makes them a point', '0 G 1000 0 0 1000 0 0 cm [0.001 0.001] 0 d 0.2 w 0.1 0.2 m 0.3 0.2 l S', 0.5],
     ['a short dash and a long gap', `0 G [0.05 1] 0 d ${BAR}`, undefined],
+    // What real tools write, drawn alike at 100% (PDFium strokes a solid line only below a tenth of a pixel).
+    ['LibreOffice\'s dotted underline at 8 points', '0 G 0.4 w [ 0.4 ] 0 d 100 200 m 300 200 l S', undefined],
+    ['matplotlib\'s fine dotted grid', `0 G [0.2 0.2] 0 d ${BAR}`, undefined],
+    ['TikZ\'s `densely dotted` in a \\resizebox', `0 G 0.29764 0 0 0.29764 0 0 cm [0.3985 0.99628] 0 d 672 w 336 672 m 1008 672 l S`, undefined],
     ['a dotted line: dashes of no length with round caps', '0 G 1 J [0 4] 0 d 2 w 100 200 m 300 200 l S', undefined],
     ['dashes of no length with butt caps and long gaps, of which PDFium draws a fiftieth', `0 G [0 5] 0 d ${BAR}`, undefined],
     ['such dashes set and never stroked with', `0 G [0.001 0.001] 0 d 0 g 100 100 200 200 re f`, 1],

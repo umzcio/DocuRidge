@@ -15,12 +15,25 @@
  *
  * Dashes (`dashFault`, `dashedTextFault`):
  *
- *   - a pattern that repeats in less than MIN_DASH_PERIOD of a point.
- *     PDFium strokes a solid line once the dashes and gaps together come to
- *     less than a tenth of a pixel; pdf.js's canvas draws them, ever
- *     fainter, down to nothing. `[0.001 0.001] 0 d` over a clause is a
- *     solid bar in Chrome and a blank on the signing page. The floor is
- *     five times PDFium's, for a viewer zoomed out;
+ *   - a pattern too fine for the size it is drawn at. PDFium strokes a
+ *     solid line once the lengths of the array, summed as they are
+ *     written, come to less than a tenth of a pixel; pdf.js's canvas draws
+ *     the dashes, ever fainter, down to nothing. `[0.001 0.001] 0 d` over a
+ *     clause is a solid bar in Chrome and a blank on the signing page. At
+ *     100% that is a tenth of a point, and further out it is more: a
+ *     pattern of MIN_DASH_PERIOD or more stays dashes down to a fifth of
+ *     that size, and one of FINE_DASH_PERIOD or more down to a third,
+ *     which is as far out as Chrome zooms (25%). Real tools write patterns
+ *     between the two (LibreOffice's dotted underline of small type, a
+ *     dotted grid of TikZ or matplotlib drawn small, an SVG chart shown at
+ *     a ninth of its size), so those are taken where their dashes are
+ *     FINE_DASH_SHARE of the pattern or more: a line the signer sees as a
+ *     line, which a smaller view than Chrome has can only draw darker.
+ *     Below a quarter the dashes may be next to nothing on the signing
+ *     page (`[0.004 0.396]`), and the floor stays where it was. The sum is
+ *     the array's as written, though an array of an odd number of lengths
+ *     repeats in twice that: PDFium strokes `[0.05] 0 d` solid at 100%,
+ *     where `[0.05 0.05] 0 d` is still dashes;
  *   - a dash of no length. PDFium draws it a tenth of a unit long, pdf.js
  *     not at all (with butt caps) or as a dot (with round or square ones).
  *     With butt caps `[0 0.2]` is a third of a solid line in Chrome and
@@ -80,8 +93,12 @@
 
 import type { Matrix } from './font-outline';
 
-/** The least a dash pattern may repeat in, in points on the page. */
+/** What the lengths of a dash array, as written, must come to on the page, in points, for any dashes. */
 export const MIN_DASH_PERIOD = 0.5;
+/** What they must come to where the dashes are FINE_DASH_SHARE of them or more: PDFium's tenth of a pixel at 25%, Chrome's furthest zoom out. */
+export const FINE_DASH_PERIOD = 0.3;
+/** The least share of a pattern shorter than MIN_DASH_PERIOD that its dashes may be. */
+const FINE_DASH_SHARE = 0.25;
 /** How long PDFium draws a dash of no length, in the units the dash is given in. */
 const PDFIUM_ZERO_DASH = 0.1;
 /** The most of a line PDFium's zero-length dashes may come to, where pdf.js draws none. */
@@ -114,13 +131,17 @@ export function dashFault(dash: readonly unknown[], ctm: Matrix, cap: number, wi
   if (!dash.every((length): length is number => typeof length === 'number' && length >= 0)) {
     return 'a dash array that is not numbers of 0 or more';
   }
-  const period = dash.reduce((sum, length) => sum + length, 0);
-  if (period === 0) return undefined;
+  // What PDFium measures: the lengths as written, not the pattern an array
+  // of odd length repeats in.
+  const written = dash.reduce((sum, length) => sum + length, 0);
+  if (written === 0) return undefined;
   const [least, most] = matrixScales(ctm);
-  if (!(period * least >= MIN_DASH_PERIOD)) return 'a dash pattern that repeats in less than viewers draw alike';
   // The dashes are the entries at even places, and every entry of an array
-  // of odd length, which is read twice over.
+  // of odd length, which is read twice over: half of what it repeats in.
   const odd = dash.length % 2 === 1;
+  const share = odd ? 0.5 : dash.reduce((sum, length, i) => (i % 2 === 0 ? sum + length : sum), 0) / written;
+  const fine = written * least >= FINE_DASH_PERIOD && share >= FINE_DASH_SHARE;
+  if (!(written * least >= MIN_DASH_PERIOD) && !fine) return 'a dash pattern that repeats in less than viewers draw alike';
   const zeroDash = dash.some((length, i) => length === 0 && (odd || i % 2 === 0));
   if (!zeroDash) return undefined;
   if (cap === 0) {
