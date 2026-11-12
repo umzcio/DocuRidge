@@ -35,6 +35,9 @@
  *     backdrop (/BC) only of numbers, one per component of that space, or,
  *     with no /CS, all zero (pdf.js reads it as RGB, PDFium ignores it and
  *     uses black); a transfer function (/TR) only /Identity or none;
+ *   - an ExtGState /D only as the array of numbers of 0 or more and the
+ *     phase that `d` takes in content (pdf.js strokes a solid line for any
+ *     other array, PDFium the dashes it reads);
  *   - optional content judged as a viewer judges it in a file without
  *     /OCProperties, which a canonical copy never has: every group ON. pdf.js
  *     then shows everything, while PDFium still hides a group whose
@@ -1025,6 +1028,20 @@ export function assertResourcesDrawAlike(doc: PDFDocument): void {
   const checkExtGState = (state: PDFDict) => {
     if (extGStates.has(state)) return;
     extGStates.add(state);
+    // A dash pattern: the array `d` takes, written out, then the phase.
+    // pdf.js hands the array to the canvas as it finds it, references and
+    // all, and the canvas ignores a list with an entry that is no number of
+    // 0 or more (a solid line); PDFium reads each such entry as 0, and
+    // follows a reference (content-lexer.ts, `arrayOperandFault`).
+    if (state.get(N('D')) !== undefined) {
+      const dash = resolve(state.get(N('D')));
+      const lengths = dash instanceof PDFArray && dash.size() === 2 ? dash.get(0) : undefined;
+      const dashes = lengths instanceof PDFArray
+        && lengths.asArray().every((length) => length instanceof PDFNumber && Number.isFinite(length.asNumber()) && length.asNumber() >= 0);
+      if (!dashes || !((dash as PDFArray).get(1) instanceof PDFNumber)) {
+        throw new ResourceDrawError('An ExtGState\'s /D is not an array of numbers of 0 or more and a phase');
+      }
+    }
     const raw = state.get(N('SMask'));
     if (raw === undefined) return;
     const mask = resolve(raw);

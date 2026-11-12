@@ -270,6 +270,55 @@ describe('operands pdf.js and PDFium pair with operators differently are refused
     expect(await canonicalizeUploadedPdf(await page(content))).toEqual(REFUSED);
   });
 
+  it.each([
+    // pdf.js shows `HI`; PDFium ends the array at the inner `[` and shows nothing of the line.
+    ['a TJ array holding an array of numbers', '0 g BT /F1 150 Tf 110 130 Td [(H) [-5000] (I)] TJ ET'],
+    ['a TJ array holding an empty array', '0 g BT /F1 150 Tf 110 130 Td [(HI) []] TJ ET'],
+  ])('refuses %s, text only the signer would see', async (_name, content) => {
+    const attack = await page(content, true);
+    expect(await squareInk(attack)).toBeGreaterThan(0.05);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await olderCopy(attack))).toBe(true);
+  });
+
+  it('accepts a TJ array of strings and numbers', async () => {
+    const { bytes } = ok(await canonicalizeUploadedPdf(await page('0 g BT /F1 150 Tf 110 130 Td [(H) -100 (I)] TJ ET', true)));
+    expect(await squareInk(bytes)).toBeGreaterThan(0.05);
+  });
+
+  /** A line 200 wide across the square, dashed by `dash` (set by `d`, or by an ExtGState's /D). */
+  const BAR = '0 G 200 w 100 200 m 300 200 l S';
+  const dashedBar = (dash: string) => page(`${dash} 0 d ${BAR}`);
+
+  it.each<[string, string, boolean]>([
+    // The canvas ignores the whole list (a solid line); PDFium reads the name or string as 0 and strokes nothing.
+    ['a name', '[/x 5000]', true],
+    ['a string', '[(a) 5000]', true],
+    // A browser's canvas ignores this list too, where PDFium strokes a row of dots (this canvas throws on it).
+    ['a negative length', '[-3 2]', false],
+    // PDFium ends the array at the inner `[`, never sets the dash, and strokes a solid line a browser's pdf.js leaves out.
+    ['an array', '[[0] 5000]', false],
+  ])('refuses a dash array holding %s', async (_name, dash, solidHere) => {
+    const attack = await dashedBar(dash);
+    if (solidHere) expect(await squareInk(attack)).toBe(1);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await olderCopy(attack))).toBe(true);
+  });
+
+  it('refuses the same in an ExtGState\'s /D, at upload and at any seal', async () => {
+    const attack = await scenePdf(() => ({ content: `/GS1 gs ${BAR}`, resources: { ExtGState: { GS1: { Type: 'ExtGState', D: [['x', 5000], 0] } } } }));
+    expect(await squareInk(attack)).toBe(1);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
+  });
+
+  it('accepts a dash array of numbers, in content and in an ExtGState', async () => {
+    const { bytes } = ok(await canonicalizeUploadedPdf(await dashedBar('[3 2]')));
+    expect(await squareInk(bytes)).toBeCloseTo(0.6, 1);
+    const stated = await scenePdf(() => ({ content: `/GS1 gs ${BAR}`, resources: { ExtGState: { GS1: { Type: 'ExtGState', D: [[3, 2], 0] } } } }));
+    expect(await squareInk(ok(await canonicalizeUploadedPdf(stated)).bytes)).toBeCloseTo(0.6, 1);
+  });
+
   it('accepts a word neither knows with no operand before it, which both skip', async () => {
     const { bytes } = ok(await canonicalizeUploadedPdf(await page(`0 g xyz 100 100 200 200 re f`)));
     expect(await squareInk(bytes)).toBe(1);

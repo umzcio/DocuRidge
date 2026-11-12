@@ -479,6 +479,36 @@ describe('operands pdf.js and PDFium pair with operators differently are unreada
     }
   });
 
+  it('refuses a TJ array holding an array, where PDFium ends the outer one and drops the operator', () => {
+    // pdf.js skips what is neither string nor number and shows the rest;
+    // PDFium takes no array inside an array in content, so `TJ` gets
+    // operands it does not run with and nothing of the line is shown.
+    for (const content of [
+      'BT /F1 12 Tf [(H) [-5000] (I)] TJ ET', 'BT /F1 12 Tf [(HI) []] TJ ET', 'BT /F1 12 Tf [[] (HI)] TJ ET',
+      'BT /F1 12 Tf [(H) [[1]] (I)] TJ ET', 'BT /F1 12 Tf [[(HI)]] TJ ET',
+      // What no producer writes among the strings and numbers is refused with it.
+      'BT /F1 12 Tf [(H) /x (I)] TJ ET', 'BT /F1 12 Tf [(H) true (I)] TJ ET', 'BT /F1 12 Tf [(H) << /a 1 >> (I)] TJ ET',
+      'BT /F1 12 Tf [(H) null (I)] TJ ET', 'BT /F1 12 Tf [(H) 1 0 R (I)] TJ ET',
+    ]) {
+      expect(balance(content)).toBe('unreadable');
+    }
+    expect(balance('BT /F1 12 Tf [(H) -100 (I) 20.5 <49>] TJ [] TJ ET')).toBe('balanced');
+  });
+
+  it('refuses a dash array holding anything but numbers of 0 or more', () => {
+    // A canvas ignores a dash list with an entry that is no number, or a
+    // negative one, and keeps the dash it had (pdf.js strokes a solid line);
+    // PDFium reads such an entry as 0 and a length of 0 as a tenth of a
+    // unit, and takes no array inside an array.
+    for (const content of [
+      '[/x 5000] 0 d', '[(a) 5000] 0 d', '[[0] 5000] 0 d', '[5000 true] 0 d', '[<< /a 1 >> 5000] 0 d', '[3 null] 0 d',
+      '[3 1 0 R] 0 d', '[-3 2] 0 d', '[3 -2] 0 d', '[[]] 0 d',
+    ]) {
+      expect(balance(content)).toBe('unreadable');
+    }
+    expect(balance('[3 2] 0 d [] 0 d [0.5] 1 d [0 4] 0 d [2 1 4] 3 d')).toBe('balanced');
+  });
+
   it('refuses a null among the operands, which pdf.js drops and PDFium counts', () => {
     // `1 null g` is `1 g` to pdf.js and `g` of a null, 0, to PDFium.
     expect(balance('0 g 1 null g')).toBe('unreadable');

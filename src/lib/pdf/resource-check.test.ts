@@ -221,6 +221,39 @@ describe('assertResourcesDrawAlike: soft masks', () => {
   });
 });
 
+describe('assertResourcesDrawAlike: an ExtGState\'s dash pattern', () => {
+  const dashed = (dash: (doc: PDFDocument) => unknown): Build => (doc) => ({ ExtGState: { GS0: { Type: 'ExtGState', D: dash(doc) } } });
+  const ref = (doc: PDFDocument, value: unknown) => doc.context.register(doc.context.obj(value as never));
+
+  // The canvas ignores a dash list with an entry that is no number, or a
+  // negative one, so pdf.js strokes a solid line; PDFium reads the entry as 0.
+  it.each<[string, (doc: PDFDocument) => unknown, string]>([
+    ['an array and a phase', () => [[3, 2], 0], 'ok'],
+    ['an empty array, a solid line', () => [[], 0], 'ok'],
+    ['an odd number of lengths', () => [[2, 1, 4], 3], 'ok'],
+    ['the pair by reference', (doc) => ref(doc, [[3, 2], 0]), 'ok'],
+    ['a name among the lengths', () => [['x', 5000], 0], 'draw'],
+    ['a string among the lengths', () => [[PDFString.of('a'), 5000], 0], 'draw'],
+    ['an array among the lengths', () => [[[0], 5000], 0], 'draw'],
+    ['a boolean among the lengths', () => [[5000, PDFBool.True], 0], 'draw'],
+    ['a null among the lengths', () => [[3, PDFNull], 0], 'draw'],
+    ['a negative length', () => [[-3, 2], 0], 'draw'],
+    ['a length by reference, which the canvas is handed as it is', (doc) => [[ref(doc, 3), 2], 0], 'draw'],
+    ['the lengths by reference', (doc) => [ref(doc, [3, 2]), 0], 'draw'],
+    ['a phase that is no number', () => [[3, 2], 'x'], 'draw'],
+    ['no phase', () => [[3, 2]], 'draw'],
+    ['more than the two', () => [[3, 2], 0, 0], 'draw'],
+    ['lengths alone, not in a pair', () => [3, 2], 'draw'],
+    ['a name', () => 'x', 'draw'],
+  ])('%s', async (_name, dash, expected) => {
+    expect(await refusal(dashed(dash))).toBe(expected);
+  });
+
+  it('finds one in an ExtGState listed nowhere', async () => {
+    expect(await refusal((doc) => ({ Properties: { X: ref(doc, { Type: 'ExtGState', D: [['x', 5000], 0] }) } }))).toBe('draw');
+  });
+});
+
 describe('assertOptionalContentAlike: every group ON, as in a file without /OCProperties', () => {
   /** A page whose /Properties holds `marker(doc, g)` as /m, for a group g with `groupExtra`. */
   const marked = (marker: (doc: PDFDocument, g: PDFRef) => unknown, groupExtra: Record<string, unknown> = {}): Build =>

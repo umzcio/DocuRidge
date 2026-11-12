@@ -1139,9 +1139,9 @@ interface Operation {
 /**
  * What a fixed-arity operator's operands are, where they are not all
  * numbers: `n` a number, `N` a name, `s` a string, `a` an array (a dash
- * pattern, or the strings and numbers of `TJ`: what an array holds both
- * viewers read entry by entry, skipping what does not belong), `p` a name or
- * a dictionary (marked-content properties), `i` an inline image.
+ * pattern, or the strings and numbers of `TJ`; what it may hold is
+ * `arrayOperandFault`'s), `p` a name or a dictionary (marked-content
+ * properties), `i` an inline image.
  */
 const OPERAND_KINDS: Record<string, string> = Object.assign(Object.create(null) as Record<string, string>, {
   d: 'an', ri: 'N', gs: 'N', Tf: 'Nn', Tj: 's', TJ: 'a', "'": 's', '"': 'nns', CS: 'N', cs: 'N', sh: 'N', Do: 'N',
@@ -1158,6 +1158,37 @@ function isOperandKind(value: Value | undefined, kind: string): boolean {
     case 'p': return value instanceof Name || value instanceof Map;
     default: return value instanceof InlineImage;
   }
+}
+
+/**
+ * What is wrong with the array `TJ` or `d` is given, or undefined when
+ * pdf.js and PDFium read it alike.
+ *
+ * PDFium takes no array inside an array in content: at the inner `[` it
+ * ends the outer one, and what follows is so many more operands, with which
+ * it runs neither operator. pdf.js builds the nested array and goes on:
+ * `[(H) [-5000] (I)] TJ` shows `HI` to the signer and nothing in Chrome,
+ * and `[[0] 5000] 0 d` strokes a line only Chrome draws. So neither may
+ * hold an array.
+ *
+ * Of what else `TJ` holds, both show the strings, move by the numbers and
+ * skip a keyword; a name, a boolean, a dictionary, a null or a reference
+ * there is something no producer writes, and is refused with the arrays.
+ *
+ * A dash array is numbers of 0 or more. pdf.js hands the array to the
+ * canvas, which ignores the whole of a list with an entry that is no
+ * number, or a negative one, and keeps the dash it had; PDFium reads such
+ * an entry as 0, and a dash of no length as a tenth of a unit. `[/x 5000]`
+ * is a solid line to the signer and no line in Chrome, `[-3 2]` a solid
+ * line and a row of dots.
+ */
+function arrayOperandFault(operator: string, array: Value[]): string | undefined {
+  if (operator === 'TJ') {
+    const shown = array.every((entry) => typeof entry === 'string' || typeof entry === 'number' || entry instanceof Cmd);
+    return shown ? undefined : 'A TJ array that holds something other than strings and numbers';
+  }
+  const lengths = array.every((entry) => typeof entry === 'number' && Number.isFinite(entry) && entry >= 0);
+  return lengths ? undefined : 'A dash array that holds something other than numbers of 0 or more';
 }
 
 /**
@@ -1183,7 +1214,9 @@ function isOperandKind(value: Value | undefined, kind: string): boolean {
  *     (`(GS0) gs`, `(Fx) Do`) and a string where PDFium also takes a name
  *     (`/H Tj`);
  *   - a `null` among the operands, which pdf.js drops and PDFium counts
- *     (`1 null g` is `1 g` to pdf.js, and `g` of a null, 0, to PDFium).
+ *     (`1 null g` is `1 g` to pdf.js, and `g` of a null, 0, to PDFium);
+ *   - an array for `TJ` or `d` that holds what the two read differently
+ *     (`arrayOperandFault`).
  *
  * The colour operators that take a varying number of operands (`sc`, `scn`
  * and their stroking forms) are returned with whatever they were given.
@@ -1215,6 +1248,10 @@ class Preprocessor {
           const kinds = OPERAND_KINDS[obj.cmd];
           if (!operands.every((operand, i) => isOperandKind(operand, kinds === undefined ? 'n' : kinds[i]!))) {
             throw new Stop('An operand of another kind than its operator takes');
+          }
+          if (obj.cmd === 'TJ' || obj.cmd === 'd') {
+            const fault = arrayOperandFault(obj.cmd, operands[0] as Value[]);
+            if (fault) throw new Stop(fault);
           }
         }
         return { operator: obj.cmd, operands };
