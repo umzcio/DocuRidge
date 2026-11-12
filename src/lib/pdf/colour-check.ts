@@ -108,7 +108,10 @@
  *   - a mesh shading (/ShadingType 4 to 7) only with the /Decode, the bit
  *     sizes and the function PDFium checks and pdf.js only reads, no
  *     /Background, and no /BBox but one that holds the whole mesh
- *     (`checkMesh`);
+ *     (`checkMesh`); a lattice only with vertices that fill whole bytes;
+ *     and a function only as a straight line between the inputs of each
+ *     figure, since pdf.js runs it at the vertices and PDFium at every
+ *     pixel (`checkMeshFunction`, mesh-function.ts);
  *   - no ExtGState transfer function: /TR2 only /Default or /Identity, and
  *     then no /TR function (PDFium reads /TR2 and ignores /TR beside it,
  *     pdf.js reads only /TR); /TR only /Identity, /Default or an array of
@@ -145,7 +148,8 @@
  * decode budget.
  *
  * Worker-side: pdf-lib, pdf-values.ts, geometry-check.ts and the pure
- * readers (icc-profile.ts, calrgb-space.ts, ps-function.ts). No prisma, env,
+ * readers (icc-profile.ts, calrgb-space.ts, ps-function.ts,
+ * mesh-function.ts, content-lexer.ts's /Lab conversion). No prisma, env,
  * crypto, audit or logger imports, and no file reads.
  */
 
@@ -154,8 +158,11 @@ import {
 } from 'pdf-lib';
 import { calRgbFault } from './calrgb-space';
 import { LAB_VIEWERS_APART, labViewersApart } from './content-lexer';
-import { functionCounts, functionJumps, functionOutputs, outputBounds, sampledReadingsFault, stitchedEndsFault } from './geometry-check';
+import {
+  functionCounts, functionJumps, functionKnots, functionOutputs, functionResults, outputBounds, sampledReadingsFault, stitchedEndsFault,
+} from './geometry-check';
 import { iccProfileFault } from './icc-profile';
+import { bendOver, meshFigureStretches } from './mesh-function';
 import { ResourceDrawError, decodedAsPdfjs, dictionaryOf, directNumbers, everyContainer, isPlainDict } from './pdf-values';
 import { postScriptFunctionFault, postScriptFunctionSpan } from './ps-function';
 
@@ -363,6 +370,19 @@ function labDictionaryFault(parameters: PDFDict, resolve: (value: PDFObject | un
   if (!made.every((value) => Math.abs(value - 1) <= LAB_WHITE_TOLERANCE)) return 'has a /WhitePoint that is neither D50 nor D65, which only pdf.js applies';
   return labRange(parameters, resolve) ? undefined : 'has a /Range that is not two pairs of numbers, each in order';
 }
+
+/**
+ * How far a mesh's function may be from a straight line between the inputs
+ * of one figure, on any result, each from 0 to 1: 16 levels of 255. pdf.js
+ * shades between the function's results at the vertices and PDFium runs it
+ * for every pixel, so the two paint that far apart where the function
+ * bends one way (a colour map of straight parts, at the cell a joint falls
+ * in), and up to twice that where it bends both ways. pgfplots' `surf,
+ * shader=interp` of 15 samples a row comes to 14 levels (0.053) with its
+ * default colour map and 12 with viridis; a single triangle across a
+ * colour map of three parts, as its `patch` plot writes one, to 255.
+ */
+const MESH_FUNCTION_BEND = 16 / 255;
 
 /** How many values along each of L*, a* and b* stand for a box of /Lab colours that cannot be followed more closely. */
 const LAB_GRID = 9;
@@ -605,8 +625,70 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
    * mesh lies inside the rectangle its /Decode maps coordinates to, so a
    * /BBox that holds that rectangle clips nothing in either.
    */
-  const checkMesh = (dict: PDFDict, shadingType: number, isStream: boolean) => {
-    if (!isStream) return refuse('A mesh shading (/ShadingType 4 to 7) is not a stream');
+  /**
+   * A mesh's function, between the inputs of each of its figures
+   * (mesh-function.ts): pdf.js runs it at the vertices and shades between
+   * the colours, PDFium shades between the inputs and runs it at every
+   * pixel, so over each figure it must be a straight line, to within
+   * MESH_FUNCTION_BEND; and in a colour space other than /DeviceGray and
+   * /DeviceRGB, where a straight line of results is not one of colours,
+   * as good as one colour. A calculator function is not followed between
+   * its inputs, and must be as good as one colour over all of them.
+   */
+  const checkMeshFunction = (dict: PDFDict, shadingType: 4 | 5 | 6 | 7, stream: PDFStream, raw: PDFObject, decode: readonly number[]) => {
+    const what = 'A mesh shading with a function';
+    const data = decodedAsPdfjs(doc, stream);
+    if (!data) return refuse(`${what} has data that cannot be decoded as pdf.js decodes it`);
+    const number = (key: string) => (dict.get(N(key)) as PDFNumber | undefined)?.asNumber() ?? 0;
+    const bitsPerComponent = number('BitsPerComponent');
+    const stretches = meshFigureStretches(data, {
+      type: shadingType, bitsPerCoordinate: number('BitsPerCoordinate'), bitsPerComponent, bitsPerFlag: number('BitsPerFlag'), verticesPerRow: number('VerticesPerRow'),
+    });
+    if (typeof stretches === 'string') return refuse(`${what} has ${stretches}, which the viewers read differently`);
+    const functions = raw instanceof PDFArray ? raw.asArray() : [raw];
+    const [low, high] = [decode[4]!, decode[5]!];
+    const [from, to] = [Math.min(low, high), Math.max(low, high)];
+    const straight = [1, 3].includes(deviceComponents(doc, dict.get(N('ColorSpace'))) ?? 0);
+    const bent = () => refuse(`${what} is one pdf.js runs at the vertices alone, where the function is no straight line between them`);
+    // Each result's own span, by which its bend is measured: as wide as its /Range, or 1.
+    const unit = (fn: PDFObject, j: number) => {
+      const range = directNumbers(resolve(dictionaryOf(resolve(fn))?.get(N('Range'))));
+      return range && range.length > 2 * j + 1 ? Math.max(1, range[2 * j + 1]! - range[2 * j]!) : 1;
+    };
+    const knots = new Set<number>([from, to]);
+    for (const fn of functions) {
+      const target = resolve(fn);
+      if (isType4(target)) {
+        const program = decodedAsPdfjs(doc, target);
+        const range = directNumbers(resolve(target.dict.get(N('Range'))));
+        const span = program && range ? postScriptFunctionSpan(program, [from, to], range.length / 2) : undefined;
+        if (!span || span.some((end, i) => i % 2 === 1 && !(Math.min(end, range![i]!) - Math.max(span[i - 1]!, range![i - 1]!) <= MESH_FUNCTION_BEND * unit(fn, (i - 1) / 2)))) bent();
+        continue;
+      }
+      const own = functionKnots(doc, fn, from, to);
+      if (!own) return bent();
+      for (const knot of own) knots.add(knot);
+    }
+    const followed = functions.filter((fn) => !isType4(resolve(fn)));
+    if (followed.length === 0) return;
+    const ordered = [...knots].sort((a, b) => a - b);
+    const results = new Map<number, number[] | undefined>();
+    const at = (input: number) => {
+      if (!results.has(input)) {
+        const all = followed.map((fn) => functionResults(doc, fn, input)?.map((result, j) => result / unit(fn, j)));
+        results.set(input, all.every((one) => one !== undefined) ? all.flat() as number[] : undefined);
+      }
+      return results.get(input);
+    };
+    const top = 2 ** bitsPerComponent - 1;
+    for (const stretch of stretches) {
+      const [least, greatest] = [Math.floor(stretch / 65536), stretch % 65536].map((value) => low + (value / top) * (high - low)) as [number, number];
+      if (!(bendOver(Math.min(least, greatest), Math.max(least, greatest), ordered, at, !straight) <= MESH_FUNCTION_BEND)) bent();
+    }
+  };
+
+  const checkMesh = (dict: PDFDict, shadingType: number, stream: PDFStream | undefined) => {
+    if (!stream) return refuse('A mesh shading (/ShadingType 4 to 7) is not a stream');
     const space = colourSpaceShape(doc, dict.get(N('ColorSpace')));
     if (!space || space === 'pattern') return refuse('A mesh shading\'s colour space is not one viewers build alike');
     const fn = resolve(dict.get(N('Function')));
@@ -629,6 +711,11 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     if (shadingType === 5 && !(perRow instanceof PDFNumber && Number.isInteger(perRow.asNumber()) && perRow.asNumber() >= 2)) {
       refuse('A lattice mesh shading\'s /VerticesPerRow is not a direct integer of 2 or more');
     }
+    // PDFium starts each vertex of a lattice on a byte and pdf.js reads them
+    // end to end: with 12 bits a coordinate and 4 a value each paints a
+    // mesh of which the other paints nothing.
+    const vertexBits = 2 * (dict.get(N('BitsPerCoordinate')) as PDFNumber).asNumber() + values * (dict.get(N('BitsPerComponent')) as PDFNumber).asNumber();
+    if (shadingType === 5 && vertexBits % 8 !== 0) refuse('A lattice mesh shading\'s vertices do not fill whole bytes, which only PDFium starts each on');
     if (dict.get(N('Background'), true) !== undefined) refuse('A mesh shading has a /Background, which viewers paint differently');
     if (dict.get(N('BBox')) !== undefined) {
       const box = directNumbers(resolve(dict.get(N('BBox'))));
@@ -637,20 +724,23 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
         && Math.min(box[1]!, box[3]!) <= Math.min(decode[2]!, decode[3]!) && Math.max(decode[2]!, decode[3]!) <= Math.max(box[1]!, box[3]!);
       if (!holds) refuse('A mesh shading has a /BBox that does not hold the whole mesh, which only PDFium clips to');
     }
-    if (fn !== undefined) checkShadingFunctions(fn, space.components, Math.min(decode[4]!, decode[5]!), Math.max(decode[4]!, decode[5]!), true, space.lab);
+    if (fn !== undefined) {
+      checkShadingFunctions(fn, space.components, Math.min(decode[4]!, decode[5]!), Math.max(decode[4]!, decode[5]!), true, space.lab);
+      checkMeshFunction(dict, shadingType as 4 | 5 | 6 | 7, stream, fn, decode);
+    }
     // A mesh in a /Lab space with no function: its vertices name the colours, anywhere in what /Decode gives.
     else if (space.lab && labBoxFar(decode.slice(4).map((end, i, ends) => (i % 2 === 0 ? Math.min(end, ends[i + 1]!) : Math.max(end, ends[i - 1]!))), space.lab)) {
       refuse('A mesh shading\'s /Decode gives its /Lab space colours the two viewers paint more than a shade apart');
     }
   };
 
-  const checkShading = (dict: PDFDict, isStream: boolean) => {
+  const checkShading = (dict: PDFDict, stream: PDFStream | undefined) => {
     const type = resolve(dict.get(N('ShadingType')));
     if (!(type instanceof PDFNumber) || !Number.isInteger(type.asNumber())) refuse('A shading\'s /ShadingType is not an integer');
     // pdf.js reads /CS ahead of /ColorSpace in a shading; PDFium reads only /ColorSpace.
     if (dict.get(N('CS'), true) !== undefined) refuse('A shading has the key /CS, which only pdf.js reads');
     const shadingType = (type as PDFNumber).asNumber();
-    if (shadingType >= 4 && shadingType <= 7) return checkMesh(dict, shadingType, isStream);
+    if (shadingType >= 4 && shadingType <= 7) return checkMesh(dict, shadingType, stream);
     if (shadingType !== 2 && shadingType !== 3) return;
     let [t0, t1] = [0, 1];
     const rawDomain = resolve(dict.get(N('Domain')));
@@ -871,7 +961,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     const shadingType = resolve(dict.get(N('ShadingType')));
     const functionBased = shadingType instanceof PDFNumber && shadingType.asNumber() === 1;
     for (const [key, value] of dict.entries()) noteUse(value, functionBased && key === N('Function'));
-    if (dict.get(N('ShadingType')) !== undefined) checkShading(dict, stream !== undefined);
+    if (dict.get(N('ShadingType')) !== undefined) checkShading(dict, stream);
     if (stream && resolve(dict.get(N('Subtype'))) === N('Image')) checkImage(dict);
     const states = resolve(dict.get(N('ExtGState')));
     if (isPlainDict(states)) {

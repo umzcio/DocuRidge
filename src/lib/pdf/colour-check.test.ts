@@ -293,6 +293,8 @@ describe('mesh shadings (/ShadingType 4 to 7) pdf.js paints and PDFium does not,
     ['no /BitsPerFlag', shadingCase(meshShading([[0]], { BitsPerFlag: undefined })), /\/BitsPer/],
     ['a lattice mesh with no /VerticesPerRow', shadingCase(typed(5, { VerticesPerRow: undefined })), /\/VerticesPerRow/],
     ['a lattice mesh with a /VerticesPerRow of 1', shadingCase(typed(5, { VerticesPerRow: 1 })), /\/VerticesPerRow/],
+    // PDFium starts each vertex of a lattice on a byte; pdf.js reads them end to end.
+    ['a lattice mesh whose vertices are 28 bits', shadingCase(typed(5, { BitsPerCoordinate: 12, BitsPerComponent: 4 })), /do not fill whole bytes/],
     // pdf.js evaluates (-1)^2, white; PDFium brings -1 to the /Domain's 0, black.
     ['a function run below its /Domain, to which only PDFium clamps', shadingCase(meshShading([[0]], {
       Decode: [0, 600, 0, 800, -1, 0], Function: { FunctionType: 2, Domain: [0, 1], C0: [0], C1: [1], N: 2 },
@@ -336,6 +338,86 @@ describe('mesh shadings (/ShadingType 4 to 7) pdf.js paints and PDFium does not,
     ['a Coons patch mesh through a pattern', shadingPatternCase(typed(6))],
   ])('accepts %s', async (_name, build) => {
     expect(await ink(ok(await upload(build)).bytes)).toBeGreaterThan(0.99);
+  });
+});
+
+// With a function, a vertex carries the function's input. pdf.js runs the
+// function at each vertex and shades between the colours; PDFium shades
+// between the inputs and runs the function at every pixel. A function that
+// is white at 0 and at 1 and black at a half, over vertices that are all 0
+// or 1, is white on the signing page and has a black bar across it in
+// Chrome: no jump anywhere, and every vertex white.
+describe('a mesh shading\'s function must be a straight line between the vertices of each figure', () => {
+  const TENT = { FunctionType: 3, Domain: [0, 1], Bounds: [0.5], Encode: [0, 1, 0, 1], Functions: [exponential([1], [0]), exponential([0], [1])] };
+  const RAMP = exponential([1], [0]);
+  const ENDS = [[0], [255]];
+  /** A lattice (type 5) of two rows of vertices across the square, with the values `values` along each. */
+  const lattice = (values: number[], fn: unknown, extra: Record<string, unknown> = {}) => (doc: PDFDocument) => {
+    const bytes: number[] = [];
+    for (const y of [100, 300]) {
+      values.forEach((value, i) => {
+        const [X, Y] = [Math.round(((100 + (200 * i) / (values.length - 1)) / 600) * 65535), Math.round((y / 800) * 65535)];
+        bytes.push(X >> 8, X & 255, Y >> 8, Y & 255, value);
+      });
+    }
+    return stream(doc, new Uint8Array(bytes), {
+      ShadingType: 5, BitsPerCoordinate: 16, BitsPerComponent: 8, VerticesPerRow: values.length, ColorSpace: 'DeviceGray', Decode: [0, 600, 0, 800, 0, 1], Function: fn, ...extra,
+    });
+  };
+  /** A free-form mesh (type 4) of the vertices `vertices`, each a flag and a value, laid round the square. */
+  const triangles = (vertices: number[][], fn: unknown, extra: Record<string, unknown> = {}) => (doc: PDFDocument) => {
+    const bytes = vertices.flatMap(([flag, value], i) => {
+      const [x, y] = [[100, 100], [300, 100], [300, 300], [100, 300]][i % 4]!;
+      const [X, Y] = [Math.round((x! / 600) * 65535), Math.round((y! / 800) * 65535)];
+      return [flag!, X >> 8, X & 255, Y >> 8, Y & 255, value!];
+    });
+    return stream(doc, new Uint8Array(bytes), {
+      ShadingType: 4, BitsPerCoordinate: 16, BitsPerComponent: 8, BitsPerFlag: 8, ColorSpace: 'DeviceGray', Decode: [0, 600, 0, 800, 0, 1], Function: fn, ...extra,
+    });
+  };
+  const steps = (count: number) => Array.from({ length: count + 1 }, (_unused, i) => Math.round((255 * i) / count));
+
+  it.each<[string, ColourCase, RegExp]>([
+    ['a free-form mesh (type 4)', shadingCase(meshShading(ENDS, { Function: TENT })), /runs at the vertices alone/],
+    ['a lattice (type 5)', shadingCase(meshShading(ENDS, { Function: TENT }, 5)), /runs at the vertices alone/],
+    ['a Coons patch mesh (type 6), through a pattern', shadingPatternCase(meshShading(ENDS, { Function: TENT }, 6)), /runs at the vertices alone/],
+    ['a triangle that shares two vertices with the one before', shadingCase(triangles([[0, 0], [0, 0], [0, 0], [1, 255]], TENT)), /runs at the vertices alone/],
+    ['a lattice whose cells are a third of the function\'s inputs wide', shadingCase(lattice(steps(3), TENT)), /runs at the vertices alone/],
+    ['a function that is a curve, over the whole of it', shadingCase(meshShading(ENDS, { Function: { ...RAMP, N: 2 } })), /runs at the vertices alone/],
+    ['a sampled function with a peak between the vertices', shadingCase((doc) => meshShading(ENDS, {
+      Function: stream(doc, new Uint8Array([255, 0, 255]), { FunctionType: 0, BitsPerSample: 8, Domain: [0, 1], Range: [0, 1], Size: [3] }),
+    })(doc)), /runs at the vertices alone/],
+    // A straight line of inks is no straight line of colours: pdf.js shades between the colours of the vertices.
+    ['a straight line in /DeviceCMYK', shadingCase(meshShading(ENDS, { ColorSpace: 'DeviceCMYK', Function: exponential([0, 0, 0, 0], [0, 0, 0, 1]) })), /runs at the vertices alone/],
+    // A calculator function is not followed between its inputs.
+    ['a calculator function that is not one colour', shadingCase((doc) => meshShading(ENDS, { Function: calculator(doc, '{ 1 exch sub }') })(doc)), /runs at the vertices alone/],
+    // Data the two read to different figures: pdf.js reads on where PDFium stops.
+    ['a triangle whose flag is 3', shadingCase(triangles([[0, 0], [0, 0], [0, 0], [3, 0]], RAMP)), /flag that is not 0, 1 or 2/],
+    ['a first triangle that shares its vertices', shadingCase(triangles([[1, 0], [0, 0], [0, 0]], RAMP)), /flag that is not 0, 1 or 2/],
+    ['a triangle of two vertices', shadingCase(triangles([[0, 0], [0, 0]], RAMP)), /fewer than three vertices/],
+    ['a vertex cut short', shadingCase((doc) => stream(doc, new Uint8Array(15), {
+      ShadingType: 4, BitsPerCoordinate: 16, BitsPerComponent: 8, BitsPerFlag: 8, ColorSpace: 'DeviceGray', Decode: [0, 600, 0, 800, 0, 1], Function: RAMP,
+    })), /ends inside a vertex/],
+    ['patches that do not fill whole bytes', shadingCase(meshShading(ENDS, { Function: RAMP, BitsPerFlag: 4 }, 6)), /do not fill whole bytes/],
+  ])('refuses %s', async (_name, build, message) => {
+    expect(await upload(build)).toEqual(REFUSED);
+    expect(await drawsAlike(build)).toMatch(message);
+    expect(await sealRefused(await colourPdf(build))).toBe(true);
+  });
+
+  it.each<[string, ColourCase]>([
+    ['a function that is a straight line, in a free-form mesh', shadingCase(meshShading(ENDS, { Function: RAMP }))],
+    ['the same in a lattice', shadingCase(meshShading(ENDS, { Function: RAMP }, 5))],
+    ['the same in a Coons patch mesh', shadingCase(meshShading(ENDS, { Function: RAMP }, 6))],
+    ['a straight line for each component of /DeviceRGB', shadingCase(meshShading(ENDS, { ColorSpace: 'DeviceRGB', Function: [RAMP, RAMP, RAMP] }))],
+    // pgfplots' `surf, shader=interp`: a colour map of straight parts, over cells much narrower than a part.
+    ['a lattice of 16 cells across a colour map of two straight parts', shadingCase(lattice(steps(16), TENT))],
+    ['triangles that share vertices, each over a sixteenth of such a map', shadingCase(triangles([[0, 96], [0, 112], [0, 104], [1, 120], [2, 112]], TENT))],
+    ['one colour in /DeviceCMYK', shadingCase(meshShading(ENDS, { ColorSpace: 'DeviceCMYK', Function: exponential([0, 0, 0, 1], [0, 0, 0, 1]) }))],
+    ['a calculator function that is one colour', shadingCase((doc) => meshShading(ENDS, { Function: calculator(doc, '{ pop 0 }') })(doc))],
+  ])('accepts %s', async (_name, build) => {
+    expect((await upload(build)).ok).toBe(true);
+    expect(await sealRefused(await colourPdf(build))).toBe(false);
   });
 });
 

@@ -194,6 +194,14 @@ function readingsApart(
   return false;
 }
 
+// A sampled function's data as pdf.js decodes it, decoded once however often the function is asked about.
+const samplesFound = new WeakMap<PDFStream, Uint8Array | null>();
+function samplesOf(doc: PDFDocument, stream: PDFStream): Uint8Array | undefined {
+  let samples = samplesFound.get(stream);
+  if (samples === undefined) samplesFound.set(stream, samples = decodedAsPdfjs(doc, stream) ?? null);
+  return samples ?? undefined;
+}
+
 /** The samples of a sampled function, each from 0 to 1, read from `data` at `bits` bits each, high bit first. */
 function sampleReader(data: Uint8Array, bits: number): (index: number) => number {
   const highest = 2 ** bits - 1;
@@ -248,7 +256,7 @@ function sampledFault(doc: PDFDocument, dict: PDFDict, stream: PDFStream | undef
   if (bits === undefined || !SAMPLE_BITS.has(bits)) return 'A sampled function\'s /BitsPerSample is not one viewers read alike';
   const needed = Math.ceil((size.reduce((product, n) => product * n, outputs) * bits) / 8);
   if (!stream) return 'A sampled function is not a stream';
-  const samples = decodedAsPdfjs(doc, stream);
+  const samples = samplesOf(doc, stream);
   if (!samples) return 'A sampled function\'s data cannot be decoded as pdf.js decodes it';
   return samples.length < needed ? 'A sampled function has fewer samples than its /Size says' : undefined;
 }
@@ -271,7 +279,7 @@ export function sampledReadingsFault(doc: PDFDocument, value: PDFObject | undefi
   const range = numbersOf(doc, dict, 'Range');
   if (size === 'absent' || !size || size.length < 2 || sampledFault(doc, dict, stream) !== undefined) return undefined;
   const decode = numbersOf(doc, dict, 'Decode');
-  const samples = decodedAsPdfjs(doc, stream)!;
+  const samples = samplesOf(doc, stream)!;
   const apart = readingsApart(sampleReader(samples, directNumber(dict, 'BitsPerSample')!), size, (range as number[]).length / 2, decode === 'absent' ? (range as number[]) : decode!);
   if (apart === 'too_many') return 'A sampled function of several inputs has more samples than can be compared';
   return apart ? 'A sampled function of several inputs is one viewers interpolate differently between its samples' : undefined;
@@ -427,7 +435,7 @@ function resultsAt(doc: PDFDocument, value: PDFObject | undefined, x: number, de
     const encode = numbersOf(doc, fn, 'Encode');
     const decode = numbersOf(doc, fn, 'Decode');
     const [e0, e1] = encode === 'absent' ? [0, size[0]! - 1] : (encode as number[]);
-    const samples = decodedAsPdfjs(doc, target);
+    const samples = samplesOf(doc, target);
     if (!samples) return undefined;
     const read = sampleReader(samples, directNumber(fn, 'BitsPerSample')!);
     const held0 = Math.min(Math.max(x, domain[0]!), domain[1]!);
@@ -533,6 +541,83 @@ export function functionOutputs(doc: PDFDocument, value: PDFObject | undefined, 
     return points.length > 0 ? points : undefined;
   }
   return undefined;
+}
+
+/** How many stretches an exponential function that is not a straight line is cut into, each as good as straight. */
+const POWER_STEPS = 256;
+
+/**
+ * Inputs of the one-input function `value`, in order from `from` to `to`
+ * and with both, between which it is as good as a straight line: within a
+ * part of POWER_STEPS of what an exponential function spans, and exactly
+ * for a sampled function, a straight exponential one and what a stitching
+ * function is made of. With `functionResults` for the results at each.
+ * Undefined as for `functionOutputs`. For colour-check.ts, which holds a
+ * mesh's function to a straight line between the inputs of each figure.
+ */
+export function functionKnots(doc: PDFDocument, value: PDFObject | undefined, from: number, to: number, depth = 0): number[] | undefined {
+  const target = value instanceof PDFRef ? doc.context.lookup(value) : value;
+  const fn = dictionaryOf(target);
+  if (!fn || depth > MAX_FUNCTION_DEPTH || !(from <= to)) return undefined;
+  const type = kindNumber(doc, fn, 'FunctionType');
+  if (functionFault(doc, fn, target instanceof PDFStream ? target : undefined, depth) !== undefined) return undefined;
+  const knots = [from];
+  const add = (x: number): boolean => {
+    if (x > knots[knots.length - 1]! && x < to) knots.push(x);
+    return knots.length <= MAX_OUTPUT_POINTS;
+  };
+  if (type === 2) {
+    const exponent = directNumber(fn, 'N')!;
+    // Evenly spread in what the function raises its input to, so in its results.
+    if (exponent !== 0 && exponent !== 1 && from >= 0) {
+      const [low, high] = [from ** exponent, to ** exponent];
+      for (let k = 1; k < POWER_STEPS; k++) add((low + (k / POWER_STEPS) * (high - low)) ** (1 / exponent));
+    } else if (exponent !== 0 && exponent !== 1) {
+      // Below 0, where only a whole power is a number: evenly spread in the input, finely.
+      for (let k = 1; k < 16 * POWER_STEPS; k++) add(from + (k / (16 * POWER_STEPS)) * (to - from));
+    }
+  } else if (type === 0 && target instanceof PDFStream) {
+    const domain = numbersOf(doc, fn, 'Domain') as number[];
+    const size = numbersOf(doc, fn, 'Size') as number[];
+    if (size.length !== 1) return undefined;
+    const encode = numbersOf(doc, fn, 'Encode');
+    const [e0, e1] = encode === 'absent' ? [0, size[0]! - 1] : (encode as number[]);
+    // The ends of the /Domain, past which the input is held, and every sample between.
+    add(domain[0]!);
+    if (domain[1]! > domain[0]! && e1 !== e0) {
+      const inputs = Array.from({ length: size[0]! }, (_unused, k) => domain[0]! + ((k - e0!) * (domain[1]! - domain[0]!)) / (e1! - e0!));
+      for (const x of e1! < e0! ? inputs.reverse() : inputs) if (!add(Math.min(Math.max(x, domain[0]!), domain[1]!))) return undefined;
+    }
+    add(domain[1]!);
+  } else if (type === 3) {
+    const domain = numbersOf(doc, fn, 'Domain') as number[];
+    const raw = fn.get(N('Functions'));
+    const functions = (raw instanceof PDFRef ? doc.context.lookup(raw) : raw) as PDFArray;
+    const encode = numbersOf(doc, fn, 'Encode') as number[];
+    const edges = [domain[0]!, ...(numbersOf(doc, fn, 'Bounds') as number[]), domain[1]!];
+    for (let i = 0; i < functions.size(); i++) {
+      const [start, end] = [edges[i]!, edges[i + 1]!];
+      add(start);
+      if (!(end > start) || end < from || start > to) continue;
+      const [e0, e1] = [encode[2 * i]!, encode[2 * i + 1]!];
+      const through = (x: number) => e0 + ((x - start) * (e1 - e0)) / (end - start);
+      const [a, b] = [through(Math.max(start, from)), through(Math.min(end, to))];
+      const part = functionKnots(doc, functions.get(i), Math.min(a, b), Math.max(a, b), depth + 1);
+      if (!part) return undefined;
+      // Back from the part's input to this function's.
+      if (e1 !== e0) for (const x of e1 < e0 ? part.reverse() : part) if (!add(start + ((x - e0) * (end - start)) / (e1 - e0))) return undefined;
+      add(end);
+    }
+  } else {
+    return undefined;
+  }
+  if (to > knots[knots.length - 1]!) knots.push(to);
+  return knots;
+}
+
+/** The results of the one-input function `value` at `x`, as pdf.js computes them (`resultsAt`). */
+export function functionResults(doc: PDFDocument, value: PDFObject | undefined, x: number): number[] | undefined {
+  return resultsAt(doc, value, x);
 }
 
 // What `functionJumps` found for a function's dictionary.
