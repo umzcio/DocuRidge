@@ -34,9 +34,10 @@
  *   3. stream data: every other stream that is not an image, read both ways
  *      (stream-data-check.ts);
  *   4. images, read both ways (resource-check.ts): the most data by far;
- *   5. pdf.js itself, over every page, and the fonts it draws from
- *      (pdfjs-content-check.ts, pdfjs-font-check.ts): last, on a copy the
- *      rest have bounded.
+ *   5. pdf.js itself, over every page, the fonts it draws from, and what
+ *      its operator lists paint at a size or in a place the viewers part on
+ *      (pdfjs-content-check.ts, pdfjs-font-check.ts, pdfjs-paint-check.ts):
+ *      last, on a copy the rest have bounded.
  *
  * Budgets. Each numbered step decodes under one budget of its own, so what
  * a document may hold is what each kind of data is bounded to, not a sum

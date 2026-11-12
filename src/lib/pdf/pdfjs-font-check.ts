@@ -54,6 +54,11 @@
  *   for a code that names none, where FreeType draws an empty glyph of its
  *   own, so such a code is refused as well.
  *
+ * The tolerances are fractions of an em, so each is held to the size a
+ * glyph is shown at (GLYPH_TOLERANCE_SIZE): the walk follows the matrix
+ * content is drawn through and the text matrix, and notes the largest size
+ * each glyph comes to on the page.
+ *
  * Only glyphs that are shown count, so a font pdf.js repairs elsewhere, and
  * one it falls back from altogether (it then has no outlines to compare,
  * and draws the text in a system font), stay accepted.
@@ -103,6 +108,11 @@
  * such text is refused where it is shown. Both hold wherever the text is:
  * page content, forms, Type3 glyphs, pattern cells, with the font set by
  * `Tf` or by an ExtGState.
+ *
+ * The same walk carries three rules that are not about fonts but need
+ * what it follows, the matrix and the boxes of what pdf.js paints
+ * (pdfjs-paint-check.ts): a dash pattern, a tiling pattern's cell and a
+ * soft mask's /G box, each by what it comes to on the page.
  *
  * Not covered: hinting. FreeType runs a TrueType font's instructions when
  * it hints, and PDFium hints small text, so a glyph program can still move
@@ -203,7 +213,7 @@ export const GLYPH_TOLERANCE_SIZE = 10;
 /** The largest size a glyph is taken to be shown at, where the size cannot be followed: no page is as large. */
 const MAX_SHOWN_SIZE = 20_000;
 
-/** What a font rule found. */
+/** What a rule of the walk found: a font rule, or one of pdfjs-paint-check.ts's. */
 export interface FontFinding {
   kind: 'font_glyph_differs' | 'font_glyph_unreadable' | 'clip_text_without_outlines' | 'dash_drawn_differently' | 'tiling_pattern_out_of_reach'
     | 'soft_mask_missed';

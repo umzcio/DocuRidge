@@ -41,7 +41,10 @@
  * it, with the same glyph of the original program as FreeType reads it, and
  * refuses a copy where they differ, as it refuses text that clips in a font
  * pdf.js has no outlines for (pdfjs-font-check.ts, which also says how each
- * pdf.js font is traced to its program). The one font warning refused is
+ * pdf.js font is traced to its program). The same walk over the operator
+ * lists refuses a dash pattern, a tiling pattern's cell and a soft mask's
+ * box that the two draw differently for their size on the page
+ * (pdfjs-paint-check.ts). The one font warning refused is
  * `PDFJS_CHARSTRING_OPERANDS_SHORT`, for a change the comparison of control
  * boxes can miss.
  *
