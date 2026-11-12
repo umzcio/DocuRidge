@@ -26,6 +26,20 @@ export class ResourceDrawError extends Error {
   }
 }
 
+/** The whole numbers PDFium reads from a token without a sign or with a `-`: any other it reads as 0. */
+const PDFIUM_WHOLE_MIN = -2147483648;
+const PDFIUM_WHOLE_MAX = 4294967295;
+
+/**
+ * Whether `value` is a whole number past what PDFium reads. A copy's
+ * numbers are written by pdf-lib, a whole one without a point whatever the
+ * upload spelled (`4294967296.0` comes out as `4294967296`), and PDFium
+ * reads a number without a point as a 32-bit integer, and as 0 when it
+ * does not fit one; pdf.js reads its value.
+ */
+export const wholeNumberPastPdfium = (value: number): boolean =>
+  Number.isInteger(value) && (value < PDFIUM_WHOLE_MIN || value > PDFIUM_WHOLE_MAX);
+
 /** Nesting of direct dictionaries and arrays `everyContainer` descends. */
 const MAX_DIRECT_DEPTH = 256;
 

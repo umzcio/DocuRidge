@@ -1962,6 +1962,14 @@ export interface ContentFacts {
   inlineImages: InlineImageRead[];
   /** The names the stream gives `sh`: the shadings it paints outright, not through a pattern. */
   shadingsPainted: Set<string>;
+  /**
+   * Those of them it paints through a matrix that leaves an area. A `cm`
+   * of the stream's own whose determinant is 0 (`1 0 0 0 0 0 cm`) maps
+   * everything onto a line, whatever matrix the stream is run under and
+   * whatever is concatenated after it, until the `Q` that restores the
+   * matrix before it: neither viewer paints anything of a shading there.
+   */
+  shadingsPaintedThroughArea: Set<string>;
   /** How many operators pdf.js runs in the stream. */
   operatorCount: number;
   /**
@@ -2000,6 +2008,10 @@ class FactsCollector {
   private readonly statesSetInText = new Set<string>();
   private readonly categories = new Set<ResourceCategory>();
   private readonly shadingsPainted = new Set<string>();
+  private readonly shadingsPaintedThroughArea = new Set<string>();
+  /** Whether a `cm` of the stream's own has left the matrix with no area, and what that was at each `q`. */
+  private flat = false;
+  private readonly flatSaved: boolean[] = [];
   private readonly codes: number[] = [];
   private readonly names: string[] = [];
   private readonly values: number[] = [];
@@ -2023,6 +2035,7 @@ class FactsCollector {
       colour: { codes: this.codes, names: this.names, values: this.values },
       inlineImages: this.preprocessor?.inlineImages ?? [],
       shadingsPainted: this.shadingsPainted,
+      shadingsPaintedThroughArea: this.shadingsPaintedThroughArea,
       operatorCount: this.count,
       runs: this.runs,
     };
@@ -2053,11 +2066,20 @@ class FactsCollector {
     }
     switch (operator) {
       case 'q':
+        this.flatSaved.push(this.flat);
         this.emit(COLOUR_SAVE, false, 0);
         return;
       case 'Q':
+        // A `Q` with no `q` of the stream's own brings back a matrix of the caller's.
+        this.flat = this.flatSaved.pop() ?? false;
         this.emit(COLOUR_RESTORE, false, 0);
         return;
+      case 'cm': {
+        // Exactly 0, as the operands are written: one that only rounds to it may leave an area in one viewer.
+        const [a, b, c, d] = operands as number[];
+        if (a! * d! - b! * c! === 0) this.flat = true;
+        return;
+      }
       case 'BT':
         this.textOpen = true;
         return;
@@ -2085,7 +2107,10 @@ class FactsCollector {
         return;
       case 'sh':
         this.categories.add('Shading');
-        if (first instanceof Name) this.shadingsPainted.add(first.name);
+        if (first instanceof Name) {
+          this.shadingsPainted.add(first.name);
+          if (!this.flat) this.shadingsPaintedThroughArea.add(first.name);
+        }
         return;
       case 'cs': case 'CS':
         if (!(last instanceof Name) || !SPACES_WITHOUT_RESOURCES.has(last.name)) this.categories.add('ColorSpace');

@@ -72,7 +72,7 @@ import { sealedMaxParseObjects } from './page-tree';
 export { isCopyFault, type CopyCheckResult, type CopyFault } from './copy-fault';
 import {
   ContentRunError, CopyContent, GraphicsStateError, assertColourOperandsAgree, assertContentRunBounded, assertGraphicsStateBalanced,
-  assertShadingBackgroundsAgree,
+  assertShadingBackgroundsAgree, assertShadingCoordsInReach,
 } from './page-content';
 import { PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
 import {
@@ -164,6 +164,7 @@ export async function assertCopyContentDrawsAlike(
     });
     await step('draws_differently', async () => assertColourOperandsAgree(doc, content));
     await step('draws_differently', async () => assertShadingBackgroundsAgree(doc, content));
+    await step('draws_differently', async () => assertShadingCoordsInReach(doc, content));
   });
   await step('draws_differently', () => assertInlineImagesReadAlike(doc, content));
   await step('draws_differently', () => assertStreamsReadAlike(doc));

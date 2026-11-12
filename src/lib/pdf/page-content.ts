@@ -54,7 +54,7 @@ import {
   type ContentFacts, type GraphicsStateBalance, type OperandSpace,
 } from './content-lexer';
 import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
-import { ResourceDrawError, dictionaryOf, everyDictionary } from './pdf-values';
+import { ResourceDrawError, dictionaryOf, everyDictionary, wholeNumberPastPdfium } from './pdf-values';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { inheritedPageValues } from './source-policy';
 
@@ -749,6 +749,39 @@ export function assertShadingBackgroundsAgree(doc: PDFDocument, content: CopyCon
       const shading = painted.has(key.decodeText()) ? dictionaryOf(doc.context.lookup(value)) : undefined;
       if (shading && backgroundShownBySh(doc, shading)) {
         throw new ResourceDrawError('Content paints with sh a shading whose /Background viewers paint differently');
+      }
+    }
+  }
+}
+
+/**
+ * Throws `ResourceDrawError` when content paints, with `sh` and through a
+ * matrix that leaves an area, an axial or radial shading whose /Coords
+ * hold a whole number past what PDFium reads (`wholeNumberPastPdfium`):
+ * PDFium reads such a number as 0 and pdf.js as written, so the two place
+ * the shading's axis or circles apart and paint different colours. The
+ * dictionary rules leave those /Coords to this one (resource-check.ts,
+ * `assertWholeNumbersInReach`), because WeasyPrint writes them for a radial
+ * gradient of no height, which it paints through `1 0 0 0. 0 0 cm`:
+ * through a matrix of no area neither viewer paints anything, wherever
+ * each takes the circles to be. As for a /Background
+ * (`assertShadingBackgroundsAgree`), a name any content stream gives `sh`
+ * is looked up in every /Shading dictionary of the file, which can only
+ * refuse more.
+ */
+export function assertShadingCoordsInReach(doc: PDFDocument, content: CopyContent = new CopyContent(doc)): void {
+  const painted = new Set<string>();
+  for (const { target } of contentStreamsOf(doc)) {
+    for (const name of content.factsOf(target)?.shadingsPaintedThroughArea ?? []) painted.add(name);
+  }
+  if (painted.size === 0) return;
+  for (const { dict } of everyDictionary(doc)) {
+    const named = dictionaryOf(dict.lookup(PDFName.of('Shading')));
+    for (const [key, value] of named ? named.entries() : []) {
+      const shading = painted.has(key.decodeText()) ? dictionaryOf(doc.context.lookup(value)) : undefined;
+      const coords = shading?.lookup(PDFName.of('Coords'));
+      if (coords instanceof PDFArray && coords.asArray().some((entry) => entry instanceof PDFNumber && wholeNumberPastPdfium(entry.asNumber()))) {
+        throw new ResourceDrawError('Content paints with sh a shading whose /Coords hold a whole number past what PDFium reads');
       }
     }
   }

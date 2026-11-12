@@ -398,6 +398,27 @@ describe('assertResourcesDrawAlike: whole numbers past what PDFium reads', () =>
     expect(await refusal(build)).toBe('draw');
   });
 
+  // WeasyPrint writes a radial gradient of no height with its centre 2.5e15
+  // units away, and paints it through a matrix of no area. The /Coords of
+  // an axial or radial shading are left to the content rule that holds
+  // `sh` to such a matrix (page-content.ts, `assertShadingCoordsInReach`);
+  // a shading a pattern paints with has no such matrix, and is held here.
+  const farRadial = { ShadingType: 3, ColorSpace: 'DeviceRGB', Coords: [150, 2500000000000000, 0, 150, 2500000000000000, 10000000], Function: { FunctionType: 2, Domain: [0, 1], C0: [1, 1, 1], C1: [0, 0, 0], N: 1 } };
+  it.each<[string, Build, string]>([
+    ['a radial shading\'s /Coords, listed for `sh`', () => ({ Shading: { s0: farRadial } }), 'ok'],
+    ['an axial shading\'s /Coords, listed for `sh`', () => ({ Shading: { s0: { ...farRadial, ShadingType: 2, Coords: [0, 4294967296, 4294967296, 0] } } }), 'ok'],
+    ['the /Coords of a shading a pattern paints with', () => ({ Pattern: { P1: { PatternType: 2, Shading: farRadial } } }), 'draw'],
+    ['the /Coords of a shading a pattern paints with, listed for `sh` too', (doc) => {
+      const shading = doc.context.register(doc.context.obj(farRadial as never));
+      return { Shading: { s0: shading }, Pattern: { P1: { PatternType: 2, Shading: shading } } };
+    }, 'draw'],
+    ['/Coords by reference, an array anything else could share', (doc) => ({ Shading: { s0: { ...farRadial, Coords: doc.context.register(doc.context.obj(farRadial.Coords)) } } }), 'draw'],
+    ['another number of such a shading', () => ({ Shading: { s0: { ...farRadial, Domain: [0, 4294967296] } } }), 'draw'],
+    ['a number of its function', () => ({ Shading: { s0: { ...farRadial, Function: { ...farRadial.Function, N: 4294967296 } } } }), 'draw'],
+  ])('%s', async (_name, build, expected) => {
+    expect(await refusal(build)).toBe(expected);
+  });
+
   it.each<[string, Build]>([
     ['the largest and the smallest it reads', (doc) => ({ XObject: { F1: form(doc, { Unknown: [4294967295, -2147483648] }) } })],
     ['a number with a fraction past them, which it reads as a float', (doc) => ({ XObject: { F1: form(doc, { Unknown: [4294967296.5, -99999999999.5] }) } })],

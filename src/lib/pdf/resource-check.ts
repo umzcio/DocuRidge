@@ -113,7 +113,9 @@ import { PdfDecodeLimitError, withPdfDecodeBudgetUsage } from './decode-limits';
 import { geometryFault } from './geometry-check';
 import { ccittFault, dctFault, jpxFault, type CodecImage, type CodecParam } from './image-codec';
 import { categoriesOf, tilingCellResourceFault, type CategoryCache } from './pattern-resources';
-import { ResourceDrawError, decodedAsPdfjs, dictionaryOf, everyContainer, everyDictionary, isPdfWhiteSpace, isPlainDict } from './pdf-values';
+import {
+  ResourceDrawError, decodedAsPdfjs, dictionaryOf, everyContainer, everyDictionary, isPdfWhiteSpace, isPlainDict, wholeNumberPastPdfium,
+} from './pdf-values';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { SourcePolicyError } from './source-policy';
 import {
@@ -1073,31 +1075,45 @@ async function agreed(stage: DecodableStage, data: Uint8Array, decoded: Uint8Arr
   return reading.bytes;
 }
 
-/** The whole numbers PDFium reads from a token without a sign or with a `-`: any other it reads as 0. */
-const PDFIUM_WHOLE_MIN = -2147483648;
-const PDFIUM_WHOLE_MAX = 4294967295;
-
 /**
- * No number of `doc` may be a whole number past what PDFium reads. A
- * copy's numbers are written by pdf-lib, a whole one without a point
- * whatever the upload spelled (`4294967296.0` comes out as `4294967296`),
- * and PDFium reads a number without a point as a 32-bit integer, and as 0
- * when it does not fit one; pdf.js reads its value. A form's /Matrix that
- * moves a white cover by 4294967296 covers a clause in PDFium alone, a
- * /BBox of that size is empty there, a tiling pattern stepped by it is no
- * pattern, a glyph of that width is none. Every number of every object is
- * held to it, whatever it is for.
+ * No number of `doc` may be a whole number past what PDFium reads
+ * (`wholeNumberPastPdfium`, pdf-values.ts), which reads it as 0 where
+ * pdf.js reads its value. A form's /Matrix that moves a white cover by
+ * 4294967296 covers a clause in PDFium alone, a /BBox of that size is
+ * empty there, a tiling pattern stepped by it is no pattern, a glyph of
+ * that width is none. Every number of every object is held to it,
+ * whatever it is for, but one kind: the /Coords an axial or radial
+ * shading writes out, unless a pattern paints with the shading. WeasyPrint
+ * centres a radial gradient of no height 2500000000000000 units away and
+ * paints it, with `sh`, through a matrix of no area, where neither viewer
+ * paints anything; whether every `sh` that names such a shading does is
+ * content's to tell (page-content.ts, `assertShadingCoordsInReach`, run
+ * with the content rules: on a copy when it is written, and on a copy of
+ * an earlier version before it is sealed). A pattern is painted through
+ * its own /Matrix, so its shading is held here, and so is a /Coords given
+ * by reference, an array anything else could share.
  */
 function assertWholeNumbersInReach(doc: PDFDocument): void {
+  const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
+  const leftToContent = new Set<PDFArray>();
+  const paintedByPattern = new Set<PDFArray>();
+  for (const { dict } of everyDictionary(doc)) {
+    const coords = dict.get(N('Coords'));
+    const type = resolve(dict.get(N('ShadingType')));
+    if (coords instanceof PDFArray && type instanceof PDFNumber && (type.asNumber() === 2 || type.asNumber() === 3)) leftToContent.add(coords);
+    if (dict.get(N('PatternType')) !== undefined) {
+      const shading = dictionaryOf(resolve(dict.get(N('Shading'))))?.get(N('Coords'));
+      if (shading instanceof PDFArray) paintedByPattern.add(shading);
+    }
+  }
   const check = (value: PDFObject | undefined) => {
-    if (!(value instanceof PDFNumber)) return;
-    const number = value.asNumber();
-    if (Number.isInteger(number) && (number < PDFIUM_WHOLE_MIN || number > PDFIUM_WHOLE_MAX)) {
+    if (value instanceof PDFNumber && wholeNumberPastPdfium(value.asNumber())) {
       throw new ResourceDrawError('A whole number is past what PDFium reads, which reads it as 0');
     }
   };
   for (const [, object] of doc.context.enumerateIndirectObjects()) check(object);
   for (const { dict, array } of everyContainer(doc)) {
+    if (array && leftToContent.has(array) && !paintedByPattern.has(array)) continue;
     for (const value of dict ? dict.values() : array!.asArray()) check(value);
   }
 }

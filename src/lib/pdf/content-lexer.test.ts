@@ -645,6 +645,22 @@ describe('contentFacts and readContent: one reading of a stream for every check'
     expect(runsXObject(bytes(content))).toBe(true);
   });
 
+  it('tells the shadings `sh` paints through a matrix that leaves an area from those it paints through none', () => {
+    const through = (text: string) => [...contentFacts(bytes(text))!.shadingsPaintedThroughArea];
+    expect(through('/s0 sh')).toEqual(['s0']);
+    expect(through('2 0 0 2 10 10 cm /s0 sh')).toEqual(['s0']);
+    // WeasyPrint's radial gradient of no height: nothing is painted through `1 0 0 0. 0 0 cm`, whatever is concatenated after it.
+    expect(through('1 0 0 0. 0 0 cm /s0 sh')).toEqual([]);
+    expect(through('1 0 0 0 0 0 cm 5 0 0 5 1 1 cm /s0 sh')).toEqual([]);
+    expect(through('0 0 0 0 0 0 cm /s0 sh')).toEqual([]);
+    // The matrix a `Q` brings back leaves an area again.
+    expect(through('q 1 0 0 0 0 0 cm /s0 sh Q /s1 sh')).toEqual(['s1']);
+    expect(through('q 1 0 0 0 0 0 cm q /s0 sh Q /s1 sh Q /s2 sh')).toEqual(['s2']);
+    // A matrix that only rounds to none still counts as leaving one.
+    expect(through('1 3 0.1 0.3000001 0 0 cm /s0 sh')).toEqual(['s0']);
+    expect([...contentFacts(bytes('1 0 0 0 0 0 cm /s0 sh'))!.shadingsPainted]).toEqual(['s0']);
+  });
+
   it('has no facts for a stream that cannot be read to its end', () => {
     expect(contentFacts(bytes('0 g 1 zz g'))).toBeUndefined();
   });

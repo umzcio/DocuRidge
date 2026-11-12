@@ -13,7 +13,7 @@ import {
   assertColourResourcesDrawAlike, assertMeshFunctionsDrawAlike, colourSpaceShape, removeTransferFunctions, rewriteIccBasedColourSpaces,
 } from './colour-check';
 import { colourOperandFault, colourProgram, type OperandSpace } from './content-lexer';
-import { assertColourOperandsAgree, assertShadingBackgroundsAgree } from './page-content';
+import { assertColourOperandsAgree, assertShadingBackgroundsAgree, assertShadingCoordsInReach } from './page-content';
 import { SealedContentStructureError } from './page-tree';
 import { PDFJS_COLOUR_SPACE_REPLACED, PDFJS_EXT_GSTATE_DROPPED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
 import { everyContainer } from './pdf-values';
@@ -523,6 +523,51 @@ describe('a shading\'s colours are held to what its colour space takes', () => {
   ])('accepts %s', async (_name, build) => {
     expect((await upload(build)).ok).toBe(true);
     expect(await drawsAlike(build)).toBe('ok');
+  });
+});
+
+describe('a shading whose /Coords hold a whole number past what PDFium reads', () => {
+  // WeasyPrint writes `radial-gradient(100px 0px at center, #fff, #990)`
+  // as a radial shading centred 2500000000000000 units away, which PDFium
+  // reads as 0 and pdf.js as written, and paints it through
+  // `1 0 0 0. 0 0 cm`, a matrix of no area: nothing is painted in either.
+  const far = (extra: Record<string, unknown> = {}) => axialShading({
+    ShadingType: 3, ColorSpace: 'DeviceRGB', Coords: [150, 2500000000000000, 0, 150, 2500000000000000, 10000000],
+    Function: exponential([1, 1, 1], [0.6, 0.6, 0]), ...extra,
+  });
+  const painted = (content: string, shading = far()): ColourCase => (doc) => ({ content, resources: { Shading: { s0: shading(doc) } } });
+  const inForm = (content: string): ColourCase => (doc) => ({
+    content: '/x0 Do',
+    resources: { XObject: { x0: stream(doc, content, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Resources: { Shading: { s0: far()(doc) } } }) } },
+  });
+
+  it.each<[string, ColourCase]>([
+    ['painted through `1 0 0 0. 0 0 cm` in a form, as WeasyPrint writes it', inForm('1 0 0 0. 0 0 cm\n/s0 sh')],
+    ['painted through such a matrix in a page', painted('q 1 0 0 0 0 0 cm /s0 sh Q')],
+    ['listed and never painted', painted('0 g 100 100 200 200 re f')],
+  ])('accepts one %s', async (_name, build) => {
+    expect((await upload(build)).ok).toBe(true);
+    expect(await sealRefused(await colourPdf(build))).toBe(false);
+  });
+
+  it.each<[string, ColourCase]>([
+    // pdf.js paints its last colour all over, PDFium the first.
+    ['painted through the page\'s own matrix', painted('/s0 sh')],
+    ['painted through a matrix that scales', painted('q 2 0 0 2 0 0 cm /s0 sh Q')],
+    ['painted after the matrix of no area is restored', painted('q 1 0 0 0 0 0 cm Q /s0 sh')],
+    ['painted in a form through a matrix with an area', inForm('1 0 0 1 0 0 cm /s0 sh')],
+  ])('refuses one %s, at upload and where an older copy is sealed', async (_name, build) => {
+    expect(await upload(build)).toEqual(REFUSED);
+    const doc = await colourDocument(build);
+    expect(() => assertShadingCoordsInReach(doc)).toThrow(/paints with sh a shading whose \/Coords/);
+    expect(await sealRefused(await colourPdf(build))).toBe(true);
+  });
+
+  it('refuses one a pattern paints with, at every seal', async () => {
+    const build = shadingPatternCase(far());
+    expect(await upload(build)).toEqual(REFUSED);
+    expect(await drawsAlike(build)).toMatch(/whole number is past what PDFium reads/);
+    expect(await sealRefused(await colourPdf(build))).toBe(true);
   });
 });
 
