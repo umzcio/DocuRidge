@@ -128,6 +128,9 @@ describe('geometry arrays: patterns', () => {
     ['a scale too small for a float', [1e-39, 0, 0, 1e-39, 0, 0], 'inverse'],
     ['a scale of a thousand million', [1e9, 0, 0, 1e9, 0, 0], 'far'],
     ['a move of ten thousand million', [1, 0, 0, 1, 1e10, 0], 'far'],
+    // A float steps by a half out here, and the two put a gradient's hard edge four pixels apart.
+    ['a move of five million', [3.75, 0, 0, -3.75, -5000000, 0], 'far'],
+    ['a move of seventeen million up, as Firefox prints a plan 120 metres across in UTM', [3.75, 0, 0, 3.75, -1616199, 17179168], 'far'],
   ])('refuses a shading pattern\'s /Matrix of %s', async (_name, matrix, why) => {
     const result = await verdict((doc) => ({ Pattern: { P1: objectRef(doc, { Type: 'Pattern', PatternType: 2, Matrix: matrix, Shading: axialShading() }) } }));
     expect(result).toBe(why === 'inverse' ? 'A pattern\'s /Matrix has no inverse, or next to none' : 'A pattern\'s /Matrix scales or moves further than viewers follow alike');
@@ -139,6 +142,9 @@ describe('geometry arrays: patterns', () => {
     ['a shear', [1, 0, 0.5, 1, 0, 0]],
     ['a scale of a thousandth', [0.001, 0, 0, 0.001, 0, 0]],
     ['a scale of ten thousand', [10000, 0, 0, 10000, 0, 0]],
+    // Chrome, Firefox and cairo write an SVG's gradient in the SVG's own units: a plan in national grid metres.
+    ['a move of two million, as Chrome prints a plan in map coordinates', [3.75, 0, 0, -3.75, -1987907.3, -675891]],
+    ['a move of four million', [1, 0, 0, 1, 4000000, -4000000]],
     ['unlike scales', [100, 0, 0, 0.01, 0, 0]],
   ])('accepts a pattern\'s /Matrix of %s', async (_name, matrix) => {
     expect(await verdict((doc) => ({ Pattern: { P1: objectRef(doc, { Type: 'Pattern', PatternType: 2, Matrix: matrix, Shading: axialShading() }) } }))).toBe('ok');

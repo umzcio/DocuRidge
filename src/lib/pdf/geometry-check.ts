@@ -927,8 +927,20 @@ function shadingFault(doc: PDFDocument, dict: PDFDict): string | undefined {
   return undefined;
 }
 
-/** The longest a side of a pattern's /Matrix, and the furthest its move, may be: a scale of a thousand million is no pattern to pdf.js. */
+/** The longest a side of a pattern's /Matrix may be: a scale of a thousand million is no pattern to pdf.js. */
 const MAX_PATTERN_SCALE = 1e6;
+/**
+ * The furthest a pattern's /Matrix may move it: up to here a 32-bit float,
+ * which PDFium and the canvas both place a pattern with, steps by a
+ * quarter of a unit, and the two were seen to put a gradient's hard edge
+ * two pixels apart at most; at four times this they put it four apart, at
+ * sixteen times fourteen, and a cover that ends in such an edge then
+ * covers a line in one and not in the other. Chrome, Firefox, cairo and
+ * WeasyPrint write an SVG's gradients and hatches in the SVG's own
+ * units and move them back with this matrix, by two million units for a
+ * plan in national grid metres.
+ */
+const MAX_PATTERN_MOVE = 2 ** 22;
 /** The shortest a side of a pattern's /Matrix may be: far above where a 32-bit float, which PDFium and the canvas compute in, loses it. */
 const MIN_PATTERN_SCALE = 1e-9;
 /**
@@ -948,7 +960,8 @@ const MIN_TILING_PATTERN_SINE = 0.1;
  * shading covers what is filled), so a white cover hides a clause in
  * Chrome alone. The two part the same way, each in the floats it computes
  * with, for a matrix whose sides are nearly parallel (`[1 2 2 4.0000001 0
- * 0]`), one scaled past a thousand million or moved as far, and one scaled
+ * 0]`), one scaled past a thousand million, one moved further than a float
+ * places it to a part of a unit (MAX_PATTERN_MOVE), and one scaled
  * below what a float holds; and through a matrix that all but folds a
  * tiling pattern's cell flat PDFium tiles with gaps that pdf.js does not
  * leave. The sides here are the matrix's two rows, the images of the
@@ -961,7 +974,7 @@ function patternMatrixFault(matrix: readonly number[], tiling: boolean): string 
   if (!(u >= MIN_PATTERN_SCALE && v >= MIN_PATTERN_SCALE) || !(sine >= (tiling ? MIN_TILING_PATTERN_SINE : MIN_SHADING_PATTERN_SINE))) {
     return 'A pattern\'s /Matrix has no inverse, or next to none';
   }
-  if (!(u <= MAX_PATTERN_SCALE && v <= MAX_PATTERN_SCALE && Math.abs(e) <= MAX_PATTERN_SCALE && Math.abs(f) <= MAX_PATTERN_SCALE)) {
+  if (!(u <= MAX_PATTERN_SCALE && v <= MAX_PATTERN_SCALE && Math.abs(e) <= MAX_PATTERN_MOVE && Math.abs(f) <= MAX_PATTERN_MOVE)) {
     return 'A pattern\'s /Matrix scales or moves further than viewers follow alike';
   }
   return undefined;
