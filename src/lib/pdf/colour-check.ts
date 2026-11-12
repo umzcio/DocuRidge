@@ -27,7 +27,9 @@
  *     only pdf.js compensates for a /BlackPoint;
  *   - a /Lab space only with a D50 or D65 /WhitePoint and a /Range of two
  *     pairs in order (`labDictionaryFault`): PDFium converts from one fixed
- *     white, pdf.js from the one given;
+ *     white, pdf.js from the one given. Under either the two still convert
+ *     differently (see the end of this comment for what is done about a
+ *     colour content sets);
  *   - a /Separation or /DeviceN space only over an alternate that is not
  *     itself one, nor an /Indexed space (`colourSpaceShape`), with a tint
  *     transform that takes a number for each colorant and gives at least
@@ -118,9 +120,13 @@
  * resources, an image's, a shading's or another space's is checked as well
  * as a page's. A space written out in an inline image is in content, where
  * this does not reach: content-lexer.ts refuses there every kind held to
- * its parameters here. The numbers a colour operator gives a /CalRGB or
- * /Lab space are held to the space's bounds where content is followed
- * (`ColourSpaceShape`; page-content.ts, `assertColourOperandsAgree`).
+ * its parameters here. The numbers a colour operator gives a /CalRGB space
+ * are held to the space's bounds, and those it gives a /Lab space to a
+ * colour the two viewers paint no more than a shade apart, where content
+ * is followed (`ColourSpaceShape`; page-content.ts,
+ * `assertColourOperandsAgree`). A /Lab colour that does not come from an
+ * operand (an image's samples, a shading's function, an /Indexed table, a
+ * tint transform's results) is not held to that.
  * Decodes ICC profiles and Type 4 programs, which are small: run under a
  * decode budget.
  *
@@ -152,12 +158,13 @@ const nameOf = (value: unknown): string | undefined => (value instanceof PDFName
 /**
  * A colour space as both viewers build it: how many operands a colour in it
  * takes, whether they feed a tint transform (/Separation, /DeviceN), the
- * highest index of an /Indexed space, and for a /CalRGB or /Lab space the
- * `bounds` its operands must keep to, a low and a high end for each (0 to 1
- * for /CalRGB; for /Lab the space's /Range for a* and b*, and none for L*);
- * or `'pattern'`.
+ * highest index of an /Indexed space, for a /CalRGB space the `bounds` its
+ * operands must keep to, a low and a high end for each (0 to 1), and for a
+ * /Lab space its white point and /Range (`lab`), by which a colour's
+ * operands are held to what both viewers paint nearly alike; or
+ * `'pattern'`.
  */
-export type ColourSpaceShape = { components: number; tint: boolean; high?: number; bounds?: readonly number[] } | 'pattern';
+export type ColourSpaceShape = { components: number; tint: boolean; high?: number; bounds?: readonly number[]; lab?: readonly number[] } | 'pattern';
 
 const UNIT_BOUNDS: readonly number[] = [0, 1, 0, 1, 0, 1];
 
@@ -211,8 +218,9 @@ export function colourSpaceShape(doc: PDFDocument, value: PDFObject | undefined,
     case 'Lab': {
       const parameters = resolve(space.get(1));
       const range = isPlainDict(parameters) ? labRange(parameters, resolve) : undefined;
-      // L* as it comes: neither viewer bounds it, and both paint the same for one below 0 or above 100.
-      return range ? { components: 3, tint: false, bounds: [-Infinity, Infinity, ...range] } : undefined;
+      const white = isPlainDict(parameters) ? directNumbers(resolve(parameters.get(N('WhitePoint')))) : undefined;
+      // What a colour's operands are worked out against, in each viewer (content-lexer.ts, `labViewersApart`).
+      return range && white?.length === 3 ? { components: 3, tint: false, lab: [white[0]!, white[2]!, ...range] } : undefined;
     }
     case 'ICCBased': {
       const profile = space.size() > 1 ? resolve(space.get(1)) : undefined;

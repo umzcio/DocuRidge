@@ -402,8 +402,7 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
     // pdf.js (255, 255, 255), PDFium (0, 255, 0): pdf.js brings a* and b* back within the space's /Range.
     ['a /Lab colour whose a* lies outside the space\'s /Range', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [0, 0, 0, 0] }], '/CS0 cs 100 -500 200 sc')],
     ['a /Lab colour whose b* lies outside a narrow /Range', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [-10, 10, -10, 10] }], '/CS0 cs 60 5 -90 sc')],
-    ['a /Lab colour outside the default /Range', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 50 0 101 sc')],
-    ['a /Lab colour of numbers within 0 to 1 in a /Range that does not take those in', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [0, 0, 0, 0] }], '/CS0 cs 1 0.5 0 sc')],
+    ['a /Lab colour far outside the default /Range', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 50 0 -180 sc')],
     ['one that gives the space its full count of operands', (doc) => ({
       content: 'BT /F3 200 Tf 100 100 Td (a) Tj ET',
       resources: { ColorSpace: { CS0: ['DeviceRGB'] }, Font: { F3: type3Font(doc, '1000 0 d0 /CS0 cs 0 0 0 sc 0 0 1000 1000 re f', { Widths: [1000], Resources: undefined }) } },
@@ -469,6 +468,9 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
     })],
     ['a /CalRGB colour', spaceFill(() => calRgb(), '/CS0 cs 0 0 0 sc')],
     ['a /Lab colour, its a* and b* within the /Range', spaceFill(() => ['Lab', { WhitePoint: [0.9642, 1, 0.8249], Range: [-2, 2, -2, 2] }], '/CS0 cs 0 2 -2 sc')],
+    // A hair outside the /Range, or within 0 to 1 where the /Range takes in only 0: the two viewers still paint one colour.
+    ['a /Lab colour a hair outside the default /Range', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089] }], '/CS0 cs 20 0 101 sc')],
+    ['a /Lab colour of numbers within 0 to 1 in a /Range of nothing but 0', spaceFill(() => ['Lab', { WhitePoint: [0.9505, 1, 1.089], Range: [0, 0, 0, 0] }], '/CS0 cs 1 0.5 0 sc')],
     ['a /DeviceN colour of five inks set with `scn`', (doc) => ({
       content: `/CS0 cs 1 1 1 1 1 scn ${FILL_SQUARE}`,
       resources: { ColorSpace: { CS0: ['DeviceN', ['A', 'B', 'C', 'D', 'E'].map((ink) => PDFName.of(ink)), 'DeviceGray', calculator(doc, '{ pop pop pop pop 1 exch sub }', 1, 5)] } },
@@ -545,6 +547,10 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
       ['bounds of 0 to 1: a number past 1', '/C0 cs 0 0 1.5 sc', 'colour_operands'],
       ['bounds of 0 to 1: numbers within', '/C0 cs 0 0.5 1 sc', undefined],
       ['bounds are told apart by where each colour\'s numbers are kept', '/L0 cs 50 0 0 sc /C0 cs 0 0 2 sc', 'colour_operands'],
+      ['a /Lab colour the viewers paint ten levels apart', '/W0 cs 50 0 0 sc', undefined],
+      ['a /Lab colour they paint a hundred apart', '/W0 cs 50 65 -112.583302 sc', 'colour_operands'],
+      ['a /Lab colour outside the /Range that both paint alike', '/W0 cs 86.8 -160.3 125.6 sc', undefined],
+      ['a /Lab colour within 0 to 1, next to black in both', '/W0 cs 1 0.5 0 sc', undefined],
       ['and kept through a colour in between that has none', '/L0 cs 50 0 0 sc 0.5 0 0 sc 50 0 200 sc', 'colour_operands'],
     ])('%s', (_name, content, expected) => {
       expect(fault(content, {
@@ -552,6 +558,7 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
         L0: { components: 3, tint: false, bounds: [-Infinity, Infinity, -128, 127, -128, 127] },
         N0: { components: 3, tint: false, bounds: [-Infinity, Infinity, 0, 0, 0, 0] },
         C0: { components: 3, tint: false, bounds: [0, 1, 0, 1, 0, 1] },
+        W0: { components: 3, tint: false, lab: [0.964296, 0.825105, -125, 125, -125, 125] },
       })).toBe(expected);
     });
 
@@ -897,6 +904,55 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     ])('accepts %s', async (_name, white) => {
       const build = spaceFill(() => ['Lab', { WhitePoint: white, Range: [-125, 125, -125, 125] }], '/CS0 cs 0 0 0 sc');
       expect(await ink(ok(await upload(build)).bytes)).toBeGreaterThan(0.99);
+      expect(await sealRefused(await colourPdf(build))).toBe(false);
+    });
+  });
+
+  // PDFium converts a /Lab colour from its own white and through sRGB's
+  // curve, pdf.js from the space's white and through a square root: the two
+  // are some ten levels apart at mid gray and up to a hundred for a strong
+  // colour. Each colour content sets is worked out both ways.
+  describe('a /Lab colour is held to how far apart the two viewers paint it', () => {
+    const D50 = { WhitePoint: [0.964296, 1, 0.825105], Range: [-125, 125, -125, 125] };
+    const D65 = { WhitePoint: [0.950456, 1, 1.089058], Range: [-125, 125, -125, 125] };
+    const lab = (space: Record<string, unknown>, operands: string): ColourCase => spaceFill(() => ['Lab', space], `/CS0 cs ${operands} scn`);
+
+    it.each<[string, ColourCase]>([
+      // WeasyPrint 68 writes every CSS lab(), lch(), oklab() and oklch() colour so; the numbers are its own.
+      // pdf.js (98, 68, 255), PDFium (0, 86, 255): text in it on a ground of rgb(98, 68, 255) shows in Chrome alone.
+      ['lch(50% 130 300), inside the /Range', lab(D50, '50 65. -112.583302')],
+      // pdf.js (4, 255, 1), PDFium (76, 253, 25).
+      ['lab(87.8185% -79.271 80.9946), CSS\'s own value for sRGB\'s lime', lab(D50, '87.8185 -79.271 80.9946')],
+      // pdf.js (255, 0, 255), PDFium (249, 31, 254).
+      ['sRGB\'s magenta written as lab()', lab(D50, '60.2 93.5 -60.5')],
+      // pdf.js (94, 56, 255), PDFium (0, 81, 255).
+      ['lch(50% 150 300), outside the /Range', lab(D50, '50 75 -129.903811')],
+      ['lab(50% 150 -150)', lab(D50, '50 150 -150')],
+      ['the same set for strokes', (doc) => ({ content: '/CS0 CS 50 65 -112.583302 SCN 20 w 100 100 200 200 re S', resources: { ColorSpace: { CS0: doc.context.obj(['Lab', D50] as never) } } })],
+      ['the same in a form, in the space the page set', (doc) => ({
+        content: '/CS0 cs /F0 Do',
+        resources: { ColorSpace: { CS0: doc.context.obj(['Lab', D50] as never) }, XObject: { F0: stream(doc, `50 65 -112.583302 sc ${FILL_SQUARE}`, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800] }) } },
+      })],
+    ])('refuses %s', async (_name, build) => {
+      expect(await upload(build)).toEqual(REFUSED);
+      expect(await sealRefused(await colourPdf(build))).toBe(true);
+    });
+
+    it.each<[string, ColourCase]>([
+      // Outside the /Range, and one colour in both: pdf.js and PDFium (255, 0, 0).
+      ['oklch(65% 0.37 30), far outside the /Range', lab(D65, '53.963382 117.969504 158.7376')],
+      // Both (0, 255, 0).
+      ['lab(86.8% -160.3 125.6), Rec. 2020\'s green', lab(D50, '86.8 -160.3 125.6')],
+      // pdf.js (255, 0, 143), PDFium (255, 0, 150).
+      ['lab(60% 126 0), a unit outside the /Range', lab(D50, '60 126 0')],
+      // Tailwind's palette, which is in oklch(): some ten levels apart, as a gray is.
+      ['Tailwind\'s blue-500', lab(D65, '55.4 23.4 -73.0')],
+      ['Tailwind\'s violet-500', lab(D65, '51.1 63.3 -80.5')],
+      ['sRGB\'s blue written as oklch()', lab(D65, '32.3 79.2 -107.9')],
+      ['a mid gray', lab(D50, '50 0 0')],
+      ['black and white', (doc) => ({ content: `/CS0 cs 100 0 0 sc 0 0 600 800 re f 0 0 0 sc ${FILL_SQUARE}`, resources: { ColorSpace: { CS0: doc.context.obj(['Lab', D50] as never) } } })],
+    ])('accepts %s', async (_name, build) => {
+      expect((await upload(build)).ok).toBe(true);
       expect(await sealRefused(await colourPdf(build))).toBe(false);
     });
   });

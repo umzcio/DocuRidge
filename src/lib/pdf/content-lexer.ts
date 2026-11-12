@@ -1719,10 +1719,13 @@ export function extGStatesSetInText(bytes: Uint8Array, options: { always?: boole
  * A colour space as a colour operator's operands are checked against it:
  * how many it takes, whether they feed a tint transform (a /Separation or
  * /DeviceN space, where each must lie in 0 to 1), for an /Indexed space
- * its highest index (the operand must be an integer up to it) and, for a
- * /CalRGB or /Lab space, the `bounds` each operand must lie within, a low
- * and a high end for each (one viewer brings an operand outside them back
- * in, the other computes with it as written); `'pattern'` (operands are a
+ * its highest index (the operand must be an integer up to it), for a
+ * /CalRGB space the `bounds` each operand must lie within, a low and a
+ * high end for each (one viewer brings an operand outside them back in,
+ * the other computes with it as written), and for a /Lab space its white
+ * point and /Range (`lab`: the white's X and Z, then the low and high end
+ * for a* and for b*), by which the colour each viewer makes of the
+ * operands is worked out; `'pattern'` (operands are a
  * pattern's, checked elsewhere) or `'unknown'` (not checked). `startSurplus`
  * marks the /DeviceGray a stream starts in where a colour given more
  * operands than that space takes is no difference between the viewers (a
@@ -1732,8 +1735,62 @@ export function extGStatesSetInText(bytes: Uint8Array, options: { always?: boole
  * (`colourOperandFault`).
  */
 export type OperandSpace =
-  | { components: number; tint: boolean; high?: number; bounds?: readonly number[]; startSurplus?: true }
+  | { components: number; tint: boolean; high?: number; bounds?: readonly number[]; lab?: readonly number[]; startSurplus?: true }
   | 'pattern' | 'unknown';
+
+/**
+ * How far apart, in levels of 255 on any of red, green and blue, pdf.js and
+ * PDFium may paint one /Lab colour. The two never paint one alike: pdf.js
+ * converts from the white the space names and ends with a square root,
+ * PDFium from a white of its own and ends with sRGB's curve, which alone
+ * puts a mid gray 11 levels apart. Up to this, a /Lab colour is a shade
+ * off, as the colours of Tailwind's palette are that WeasyPrint writes for
+ * CSS's `oklch()` (9 to 13 apart, 16 at most over what it writes for
+ * colours inside sRGB). Past it the two part by more than a shade, and by
+ * a hundred for a strong blue: text in `lch(50% 130 300)` on a ground of
+ * the colour pdf.js makes of it is not there for the signer and plain in
+ * Chrome. What is left under the bound is text 16 levels from its ground
+ * in one viewer and level with it in the other.
+ */
+export const LAB_VIEWERS_APART = 16;
+
+/**
+ * How far apart pdf.js and PDFium paint the /Lab colour `l a b`, in levels
+ * of 255: the largest difference on red, green or blue. `lab` is the
+ * space's white point (its X and Z; Y is 1) and its /Range for a* and b*.
+ *
+ * pdf.js 4.10 (`LabCS`): a* and b* are brought within the /Range, the
+ * colour goes to XYZ against the space's white, then through a matrix for
+ * D50 when the white's Z is below 1 and for D65 otherwise, and each
+ * component's square root is the level. PDFium (`CPDF_LabCS::GetRGB`)
+ * never reads the /Range or the white: XYZ against a white of 0.957, 1,
+ * 1.0889, sRGB's matrix, and sRGB's own curve from a table. Each is
+ * within a level of what the viewer draws, for every colour measured.
+ */
+export function labViewersApart(l: number, a: number, b: number, lab: readonly number[]): number {
+  const [whiteX, whiteZ, aMin, aMax, bMin, bMax] = lab as [number, number, number, number, number, number];
+  const level = (value: number) => Math.min(255, Math.max(0, Math.round(value * 255)));
+  const m = (l + 16) / 116;
+  // pdf.js.
+  const cube = (x: number) => (x >= 6 / 29 ? x ** 3 : (108 / 841) * (x - 4 / 29));
+  const x = whiteX * cube(m + Math.min(Math.max(a, aMin), aMax) / 500);
+  const y = cube(m);
+  const z = whiteZ * cube(m - Math.min(Math.max(b, bMin), bMax) / 200);
+  const linear = whiteZ < 1
+    ? [x * 3.1339 + y * -1.617 + z * -0.4906, x * -0.9785 + y * 1.916 + z * 0.0333, x * 0.072 + y * -0.229 + z * 1.4057]
+    : [x * 3.2406 + y * -1.5372 + z * -0.4986, x * -0.9689 + y * 1.8758 + z * 0.0415, x * 0.0557 + y * -0.204 + z * 1.057];
+  const pdfjs = linear.map((value) => (value > 0 ? level(Math.sqrt(value)) : 0));
+  // PDFium.
+  const curve = (v: number) => (v < 0.2069 ? 0.12842 * (v - 0.1379) : v ** 3);
+  const [px, py, pz] = [0.957 * curve(m + a / 500), curve(m), 1.0889 * curve(m - b / 200)];
+  const pdfium = [3.241 * px - 1.5374 * py - 0.4986 * pz, -0.9692 * px + 1.876 * py + 0.0416 * pz, 0.0556 * px - 0.204 * py + 1.057 * pz].map((value) => {
+    const c = Math.min(Math.max(value, 0), 1);
+    return level(c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055);
+  });
+  // A colour that is no number in either is one no rule here can speak for.
+  const apart = Math.max(...pdfjs.map((value, i) => Math.abs(value - pdfium[i]!)));
+  return Number.isNaN(apart) ? Infinity : apart;
+}
 
 /** The most operands a colour in such a starting space may have: as many as a device or ICC colour. */
 const START_SURPLUS_OPERANDS = 4;
@@ -2014,10 +2071,12 @@ export type ColourFault = 'colour_space_unresolved' | 'colour_operands';
  *     (pdf.js runs the tint transform on it, PDFium clamps it first), or,
  *     for an /Indexed space, with anything but an integer up to its highest
  *     index (pdf.js rounds 0.6 to 1 and reads past the table, PDFium
- *     truncates and clamps), or, for a /CalRGB or /Lab space, with a number
- *     outside the space's `bounds` (pdf.js brings a /CalRGB component back
- *     within 0 to 1 and a /Lab a* or b* within the space's /Range, PDFium
- *     computes with either as written); or, in any space, with more
+ *     truncates and clamps), or, for a /CalRGB space, with a number
+ *     outside the space's `bounds` (pdf.js brings a component back within 0
+ *     to 1, PDFium computes with it as written), or, for a /Lab space,
+ *     with a colour the two paint more than LAB_VIEWERS_APART apart
+ *     (`labViewersApart`, which also brings a* and b* within the /Range as
+ *     pdf.js alone does); or, in any space, with more
  *     operands than PDFium keeps: the last 16 for `scn` and `SCN` (for a
  *     /DeviceN space of 17 inks that is too few, and it sets no colour
  *     where pdf.js sets one), the last four for `sc` and `SC` (so it sets
@@ -2083,6 +2142,12 @@ export function colourOperandFault(program: ColourProgram, context: ColourContex
             return i % 2 === 0 ? value >= bound : value <= bound;
           });
         if (!within) return 'colour_operands';
+      }
+      // A /Lab colour: by how far apart the two paint it. Operands all
+      // within 0 to 1 are not kept, and are next to black in both.
+      if (current.lab && !surplus && !unit) {
+        const [l, a, b] = valuesAt === undefined ? [NaN, NaN, NaN] : program.values.slice(valuesAt, valuesAt + 3);
+        if (!(labViewersApart(l!, a!, b!, current.lab) <= LAB_VIEWERS_APART)) return 'colour_operands';
       }
       continue;
     } else if (code === COLOUR_DEVICE) {

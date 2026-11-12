@@ -856,7 +856,7 @@ const MAX_COLOUR_DEPTH = 256;
  * differently (content-lexer.ts, `colourOperandFault`): `cs` naming a space
  * its resources do not hold as one both build, `sc` or `scn` with another
  * number of operands than the current space has components, a tint outside
- * 0 to 1.
+ * 0 to 1, a /Lab colour the two paint more than a shade apart.
  *
  * The current colour space is part of the graphics state, and a form runs
  * in its caller's: `/DeviceRGB cs /F Do` followed, in the form, by `1 sc`
@@ -900,7 +900,7 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
   };
   const spaceKey = (space: OperandSpace) =>
     (typeof space === 'string' ? space
-      : `${space.components}${space.tint ? 't' : ''}${space.startSurplus ? 'g' : ''}${space.high ?? ''}${space.bounds ? `b${space.bounds.join(',')}` : ''}`);
+      : `${space.components}${space.tint ? 't' : ''}${space.startSurplus ? 'g' : ''}${space.high ?? ''}${space.bounds ? `b${space.bounds.join(',')}` : ''}${space.lab ? `l${space.lab.join(',')}` : ''}`);
   const followed = new Set<string>();
   let visits = 0;
 
