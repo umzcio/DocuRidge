@@ -204,6 +204,7 @@ const PDFJS_CONTENT_ERRORS: Record<PdfjsContentError['kind'], string> = {
   dash_drawn_differently: 'pdf.js draws a dash pattern otherwise than other viewers do',
   tiling_pattern_out_of_reach: 'pdf.js paints a tiling pattern at a size other viewers do not',
   soft_mask_missed: 'pdf.js leaves unmasked what a soft mask hides in other viewers',
+  float_precision_lost: 'pdf.js draws at a place or a size that other viewers lose to a float\'s rounding',
 };
 
 /** What `assertPdfjsDrawsAllContent` reports for an uncoloured pattern painted with no colour. */

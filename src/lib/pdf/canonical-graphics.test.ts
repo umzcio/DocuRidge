@@ -462,6 +462,59 @@ describe('a dash pattern the viewers draw differently for its size on the page i
   });
 });
 
+describe('numbers PDFium loses to a 32-bit integer or a float are refused (content-lexer.ts, resource-check.ts, pdfjs-paint-check.ts)', () => {
+  const page = (content: string, resources: (doc: PDFDocument) => Record<string, unknown> = () => ({})) =>
+    scenePdf((doc) => ({ content, resources: { Font: { F1: helvetica(doc) }, ...resources(doc) } }));
+  const CLAUSE = 'BT /F1 60 Tf 110 180 Td (PAY) Tj ET';
+  const COVER = '1 g 100 100 200 200 re f';
+
+  it.each<[string, string]>([
+    // A whole number past 32 bits is 0 to PDFium.
+    ['a white cover moved off the page by 2^32, which PDFium leaves over the clause', `${CLAUSE} q 1 0 0 1 4294967296 0 cm ${COVER} Q`],
+    ['a cover moved there and back', `${CLAUSE} q 1 0 0 1 4294967296 0 cm 1 0 0 1 -4294967296.0 0 cm ${COVER} Q`],
+    ['a rectangle 2^32 high', `${CLAUSE} 1 g 100 100 200 4294967296 re f`],
+    ['a text rise of 2^32', 'BT /F1 60 Tf 110 180 Td 4294967296 Ts (PAY) Tj ET'],
+    ['a word kerned off the line and back, shown only in PDFium', 'BT /F1 40 Tf 60 180 Td [(I will ) -42949672960 (not) 42949672960 ( pay)] TJ ET'],
+    // A float holds neither sum.
+    ['text moved by a number a float rounds, and back', 'BT /F1 60 Tf 4294967167 0 Td -4294967040.0 180 Td (PAY) Tj ET'],
+    ['the same in numbers with a point', 'BT /F1 60 Tf 1000000110.0 0 Td -1000000000.0 180 Td (PAY) Tj ET'],
+    ['text moved in steps a float cannot add', `BT /F1 60 Tf 16777216 180 Td ${'1 0 Td '.repeat(110)}-16777216 0 Td (PAY) Tj ET`],
+    ['a word kerned there and back in numbers with a point', 'BT /F1 40 Tf 60 180 Td [(I will ) -42949672960.0 (not) 42949672960.0 ( pay)] TJ ET'],
+    // The canvas strokes in the path's own units, in floats.
+    ['a strike-through a hundred million units out, which pdf.js does not draw', `${CLAUSE} q 1 0 0 1 -100000000 -100000000 cm 3 w 100000100 100000200 m 100000300 100000200 l S Q`],
+    ['one sixteen million out, thinner on the signing page', `${CLAUSE} q 1 0 0 1 -16000000 -16000000 cm 3 w 16000100 16000200 m 16000300 16000200 l S Q`],
+    ['a rectangle whose far corner the two add up differently', `${CLAUSE} q 1 0 0 1 -67108864 -67108864 cm 1 g 67108964 67108964 200 200 re f Q`],
+    ['a clip to such a rectangle', `q 1 0 0 1 -67108864 -67108864 cm 67108964 67108964 200 200 re W n 0 g 67108864 67108864 600 800 re f Q`],
+  ])('refuses %s', async (_name, content) => {
+    const attack = await page(content);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await olderCopy(attack))).toBe(true);
+  });
+
+  it('refuses a whole number past 32 bits in a form\'s /Matrix, a tiling pattern\'s steps and a font\'s /Widths, at every seal', async () => {
+    const attacks = [
+      await page(`${CLAUSE} /Fx Do`, (doc) => ({ XObject: { Fx: formOf(doc, COVER, { Matrix: [1, 0, 0, 1, 4294967296, 0] }) } })),
+      await scenePdf((doc) => whiteTile(doc, { XStep: 4294967296, YStep: 4294967296 })),
+      await scenePdf((doc) => ({ content: CLAUSE, resources: { Font: { F1: objectRef(doc, { Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', FirstChar: 80, LastChar: 80, Widths: [4294967296] }) } } })),
+    ];
+    for (const attack of attacks) {
+      expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+      expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
+    }
+  });
+
+  it.each<[string, string]>([
+    ['the largest whole numbers PDFium reads', `${CLAUSE} q 1 0 0 1 4294967295 -2147483648 cm ${COVER} Q`],
+    ['text moved once, far out, under a `cm` that brings it back: both round the place once', 'q 1 0 0 1 -100000000 0 cm BT /F1 60 Tf 100000110 180 Td (PAY) Tj ET Q'],
+    ['text moved by numbers a float holds', 'BT /F1 60 Tf 16777326 0 Td -16777216 180 Td (PAY) Tj ET'],
+    ['a line a million units out, where a float steps by a sixteenth', `q 1 0 0 1 -1000000 -1000000 cm 3 w 1000100 1000200 m 1000300 1000200 l S Q ${CLAUSE}`],
+    ['a filled shape a hundred million units out, whose points both round alike', 'q 1 0 0 1 -100000000 -100000000 cm 0 g 100000100 100000100 m 100000300 100000100 l 100000300 100000300 l f Q'],
+    ['a plan in map units drawn small: a half-unit step is a ninth of a point', 'q 0.225 0 0 0.225 -1030000 -96000 cm 0.5 w 4581090 431000 m 4581990 431600 l S Q'],
+  ])('accepts %s', async (_name, content) => {
+    ok(await canonicalizeUploadedPdf(await page(content)));
+  });
+});
+
 describe('a tiling pattern cell that names the page\'s resources is refused (pattern-resources.ts)', () => {
   /** A white form the size of the page, and a black one. */
   const whiteForm = (doc: PDFDocument) => formOf(doc, '1 g 0 0 600 800 re f');

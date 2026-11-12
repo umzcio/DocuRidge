@@ -100,6 +100,47 @@
  * and is not held to this. A path that is only stroked is held to more,
  * under either kind of mask (`strokeEscapesMask`).
  *
+ * Numbers a float does not hold (`farPathFault`, `TextPlace`). PDFium
+ * keeps every operand, and every sum it makes of them, in 32-bit floats,
+ * which tell apart neighbours 2^-23 of their own size: a quarter of a
+ * unit at four million, 8 units at a hundred million. pdf.js works in
+ * doubles until it hands a number to the canvas, which is float-bound
+ * too, so wherever both pass the same numbers through the same steps (a
+ * `cm`, the points of a path, text set under a far `cm`) they round alike
+ * and draw alike. They part in three places:
+ *
+ *   - a stroke. pdf.js's canvas works a line's outline out in the path's
+ *     own units, in floats, so a line narrower than a few floats at its
+ *     place comes out thinner, wider or not at all, where PDFium strokes
+ *     it at its width: a 3-unit strike-through 50 million units out,
+ *     brought back onto the page by a `cm`, was there in Chrome and not on
+ *     the signing page. A line of the least width (`0 w`) is drawn alike
+ *     far further out;
+ *   - a rectangle. `x y w h re` gives a corner and a size; pdf.js adds
+ *     them in doubles and rounds the sum, PDFium rounds each and adds,
+ *     and the far edges can land a float apart;
+ *   - text moved by steps. PDFium adds each `Td`, each `TJ` number and
+ *     each glyph's advance to a float; pdf.js adds them in doubles and
+ *     rounds what they come to once, at the canvas.
+ *     `4294967167 0 Td -4294967040.0 180 Td` is 127 units to the right in
+ *     pdf.js and nowhere in PDFium, and a hundred `1 0 Td` at sixteen
+ *     million, none of which a float can add, the same. One far `Td` or
+ *     `Tm` is rounded once by both.
+ *
+ * So a path's coordinates are held to their size in the units they are
+ * given in (the float's step there, drawn on the page, must stay under
+ * FAR_STROKE_STEP for a stroke unless the line is FAR_STROKE_WIDTHS of
+ * them wide, and under FAR_HAIRLINE_STEP for a line of no width), a
+ * rectangle's far corner is added up both ways and must come out within
+ * FAR_RECTANGLE_STEP on the page, and text is placed twice, once in
+ * doubles rounded at the end and once with every sum rounded to a float,
+ * and refused where the two places are TEXT_STEP_SHIFT apart on the page. Chrome and
+ * Firefox print an SVG plan in map coordinates with the plan's own
+ * numbers, millions of units out under a `cm` that brings them back;
+ * most stay inside these bounds (a float's step there is a small part of
+ * a pixel), and one whose lines the two do draw differently, a plan 120
+ * units across at four and a half million, does not.
+ *
  * Worker-side and pure: font-outline.ts's matrix type only.
  */
 
@@ -266,4 +307,129 @@ export function strokeEscapesMask(box: Box | undefined, width: number): boolean 
   // Wholly outside the clip: nothing of it is painted, and pdf.js takes the whole page for it.
   if (!box) return false;
   return !(width <= MASKED_STROKE_WIDTH) || !(box[2] - box[0] >= SOFT_MASK_OVERLAP && box[3] - box[1] >= SOFT_MASK_OVERLAP);
+}
+
+const f = Math.fround;
+
+/** The step from `value` to the next number a 32-bit float holds; 0 for 0, and for what is no number. */
+export function floatStep(value: number): number {
+  const size = Math.abs(value);
+  if (!(size > 0)) return 0;
+  if (size === Infinity) return Infinity;
+  return 2 ** (Math.max(Math.floor(Math.log2(size)), -126) - 23);
+}
+
+/** The most a float's step at a stroked path's coordinates may come to on the page, in points, unless the line is wide beside it. */
+export const FAR_STROKE_STEP = 0.25;
+/** How many float steps wide a line is drawn alike at any distance: at 8 the two were within a sixteenth of each other, at 4 a third apart. */
+export const FAR_STROKE_WIDTHS = 8;
+/** The same for a line of no width, which both draw one pixel wide: alike at 16 points, one of them gone at 32. */
+export const FAR_HAIRLINE_STEP = 8;
+/** How far apart on the page, in points, the two may put a rectangle's far corner. */
+export const FAR_RECTANGLE_STEP = 0.25;
+
+/**
+ * How far a path reaches from the origin of its own units, over all its
+ * numbers, and the furthest apart the two reckonings put the far corner
+ * of one of its rectangles (`rectangleApart`).
+ */
+export interface PathReach {
+  points: number;
+  rectangles: number;
+}
+
+/** How far apart `x y w h re` puts the corner opposite (x, y): pdf.js's `x + w`, rounded to a float, from PDFium's sum of floats. */
+export function rectangleApart(x: number, y: number, w: number, h: number): number {
+  const gap = Math.max(Math.abs(f(x + w) - f(f(x) + f(w))), Math.abs(f(y + h) - f(f(y) + f(h))));
+  // Numbers that are none draw nothing in either.
+  return Number.isNaN(gap) ? 0 : gap;
+}
+
+/**
+ * What is wrong with painting, or clipping to, a path that reaches
+ * `reach` from the origin of its units, through `ctm`, or undefined (see
+ * the module comment). `stroked` with a line of `width`.
+ */
+export function farPathFault(reach: PathReach, stroked: boolean, width: number, ctm: Matrix): string | undefined {
+  const most = matrixScales(ctm)[1];
+  // A matrix that holds no number is refused elsewhere, or draws nothing.
+  if (!(most > 0)) return undefined;
+  if (reach.rectangles * most > FAR_RECTANGLE_STEP) return 'a rectangle so far from the origin of its units that a float does not hold its size';
+  if (!stroked) return undefined;
+  const step = floatStep(reach.points);
+  const line = Math.abs(width);
+  const lost = line > 0 ? step * FAR_STROKE_WIDTHS > line && step * most > FAR_STROKE_STEP : step * most > FAR_HAIRLINE_STEP;
+  return lost ? 'a path stroked so far from the origin of its units that a float does not hold the line\'s width' : undefined;
+}
+
+/** How far apart on the page, in points, text may be placed by doubles and by floats. */
+export const TEXT_STEP_SHIFT = 0.25;
+
+/**
+ * Where text is, kept twice: as pdf.js keeps it, in doubles that the
+ * canvas rounds when it is handed them, and as PDFium does, every operand
+ * and every sum rounded to a float (see the module comment). A text object's matrix, the start of its line and the
+ * place of the next glyph, in text space. Each change gives a new place:
+ * a `q` keeps the one it had.
+ */
+export class TextPlace {
+  private constructor(
+    private readonly matrix: Matrix,
+    /** The start of the line and the next glyph's place, in doubles: [lineX, lineY, x, y]. */
+    private readonly exact: readonly [number, number, number, number],
+    /** The same, each sum rounded to a float. */
+    private readonly rounded: readonly [number, number, number, number],
+  ) {}
+
+  /** `BT`, and `Tm` with its matrix: the line and the place start again. */
+  static at(matrix: Matrix): TextPlace {
+    return new TextPlace(matrix, [0, 0, 0, 0], [0, 0, 0, 0]);
+  }
+
+  /** `Td`, and what `TD`, `T*`, `'` and `"` do of it: the next line starts (`tx`, `ty`) from this one's start. */
+  moved(tx: number, ty: number): TextPlace {
+    const [x, y] = [this.exact[0] + tx, this.exact[1] + ty];
+    const [floatX, floatY] = [f(this.rounded[0] + f(tx)), f(this.rounded[1] + f(ty))];
+    return new TextPlace(this.matrix, [x, y, x, y], [floatX, floatY, floatX, floatY]);
+  }
+
+  /**
+   * Text is shown: `advances` holds, for each glyph and each number of a
+   * `TJ` array in turn, how far it moves the place along the line, in
+   * text space before the horizontal scaling `stretch`, and `glyphs`
+   * which of them are glyphs. `upright` for a font written downwards,
+   * whose glyphs move the place down instead. Gives the place after the
+   * text, and the furthest apart, in the units the text matrix maps to,
+   * that the two reckonings put a glyph of it (with the text rise `rise`).
+   */
+  shown(advances: readonly number[], glyphs: readonly boolean[], stretch: number, rise: number, upright: boolean): { place: TextPlace; apart: number } {
+    let [along, floatAlong] = [0, 0];
+    let apart = 0;
+    const m = this.matrix;
+    const [fa, fb, fc, fd] = [f(m[0]), f(m[1]), f(m[2]), f(m[3])];
+    const [, , x, y] = this.exact;
+    const [, , floatX, floatY] = this.rounded;
+    const [fStretch, fRise] = [f(stretch), f(rise)];
+    for (let i = 0; i < advances.length; i++) {
+      if (glyphs[i]) {
+        // The glyph's origin in text space, both ways: pdf.js hands the
+        // canvas the place it added up and the glyph's offset from it.
+        const [tx, ty] = upright ? [f(x), f(y + rise) - f(along)] : [f(x) + f(along * stretch), f(y + rise)];
+        // PDFium keeps a glyph's offset apart from the place the text starts at, as the canvas does.
+        const [ftx, fty] = upright ? [floatX, f(floatY + fRise) - floatAlong] : [floatX + f(floatAlong * fStretch), f(floatY + fRise)];
+        // Through the text matrix, which both hold as floats.
+        const dx = fa * (tx - ftx) + fc * (ty - fty);
+        const dy = fb * (tx - ftx) + fd * (ty - fty);
+        // A place that is no number in either reckoning is no place: neither draws there.
+        const gap = Math.hypot(dx, dy);
+        if (gap > apart) apart = gap;
+      }
+      along += advances[i]!;
+      floatAlong = f(floatAlong + f(advances[i]!));
+    }
+    const place = upright
+      ? new TextPlace(m, [this.exact[0], this.exact[1], x, y - along], [this.rounded[0], this.rounded[1], floatX, f(floatY - floatAlong)])
+      : new TextPlace(m, [this.exact[0], this.exact[1], x + along * stretch, y], [this.rounded[0], this.rounded[1], f(floatX + f(floatAlong * fStretch)), floatY]);
+    return { place, apart };
+  }
 }

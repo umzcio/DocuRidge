@@ -146,7 +146,9 @@ import { TrueTypeProgram, sfntFlavour, sfntGlyphCount, sfntTable, sfntUnitsPerEm
 import { Type1Program } from './font-type1';
 import { latin1, withIncrementalUpdate, type UpdateObject } from './pdf-update';
 import {
-  boxThrough, boxesShared, dashFault, dashedTextFault, matrixScales, softMaskMisses, strokeEscapesMask, tilingCellFault, type Box,
+  TEXT_STEP_SHIFT, TextPlace, boxThrough, boxesShared, dashFault, dashedTextFault, farPathFault, matrixScales, rectangleApart, softMaskMisses,
+  strokeEscapesMask,
+  tilingCellFault, type Box, type PathReach,
 } from './pdfjs-paint-check';
 
 /** How far apart, in ems, a side of two control boxes may be. */
@@ -221,7 +223,7 @@ const MAX_SHOWN_SIZE = 20_000;
 /** What a rule of the walk found: a font rule, or one of pdfjs-paint-check.ts's. */
 export interface FontFinding {
   kind: 'font_glyph_differs' | 'font_glyph_unreadable' | 'clip_text_without_outlines' | 'dash_drawn_differently' | 'tiling_pattern_out_of_reach'
-    | 'soft_mask_missed';
+    | 'soft_mask_missed' | 'float_precision_lost';
   /** For logs and tests; never shown to users. */
   detail: string;
 }
@@ -310,6 +312,19 @@ interface TextState {
   textMatrix: Matrix;
   /** Horizontal scaling (`Tz`), as a factor. */
   stretch: number;
+  /**
+   * Where the next glyph goes, as pdf.js reckons it and as PDFium does
+   * (pdfjs-paint-check.ts, `TextPlace`), with what moves it: the leading
+   * as pdf.js keeps it (what `T*` moves down the page by, negated), the
+   * character and word spacing, the horizontal scaling with its sign, and
+   * the text rise.
+   */
+  place: TextPlace;
+  leading: number;
+  charSpacing: number;
+  wordSpacing: number;
+  hScale: number;
+  rise: number;
   /** The matrix a tiling pattern's own is set through: the one in force where the innermost form began. */
   base: Matrix;
   /** The dash array, line cap and line width a stroke is drawn with (pdfjs-paint-check.ts). */
@@ -712,6 +727,7 @@ export class PdfjsFontCheck {
     const { ops } = this;
     let state: TextState = {
       font: null, size: NaN, ctm: through, textMatrix: IDENTITY, stretch: 1, base: through, dash: [], cap: 0, width: 1,
+      place: TextPlace.at(IDENTITY), leading: 0, charSpacing: 0, wordSpacing: 0, hScale: 1, rise: 0,
       canvas: onCanvas, point: [0, 0],
       clip: canvas, softMask: null, masked: false, mode: 0, patternFill: patterned, patternStroke: patterned, emptyClip: false,
     };
@@ -722,6 +738,14 @@ export class PdfjsFontCheck {
     // the `gs` that follows sets as the mask.
     let path: Box | undefined;
     let clipPending = false;
+    // How far the path being built reaches from the origin of its units.
+    let reach: PathReach = { points: 0, rectangles: 0 };
+    /** The path is painted, stroked or not, or made the clip: refused where a float does not hold it (pdfjs-paint-check.ts). */
+    const far = (stroked: boolean): boolean => {
+      const fault = farPathFault(reach, stroked, state.width, state.ctm);
+      if (fault) this.find('float_precision_lost', fault);
+      return fault !== undefined;
+    };
     const groups: Array<{ box: Box; mask: boolean; plain: boolean }> = [];
     let drawnMask: Box | null = null;
     /** pdf.js has painted `painted` (the whole canvas when undefined): refused when the mask in force may miss it. */
@@ -735,9 +759,10 @@ export class PdfjsFontCheck {
       const box = path ? boxesShared(state.clip, path) : state.clip;
       if (clipPending) state.clip = box ?? NOWHERE;
       // pdf.js composes nothing at a path that is also a clip.
-      const refused = painted && !clipPending && path !== undefined && masked(box);
+      const refused = (painted && !clipPending && path !== undefined && masked(box)) || (clipPending && !painted && far(false));
       clipPending = false;
       path = undefined;
+      reach = { points: 0, rectangles: 0 };
       return refused;
     };
     const stack: TextState[] = [];
@@ -770,11 +795,13 @@ export class PdfjsFontCheck {
         const built = this.pathBox(args, state.canvas, state.point);
         state.point = built.point;
         if (built.box) path = path ? boxesJoined(path, built.box) : built.box;
+        reach = { points: Math.max(reach.points, built.reach.points), rectangles: Math.max(reach.rectangles, built.reach.rectangles) };
       } else if (fn === ops.clip || fn === ops.eoClip) {
         clipPending = true;
       } else if (fn === ops.endPath) {
-        endPath(false);
+        if (endPath(false)) return;
       } else if (this.fillOps.has(fn) || this.strokeOps.has(fn)) {
+        if (far(this.strokeOps.has(fn))) return;
         if (this.strokeOps.has(fn)) {
           const fault = dashFault(state.dash, state.ctm, state.cap, state.width);
           if (fault) return this.find('dash_drawn_differently', `a path stroked with ${fault}`);
@@ -826,9 +853,26 @@ export class PdfjsFontCheck {
         state.canvas = concatenated(matrix, state.canvas);
       } else if (fn === ops.beginText) {
         state.textMatrix = IDENTITY;
+        state.place = TextPlace.at(IDENTITY);
       } else if (fn === ops.setTextMatrix) {
         state.textMatrix = matrixOf(args) ?? [NaN, NaN, NaN, NaN, 0, 0];
+        state.place = TextPlace.at(state.textMatrix);
+      } else if (fn === ops.moveText || fn === ops.setLeadingMoveText) {
+        // pdf.js keeps the leading negated: `TD` sets it to its own second operand.
+        if (fn === ops.setLeadingMoveText) state.leading = number(args?.[1], NaN);
+        state.place = state.place.moved(number(args?.[0], NaN), number(args?.[1], NaN));
+      } else if (fn === ops.setLeading) {
+        state.leading = -number(args?.[0], NaN);
+      } else if (fn === ops.nextLine) {
+        state.place = state.place.moved(0, state.leading);
+      } else if (fn === ops.setCharSpacing) {
+        state.charSpacing = number(args?.[0], NaN);
+      } else if (fn === ops.setWordSpacing) {
+        state.wordSpacing = number(args?.[0], NaN);
+      } else if (fn === ops.setTextRise) {
+        state.rise = number(args?.[0], NaN);
       } else if (fn === ops.setHScale) {
+        state.hScale = number(args?.[0], NaN) / 100;
         state.stretch = typeof args?.[0] === 'number' ? Math.abs(args[0]) / 100 : NaN;
       } else if (fn === ops.setFont) {
         state.font = typeof args?.[0] === 'string' ? args[0] : null;
@@ -881,7 +925,9 @@ export class PdfjsFontCheck {
           const fault = dashedTextFault(state.size, state.textMatrix, state.stretch) ?? dashFault(state.dash, state.ctm, state.cap, state.width);
           if (fault) return this.find('dash_drawn_differently', fault.startsWith('text') ? fault : `text stroked with ${fault}`);
         }
-        if (this.readText(objs, state, Array.isArray(args?.[0]) ? args[0] as unknown[] : [], pending)) pending.emptyClip = true;
+        const shown = Array.isArray(args?.[0]) ? args[0] as unknown[] : [];
+        if (this.placeText(objs, state, shown)) return;
+        if (this.readText(objs, state, shown, pending)) pending.emptyClip = true;
       }
     }
   }
@@ -898,7 +944,9 @@ export class PdfjsFontCheck {
    * not that of its control points, and starts where the segment before
    * ended.
    */
-  private pathBox(args: unknown[] | null, matrix: Matrix, from: readonly [number, number]): { box: Box | undefined; point: readonly [number, number] } {
+  private pathBox(
+    args: unknown[] | null, matrix: Matrix, from: readonly [number, number],
+  ): { box: Box | undefined; point: readonly [number, number]; reach: PathReach } {
     const { ops } = this;
     const list = (value: unknown): number[] => (Array.isArray(value) || ArrayBuffer.isView(value) ? Array.from(value as ArrayLike<number>) : []);
     const [segments, numbers, noted] = [list(args?.[0]), list(args?.[1]), list(args?.[2])];
@@ -922,17 +970,27 @@ export class PdfjsFontCheck {
       const box = bezierBox(x, y, x1, y1, x2, y2, x3, y3);
       own = [Math.min(own[0], box[0]), Math.min(own[1], box[1]), Math.max(own[2], box[2]), Math.max(own[3], box[3])];
       rectangle(box[0], box[1], box[2], box[3]);
+      far(x3, y3);
       [x, y] = [x3, y3];
+    };
+    // How far the path reaches from the origin, and how far apart its rectangles' far corners add up.
+    const reach = { points: 0, rectangles: 0 };
+    const far = (px: number, py: number) => {
+      reach.points = Math.max(reach.points, Math.abs(px), Math.abs(py));
     };
     let at = 0;
     for (const segment of segments) {
       if (segment === ops.rectangle) {
         [x, y] = [numbers[at]!, numbers[at + 1]!];
         rectangle(x, y, x + numbers[at + 2]!, y + numbers[at + 3]!);
+        far(x, y);
+        far(x + numbers[at + 2]!, y + numbers[at + 3]!);
+        reach.rectangles = Math.max(reach.rectangles, rectangleApart(x, y, numbers[at + 2]!, numbers[at + 3]!));
         at += 4;
       } else if (segment === ops.moveTo || segment === ops.lineTo) {
         [x, y] = [numbers[at]!, numbers[at + 1]!];
         corner(x, y);
+        far(x, y);
         at += 2;
       } else if (segment === ops.curveTo) {
         curve(numbers[at]!, numbers[at + 1]!, numbers[at + 2]!, numbers[at + 3]!, numbers[at + 4]!, numbers[at + 5]!);
@@ -947,7 +1005,43 @@ export class PdfjsFontCheck {
     }
     const box: Box | undefined = scaling ? (own[0] <= own[2] && own[1] <= own[3] ? boxThrough(own, matrix) : undefined)
       : through[0] <= through[2] && through[1] <= through[3] ? through : undefined;
-    return { box, point: [x, y] };
+    return { box, point: [x, y], reach };
+  }
+
+  /**
+   * Move the text place past the glyphs one text operator shows, as
+   * pdf.js moves it (`CanvasGraphics.showText`) and as PDFium does, in
+   * floats; true, with a finding, when the two put a glyph further apart
+   * on the page than a float's rounding should (pdfjs-paint-check.ts,
+   * `TextPlace`). `shown` holds glyphs and, from a `TJ` array, numbers.
+   */
+  private placeText(objs: CommonObjs, state: TextState, shown: unknown[]): boolean {
+    const value = state.font !== null && objs.has(state.font) ? objs.get(state.font) : null;
+    const font = value !== null && typeof value === 'object' ? value as PdfjsFont & { vertical?: boolean; fontMatrix?: unknown } : null;
+    const upright = Boolean(font?.vertical);
+    // pdf.js takes a negative size as its size, written the other way.
+    const size = Math.abs(state.size);
+    const direction = state.size < 0 ? -1 : 1;
+    const unit = Array.isArray(font?.fontMatrix) && typeof font.fontMatrix[0] === 'number' ? font.fontMatrix[0] : 0.001;
+    const advances: number[] = [];
+    const glyphs: boolean[] = [];
+    for (const item of shown) {
+      if (typeof item === 'number') {
+        advances.push(((upright ? 1 : -1) * item * size) / 1000);
+        glyphs.push(false);
+      } else if (item !== null && typeof item === 'object') {
+        const glyph = item as PdfjsGlyph & { width?: unknown; isSpace?: unknown; vmetric?: unknown };
+        const down = upright && Array.isArray(glyph.vmetric) && typeof glyph.vmetric[0] === 'number' ? -glyph.vmetric[0] : undefined;
+        const width = down ?? (typeof glyph.width === 'number' ? glyph.width : 0);
+        advances.push(width * size * unit + ((glyph.isSpace ? state.wordSpacing : 0) + state.charSpacing) * direction);
+        glyphs.push(true);
+      }
+    }
+    const { place, apart } = state.place.shown(advances, glyphs, state.hScale * direction, state.rise, upright);
+    state.place = place;
+    if (!(apart * matrixScales(state.ctm)[1] > TEXT_STEP_SHIFT)) return false;
+    this.find('float_precision_lost', 'text placed by sums a float does not hold, which PDFium makes in floats and pdf.js in doubles');
+    return true;
   }
 
   /**

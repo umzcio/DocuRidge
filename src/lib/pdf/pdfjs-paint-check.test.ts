@@ -7,7 +7,8 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
-  boxThrough, boxesShared, dashFault, dashedTextFault, matrixScales, softMaskMisses, strokeEscapesMask, tilingCellFault, type Box,
+  TextPlace, boxThrough, boxesShared, dashFault, dashedTextFault, farPathFault, floatStep, matrixScales, rectangleApart, softMaskMisses,
+  strokeEscapesMask, tilingCellFault, type Box,
 } from './pdfjs-paint-check';
 import type { Matrix } from './font-outline';
 
@@ -155,5 +156,106 @@ describe('strokeEscapesMask', () => {
     ['a width that is no number', [100, 100, 300, 300], NaN, true],
   ])('%s', (_name, box, width, escapes) => {
     expect(strokeEscapesMask(box, width)).toBe(escapes);
+  });
+});
+
+describe('floatStep', () => {
+  it('gives the step between neighbouring 32-bit floats', () => {
+    expect(floatStep(1)).toBe(2 ** -23);
+    expect(floatStep(1000)).toBe(2 ** -14);
+    expect(floatStep(4_000_000)).toBe(0.25);
+    expect(floatStep(-16_777_216)).toBe(2);
+    expect(floatStep(100_000_000)).toBe(8);
+    expect(floatStep(0)).toBe(0);
+    expect(floatStep(NaN)).toBe(0);
+    expect(floatStep(Infinity)).toBe(Infinity);
+  });
+});
+
+describe('farPathFault', () => {
+  const reach = (points: number, rectangles = 0) => ({ points, rectangles });
+  // Each row was drawn in both: a line from (T+100, T+600) to (T+300, T+600) under `1 0 0 1 -T -T cm`.
+  it.each<[string, number, number, Matrix, boolean]>([
+    ['a line on the page', 700, 1, UNIT, true],
+    ['a line 3 wide a million out, where a float steps by a sixteenth', 1_000_700, 3, UNIT, true],
+    ['one 16 wide at 2^24, eight steps of 2', 2 ** 24 + 600, 16, UNIT, true],
+    ['one 64 wide at 2^26, eight steps of 8', 2 ** 26 + 600, 64, UNIT, true],
+    // pdf.js drew these thinner, wider, or not at all.
+    ['one 2 wide at four million, four steps: a third thinner on the signing page', 2 ** 22 + 600, 2, UNIT, false],
+    ['a strike-through 3 wide at fifty million, which pdf.js does not draw', 50_000_700, 3, UNIT, false],
+    ['one 3 wide at sixteen million, thinner in pdf.js', 16_000_700, 3, UNIT, false],
+    ['a cover 32 wide at 2^26', 2 ** 26 + 600, 32, UNIT, false],
+    // What a step comes to on the page decides: a plan in map units, drawn small or large.
+    ['a line 0.3 wide at 530120, a step of a sixteenth, drawn at 3.75 to the unit', 530_200, 0.3, scaled(3.75), true],
+    ['a line 0.5 wide at 4581090, a step of a half, drawn at 3.75 to the unit', 4_581_090, 0.5, scaled(3.75), false],
+    ['the same plan drawn at a fifth of a point to the unit', 4_581_090, 0.5, scaled(0.225), true],
+    // A line of no width is one pixel in both, far further out.
+    ['a line of no width at 2^26', 2 ** 26 + 600, 0, UNIT, true],
+    ['a line of no width at 2^28, which pdf.js does not draw', 2 ** 28 + 600, 0, UNIT, false],
+  ])('%s', (_name, points, width, ctm, alike) => {
+    expect(farPathFault(reach(points), true, width, ctm) === undefined).toBe(alike);
+    // Filled, the same points are rounded alike by both.
+    expect(farPathFault(reach(points), false, width, ctm)).toBeUndefined();
+  });
+
+  it('holds a rectangle to where the two put its far corner', () => {
+    // `T+100 T+100 200 200 re` at 2^26: pdf.js rounds T+300, PDFium adds 200 to T+100 rounded.
+    const T = 2 ** 26;
+    expect(rectangleApart(T + 100, T + 100, 200, 200)).toBe(8);
+    expect(rectangleApart(2 ** 24 + 100, 2 ** 24 + 100, 200, 200)).toBe(0);
+    expect(rectangleApart(100, 100, 200, 200)).toBe(0);
+    expect(rectangleApart(NaN, 0, 1, 1)).toBe(0);
+    expect(farPathFault(reach(T + 300, 8), false, 1, UNIT)).toEqual(expect.any(String));
+    expect(farPathFault(reach(T + 300, 8), false, 1, scaled(0.01))).toBeUndefined();
+    expect(farPathFault(reach(T + 300, 0), false, 1, UNIT)).toBeUndefined();
+  });
+});
+
+describe('TextPlace', () => {
+  /** How far apart the two reckonings put the first glyph shown after `moves`, in text space. */
+  const apart = (moves: Array<[number, number]>, matrix: Matrix = UNIT) => {
+    let place = TextPlace.at(matrix);
+    for (const [tx, ty] of moves) place = place.moved(tx, ty);
+    return place.shown([40], [true], 1, 0, false).apart;
+  };
+
+  it('places ordinary text alike', () => {
+    expect(apart([[110, 180]])).toBe(0);
+    expect(apart([[72.3, 700.1], [0, -14.4], [0, -14.4], [12.5, -14.4]])).toBeLessThan(1e-3);
+    expect(apart(Array.from({ length: 2000 }, (): [number, number] => [0.1, -0.1]))).toBeLessThan(1e-2);
+  });
+
+  it('places text moved once, however far, where both round it', () => {
+    expect(apart([[100_000_110, 180]])).toBe(0);
+    expect(apart([[0, 0]], [1, 0, 0, 1, 100_000_110.5, 180])).toBe(0);
+    expect(apart([[2 ** 28 + 110, 2 ** 28 + 180]])).toBe(0);
+  });
+
+  it('finds text that PDFium\'s sums of floats put elsewhere', () => {
+    // 4294967167 is 4294967040 as a float: 127 units to the right in pdf.js, nowhere in PDFium.
+    expect(apart([[4294967167, 0], [-4294967040, 180]])).toBe(127);
+    expect(apart([[1000000110, 0], [-1000000000, 180]])).toBe(18);
+    // No operand is rounded, and still a float adds none of the steps of 1.
+    expect(apart([[16777216, 180], ...Array.from({ length: 110 }, (): [number, number] => [1, 0]), [-16777216, 0]])).toBe(110);
+  });
+
+  it('follows the numbers of a TJ array and the glyphs between them', () => {
+    const size = 40;
+    const kern = (thousandths: number) => (-thousandths * size) / 1000;
+    // [(I will ) -42949672960.0 (not) 42949672960.0 ( pay)]: the last word, after there and back.
+    const { apart: gap } = TextPlace.at(UNIT).moved(60, 180).shown(
+      [22, kern(-42949672960), 20, kern(42949672960), 22], [true, false, true, false, true], 1, 0, false,
+    );
+    expect(gap).toBeGreaterThan(20);
+    const { apart: plain, place } = TextPlace.at(UNIT).moved(60, 180).shown([22, kern(-50), 20, kern(30), 22], [true, false, true, false, true], 1, 0, false);
+    expect(plain).toBeLessThan(1e-4);
+    // The place moves on by what was shown.
+    expect(place.shown([10], [true], 1, 0, false).apart).toBeLessThan(1e-4);
+  });
+
+  it('measures through the text matrix, and takes a font written downwards', () => {
+    expect(apart([[4294967167, 0], [-4294967040, 180]], [0.001, 0, 0, 0.001, 0, 0])).toBeCloseTo(0.127, 6);
+    const down = TextPlace.at(UNIT).moved(100, 16777217).shown([1000, 1000], [true, true], 1, 0, true);
+    expect(down.apart).toBeLessThanOrEqual(1);
   });
 });
