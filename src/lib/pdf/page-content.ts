@@ -32,7 +32,8 @@
  * either (content-lexer.ts); a page's own content is ended with an `n`
  * instead (END_PATH).
  *
- * The other checks that read content read it here too: the colour
+ * The other checks that read content read it here too: how many operators
+ * pdf.js would run in all (`assertContentRunBounded`), the colour
  * operators of every stream, followed from page to form in the colour
  * state each runs in (`assertColourOperandsAgree`), and, for
  * stream-data-check.ts, the list of content streams (`contentStreamsOf`).
@@ -750,6 +751,90 @@ export function assertShadingBackgroundsAgree(doc: PDFDocument, content: CopyCon
         throw new ResourceDrawError('Content paints with sh a shading whose /Background viewers paint differently');
       }
     }
+  }
+}
+
+/**
+ * The most operators pdf.js may run for the pages of one copy, the forms
+ * each runs counted every time it runs them. pdf.js keeps one list of a
+ * page's operators with every form written out in line: about three
+ * million a second to build, and no list at all past some hundred million,
+ * where its evaluator throws out of reach and the page's operator list
+ * never settles. Real pages run thousands; a set of dense drawings some
+ * millions.
+ */
+export const MAX_RUN_OPERATORS = 32_000_000;
+
+/**
+ * Throws `PdfComplexityError` when pdf.js would run more than
+ * MAX_RUN_OPERATORS operators for `doc`'s pages: each page's own, and for
+ * every `Do` those of the form it names, for every `gs` those of the soft
+ * mask's /G its ExtGState carries, and once for each pattern a stream sets
+ * those of its cell, all followed in turn against the resources each is
+ * run against. A few kilobytes can ask for any number: a form of a million
+ * `q Q` pairs, which deflate to nothing, drawn 64 times is 128 million
+ * operators, on which pdf.js spent half a minute and then stopped
+ * answering, so the copy check ended only at the job's time limit. Such a
+ * copy is now refused as too complex before pdf.js is given it.
+ *
+ * Reads every stream it follows (through `content`, so once between the
+ * checks): bound it with `withPdfDecodeBudget`. A stream that cannot be
+ * read counts for nothing here; `assertGraphicsStateBalanced` refuses it.
+ */
+export function assertContentRunBounded(doc: PDFDocument, content: CopyContent = new CopyContent(doc)): void {
+  const tooMany = (): never => {
+    throw new PdfComplexityError('seal_objects', `PDF pages run more than ${MAX_RUN_OPERATORS} operators`);
+  };
+  const ids = new Map<unknown, number>();
+  const id = (value: unknown): number => {
+    let n = ids.get(value);
+    if (n === undefined) ids.set(value, (n = ids.size));
+    return n;
+  };
+  const costs = new Map<string, number>();
+  const running = new Set<string>();
+  const cost = (target: ContentTarget, resources: PDFDict | undefined, depth: number): number => {
+    const key = `${id(target)}|${id(resources)}`;
+    const known = costs.get(key);
+    if (known !== undefined) return known;
+    // A stream that runs itself: pdf.js follows it no further than this either.
+    if (running.has(key) || depth > MAX_COLOUR_DEPTH) return 0;
+    const facts = content.factsOf(target);
+    if (!facts) return 0;
+    running.add(key);
+    const entry = (category: string, name: string): PDFObject | undefined => {
+      const dict = resources?.lookup(PDFName.of(category));
+      return isPlainDict(dict) ? doc.context.lookup(dict.get(PDFName.of(name))) : undefined;
+    };
+    const own = (stream: PDFStream): PDFDict | undefined => {
+      const value = stream.dict.lookup(RESOURCES);
+      return isPlainDict(value) ? value : resources;
+    };
+    let total = facts.operatorCount;
+    for (const [run, times] of facts.runs) {
+      const [operator, name] = run.split(' ', 2) as [string, string];
+      let stream: PDFObject | undefined;
+      if (operator === 'Do') {
+        stream = entry('XObject', name);
+        if (!(stream instanceof PDFStream) || stream.dict.lookup(SUBTYPE) !== PDFName.of('Form')) stream = undefined;
+      } else if (operator === 'gs') {
+        stream = softMaskGroup(doc, entry('ExtGState', name));
+      } else {
+        stream = entry('Pattern', name);
+        if (!(stream instanceof PDFStream) || !isTilingPattern(stream)) stream = undefined;
+      }
+      if (stream instanceof PDFStream) total += times * cost(stream, own(stream), depth + 1);
+      if (total > MAX_RUN_OPERATORS) tooMany();
+    }
+    running.delete(key);
+    costs.set(key, total);
+    return total;
+  };
+  let all = 0;
+  for (const page of doc.getPages()) {
+    const resources = page.node.lookup(RESOURCES);
+    all += cost(page.node, isPlainDict(resources) ? resources : undefined, 0);
+    if (all > MAX_RUN_OPERATORS) tooMany();
   }
 }
 

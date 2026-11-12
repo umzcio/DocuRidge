@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { deflateSync } from 'node:zlib';
 import { PDFDict, PDFDocument, PDFName, PDFRawStream, PDFRef, decodePDFRawStream } from 'pdf-lib';
-import { GraphicsStateError, assertGraphicsStateBalanced, isolatePageContents, joinedPageContents } from './page-content';
+import { canonicalizeUploadedPdf } from './canonicalize';
+import {
+  GraphicsStateError, MAX_RUN_OPERATORS, assertContentRunBounded, assertGraphicsStateBalanced, isolatePageContents, joinedPageContents,
+} from './page-content';
+import { PdfComplexityError } from './seal-limits';
 import { pageTreeLeaves } from './page-tree';
 
 async function doc(build: (doc: PDFDocument) => void): Promise<PDFDocument> {
@@ -363,5 +367,68 @@ describe('assertGraphicsStateBalanced', () => {
       page.node.set(PDFName.of('Contents'), d.context.register(d.context.stream('/Fx Do')));
     });
     expect(() => assertGraphicsStateBalanced(d)).toThrow(/decoded as pdf.js decodes it/);
+  });
+});
+
+describe('assertContentRunBounded', () => {
+  /** A page that draws, `draws` times, a form of `pairs` pairs of `q Q`; `via` says how the page reaches the form. */
+  async function repeated(pairs: number, draws: number, via: 'Do' | 'nested' | 'mask' | 'pattern' | 'pages' = 'Do'): Promise<PDFDocument> {
+    return doc((d) => {
+      const stream = (content: string, dict: Record<string, unknown>) => d.context.register(d.context.flateStream(content, dict as never));
+      const form = (content: string, resources: Record<string, unknown> = {}) =>
+        stream(content, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Resources: resources });
+      const body = form('q Q\n'.repeat(pairs));
+      const add = (content: string, resources: Record<string, unknown>) => {
+        const page = d.addPage([600, 800]);
+        page.node.set(PDFName.of('Contents'), stream(content, {}));
+        page.node.set(PDFName.of('Resources'), d.context.obj(resources as never));
+      };
+      if (via === 'Do') add('/F Do\n'.repeat(draws), { XObject: { F: body } });
+      // A form that draws the form ten times, drawn a tenth as often.
+      if (via === 'nested') add('/G Do\n'.repeat(draws / 10), { XObject: { G: form('/F Do\n'.repeat(10), { XObject: { F: body } }) } });
+      if (via === 'mask') {
+        const group = stream('q Q\n'.repeat(pairs), { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Group: { S: 'Transparency' } });
+        add('/GS0 gs\n'.repeat(draws), { ExtGState: { GS0: { Type: 'ExtGState', SMask: { S: 'Alpha', G: group } } } });
+      }
+      if (via === 'pattern') {
+        const cell = stream('q Q\n'.repeat(pairs), { PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 10, 10], XStep: 10, YStep: 10, Resources: {} });
+        add('/F Do\n'.repeat(draws), { XObject: { F: form('/Pattern cs /P0 scn /P0 scn', { Pattern: { P0: cell } }) } });
+      }
+      if (via === 'pages') for (let i = 0; i < draws; i++) add('/F Do', { XObject: { F: body } });
+    });
+  }
+  const refused = async (d: PDFDocument) => {
+    try {
+      assertContentRunBounded(d);
+    } catch (err) {
+      if (err instanceof PdfComplexityError) return true;
+      throw err;
+    }
+    return false;
+  };
+
+  it.each(['Do', 'nested', 'mask', 'pattern', 'pages'] as const)('refuses pages that run more operators than pdf.js can list, a form\'s counted each time it is run (%s)', async (via) => {
+    // 100,000 pairs are 200,000 operators, and 3 KB deflated; 200 runs of them are 40 million.
+    expect(200_000 * 200).toBeGreaterThan(MAX_RUN_OPERATORS);
+    expect(await refused(await repeated(100_000, 200, via))).toBe(true);
+    expect(await refused(await repeated(100_000, 100, via))).toBe(false);
+  });
+
+  it('counts a form that runs itself once', async () => {
+    const d = await doc((d2) => {
+      const ref = d2.context.nextRef();
+      d2.context.assign(ref, d2.context.flateStream('q Q /F Do /F Do', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 1, 1], Resources: { XObject: { F: ref } } } as never));
+      const page = d2.addPage([600, 800]);
+      page.node.set(PDFName.of('Contents'), d2.context.register(d2.context.stream('/F Do')));
+      page.node.set(PDFName.of('Resources'), d2.context.obj({ XObject: { F: ref } }));
+    });
+    expect(await refused(d)).toBe(false);
+  });
+
+  it('refuses such an upload as too complex, in the time the count takes', async () => {
+    const bytes = await (await repeated(1_000_000, 64)).save({ useObjectStreams: false });
+    const start = performance.now();
+    expect(await canonicalizeUploadedPdf(bytes)).toEqual({ ok: false, key: 'pdf_too_complex' });
+    expect(performance.now() - start).toBeLessThan(10_000);
   });
 });

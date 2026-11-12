@@ -1821,6 +1821,14 @@ export interface ContentFacts {
   inlineImages: InlineImageRead[];
   /** The names the stream gives `sh`: the shadings it paints outright, not through a pattern. */
   shadingsPainted: Set<string>;
+  /** How many operators pdf.js runs in the stream. */
+  operatorCount: number;
+  /**
+   * What the stream runs besides its own operators, and how often: a `Do`
+   * or a `gs` by its name (`Do F`, `gs GS0`), and a pattern set as a colour
+   * (`scn P0`), whose cell pdf.js reads once for the stream.
+   */
+  runs: Map<string, number>;
 }
 
 /**
@@ -1856,6 +1864,8 @@ class FactsCollector {
   private readonly values: number[] = [];
   private readonly nameIndexes = new Map<string, number>();
   private textOpen = false;
+  private count = 0;
+  private readonly runs = new Map<string, number>();
 
   /** The reader the operators come from, which holds the inline images it has read. */
   reading(preprocessor: Preprocessor): void {
@@ -1872,6 +1882,8 @@ class FactsCollector {
       colour: { codes: this.codes, names: this.names, values: this.values },
       inlineImages: this.preprocessor?.inlineImages ?? [],
       shadingsPainted: this.shadingsPainted,
+      operatorCount: this.count,
+      runs: this.runs,
     };
   }
 
@@ -1890,8 +1902,14 @@ class FactsCollector {
 
   see(operator: string, operands: Value[]): void {
     this.operators.add(operator);
+    this.count++;
     const first = operands[0];
     const last = operands[operands.length - 1];
+    if ((operator === 'Do' || operator === 'gs') && first instanceof Name) {
+      this.runs.set(`${operator} ${first.name}`, (this.runs.get(`${operator} ${first.name}`) ?? 0) + 1);
+    } else if ((operator === 'scn' || operator === 'SCN') && last instanceof Name) {
+      this.runs.set(`scn ${last.name}`, 1);
+    }
     switch (operator) {
       case 'q':
         this.emit(COLOUR_SAVE, false, 0);

@@ -26,8 +26,9 @@
  *      programs, which are small;
  *   2. content: every content stream is decoded and lexed once
  *      (`CopyContent`, page-content.ts) for its graphics state and operands
- *      (content-lexer.ts), then for its colour operators and the shadings
- *      it paints, then for its
+ *      (content-lexer.ts), then for how many operators pdf.js would run in
+ *      all, then for its colour operators and the shadings it paints, then
+ *      for its
  *      inline images, whose data is read as both viewers read it
  *      (stream-data-check.ts);
  *   3. stream data: every other stream that is not an image, read both ways
@@ -63,7 +64,8 @@ import { sealedMaxParseObjects } from './page-tree';
 
 export { isCopyFault, type CopyCheckResult, type CopyFault } from './copy-fault';
 import {
-  CopyContent, GraphicsStateError, assertColourOperandsAgree, assertGraphicsStateBalanced, assertShadingBackgroundsAgree,
+  CopyContent, GraphicsStateError, assertColourOperandsAgree, assertContentRunBounded, assertGraphicsStateBalanced,
+  assertShadingBackgroundsAgree,
 } from './page-content';
 import { PdfjsContentError, assertPdfjsDrawsAllContent } from './pdfjs-content-check';
 import {
@@ -139,6 +141,7 @@ export async function assertCopyContentDrawsAlike(
   const content = new CopyContent(doc);
   await withPdfDecodeBudget(async () => {
     await step('graphics_state', async () => assertGraphicsStateBalanced(doc, content));
+    await step('stops_drawing', async () => assertContentRunBounded(doc, content));
     await step('draws_differently', async () => assertColourOperandsAgree(doc, content));
     await step('draws_differently', async () => assertShadingBackgroundsAgree(doc, content));
   });
