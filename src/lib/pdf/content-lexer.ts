@@ -1232,6 +1232,39 @@ function arrayOperandFault(operator: string, array: Value[]): string | undefined
 }
 
 /**
+ * What is wrong with the number `J`, `j`, `M` or `Tr` is given, or
+ * undefined when pdf.js and PDFium draw with it alike.
+ *
+ * pdf.js sets a canvas's line cap and join by name (`LINE_CAP_STYLES[v]`),
+ * which is undefined for anything but 0, 1 and 2, and hands it a miter
+ * limit as written; a canvas ignores a value it does not take (a miter
+ * limit of 0 or less among them) and keeps the one it had. PDFium takes
+ * the integer part of a cap or join, draws one past 2 as butt or miter,
+ * and takes any miter limit. `1.7 J` is a butt cap to the signer and a
+ * round one in Chrome (a dot of the line's width, drawn there alone),
+ * `1 J 5 J` the other way round.
+ *
+ * pdf.js fills and strokes text by `mode & 3` and adds it to the clip by
+ * `mode & 4`; PDFium ignores a `Tr` outside 0 to 7 and keeps the mode it
+ * had. `3 Tr 8 Tr` is filled text to the signer and invisible in Chrome,
+ * `11 Tr` the other way round.
+ */
+function operandValueFault(operator: string, operands: Value[]): string | undefined {
+  const value = operands[0] as number;
+  switch (operator) {
+    case 'J':
+    case 'j':
+      return value === 0 || value === 1 || value === 2 ? undefined : 'A line cap or join that is not 0, 1 or 2';
+    case 'M':
+      return value > 0 ? undefined : 'A miter limit that is not above 0';
+    case 'Tr':
+      return Number.isInteger(value) && value >= 0 && value <= 7 ? undefined : 'A text rendering mode that is not a whole number from 0 to 7';
+    default:
+      return undefined;
+  }
+}
+
+/**
  * EvaluatorPreprocessor.read: the next operator pdf.js runs, or undefined at
  * the end. It stops (`Stop`) wherever pdf.js pairs operands with an operator
  * otherwise than PDFium, which starts every keyword with the operands since
@@ -1256,7 +1289,10 @@ function arrayOperandFault(operator: string, array: Value[]): string | undefined
  *   - a `null` among the operands, which pdf.js drops and PDFium counts
  *     (`1 null g` is `1 g` to pdf.js, and `g` of a null, 0, to PDFium);
  *   - an array for `TJ` or `d` that holds what the two read differently
- *     (`arrayOperandFault`).
+ *     (`arrayOperandFault`);
+ *   - a number for `J`, `j`, `M` or `Tr` that the canvas pdf.js draws on
+ *     does not take, or that pdf.js masks and PDFium ignores
+ *     (`operandValueFault`).
  *
  * The colour operators that take a varying number of operands (`sc`, `scn`
  * and their stroking forms) are returned with whatever they were given.
@@ -1293,6 +1329,8 @@ class Preprocessor {
             const fault = arrayOperandFault(obj.cmd, operands[0] as Value[]);
             if (fault) throw new Stop(fault);
           }
+          const value = operandValueFault(obj.cmd, operands);
+          if (value) throw new Stop(value);
         }
         return { operator: obj.cmd, operands };
       }

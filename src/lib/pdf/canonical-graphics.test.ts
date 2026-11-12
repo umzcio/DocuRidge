@@ -9,7 +9,7 @@
  * rendered here; the refusal is what is pinned.
  */
 import { describe, expect, it } from 'vitest';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFString } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import {
   PDFJS_TILING_PATTERN_DROPPED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings,
@@ -881,5 +881,65 @@ describe('a soft mask set inside a text object may not run a text object of its 
     }));
     const { bytes } = ok(await canonicalizeUploadedPdf(original));
     expect(clipped(await squareInk(bytes))).toBe(true);
+  });
+});
+
+describe('graphics state values the canvas ignores and PDFium takes are refused', () => {
+  // A zero-length line 200 units wide: a dot of that width under a round
+  // cap, nothing under a butt one.
+  const dot = '0 G 200 w 200 200 m 200 200 l S';
+  const state = (entries: Record<string, unknown>, content: string): ((doc: PDFDocument) => Scene) => () => ({
+    content, resources: { ExtGState: { GS0: { Type: 'ExtGState', ...entries } } },
+  });
+  const text = (operators: string): ((doc: PDFDocument) => Scene) => (doc) => ({
+    content: `BT ${operators} /F1 260 Tf 110 110 Td (H) Tj ET`, resources: { Font: { F1: helvetica(doc) } },
+  });
+
+  // Each of these drew the square, or left it empty, in one viewer alone.
+  it.each<[string, (doc: PDFDocument) => Scene]>([
+    ['/ca -1 under a white cover, which the canvas ignores and PDFium reads as 0', state({ ca: -1 }, `${BLACK_SQUARE} /GS0 gs ${WHITE_SQUARE}`)],
+    ['/ca as a name', state({ ca: 'x' }, `${BLACK_SQUARE} /GS0 gs ${WHITE_SQUARE}`)],
+    ['/CA -1 on a stroke', state({ CA: -1 }, '/GS0 gs 0 G 200 w 100 200 m 300 200 l S')],
+    ['/BM [/Foo /Multiply], which multiplies in pdf.js alone', state({ BM: ['Foo', 'Multiply'] }, `${BLACK_SQUARE} /GS0 gs ${WHITE_SQUARE}`)],
+    ['/BM (Multiply), which multiplies in PDFium alone', (doc) => state({ BM: PDFString.of('Multiply') }, `${BLACK_SQUARE} /GS0 gs ${WHITE_SQUARE}`)(doc)],
+    ['/BM [7 0 R], which pdf.js passes over', (doc) => state({ BM: [objectRef(doc, PDFName.of('Multiply'))] }, `${BLACK_SQUARE} /GS0 gs ${WHITE_SQUARE}`)(doc)],
+    ['/LC 1.7, a round cap in PDFium alone', state({ LC: 1.7 }, `/GS0 gs ${dot}`)],
+    ['/LC /x after a round cap, which only the canvas keeps', state({ LC: 'x' }, `1 J /GS0 gs ${dot}`)],
+    ['/LW /x after a wide line, a hairline in PDFium alone', state({ LW: 'x' }, '0 G 200 w /GS0 gs 100 200 m 300 200 l S')],
+    ['/ML 0, which only PDFium takes', state({ ML: 0 }, '/GS0 gs 0 G 40 w 100 100 m 250 140 l 100 180 l S')],
+  ])('refuses %s, at upload and at every seal', async (_name, build) => {
+    const attack = await scenePdf(build);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await olderCopy(attack), true)).toBe(true);
+    expect(await sealRefuses(await olderCopy(attack))).toBe(true);
+  });
+
+  it.each<[string, (doc: PDFDocument) => Scene]>([
+    ['`1.7 J`, a round cap in PDFium alone', () => ({ content: `1.7 J ${dot}`, resources: {} })],
+    ['`1 J 5 J`, a round cap in pdf.js alone', () => ({ content: `1 J 5 J ${dot}`, resources: {} })],
+    ['`1 J -1 J`', () => ({ content: `1 J -1 J ${dot}`, resources: {} })],
+    ['`1 j 5 j`', () => ({ content: '1 j 5 j 0 G 100 w 100 150 m 250 150 l 250 300 l S', resources: {} })],
+    ['`0 M`, which only PDFium takes', () => ({ content: '0 M 0 G 40 w 100 100 m 250 140 l 100 180 l S', resources: {} })],
+    ['`3 Tr 8 Tr`, filled text in pdf.js and invisible text in PDFium', text('3 Tr 8 Tr')],
+    ['`11 Tr`, invisible text in pdf.js and filled text in PDFium', text('11 Tr')],
+    ['`9 Tr`', text('9 Tr')],
+  ])('refuses %s, at upload and where an older copy is sealed', async (_name, build) => {
+    const attack = await scenePdf(build);
+    expect(await canonicalizeUploadedPdf(attack)).toEqual(REFUSED);
+    expect(await sealRefuses(await olderCopy(attack))).toBe(true);
+  });
+
+  it('accepts the values both take, and draws with them', async () => {
+    const opaque = ok(await upload(state({ ca: 1, CA: 0.5, BM: 'Normal', LC: 1, LJ: 1, LW: 2, ML: 10 }, `/GS0 gs ${BLACK_SQUARE}`)));
+    expect(await squareInk(opaque.bytes)).toBeGreaterThan(0.9);
+    const clear = ok(await upload(state({ ca: 0 }, `/GS0 gs ${BLACK_SQUARE}`)));
+    expect(await squareInk(clear.bytes)).toBe(0);
+    const multiplied = ok(await upload(state({ BM: ['Multiply'] }, `${BLACK_SQUARE} /GS0 gs ${WHITE_SQUARE}`)));
+    expect(await squareInk(multiplied.bytes)).toBeGreaterThan(0.9);
+    const round = ok(await upload(() => ({ content: `1 J 1 j 4 M ${dot}`, resources: {} })));
+    expect(await squareInk(round.bytes)).toBeGreaterThan(0.7);
+    const shown = ok(await upload(text('0 Tr')));
+    expect(await squareInk(shown.bytes)).toBeGreaterThan(0.2);
+    expect(await squareInk(ok(await upload(text('3 Tr'))).bytes)).toBe(0);
   });
 });

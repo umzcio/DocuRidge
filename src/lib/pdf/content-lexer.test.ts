@@ -529,6 +529,26 @@ describe('operands pdf.js and PDFium pair with operators differently are unreada
     expect(balance('[3 2] 0 d [] 0 d [0.5] 1 d [0 4] 0 d [2 1 4] 3 d')).toBe('balanced');
   });
 
+  it('refuses a line cap, a line join, a miter limit or a text rendering mode the canvas does not take', () => {
+    // pdf.js sets `ctx.lineCap = LINE_CAP_STYLES[v]`, undefined for anything
+    // but 0, 1 and 2, so the canvas keeps the cap it had; PDFium takes the
+    // integer part and draws a cap past 2 as butt. `1.7 J` is a butt cap to
+    // the signer and a round one in Chrome, `1 J 5 J` the other way round.
+    // A join goes the same way, and a miter limit of 0 or less, which the
+    // canvas ignores and PDFium takes.
+    for (const content of ['1.7 J', '1 J 5 J', '1 J -1 J', '3 J', '0.5 J', '1.7 j', '1 j 5 j', '2 j -1 j', '2.5 j', '10 M 0 M', '-1 M']) {
+      expect(balance(content)).toBe('unreadable');
+    }
+    // pdf.js fills and strokes by `mode & 3` and clips by `mode & 4`;
+    // PDFium ignores a mode outside 0 to 7 and keeps the one it had.
+    // `3 Tr 8 Tr` shows the text to the signer alone, `11 Tr` in Chrome alone.
+    for (const content of ['BT 3 Tr 8 Tr ET', 'BT 11 Tr ET', 'BT 0 Tr 15 Tr ET', 'BT 9 Tr ET', 'BT -1 Tr ET', 'BT 0.5 Tr ET', 'BT 2.5 Tr ET', '8 Tr']) {
+      expect(balance(content)).toBe('unreadable');
+    }
+    expect(balance('0 J 1 J 2 J 1.0 J 0 j 1 j 2 j 2.0 j 1 M 10 M 0.5 M 3.86 M')).toBe('balanced');
+    expect(balance('BT 0 Tr 1 Tr 2 Tr 3 Tr 3.0 Tr ET')).toBe('balanced');
+  });
+
   it('refuses a null among the operands, which pdf.js drops and PDFium counts', () => {
     // `1 null g` is `1 g` to pdf.js and `g` of a null, 0, to PDFium.
     expect(balance('0 g 1 null g')).toBe('unreadable');
