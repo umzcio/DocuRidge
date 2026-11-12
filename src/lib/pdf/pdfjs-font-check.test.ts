@@ -455,6 +455,45 @@ describe('painting under a clip of text in a font pdf.js has no outlines for is 
     expect(result).toMatchObject(accepted);
   });
 
+  // pdf.js adds a glyph to the clip only when it has one for the code. A
+  // text object that shows nothing else sets no clip at all in pdf.js,
+  // where PDFium and poppler clip to the outlines they have, which are
+  // empty: everything painted next shows on the signing page alone.
+  describe('and so is painting under a clip of text pdf.js has no glyph to add to', () => {
+    // A simple TrueType font: `A` a rectangle, the space a glyph with no outline, `Z` not mapped (glyph 0 is empty too).
+    const spaced: Fonts = (doc) => ({
+      Font: { F1: simpleTrueTypeFont(doc, trueTypeFont([EMPTY, trueTypeBox(), EMPTY], { cmap: { 32: 2, 65: 1 } })) },
+    });
+    const SQUARE = '0 g 100 500 200 200 re f';
+
+    it.each([
+      ['a space, which pdf.js unmaps in every TrueType font', `q BT 7 Tr /F1 50 Tf 100 100 Td ( ) Tj ET ${SQUARE} Q`],
+      ['a code the font does not map', `q BT 7 Tr /F1 50 Tf 100 100 Td (Z) Tj ET ${SQUARE} Q`],
+      ['in a mode that fills and clips', `q BT 4 Tr /F1 50 Tf 100 100 Td ( ) Tj ET ${SQUARE} Q`],
+      ['several such codes, with moves between them', `q BT 7 Tr /F1 50 Tf 100 100 Td [( ) -200 (Z ) 30] TJ ET ${SQUARE} Q`],
+      ['in a text object after one that did clip', `q BT 7 Tr /F1 5000 Tf -1000 -1000 Td (A) Tj ET BT /F1 50 Tf ( ) Tj ET ${SQUARE} Q`],
+      ['a glyph shown at a size of 0, which pdf.js does not show at all', `q BT 7 Tr /F1 0 Tf 100 100 Td (A) Tj ET ${SQUARE} Q`],
+      ['inside a form', '/Fx Do'],
+    ])('%s', async (_name, content) => {
+      const result = await verdict(content, (doc) => ({
+        ...spaced(doc),
+        XObject: { Fx: fontPageStream(doc, `BT 7 Tr /F1 50 Tf 100 100 Td ( ) Tj ET ${SQUARE}`, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Resources: spaced(doc) }) },
+      }));
+      expect(result).toMatchObject({ kind: 'clip_text_without_outlines', ...refused });
+    });
+
+    it.each([
+      ['a glyph pdf.js has, which both clip to', `q BT 7 Tr /F1 50 Tf 100 100 Td (A) Tj ET ${SQUARE} Q`],
+      ['a space beside such a glyph', `q BT 7 Tr /F1 50 Tf 100 100 Td ( A ) Tj ET ${SQUARE} Q`],
+      ['a space in one show and the glyph in the next of the same text object', `q BT 7 Tr /F1 50 Tf 100 100 Td ( ) Tj (A) Tj ET ${SQUARE} Q`],
+      ['a space shown as a clip that is dropped before anything is painted', `q BT 7 Tr /F1 50 Tf 100 100 Td ( ) Tj ET Q ${SQUARE}`],
+      ['no text at all, an empty string, or moves alone, which no viewer clips to', `q BT 7 Tr /F1 50 Tf 100 100 Td () Tj [100] TJ ET ${SQUARE} Q`],
+      ['a space that fills, in a text object of its own', `q BT 7 Tr /F1 50 Tf 100 100 Td (A) Tj ET BT 0 Tr ( ) Tj ET ${SQUARE} Q`],
+    ])('accepts %s', async (_name, content) => {
+      expect(await verdict(content, spaced)).toMatchObject(accepted);
+    });
+  });
+
   it('with the font set by an ExtGState', async () => {
     const result = await verdict('q /G1 gs BT 7 Tr 1 0 0 1 20 200 Tm (W) Tj ET 0 0 600 800 re f Q', (doc) => ({
       ExtGState: { G1: { Type: 'ExtGState', Font: [helveticaFont(doc), 600] } },

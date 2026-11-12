@@ -197,7 +197,7 @@ const PDFJS_CONTENT_ERRORS: Record<PdfjsContentError['kind'], string> = {
   font_operands_short: 'pdf.js cuts short or empties a glyph whose charstring other viewers draw',
   font_glyph_differs: 'pdf.js draws a glyph otherwise than its font program does in other viewers',
   font_glyph_unreadable: 'a glyph pdf.js draws cannot be compared with its font program',
-  clip_text_without_outlines: 'pdf.js clips to text in a font it has no outlines for',
+  clip_text_without_outlines: 'pdf.js clips to text it has no outlines for otherwise than other viewers do',
 };
 
 /** What `assertPdfjsDrawsAllContent` reports for an uncoloured pattern painted with no colour. */
@@ -227,7 +227,8 @@ export const PDFJS_UNCOLOURED_PATTERN_WITHOUT_COLOUR = 'an uncoloured (/PaintTyp
  * draw from differently (pdfjs-font-check.ts): a shown glyph whose outline
  * in pdf.js is not the embedded program's, or cannot be compared with it;
  * a CFF charstring pdf.js cuts short for want of operands; text shown in a
- * clipping mode in a font pdf.js has no outlines for.
+ * clipping mode in a font pdf.js has no outlines for, or of codes it has
+ * no glyph for.
  */
 export async function assertPdfjsDrawsAllContent(bytes: Uint8Array, doc: PDFDocument): Promise<void> {
   const { warnings, uncolouredWithoutColour, sizedImages, fontFinding } = await runPdfjs(bytes, doc);

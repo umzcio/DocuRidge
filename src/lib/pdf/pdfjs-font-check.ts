@@ -86,7 +86,13 @@
  * is painted next, up to the `Q` that drops the clip, shows in one viewer
  * only. So the copy is refused (`clip_text_without_outlines`) when anything
  * is painted while such a clip is in force: from the `ET` that closes the
- * text object to the restore of the graphics state it closed in. A clip
+ * text object to the restore of the graphics state it closed in. The same
+ * holds, the other way round, for a text object whose clipping text is all
+ * codes pdf.js has no glyph for, in a font it does have outlines for (a
+ * space, which it unmaps in every TrueType font, or a code the font does
+ * not map), or is shown at a size of 0: pdf.js adds nothing to its clip
+ * and so sets none, where the other viewers clip to the empty outlines
+ * they have and paint nothing more. A clip
  * nothing is painted under changes no viewer's page, and is accepted:
  * fpdf2 and PyMuPDF write `q BT 7 Tr (...) Tj ET Q` for text asked for in
  * a clipping mode and never used as a clip. For a Type3 font the viewers
@@ -255,11 +261,32 @@ interface Probe {
 /** The text and colour state the rules follow through an operator list. */
 interface TextState {
   font: string | null;
+  /** The font size, as `Tf` or an ExtGState gave it; unknown (not 0) before either. */
+  size: number;
   mode: unknown;
   patternFill: boolean;
   patternStroke: boolean;
-  /** A clip of text pdf.js had no outlines for is in force: it clips to nothing, other viewers to glyphs. */
+  /**
+   * A clip pdf.js and other viewers set differently is in force: of text
+   * pdf.js had no outlines for (it clips to nothing, other viewers to
+   * glyphs), or of text it had no glyph to add to (it does not clip at
+   * all, other viewers clip everything away).
+   */
   emptyClip: boolean;
+}
+
+/**
+ * What the text object being read has shown as a clip. pdf.js holds such
+ * text for the whole canvas, not in the graphics state, and clips to it at
+ * the next `ET`: to nothing when a font had no outlines (`emptyClip`), and
+ * not at all when it added no glyph (`shown` and not `added`).
+ */
+interface PendingClip {
+  emptyClip: boolean;
+  /** A glyph was shown in a clipping mode, in a font pdf.js has outlines for. */
+  shown: boolean;
+  /** pdf.js added one of them to its clip: a code it has a glyph for, at a size other than 0. */
+  added: boolean;
 }
 
 /**
@@ -551,34 +578,34 @@ export class PdfjsFontCheck {
    */
   private readList(objs: CommonObjs, list: OperatorListIR, patterned: boolean): void {
     const { ops } = this;
-    let state: TextState = { font: null, mode: 0, patternFill: patterned, patternStroke: patterned, emptyClip: false };
+    let state: TextState = { font: null, size: NaN, mode: 0, patternFill: patterned, patternStroke: patterned, emptyClip: false };
     const stack: TextState[] = [];
-    // Text shown as a clip in a font without outlines, in a text object
-    // still open. pdf.js holds such text for the whole canvas, not in the
-    // graphics state, and clips to it at the next `ET`.
-    const pending = { emptyClip: false };
+    // Text shown as a clip in the text object still open.
+    const pending: PendingClip = { emptyClip: false, shown: false, added: false };
     for (let i = 0; i < list.fnArray.length; i++) {
       const fn = list.fnArray[i]!;
       const args = list.argsArray[i] as unknown[] | null;
       if (state.emptyClip && !this.notPainting.has(fn) && !(this.showOps.has(fn) && (state.mode === 3 || state.mode === 7))) {
-        this.find('clip_text_without_outlines', 'content painted under a clip of text shown in a font pdf.js has no outlines for');
+        this.find('clip_text_without_outlines', 'content painted under a clip of text pdf.js has no outlines to clip to');
         return;
       }
       if (fn === ops.endText) {
-        if (pending.emptyClip) state.emptyClip = true;
-        pending.emptyClip = false;
+        if (pending.emptyClip || (pending.shown && !pending.added)) state.emptyClip = true;
+        pending.emptyClip = pending.shown = pending.added = false;
       } else if (fn === ops.save || fn === ops.paintFormXObjectBegin) {
         stack.push({ ...state });
       } else if (fn === ops.restore || fn === ops.paintFormXObjectEnd) {
         state = stack.pop() ?? state;
       } else if (fn === ops.setFont) {
         state.font = typeof args?.[0] === 'string' ? args[0] : null;
+        state.size = typeof args?.[1] === 'number' ? args[1] : NaN;
       } else if (fn === ops.setTextRenderingMode) {
         state.mode = args?.[0];
       } else if (fn === ops.setGState) {
         for (const entry of (args?.[0] as unknown[] | undefined) ?? []) {
           if (Array.isArray(entry) && entry[0] === 'Font' && Array.isArray(entry[1])) {
             state.font = typeof entry[1][0] === 'string' ? entry[1][0] : null;
+            state.size = typeof entry[1][1] === 'number' ? entry[1][1] : NaN;
           }
         }
       } else if (fn === ops.setFillColorN || fn === ops.setStrokeColorN) {
@@ -592,13 +619,20 @@ export class PdfjsFontCheck {
       } else if (fn === ops.setStrokeRGBColor || fn === ops.setStrokeTransparent) {
         state.patternStroke = false;
       } else if (this.showOps.has(fn)) {
-        if (this.readText(objs, state, Array.isArray(args?.[0]) ? args[0] as unknown[] : [])) pending.emptyClip = true;
+        if (this.readText(objs, state, Array.isArray(args?.[0]) ? args[0] as unknown[] : [], pending)) pending.emptyClip = true;
       }
     }
   }
 
-  /** Note the glyphs one text operator shows; true when they are a clip pdf.js has no outlines for. */
-  private readText(objs: CommonObjs, state: TextState, shown: unknown[]): boolean {
+  /**
+   * Note the glyphs one text operator shows; true when they are a clip
+   * pdf.js has no outlines for. In a font it has outlines for, `pending`
+   * is told whether a glyph was shown as a clip and whether pdf.js added
+   * one to its clip: it adds a glyph it has for the code (`isInFont`), and
+   * shows nothing at all at a font size of 0, where other viewers clip to
+   * whatever the font program gives the code, an empty outline included.
+   */
+  private readText(objs: CommonObjs, state: TextState, shown: unknown[], pending: PendingClip): boolean {
     const name = state.font;
     const value = name !== null && objs.has(name) ? objs.get(name) : null;
     const font = value !== null && typeof value === 'object' ? value as PdfjsFont : null;
@@ -635,6 +669,10 @@ export class PdfjsFontCheck {
       }
       if (asPath) noted.asPath = true;
       else noted.asText = true;
+      if (clips) {
+        pending.shown = true;
+        if (glyph.isInFont && state.size !== 0) pending.added = true;
+      }
     }
     return false;
   }
