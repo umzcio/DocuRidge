@@ -225,6 +225,31 @@ describe('lzwReadsAlike: PDFium\'s reading against pdf.js\'s', () => {
   });
 });
 
+describe('lzwReadsAlike compares every byte, though it rebuilds no string', () => {
+  // Each code's string is compared with the place in pdf.js's bytes where
+  // the same string was last put out, not byte by byte from the table: a
+  // byte that differs anywhere must still be found.
+  it.each([0, 1] as const)('finds one changed byte wherever it stands (/EarlyChange %i)', (early) => {
+    // Long runs, so codes stand for long strings and for the string being defined; then text.
+    const raw = new Uint8Array(40_000);
+    raw.fill(7, 0, 9000);
+    for (let i = 9000; i < 20_000; i++) raw[i] = (i % 3) + 65;
+    for (let i = 20_000; i < raw.length; i++) raw[i] = (i * 2654435761) >>> 24;
+    const data = lzwEncoded(raw, early);
+    expect(lzwReadsAlike(data, early, raw, true)).toMatchObject({ alike: true, bytes: raw.length });
+    for (const at of [0, 1, 2, 3, 255, 256, 257, 4095, 4096, 8999, 9000, 9001, 12_345, 19_999, 20_000, 33_333, raw.length - 2, raw.length - 1]) {
+      const changed = raw.slice();
+      changed[at] = changed[at]! ^ 1;
+      expect(lzwReadsAlike(data, early, changed, true).alike).toBe(false);
+      expect(lzwReadsAlike(data, early, changed.subarray(0, at + 1), false).alike).toBe(false);
+      // Past what is compared, a difference is not looked for.
+      expect(lzwReadsAlike(data, early, changed.subarray(0, at), false).alike).toBe(true);
+    }
+    expect(lzwReadsAlike(data, early, raw.subarray(0, raw.length - 1), true).alike).toBe(false);
+    expect(lzwReadsAlike(data, early, new Uint8Array([...raw, 0]), true).alike).toBe(false);
+  });
+});
+
 describe('lzwReadsAlike reads to the end of the data, however much of it is compared', () => {
   // PDFium decodes a whole LZW stream before it draws from it, and on a
   // fault anywhere draws from the stored bytes: an image whose first bytes

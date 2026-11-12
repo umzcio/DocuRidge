@@ -305,17 +305,14 @@ const LZW_TABLE = 4096;
  * `early`, and a full table stays at twelve bits.
  */
 export function lzwReadsAlike(data: Uint8Array, early: 0 | 1, expected: Uint8Array, whole: boolean): LzwReading {
-  const prefix = new Uint16Array(LZW_TABLE);
-  const suffix = new Uint8Array(LZW_TABLE);
-  const lengths = new Uint16Array(LZW_TABLE);
-  // The first byte of each entry's string: what the entry after it ends with.
-  const firsts = new Uint8Array(LZW_TABLE);
-  for (let i = 0; i < 256; i++) {
-    suffix[i] = i;
-    firsts[i] = i;
-    lengths[i] = 1;
-  }
-  const stack = new Uint8Array(LZW_TABLE + 1);
+  const lengths = new Uint16Array(LZW_TABLE).fill(1, 0, 256);
+  // Where in `expected` each entry's string was last put out. A string is
+  // not rebuilt from the table to be compared: once the bytes before it
+  // have matched, it is the bytes `expected` holds there, and comparing
+  // the two places is one pass over memory, where rebuilding it is two (a
+  // page Ghostscript flattens for PDF 1.1 is one LZW image of 145 MB).
+  const starts = new Float64Array(LZW_TABLE);
+  const pdfjs = Buffer.from(expected.buffer, expected.byteOffset, expected.length);
   const bits = data.length * 8;
   let position = 0;
   let width = 9;
@@ -346,32 +343,26 @@ export function lzwReadsAlike(data: Uint8Array, early: 0 | 1, expected: Uint8Arr
     // The string the code stands for: an entry, or the one being defined
     // (the previous string and its own first byte).
     let length: number;
-    let first: number;
     if (code < 256 || code < next) {
       length = lengths[code]!;
-      first = firsts[code]!;
     } else if (code === next && previous >= 0) {
       length = lengths[previous]! + 1;
-      first = firsts[previous]!;
     } else {
       return differs();
     }
     // Past `expected`, without `whole`, only the codes are followed.
     const compared = whole || matched < expected.length;
-    if (compared) {
-      if (code < next) {
-        for (let i = length - 1, c = code; i >= 0; i--, c = prefix[c]!) stack[i] = suffix[c]!;
-      } else {
-        for (let i = length - 2, c = previous; i >= 0; i--, c = prefix[c]!) stack[i] = suffix[c]!;
-        stack[length - 1] = first;
-      }
-    }
+    // Where the string's bytes stand in `expected` already: an entry's
+    // where it was defined, and the one being defined where the previous
+    // string was just put out, which it repeats with that string's first
+    // byte after it (the two places overlap, and the comparison of each
+    // byte with the one `length - 1` before it is that string).
+    const from = code < 256 ? -1 : code < next ? starts[code]! : matched - (length - 1);
     if (previous >= 0) {
       if (next < LZW_TABLE) {
-        prefix[next] = previous;
-        suffix[next] = first;
-        firsts[next] = firsts[previous]!;
         lengths[next] = lengths[previous]! + 1;
+        // The previous string, and after it the first byte of this one.
+        starts[next] = matched - lengths[previous]!;
       }
       next++;
       const entries = next + early;
@@ -383,7 +374,13 @@ export function lzwReadsAlike(data: Uint8Array, early: 0 | 1, expected: Uint8Arr
     bytes += length;
     if (!compared) continue;
     const take = Math.min(length, expected.length - matched);
-    for (let i = 0; i < take; i++) if (stack[i] !== expected[matched + i]) return differs();
+    if (from < 0) {
+      if (take > 0 && expected[matched] !== code) return differs();
+    } else if (take <= 16) {
+      for (let i = 0; i < take; i++) if (expected[from + i] !== expected[matched + i]) return differs();
+    } else if (pdfjs.compare(pdfjs, from, from + take, matched, matched + take) !== 0) {
+      return differs();
+    }
     matched += take;
     // More than pdf.js decodes.
     if (take < length && whole) return differs();
