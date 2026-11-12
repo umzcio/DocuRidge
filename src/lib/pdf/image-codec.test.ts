@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
 import { deflateSync } from 'node:zlib';
-import { PDFName } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFRawStream } from 'pdf-lib';
 import { canonicalizeUploadedPdf } from './canonicalize';
 import {
-  ccittFault, dctFault, faxDataReadsAsCoded, jpegFacts, jpxFacts, jpxFault, type CodecImage, type CodecParam, type JpxImage,
+  ccittFault, dctFault, faxDataReadsAsCoded, jbig2Fault, jpegFacts, jpxFacts, jpxFault, type CodecImage, type CodecParam, type JpxImage,
 } from './image-codec';
 import { SealedContentStructureError } from './page-tree';
 import { olderCopy, sealOne } from './__fixtures__/stored-copy';
@@ -301,6 +301,108 @@ describe('jpxFault', () => {
   });
 });
 
+// JBIG2 segments, as a PDF holds them: no file header, each segment its number, its type, the segments it refers to, its page and its data.
+const u32 = (value: number) => [(value >>> 24) & 255, (value >>> 16) & 255, (value >>> 8) & 255, value & 255];
+const jbSegment = (number: number, type: number, data: number[] | Uint8Array, over: { refs?: number[]; page?: number; referred?: number } = {}) =>
+  Uint8Array.from([...u32(number), type, over.referred ?? ((over.refs?.length ?? 0) << 5), ...(over.refs ?? []), over.page ?? 1, ...u32(data.length), ...data]);
+const jbPage = (width: number, height: number, flags = 0, striping = 0) => jbSegment(0, 48, [...u32(width), ...u32(height), ...u32(0), ...u32(0), flags, striping >> 8, striping & 255]);
+const jbRegion = (width: number, height: number, x = 0, y = 0, operator = 0) => [...u32(width), ...u32(height), ...u32(x), ...u32(y), operator];
+/** An immediate generic region of MMR data (FAX_G4 is 16 by 16). */
+const jbMmr = (data: Uint8Array = FAX_G4, region = jbRegion(16, 16), number = 1, type = 39) => jbSegment(number, type, [...region, 1, ...data]);
+/** One of arithmetic data, template 0 with its four nominal AT pixels unless `flags` and `at` say otherwise. */
+const NOMINAL_AT = [3, 0xff, 0xfd, 0xff, 2, 0xfe, 0xfe, 0xfe];
+const jbArith = (region = jbRegion(16, 16), flags = 0, at = NOMINAL_AT, number = 1) => jbSegment(number, 38, [...region, flags, ...at, 0x00, 0xff, 0xac]);
+const JB_END_OF_PAGE = jbSegment(9, 49, []);
+const JB_CONTROL = join([jbPage(16, 16), jbMmr(), JB_END_OF_PAGE]);
+
+describe('jbig2Fault', () => {
+  const image: CodecImage = { width: 16, height: 16, mask: false, bits: 1, components: 1 };
+  const symbols = (number: number, flags = 0, page = 0) => jbSegment(number, 0, [flags >> 8, flags & 255, ...NOMINAL_AT, ...u32(0), ...u32(0)], { page });
+  const text = (refs: number[], flags = 0, number = 5) => jbSegment(number, 6, [...jbRegion(16, 16), flags >> 8, flags & 255, ...u32(0)], { refs });
+  const patterns = (number: number) => jbSegment(number, 16, [0, 4, 4, ...u32(0)]);
+  const halftone = (refs: number[], flags = 0) => jbSegment(5, 22, [...jbRegion(16, 16), flags, ...u32(4), ...u32(4), ...u32(0), ...u32(0), 4, 0, 4, 0], { refs });
+
+  it.each<[string, Uint8Array, Uint8Array | undefined, CodecImage]>([
+    ['page information, an MMR region and the end of the page', JB_CONTROL, undefined, image],
+    ['page information and an arithmetic region and nothing after, as jbig2enc writes a page', join([jbPage(16, 16, 1), jbArith()]), undefined, image],
+    ['typical prediction, and the other templates with their one AT pixel', join([jbPage(16, 16), jbArith(jbRegion(16, 8), 8), jbArith(jbRegion(16, 8, 0, 8), 2, [3, 0xff], 2)]), undefined, image],
+    ['an image mask', JB_CONTROL, undefined, { ...image, mask: true }],
+    ['a page whose default pixel is black', join([jbPage(16, 16, 4), jbMmr()]), undefined, image],
+    ['an end of file after the end of the page', join([JB_CONTROL, jbSegment(10, 51, [])]), undefined, image],
+    ['two regions side by side', join([jbPage(16, 16), jbArith(jbRegion(8, 16)), jbArith(jbRegion(8, 16, 8, 0), 0, NOMINAL_AT, 2)]), undefined, image],
+    ['a text region over a symbol dictionary of the globals, as jbig2enc\'s symbol mode writes one', join([jbPage(16, 16), text([0])]), symbols(0), image],
+    ['a text region over a dictionary of its own page', join([jbPage(16, 16), symbols(3, 0, 1), text([3])]), undefined, image],
+    ['a halftone region over a pattern dictionary', join([jbPage(16, 16), patterns(3), halftone([3])]), undefined, image],
+    ['an extension segment and the end of a stripe on a page whose height is known', join([jbPage(16, 16, 0, 0x8010), jbSegment(1, 62, [0x20, 0, 0, 1, 0]), jbMmr(FAX_G4, jbRegion(16, 16), 2), jbSegment(3, 50, u32(15))]), undefined, image],
+    ['empty globals', JB_CONTROL, new Uint8Array(0), image],
+  ])('takes %s', (_name, data, globals, described) => {
+    expect(jbig2Fault(described, globals, data)).toBeUndefined();
+  });
+
+  it.each<[string, Uint8Array, Uint8Array | undefined | null, CodecImage]>([
+    // Each of these drew a black block in one viewer alone.
+    ['a region with the combination operator REPLACE, which pdf.js does not have', join([jbPage(16, 16, 0x40), jbMmr(FAX_G4, jbRegion(16, 16, 0, 0, 4))]), undefined, image],
+    ['one with XNOR', join([jbPage(16, 16, 0x40), jbMmr(FAX_G4, jbRegion(16, 16, 0, 0, 3))]), undefined, image],
+    ['a region\'s operator that the page does not let it use, which PDFium uses all the same', join([jbPage(16, 16), jbMmr(FAX_G4, jbRegion(16, 16, 0, 0, 2))]), undefined, image],
+    ['a page whose default operator is AND', join([jbPage(16, 16, 1 << 3), jbMmr()]), undefined, image],
+    ['a page whose default operator is XNOR', join([jbPage(16, 16, 3 << 3), jbMmr()]), undefined, image],
+    ['a segment of a reserved type', join([jbPage(16, 16), jbMmr(), jbSegment(2, 5, [0, 0, 0, 0])]), undefined, image],
+    ['a profiles segment, which pdf.js does not read', join([jbPage(16, 16), jbMmr(), jbSegment(2, 52, [0, 0, 0, 0])]), undefined, image],
+    ['an intermediate region', join([jbPage(16, 16), jbMmr(FAX_G4, jbRegion(16, 16), 1, 36)]), undefined, image],
+    ['a refinement region', join([jbPage(16, 16), jbMmr(), jbSegment(2, 42, [...jbRegion(16, 16), 0])]), undefined, image],
+    ['a page of unknown height, in stripes', join([jbPage(16, 0xffffffff, 0, 0x8010), jbMmr(), jbSegment(2, 50, u32(15))]), undefined, image],
+    ['a region that reaches past the page\'s right side, which pdf.js wraps onto the next row', join([jbPage(16, 16), jbMmr(FAX_G4, jbRegion(16, 16, 8, 0))]), undefined, image],
+    ['a region that reaches below the page', join([jbPage(16, 16), jbMmr(FAX_G4, jbRegion(16, 16, 0, 8))]), undefined, image],
+    ['a region placed at 0xffffff9c', join([jbPage(16, 16), jbMmr(FAX_G4, jbRegion(16, 16, 0xffffff9c, 0))]), undefined, image],
+    ['a page wider than the image\'s /Width', join([jbPage(24, 16), jbMmr()]), undefined, image],
+    ['a page lower than the image\'s /Height', join([jbPage(16, 8), jbMmr(FAX_G4, jbRegion(16, 8))]), undefined, image],
+    ['a second page', join([JB_CONTROL, jbSegment(10, 48, [...u32(16), ...u32(16), ...u32(0), ...u32(0), 0, 0, 0], { page: 2 }), jbMmr(FAX_G4, jbRegion(16, 16), 11)]), undefined, image],
+    ['no page information', jbMmr(), undefined, image],
+    ['a region ahead of the page information', join([jbMmr(FAX_G4, jbRegion(16, 16), 1), jbSegment(2, 48, [...u32(16), ...u32(16), ...u32(0), ...u32(0), 0, 0, 0])]), undefined, image],
+    ['page information in the globals, which only pdf.js draws from', jbMmr(), jbPage(16, 16), image],
+    ['a region in the globals', join([jbPage(16, 16)]), jbMmr(), image],
+    ['three components', JB_CONTROL, undefined, { ...image, components: 3 }],
+    ['eight bits a sample', JB_CONTROL, undefined, { ...image, bits: 8 }],
+    ['/JBIG2Globals that is no stream', JB_CONTROL, null, image],
+    // Segment headers the two read differently, or that end elsewhere than the data does.
+    ['a segment after the end of the page, which PDFium does not read', join([JB_CONTROL, jbMmr(FAX_G4, jbRegion(16, 16), 10)]), undefined, image],
+    ['bytes after the last segment', join([JB_CONTROL, Uint8Array.of(0x0a)]), undefined, image],
+    ['a segment after the end of the file', join([jbPage(16, 16), jbMmr(), jbSegment(10, 51, []), jbSegment(11, 49, [])]), undefined, image],
+    ['a segment cut short', JB_CONTROL.subarray(0, JB_CONTROL.length - 3), undefined, image],
+    ['a region of unknown length', join([jbPage(16, 16), Uint8Array.from([...u32(1), 38, 0, 1, ...u32(0xffffffff), ...jbRegion(16, 16), 0, ...NOMINAL_AT, 0xff, 0xac, ...u32(16)])]), undefined, image],
+    ['a header pdf.js reads as naming many segments and PDFium as none', join([jbPage(16, 16), jbSegment(1, 39, [...jbRegion(16, 16), 1, ...FAX_G4], { referred: 7 })]), undefined, image],
+    ['one that names seven segments, which only PDFium reads the long way', join([jbPage(16, 16), jbSegment(1, 39, [...jbRegion(16, 16), 1, ...FAX_G4], { referred: 0xe0 })]), undefined, image],
+    ['two symbol dictionaries of one number, of which PDFium draws from the first and pdf.js from the last', join([jbPage(16, 16), symbols(3, 0, 1), text([3])]), symbols(3), image],
+    ['a JBIG2 file\'s own header before the segments', join([Uint8Array.from([0x97, 0x4a, 0x42, 0x32, 0x0d, 0x0a, 0x1a, 0x0a, 1, 0, 0, 0, 1]), JB_CONTROL]), undefined, image],
+    // What a region's own header asks of a decoder only one has.
+    ['MMR data that is not the region\'s rows', join([jbPage(16, 16), jbMmr(FAX_G4.subarray(0, 6))]), undefined, image],
+    ['MMR data coded for another width', join([jbPage(24, 16), jbMmr(FAX_G4, jbRegion(24, 16))]), undefined, { ...image, width: 24 }],
+    ['a generic region with the extended template', join([jbPage(16, 16), jbArith(jbRegion(16, 16), 0x10)]), undefined, image],
+    ['an AT pixel on a row below the one being read', join([jbPage(16, 16), jbArith(jbRegion(16, 16), 0, [3, 1, 0xfd, 0xff, 2, 0xfe, 0xfe, 0xfe])]), undefined, image],
+    ['an AT pixel that is the pixel being read', join([jbPage(16, 16), jbArith(jbRegion(16, 16), 0, [0, 0, 0xfd, 0xff, 2, 0xfe, 0xfe, 0xfe])]), undefined, image],
+    ['a text region that names a segment there is none of', join([jbPage(16, 16), text([3])]), undefined, image],
+    ['a text region that names a region', join([jbPage(16, 16), jbMmr(), text([1])]), undefined, image],
+    ['a text region whose own operator is AND', join([jbPage(16, 16), text([0], 1 << 7)]), symbols(0), image],
+    ['a text region that refines with Huffman codes, which pdf.js does not', join([jbPage(16, 16), text([0], 3)]), symbols(0), image],
+    ['a symbol dictionary that does', join([jbPage(16, 16), text([0])]), symbols(0, 3), image],
+    ['a halftone region with no pattern dictionary', join([jbPage(16, 16), halftone([])]), undefined, image],
+    ['a halftone region that skips, which pdf.js does not', join([jbPage(16, 16), patterns(3), halftone([3], 8)]), undefined, image],
+    ['a halftone region whose own operator is XOR', join([jbPage(16, 16), patterns(3), halftone([3], 2 << 4)]), undefined, image],
+  ])('refuses %s', (_name, data, globals, described) => {
+    expect(jbig2Fault(described, globals, data)).toEqual(expect.any(String));
+  });
+});
+
+const jbig2 = (data: Uint8Array, dict: Record<string, unknown> = {}) =>
+  codecImagePdf(data, { BitsPerComponent: 1, ColorSpace: 'DeviceGray', Filter: 'JBIG2Decode', ...dict });
+/** A JBIG2 image whose /JBIG2Globals is a stream of `globals`. */
+async function jbig2Globals(data: Uint8Array, globals: Uint8Array): Promise<Uint8Array> {
+  const doc = await PDFDocument.load(await jbig2(data));
+  const image = doc.context.enumerateIndirectObjects().map(([, object]) => object).find((object) => object instanceof PDFRawStream && object.dict.has(PDFName.of('Width'))) as PDFRawStream;
+  image.dict.set(PDFName.of('DecodeParms'), doc.context.obj({ JBIG2Globals: doc.context.register(doc.context.stream(globals)) }));
+  return doc.save({ useObjectStreams: false, updateFieldAppearances: false });
+}
+
 describe('an upload whose image filter is handed something the viewers read differently', () => {
   const dct = (data: Uint8Array, dict: Record<string, unknown>) =>
     codecImagePdf(data, { BitsPerComponent: 8, Filter: 'DCTDecode', ...dict });
@@ -324,6 +426,11 @@ describe('an upload whose image filter is handed something the viewers read diff
     expect(await accepted(jpx(JP2_GRAY, { ColorSpace: 'DeviceGray' }))).toBe(true);
     expect(await accepted(codecInlinePdf('/W 16 /H 16 /BPC 8 /CS /RGB /F /DCT', JPEG_RGB))).toBe(true);
     expect(await accepted(codecInlinePdf('/W 16 /H 16 /BPC 1 /CS /G /F /CCF /DP << /K -1 /Columns 16 >>', FAX_G4))).toBe(true);
+    expect(await accepted(jbig2(JB_CONTROL))).toBe(true);
+    expect(await accepted(jbig2(join([jbPage(16, 16, 1), jbArith()])))).toBe(true);
+    expect(await accepted(jbig2(new Uint8Array(deflateSync(JB_CONTROL)), { Filter: ['FlateDecode', 'JBIG2Decode'] }))).toBe(true);
+    expect(await accepted(codecImagePdf(JB_CONTROL, { ImageMask: true, Filter: 'JBIG2Decode' }, '0 g q 200 0 0 200 100 100 cm /Im Do Q'))).toBe(true);
+    expect(await accepted(jbig2Globals(join([jbPage(16, 16), jbMmr()]), new Uint8Array(0)))).toBe(true);
   });
 
   it.each<[string, () => Promise<Uint8Array>]>([
@@ -350,6 +457,18 @@ describe('an upload whose image filter is handed something the viewers read diff
     ['a JPEG 2000 picture of three colours under /DeviceGray', () => jpx(JP2_RGB, { ColorSpace: 'DeviceGray' })],
     ['a JPEG 2000 picture with an opacity channel under /DeviceRGB', () => jpx(JP2_RGBA, { ColorSpace: 'DeviceRGB' })],
     ['a JPEG 2000 picture with a /Decode', () => jpx(JP2_RGB, { ColorSpace: 'DeviceRGB', Decode: [1, 0, 1, 0, 1, 0] })],
+    // Measured, pdf.js against PDFium: 0.00 against 0.50 for the first three, 0.50 against 0.25, and 0.50 against 0.00.
+    ['a JBIG2 region with the operator REPLACE, which pdf.js drops the image for', () => jbig2(join([jbPage(16, 16, 0x40), jbMmr(FAX_G4, jbRegion(16, 16, 0, 0, 4))]))],
+    ['a JBIG2 segment of a reserved type', () => jbig2(join([jbPage(16, 16), jbMmr(), jbSegment(2, 5, [0, 0, 0, 0])]))],
+    ['a JBIG2 page of unknown height', () => jbig2(join([jbPage(16, 0xffffffff, 0, 0x8010), jbMmr(), jbSegment(2, 50, u32(15))]))],
+    ['a JBIG2 region that reaches past the page', () => jbig2(join([jbPage(16, 16), jbMmr(FAX_G4, jbRegion(16, 16, 8, 0))]))],
+    ['a second JBIG2 page', () => jbig2(join([JB_CONTROL, jbSegment(10, 48, [...u32(16), ...u32(16), ...u32(0), ...u32(0), 0, 0, 0], { page: 2 }), jbMmr(FAX_G4, jbRegion(16, 16), 11)]))],
+    ['a JBIG2 page wider than the image', () => jbig2(join([jbPage(24, 16), jbMmr(FAX_G4, jbRegion(16, 16))]))],
+    ['a JBIG2 image under /DeviceRGB', () => jbig2(JB_CONTROL, { ColorSpace: 'DeviceRGB' })],
+    ['such a region as an image mask', () => codecImagePdf(join([jbPage(16, 16), jbMmr(FAX_G4, jbRegion(16, 16, 8, 0))]), { ImageMask: true, Filter: 'JBIG2Decode' }, '0 g q 200 0 0 200 100 100 cm /Im Do Q')],
+    ['such a region behind a Flate filter', () => jbig2(new Uint8Array(deflateSync(join([jbPage(16, 16), jbMmr(FAX_G4, jbRegion(16, 16, 8, 0))]))), { Filter: ['FlateDecode', 'JBIG2Decode'] })],
+    ['JBIG2 page information in the /JBIG2Globals, which only pdf.js draws from', () => jbig2Globals(jbMmr(), jbPage(16, 16))],
+    ['/JBIG2Globals that is a name', () => jbig2(JB_CONTROL, { DecodeParms: { JBIG2Globals: 'x' } })],
   ])('is refused: %s', async (_name, pdf) => {
     expect(await accepted(pdf())).toBe(false);
   });
@@ -362,6 +481,8 @@ describe('a copy an earlier canonicalizer stored of such an image', () => {
     ['an RGB JPEG under /DeviceCMYK', () => codecImagePdf(JPEG_RGB, { BitsPerComponent: 8, ColorSpace: 'DeviceCMYK', Filter: 'DCTDecode' })],
     ['a JPEG taller than its /Height', () => codecImagePdf(JPEG_RGB, { BitsPerComponent: 8, ColorSpace: 'DeviceRGB', Filter: 'DCTDecode', Height: 8 })],
     ['a JPEG 2000 picture of three colours under /DeviceGray', () => codecImagePdf(JP2_RGB, { ColorSpace: 'DeviceGray', Filter: 'JPXDecode' })],
+    ['a JBIG2 region that reaches past the page', () => jbig2(join([jbPage(16, 16), jbMmr(FAX_G4, jbRegion(16, 16, 8, 0))]))],
+    ['a JBIG2 region with the operator REPLACE', () => jbig2(join([jbPage(16, 16, 0x40), jbMmr(FAX_G4, jbRegion(16, 16, 0, 0, 4))]))],
   ])('is refused at the seal: %s', async (_name, pdf) => {
     const sealed = await sealOne(await olderCopy(await pdf())).catch((err: unknown) => err);
     expect(sealed).toBeInstanceOf(SealedContentStructureError);
@@ -370,6 +491,7 @@ describe('a copy an earlier canonicalizer stored of such an image', () => {
   it('seals where the picture and the dictionary agree', async () => {
     const copy = await olderCopy(await codecImagePdf(JPEG_RGB, { BitsPerComponent: 8, ColorSpace: 'DeviceRGB', Filter: 'DCTDecode' }));
     expect(await sealOne(copy)).toBeInstanceOf(Uint8Array);
+    expect(await sealOne(await olderCopy(await jbig2(JB_CONTROL)))).toBeInstanceOf(Uint8Array);
   });
 });
 

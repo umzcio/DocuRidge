@@ -65,11 +65,12 @@
  *     (`checkImageBits`), and its data only when it holds every byte the
  *     dictionary sizes and its Flate and LZW stages read alike in both
  *     (`assertImagesDecodeAlike`);
- *   - what an image filter (DCT, CCITT, JPX) is handed only when both take
- *     the same picture from it: a JPEG of the dictionary's size, sample
- *     size and components, fax data that is what its parameters say, a
- *     JPEG 2000 picture whose own header agrees with the dictionary
- *     (`imageCodecFault`, image-codec.ts);
+ *   - what an image filter (DCT, CCITT, JPX, JBIG2) is handed only when
+ *     both take the same picture from it: a JPEG of the dictionary's size,
+ *     sample size and components, fax data that is what its parameters
+ *     say, a JPEG 2000 picture whose own header agrees with the
+ *     dictionary, JBIG2 segments of kinds both read that draw one page of
+ *     the dictionary's size (`imageCodecFault`, image-codec.ts);
  *   - any stream's filters only under /Filter and /DecodeParms, never /F or
  *     /DP, and an LZW stage's /EarlyChange only as 0 or 1
  *     (`checkStreamFilters`);
@@ -111,7 +112,7 @@ import { assertColourResourcesDrawAlike } from './colour-check';
 import { MAX_IMAGE_SIDE, predictorUndoneAlike } from './content-lexer';
 import { PdfDecodeLimitError, withPdfDecodeBudgetUsage } from './decode-limits';
 import { geometryFault } from './geometry-check';
-import { ccittFault, dctFault, jpxFault, type CodecImage, type CodecParam } from './image-codec';
+import { ccittFault, dctFault, jbig2Fault, jpxFault, type CodecImage, type CodecParam } from './image-codec';
 import { categoriesOf, tilingCellResourceFault, type CategoryCache } from './pattern-resources';
 import {
   ResourceDrawError, decodedAsPdfjs, dictionaryOf, everyContainer, everyDictionary, isPdfWhiteSpace, isPlainDict, wholeNumberPastPdfium,
@@ -995,7 +996,8 @@ export function codecParams(doc: PDFDocument, param: PDFObject | undefined): Map
  * What an image filter is handed (`data`: the stored bytes, or what the
  * filters before it decode to) must be something pdf.js and PDFium take
  * the same picture from: image-codec.ts, which says what each of the
- * three filters is held to. A JBIG2 image is left to the viewers.
+ * four filters is held to. A JBIG2 image's /JBIG2Globals stream is decoded
+ * for it: run under a decode budget.
  */
 function imageCodecFault(doc: PDFDocument, dict: PDFDict, stage: FilterStage, data: Uint8Array): string | undefined {
   const resolve = (value: PDFObject | undefined) => (value instanceof PDFRef ? doc.context.lookup(value) : value);
@@ -1010,6 +1012,12 @@ function imageCodecFault(doc: PDFDocument, dict: PDFDict, stage: FilterStage, da
   const params = codecParams(doc, stage.param);
   if (stage.name === 'DCTDecode' || stage.name === 'DCT') return dctFault(image, params.get('ColorTransform'), data);
   if (stage.name === 'CCITTFaxDecode' || stage.name === 'CCF') return ccittFault(image, params, data);
+  if (stage.name === 'JBIG2Decode') {
+    // The segments every image of the file may share: a stream, which both decode before they read it.
+    const shared = isPlainDict(stage.param) ? stage.param.get(N('JBIG2Globals'), true) : undefined;
+    const globals = shared === undefined ? undefined : resolve(shared);
+    return jbig2Fault(image, globals === undefined ? undefined : globals instanceof PDFStream ? decodedAsPdfjs(doc, globals) ?? null : null, data);
+  }
   if (stage.name !== 'JPXDecode') return undefined;
   const space = resolve(dict.get(N('ColorSpace')));
   const family = space instanceof PDFArray ? resolve(space.get(0)) : space;

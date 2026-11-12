@@ -1,9 +1,9 @@
 /**
- * What an image filter (DCTDecode, CCITTFaxDecode, JPXDecode) is given,
- * held to what pdf.js (the signer's view) and PDFium (Chrome, Edge) both
- * make of it. The pixels such a filter decodes are left to the viewers' own
- * decoders; what is checked here is where the two take a fact about the
- * picture from different places:
+ * What an image filter (DCTDecode, CCITTFaxDecode, JPXDecode, JBIG2Decode)
+ * is given, held to what pdf.js (the signer's view) and PDFium (Chrome,
+ * Edge) both make of it. The pixels such a filter decodes are left to the
+ * viewers' own decoders; what is checked here is where the two take a fact
+ * about the picture from different places:
  *
  *   - a JPEG's size, sample size and component count, which pdf.js takes
  *     from the JPEG itself and PDFium from the image dictionary, and how
@@ -19,7 +19,11 @@
  *     T.6 define it and takes nothing else);
  *   - a JPEG 2000 picture's components, size, alpha channel and colour
  *     specification, which the two set against the image dictionary each
- *     in their own way (`jpxFault`).
+ *     in their own way (`jpxFault`);
+ *   - a JBIG2 image's segments, page and regions, of which pdf.js's own
+ *     decoder reads fewer kinds than PDFium's, places them on a bitmap of
+ *     the data's size, not the dictionary's, and combines them by the
+ *     page's word where PDFium goes by the region's (`jbig2Fault`).
  *
  * resource-check.ts runs these on every Image XObject and
  * stream-data-check.ts on every inline image, on the bytes the filter is
@@ -521,6 +525,213 @@ export function ccittFault(image: CodecImage, params: ReadonlyMap<string, CodecP
     return 'A fax-coded image\'s data is not what its parameters say for every row';
   }
   return undefined;
+}
+
+// ---------------------------------------------------------------- JBIG2
+
+/** One segment of JBIG2 data: its number, its type, the segments it refers to, and where its data lies. */
+interface Jbig2Segment {
+  number: number;
+  type: number;
+  referred: number[];
+  start: number;
+  end: number;
+}
+
+/** The segment types both viewers read. */
+const JBIG2_SYMBOLS = 0;
+const JBIG2_TEXT = new Set([6, 7]);
+const JBIG2_PATTERNS = 16;
+const JBIG2_HALFTONE = new Set([22, 23]);
+const JBIG2_GENERIC = new Set([38, 39]);
+const JBIG2_PAGE = 48;
+const JBIG2_END_OF_PAGE = 49;
+const JBIG2_END_OF_STRIPE = 50;
+const JBIG2_END_OF_FILE = 51;
+const JBIG2_TABLES = 53;
+const JBIG2_EXTENSION = 62;
+/** What a /JBIG2Globals stream may hold: what regions draw from, and nothing that draws. */
+const JBIG2_SHARED = new Set([JBIG2_SYMBOLS, JBIG2_PATTERNS, JBIG2_TABLES, JBIG2_EXTENSION]);
+/** The width, height, place and operator every region segment begins with. */
+const JBIG2_REGION_HEADER = 17;
+
+/**
+ * The segments of `data`, JBIG2 as a PDF holds it (no file header, each
+ * segment's data after its own header), or undefined when the two viewers
+ * would not find the same ones: a header or a segment's data that runs
+ * past the end, bytes after the last segment (pdf.js reads on for a
+ * header in whatever is there, PDFium needs eleven bytes for one), data
+ * of unknown length (each looks for its end in its own way), or a
+ * referred-to byte the two take differently: pdf.js reads the long form
+ * of the list of segments referred to when the byte is 7, PDFium when its
+ * count is 7, and pdf.js throws on 5 and 6.
+ */
+function jbig2Segments(data: Uint8Array): Jbig2Segment[] | undefined {
+  const n = data.length;
+  const u32 = (at: number) => ((data[at]! << 24) | (data[at + 1]! << 16) | (data[at + 2]! << 8) | data[at + 3]!) >>> 0;
+  const segments: Jbig2Segment[] = [];
+  let at = 0;
+  while (at < n) {
+    // The least a header takes: its number, its flags, the referred-to byte, its page and its data's length.
+    if (at + 11 > n) return undefined;
+    const number = u32(at);
+    const flags = data[at + 4]!;
+    const referredTo = data[at + 5]!;
+    const count = referredTo >> 5;
+    if (count > 4 || (referredTo >= 5 && referredTo <= 7)) return undefined;
+    const numberSize = number <= 256 ? 1 : number <= 65536 ? 2 : 4;
+    const pageSize = flags & 0x40 ? 4 : 1;
+    let p = at + 6;
+    if (p + count * numberSize + pageSize + 4 > n) return undefined;
+    const referred: number[] = [];
+    for (let k = 0; k < count; k++, p += numberSize) {
+      referred.push(numberSize === 1 ? data[p]! : numberSize === 2 ? (data[p]! << 8) | data[p + 1]! : u32(p));
+    }
+    p += pageSize;
+    const length = u32(p);
+    p += 4;
+    if (length === 0xffffffff || p + length > n) return undefined;
+    segments.push({ number, type: flags & 0x3f, referred, start: p, end: p + length });
+    at = p + length;
+  }
+  return segments;
+}
+
+/**
+ * What is wrong with a JBIG2Decode image, or undefined. `data` is what
+ * the filter is handed; `globals` the decoded /JBIG2Globals stream of its
+ * parameters, undefined when they name none, `null` when they name
+ * something that is no stream or cannot be decoded.
+ *
+ * pdf.js decodes JBIG2 with a decoder of its own, in JavaScript, which
+ * throws on what it does not implement, and the image is then dropped;
+ * PDFium's decoder implements more, and draws into a bitmap of the
+ * dictionary's size whatever the data says of its own. So:
+ *
+ *   - One bit a sample, of one component (or an image mask): pdf.js
+ *     unpacks the decoded bits by the dictionary.
+ *   - Segments both find alike (`jbig2Segments`), each of a type both
+ *     read: symbol and pattern dictionaries, tables, immediate text,
+ *     halftone and generic regions, page information, the end of a
+ *     stripe, of the page and of the file, and extensions. pdf.js throws
+ *     on the rest (intermediate and refinement regions, profiles, a
+ *     reserved type). Each dictionary and table under a number of its
+ *     own.
+ *   - One page information segment, in the image's own data, ahead of
+ *     every region, of the image's /Width and /Height: pdf.js draws on a
+ *     bitmap of the page's size and reads it as one of the dictionary's
+ *     (a page of 216 under /Width 200 comes out in diagonal stripes),
+ *     PDFium on one of the dictionary's. A page of unknown height, in
+ *     stripes, pdf.js cannot draw on at all; a second page clears the
+ *     first in one and not the other; a page in the /JBIG2Globals only
+ *     pdf.js draws from. So the globals hold dictionaries and tables alone.
+ *   - Nothing after the end of the page but the end of the file, and
+ *     nothing after that: PDFium stops reading there, pdf.js reads on.
+ *   - Regions that lie inside the page: pdf.js writes a region's bits
+ *     past the page's right side onto the next row, PDFium clips them.
+ *   - Regions drawn onto the page with OR. pdf.js draws with the page's
+ *     default operator unless the page lets a region use its own, and has
+ *     only OR and XOR; PDFium draws with the region's own whatever the
+ *     page says, and has all five. So the region's own is OR, and the
+ *     page's default too where the page does not let a region override it.
+ *   - Segments referred to that are there, ahead of the one that refers
+ *     to them, and of a kind it draws from: symbol dictionaries and
+ *     tables for a text region or a symbol dictionary, one pattern
+ *     dictionary for a halftone region, none for anything else.
+ *   - In a generic region, no extended template, and each adaptive
+ *     template pixel on a row above the pixel being read, or to its left
+ *     on its own row; MMR-coded data that is the region's rows
+ *     (`faxDataReadsAsCoded`), which each decoder otherwise makes its own
+ *     noise of.
+ *   - In a text region, no refinement under Huffman coding, and symbols
+ *     put down with OR or XOR; in a symbol dictionary, no refinement
+ *     under Huffman coding; in a halftone region, no skipping and OR:
+ *     pdf.js throws on the others.
+ *
+ * What a region's arithmetic or Huffman data decodes to is left to the
+ * viewers, as a JPEG's scans are. That leaves open data that is not what
+ * its region's header says: PDFium stops decoding arithmetic data that
+ * runs out before the region is full and draws nothing of the image,
+ * where pdf.js reads zeros and draws what that gives.
+ */
+export function jbig2Fault(image: CodecImage, globals: Uint8Array | null | undefined, data: Uint8Array): string | undefined {
+  if (image.bits !== 1 || image.components !== 1) return 'A JBIG2 image is not one bit of one component';
+  if (globals === null) return 'A JBIG2 image\'s /JBIG2Globals is not a stream that can be decoded';
+  const shared = globals ? jbig2Segments(globals) : [];
+  const own = jbig2Segments(data);
+  if (!shared || !own) return 'A JBIG2 image\'s segments are not ones both viewers find alike';
+  if (shared.some((segment) => !JBIG2_SHARED.has(segment.type))) return 'A JBIG2 image\'s /JBIG2Globals hold more than dictionaries and tables';
+  const u32 = (bytes: Uint8Array, at: number) => ((bytes[at]! << 24) | (bytes[at + 1]! << 16) | (bytes[at + 2]! << 8) | bytes[at + 3]!) >>> 0;
+  // The segments read so far that another may draw from (dictionaries and tables), by their numbers.
+  const types = new Map<number, number>();
+  let page: { width: number; height: number; regionsOverride: boolean } | undefined;
+  let ended: number | undefined;
+  for (const [bytes, segments] of [[globals ?? data, shared], [data, own]] as const) {
+    for (const { number, type, referred, start, end } of segments) {
+      // A number names one segment to draw from: of two, PDFium takes the first and pdf.js the last.
+      if (JBIG2_SHARED.has(type) && types.has(number)) return 'A JBIG2 image has two dictionaries or tables of one number';
+      // After the end of the page only the end of the file may come, and nothing after that.
+      if (ended !== undefined && !(ended === JBIG2_END_OF_PAGE && type === JBIG2_END_OF_FILE)) return 'A JBIG2 image has segments after the end of its page';
+      const refers = (...kinds: number[]) => referred.every((to) => kinds.includes(types.get(to) ?? -1));
+      const region = JBIG2_GENERIC.has(type) || JBIG2_TEXT.has(type) || JBIG2_HALFTONE.has(type);
+      const length = end - start;
+      if (region) {
+        if (!page) return 'A JBIG2 image has a region ahead of its page information';
+        if (length < JBIG2_REGION_HEADER + 1) return 'A JBIG2 image has a region segment too short for its header';
+        const [width, height, x, y] = [u32(bytes, start), u32(bytes, start + 4), u32(bytes, start + 8), u32(bytes, start + 12)];
+        if (x + width > page.width || y + height > page.height) return 'A JBIG2 image has a region that reaches past its page';
+        if ((bytes[start + 16]! & 7) !== 0) return 'A JBIG2 image has a region drawn onto the page otherwise than with OR';
+        const flags = bytes[start + JBIG2_REGION_HEADER]!;
+        if (JBIG2_GENERIC.has(type)) {
+          if (!refers()) return 'A JBIG2 image has a generic region that refers to other segments';
+          if (flags & 0xf0) return 'A JBIG2 image has a generic region with an extended template';
+          const body = start + JBIG2_REGION_HEADER + 1;
+          if (flags & 1) {
+            if (width > 0 && height > 0 && !faxDataReadsAsCoded(bytes.subarray(body, end), -1, width, height, false)) {
+              return 'A JBIG2 image has a region whose MMR data is not its rows';
+            }
+          } else {
+            // The adaptive template pixels: four pairs of signed bytes for template 0, one for the others.
+            const pixels = (flags >> 1) & 3 ? 1 : 4;
+            if (body + 2 * pixels > end) return 'A JBIG2 image has a region segment too short for its header';
+            for (let k = 0; k < pixels; k++) {
+              const [dx, dy] = [(bytes[body + 2 * k]! << 24) >> 24, (bytes[body + 2 * k + 1]! << 24) >> 24];
+              if (dy > 0 || (dy === 0 && dx >= 0)) return 'A JBIG2 image has a region whose template reads a pixel not yet decoded';
+            }
+          }
+        } else if (JBIG2_TEXT.has(type)) {
+          if (length < JBIG2_REGION_HEADER + 2) return 'A JBIG2 image has a region segment too short for its header';
+          if (!refers(JBIG2_SYMBOLS, JBIG2_TABLES)) return 'A JBIG2 image has a text region that refers to a segment that is no symbol dictionary or table';
+          const textFlags = (flags << 8) | bytes[start + JBIG2_REGION_HEADER + 1]!;
+          if ((textFlags & 3) === 3) return 'A JBIG2 image has a text region that refines under Huffman coding, which pdf.js does not read';
+          if ((textFlags >> 7) & 1) return 'A JBIG2 image has a text region that puts its symbols down otherwise than with OR or XOR';
+        } else {
+          if (referred.length !== 1 || !refers(JBIG2_PATTERNS)) return 'A JBIG2 image has a halftone region that does not refer to one pattern dictionary';
+          if (flags & 0x78) return 'A JBIG2 image has a halftone region that skips, or is not drawn with OR, which pdf.js does not read';
+        }
+      } else if (type === JBIG2_PAGE) {
+        if (bytes !== data || page) return 'A JBIG2 image has other than one page information segment of its own';
+        if (length < 19 || !refers()) return 'A JBIG2 image\'s page information is not what both viewers read';
+        const flags = bytes[start + 16]!;
+        const regionsOverride = (flags & 0x40) !== 0;
+        if (u32(bytes, start) !== image.width || u32(bytes, start + 4) !== image.height) return 'A JBIG2 image\'s page is not of its dictionary\'s /Width and /Height';
+        if (!regionsOverride && (flags >> 3) & 3) return 'A JBIG2 image\'s page draws its regions otherwise than with OR';
+        page = { width: image.width, height: image.height, regionsOverride };
+      } else if (type === JBIG2_SYMBOLS) {
+        if (length < 2 || !refers(JBIG2_SYMBOLS, JBIG2_TABLES)) return 'A JBIG2 image has a symbol dictionary that refers to a segment that is no symbol dictionary or table';
+        if ((bytes[start + 1]! & 3) === 3) return 'A JBIG2 image has a symbol dictionary that refines under Huffman coding, which pdf.js does not read';
+      } else if (type === JBIG2_END_OF_PAGE || type === JBIG2_END_OF_FILE) {
+        if (bytes !== data) return 'A JBIG2 image\'s /JBIG2Globals hold more than dictionaries and tables';
+        ended = type;
+      } else if (type !== JBIG2_PATTERNS && type !== JBIG2_TABLES && type !== JBIG2_EXTENSION && type !== JBIG2_END_OF_STRIPE) {
+        return 'A JBIG2 image has a segment of a type only one viewer reads';
+      } else if (!refers()) {
+        return 'A JBIG2 image has a segment that refers to segments it does not draw from';
+      }
+      if (JBIG2_SHARED.has(type)) types.set(number, type);
+    }
+  }
+  return page ? undefined : 'A JBIG2 image has no page information of its own';
 }
 
 // ---------------------------------------------------------------- JPX
