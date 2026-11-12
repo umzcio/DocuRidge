@@ -72,7 +72,10 @@
  *     /Domain holding every input (pdf.js does not clamp to it; PDFium
  *     does). The function of a function-based shading (/ShadingType 1) is
  *     exempt: pdf.js never evaluates one (it paints a placeholder), and
- *     Chrome writes such functions for gradients it cannot write otherwise;
+ *     Chrome writes such functions for gradients it cannot write otherwise.
+ *     The placeholder is a difference in itself, and is not held: one pink
+ *     where PDFium paints the function's colours (SECURITY.md says what a
+ *     crafted file makes of that, and why the shading is not refused);
  *   - an axial or radial shading (/ShadingType 2, 3) only with a /Domain
  *     that is absent or two direct numbers, the first below the second
  *     (pdf.js paints nothing for a reversed or empty one, PDFium paints the
