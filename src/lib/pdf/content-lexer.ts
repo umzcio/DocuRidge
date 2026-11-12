@@ -198,6 +198,11 @@ class Lexer {
    * newline (`-` then `200` on the next line is -200), and a second point,
    * a `+` or any other regular character, where pdf.js ends the number and
    * reads on with a new token (`1.2.3` is 1.2 and 0.3, `0g` is 0 and `g`).
+   * And PDFium reads a number written without a point as a 32-bit
+   * integer, and as 0 once it is past what one holds: above 4294967295,
+   * above 2147483647 after a `+`, below -2147483648 (`4294967296 0 Td` moves
+   * the text out of sight in pdf.js and nowhere in PDFium; with a point,
+   * `4294967296.0`, both read the number).
    * A strict lexer stops at each (`Stop`), so the stream is refused as one
    * pdf.js cannot be shown to read as other viewers do. Like
    * upload-syntax.ts for an upload's objects, but stricter: there pdf-lib's
@@ -209,14 +214,18 @@ class Lexer {
     let eNotation = false;
     let divideBy = 0;
     let sign = 1;
+    // The largest whole number PDFium reads from a token of this sign.
+    let wholeLimit = 4294967295;
     if (ch === 0x2d) {
       sign = -1;
+      wholeLimit = 2147483648;
       ch = this.nextChar();
       if (ch === 0x2d) {
         if (strict) throw new Stop('Doubled sign in a number');
         ch = this.nextChar();
       }
     } else if (ch === 0x2b) {
+      wholeLimit = 2147483647;
       ch = this.nextChar();
     }
     if (ch === 0x0a || ch === 0x0d) {
@@ -267,6 +276,7 @@ class Lexer {
     }
     // A second point, a `+` or any other regular character: pdf.js starts a new token.
     if (strict && ch >= 0 && !special(ch)) throw new Stop('A number runs into the next token');
+    if (strict && divideBy === 0 && baseValue > wholeLimit) throw new Stop('A whole number past what PDFium reads, which reads it as 0');
     if (divideBy !== 0) baseValue /= divideBy;
     if (eNotation) baseValue *= 10 ** (powerValueSign * powerValue);
     return sign * baseValue;

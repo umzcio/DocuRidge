@@ -116,6 +116,16 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
       expect(balance(`0 g 100 100 200 ${number} re f`)).toBe('unreadable');
     }
     expect(balance('q 1e0 0 0 1e0 0 0 cm Q')).toBe('unreadable');
+    // A number without a point is a 32-bit integer to PDFium, and 0 once
+    // it does not fit one: past 4294967295, past 2147483647 after a `+`,
+    // below -2147483648. pdf.js reads its value.
+    for (const number of ['4294967296', '99999999999', '+2147483648', '+4294967295', '-2147483649', '-4294967296', '00000000004294967296']) {
+      expect(balance(`0 g 100 100 200 ${number} re f`)).toBe('unreadable');
+    }
+    expect(balance('BT [(I will ) -42949672960 (not) 42949672960 ( pay)] TJ ET')).toBe('unreadable');
+    for (const number of ['4294967295', '+2147483647', '-2147483648', '00000000004294967295', '4294967296.0', '4294967296.', '-99999999999.5']) {
+      expect(balance(`0 g 100 100 200 ${number} re f`)).toBe('balanced');
+    }
     // A number run into an operator that starts with `E` reads on into it.
     expect(balance('BT (a) Tj 0ET')).toBe('unreadable');
     // Plain spellings read as before.
@@ -411,7 +421,9 @@ describe('graphicsStateBalance (pdf.js 4.10 operator reading)', () => {
     });
 
     it('flags operands that are not finite numbers', () => {
-      expect(glyph(`1000 0 0 0 1000 1000 d1 1${'0'.repeat(400)} 0 0 1 0 0 cm`)).toBe('glyph_marks_outside_box');
+      expect(glyph(`1000 0 0 0 1000 1000 d1 1${'0'.repeat(400)}.0 0 0 1 0 0 cm`)).toBe('glyph_marks_outside_box');
+      // Without a point such a number is past what PDFium reads, in any stream.
+      expect(glyph(`1000 0 0 0 1000 1000 d1 1${'0'.repeat(400)} 0 0 1 0 0 cm`)).toBe('unreadable');
       // One that is no number at all is unreadable in any stream.
       expect(glyph('1000 0 0 0 /a 1000 d1')).toBe('unreadable');
       expect(glyph('1000 0 0 0 1000 1000 d1 /a 0 m 1 1 l f')).toBe('unreadable');

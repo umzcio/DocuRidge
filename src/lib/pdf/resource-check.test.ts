@@ -288,6 +288,29 @@ describe('assertResourcesDrawAlike: an ExtGState\'s dash pattern', () => {
   });
 });
 
+describe('assertResourcesDrawAlike: whole numbers past what PDFium reads', () => {
+  // pdf-lib writes a whole number without a point, and PDFium reads such a
+  // token as a 32-bit integer, 0 when it does not fit; pdf.js reads its value.
+  it.each<[string, Build]>([
+    ['a form\'s /Matrix that moves it by 2^32', (doc) => ({ XObject: { F1: form(doc, { Matrix: [1, 0, 0, 1, 4294967296, 0] }) } })],
+    ['a form\'s /BBox of 2^32', (doc) => ({ XObject: { F1: form(doc, { BBox: [0, 0, 4294967296, 4294967296] }) } })],
+    ['a tiling pattern stepped by 2^32', (doc) => ({ Pattern: { P1: tiling(doc, 1, '', { XStep: 4294967296, YStep: 4294967296 }) } })],
+    ['a font\'s /Widths', (doc) => ({ Font: { F1: doc.context.obj({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', FirstChar: 65, LastChar: 65, Widths: [4294967296] }) } })],
+    ['a number below -2^31', (doc) => ({ XObject: { F1: form(doc, { Matrix: [1, 0, 0, 1, -2147483649, 0] }) } })],
+    ['a number that is an object of its own', (doc) => ({ Pattern: { P1: tiling(doc, 1, '', { XStep: doc.context.register(PDFNumber.of(4294967296)) }) } })],
+    ['a number nested in arrays', (doc) => ({ XObject: { F1: form(doc, { Unknown: [[[99999999999]]] }) } })],
+  ])('refuses %s', async (_name, build) => {
+    expect(await refusal(build)).toBe('draw');
+  });
+
+  it.each<[string, Build]>([
+    ['the largest and the smallest it reads', (doc) => ({ XObject: { F1: form(doc, { Unknown: [4294967295, -2147483648] }) } })],
+    ['a number with a fraction past them, which it reads as a float', (doc) => ({ XObject: { F1: form(doc, { Unknown: [4294967296.5, -99999999999.5] }) } })],
+  ])('takes %s', async (_name, build) => {
+    expect(await refusal(build)).toBe('ok');
+  });
+});
+
 describe('assertOptionalContentAlike: every group ON, as in a file without /OCProperties', () => {
   /** A page whose /Properties holds `marker(doc, g)` as /m, for a group g with `groupExtra`. */
   const marked = (marker: (doc: PDFDocument, g: PDFRef) => unknown, groupExtra: Record<string, unknown> = {}): Build =>
