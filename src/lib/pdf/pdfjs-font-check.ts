@@ -81,7 +81,12 @@
  * reads it, draws something for that text: the signer then reads the
  * text's characters in a system font, and PDFium draws the program's
  * glyphs, whatever they are (one byte of a TrueType `head` makes pdf.js
- * fall back from a program FreeType reads).
+ * fall back from a program FreeType reads). That the program draws
+ * nothing has to be worked out, as for a loaded font: where it cannot be
+ * (a program the readers do not read as FreeType does, a glyph PDFium's
+ * lookup is not followed to, the readers' work spent), text a viewer
+ * draws in the font is refused (`font_glyph_unreadable`), but for the two
+ * such programs real tools embed (below, not covered).
  *
  * Where a TrueType glyph is drawn has one more term. FreeType, like every
  * TrueType rasterizer, moves an outline so that its left side bearing
@@ -139,11 +144,15 @@
  * Not covered: hinting. FreeType runs a TrueType font's instructions when
  * it hints, and PDFium hints small text, so a glyph program can still move
  * points there that pdf.js, which runs none, leaves in place. Nor a font
- * pdf.js falls back from whose program the readers here do not read (a
- * TrueType collection, which WeasyPrint embeds for some families, or a
- * program one of them stops at): the signing page then shows the text in
- * a system font, by its Unicode values, where other viewers draw the
- * embedded glyphs. And in a simple Type 1 or CFF font where pdf.js does
+ * pdf.js falls back from whose program is one of the two that real tools
+ * embed and the readers here do not read (`embeddedByRealTools`): a
+ * TrueType collection, which WeasyPrint embeds for some families, where
+ * the signing page shows the text in a system font, by its Unicode
+ * values, and other viewers draw the glyphs of the collection's first
+ * font, which a crafted one can make any shapes; and a TrueType program
+ * with no `glyf` table (Noto Color Emoji as Chrome and Firefox embed it),
+ * which has no outline for FreeType to draw, and whose bitmaps are not
+ * read. And in a simple Type 1 or CFF font where pdf.js does
  * find a glyph for a code, PDFium is taken to find the same one: by the
  * name, or by the program's own encoding.
  *
@@ -698,8 +707,12 @@ export class PdfjsFontCheck {
   private readonly fillOps: Set<number>;
   private readonly notPainting: Set<number>;
   private readonly used = new Map<string, FontUse>();
-  /** The fonts pdf.js has no program for (one not embedded, or one it fell back from), with the codes shown in each. */
-  private readonly unloaded = new Map<string, { font: PdfjsFont; codes: Set<number> }>();
+  /**
+   * The fonts pdf.js has no program for (one not embedded, or one it fell
+   * back from), with the codes shown in each, and whether any was shown in
+   * a mode a viewer draws or clips with (any but 3).
+   */
+  private readonly unloaded = new Map<string, { font: PdfjsFont; codes: Set<number>; drawn: boolean }>();
   /** The largest scale each Type3 font's glyph space is drawn at on the page being read. */
   private readonly glyphSpaceScale = new Map<string, number>();
   private probes: Probe[] = [];
@@ -1182,9 +1195,11 @@ export class PdfjsFontCheck {
       // Text in a font pdf.js draws from the system: noted, for the case
       // that the font dictionary embeds a program after all (`compare`).
       let shownIn = this.unloaded.get(name);
-      if (!shownIn) this.unloaded.set(name, (shownIn = { font, codes: new Set() }));
+      if (!shownIn) this.unloaded.set(name, (shownIn = { font, codes: new Set(), drawn: false }));
       for (const item of shown) {
-        if (item !== null && typeof item === 'object' && shownIn.codes.size < MAX_FALLBACK_CODES) shownIn.codes.add((item as PdfjsGlyph).originalCharCode);
+        if (item === null || typeof item !== 'object') continue;
+        if (mode !== 3) shownIn.drawn = true;
+        if (shownIn.codes.size < MAX_FALLBACK_CODES) shownIn.codes.add((item as PdfjsGlyph).originalCharCode);
       }
     }
     if (!hasOutlines || name === null) return clips;
@@ -1261,9 +1276,13 @@ export class PdfjsFontCheck {
       // FreeType reads as 1): the signer then reads `1 X 1 X` in a
       // sans-serif and Chrome shows what the program draws for those
       // codes. So text may be shown in such a font only where the
-      // program draws nothing for it either, when the program is one the
-      // readers here read as FreeType does.
-      for (const [name, { font, codes }] of this.unloaded) {
+      // program draws nothing for it either. That has to be worked out:
+      // where it cannot be (a program the readers here do not read as
+      // FreeType does, a glyph PDFium's own lookup is not followed to, the
+      // readers' work spent), text a viewer draws is refused like a glyph
+      // of a loaded font that cannot be compared. Leaving it as it was
+      // let any such fault, added to a program, carry text past the rule.
+      for (const [name, { font, codes, drawn }] of this.unloaded) {
         const traced = programs.get(name);
         if (!traced) continue;
         const dicts = [...(dictionaries.get(name) ?? [])];
@@ -1274,6 +1293,10 @@ export class PdfjsFontCheck {
               const data = decodePDFRawStream(stream).decode();
               // Bytes that are no font program to FreeType either: every viewer then draws from a font of its own.
               if (!looksLikeFontProgram(data)) continue;
+              // The two programs real tools embed that pdf.js makes no
+              // font of and the readers here do not read are left as
+              // they were: see the module comment for what that leaves open.
+              if (embeddedByRealTools(data)) continue;
               try {
                 original = readOriginal(data);
               } catch (err) {
@@ -1282,10 +1305,7 @@ export class PdfjsFontCheck {
               }
               originals.set(stream, original);
             }
-            // A program the readers here do not read (a collection, as
-            // WeasyPrint embeds one for some families) is left as it was:
-            // see the module comment for what that leaves open.
-            if (original instanceof FontProgramError) continue;
+            if (original instanceof FontProgramError) throw original;
             const program = original;
             const mapped = dicts.map((dict) => compositeMapFault(this.doc, dict)).find((fault) => fault !== null);
             if (mapped && codes.size > 0) {
@@ -1297,8 +1317,13 @@ export class PdfjsFontCheck {
               return;
             }
           } catch (err) {
-            // What the program gives a shown code is not worked out: left as it was, like a program that is not read.
             if (!(err instanceof FontProgramError)) throw err;
+            // What the program gives a shown code is not worked out.
+            // Invisible text (mode 3, a scan's text layer) no viewer
+            // draws, whatever the program holds.
+            if (!drawn) continue;
+            this.find('font_glyph_unreadable', `text shown in a font pdf.js fell back from, whose embedded program is not shown to draw nothing for it [${err.message}]`);
+            return;
           }
         }
       }
@@ -1868,6 +1893,29 @@ function looksLikeFontProgram(data: Uint8Array): boolean {
   if (tag === 0x00010000 || tag === 0x00020000 || text === 'OTTO' || text === 'true' || text === 'typ1' || text === 'ttcf') return true;
   if (text.startsWith('%!') || (data[0] === 0x80 && data[1] === 0x01)) return true;
   return data[0] === 1 && data[2]! >= 4 && data[3]! >= 1 && data[3]! <= 4;
+}
+
+/**
+ * Whether `data` is one of the two font programs that real tools embed,
+ * pdf.js makes no font of and the readers here do not read. A TrueType
+ * collection: WeasyPrint embeds one whole for some families (Noto Sans
+ * CJK), and pdf.js finds no font of the dictionary's name in it. And a
+ * TrueType program with no `glyf` table, which holds bitmaps and no
+ * outline for FreeType to draw: Chrome and Firefox embed Noto Color Emoji
+ * so, as `CBDT` and `CBLC`. Text in a font pdf.js fell back from with such
+ * a program is accepted unread, since every document of those tools that
+ * shows a CJK character or an emoji would be refused otherwise; any other
+ * program that cannot be read refuses it.
+ */
+function embeddedByRealTools(data: Uint8Array): boolean {
+  if (String.fromCharCode(data[0]!, data[1]!, data[2]!, data[3]!) === 'ttcf') return true;
+  if (sfntFlavour(data) !== 'truetype') return false;
+  try {
+    return sfntTable(data, 'glyf') === undefined;
+  } catch (err) {
+    if (err instanceof FontProgramError) return false;
+    throw err;
+  }
 }
 
 /**

@@ -896,6 +896,87 @@ describe('text in an embedded font pdf.js falls back from is refused where the p
     const fonts: Fonts = (doc) => ({ Font: { F1: simpleTrueTypeFont(doc, withLocFormat(program({ 0x31: 1 }, [trueTypeBox()]), 2, true)), F2: boxTextFont(doc) } });
     expect(await verdict('BT /F1 100 Tf /F2 100 Tf 100 500 Td (A) Tj ET', fonts)).toMatchObject(accepted);
   });
+
+  // The text is accepted because the program draws nothing for it, which
+  // has to be worked out: where it cannot be, for a program FreeType
+  // opens, nothing says what Chrome shows in place of the signer's text.
+  const broken = (cmap: Record<number, number>, glyphs: Uint8Array[]) => withLocFormat(program(cmap, glyphs), 2, true);
+  const simple = (bytes: Uint8Array, over?: Parameters<typeof simpleTrueTypeFont>[2]): Fonts => (doc) => ({ Font: { F1: simpleTrueTypeFont(doc, bytes, over) } });
+  type Subtables = NonNullable<Parameters<typeof trueTypeFont>[1]>['subtables'];
+  const withSubtables = (subtables: Subtables) => withLocFormat(trueTypeFont([EMPTY, trueTypeBox()], { subtables }), 2, true);
+  /** The program with the table `from` under the tag `to`, so that it has none of the first. */
+  const retagged = (bytes: Uint8Array, tags: Record<string, string>): Uint8Array => {
+    const out = Uint8Array.from(bytes);
+    for (let i = 0; i < new DataView(out.buffer).getUint16(4); i++) {
+      const at = 12 + 16 * i;
+      const to = tags[Buffer.from(out.subarray(at, at + 4)).toString('latin1')];
+      if (to) out.set(Buffer.from(to, 'latin1'), at);
+    }
+    return out;
+  };
+  /** A composite glyph of `count` components, each the empty glyph 0. */
+  const components = (count: number): Uint8Array => Uint8Array.from([
+    0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0,
+    ...Array.from({ length: count }, (_, i) => [0x00, i === count - 1 ? 0x01 : 0x21, 0, 0, 0, 0, 0, 0]).flat(),
+  ]);
+
+  it.each<[string, string, Fonts, RegExp]>([
+    ['under /PDFDocEncoding, whose names for a TrueType font are not carried', TEXT,
+      simple(broken({ 0x31: 1 }, [trueTypeBox()]), { encoding: 'PDFDocEncoding' }), /an encoding whose glyph names are not worked out/],
+    ['in a /Type1 font dictionary', TEXT, simple(broken({ 0x31: 1 }, [trueTypeBox()]), { subtype: 'Type1' }), /not \/TrueType/],
+    ['with more `cmap` subtables than are listed', TEXT,
+      simple(withSubtables(Array.from({ length: 65 }, () => ({ platform: 3, encoding: 1, map: { 0x31: 1 } })))), /a cmap this reader does not follow/],
+    ['with two Unicode subtables and neither of them (3, 1)', TEXT,
+      simple(withSubtables([{ platform: 0, encoding: 3, map: { 0x31: 1 } }, { platform: 3, encoding: 10, map: { 0x31: 1 } }])), /several Unicode subtables/],
+    // The glyph of `1` is not read, and so the box of `X` after it never was.
+    ['with a glyph of more components than the readers load, shown before one with an outline', TEXT,
+      simple(broken({ 0x31: 1, 0x58: 2 }, [components(4097), trueTypeBox()])), /more components than a real one/],
+    ['with a table FreeType versions read differently', TEXT, simple(retagged(broken({ 0x31: 1 }, [trueTypeBox()]), { post: 'VARC' })), /a VARC table/],
+    ['a composite one, with a code past the end of its /CIDToGIDMap shown before one with an outline', 'BT /F1 100 Tf 100 500 Td <00050001> Tj ET',
+      (doc) => ({ Font: { F1: cidTrueTypeFont(doc, broken({}, [trueTypeBox()]), [0, 1]) } }), /past the end of the font's \/CIDToGIDMap/],
+  ])('refuses text in such a font %s', async (_name, text, fonts, detail) => {
+    const result = await verdict(text, fonts);
+    expect(result).toMatchObject({ kind: 'font_glyph_unreadable', ...refused });
+    expect(result.detail).toMatch(/fell back from/);
+    expect(result.detail).toMatch(detail);
+    expect(await sealOne(await olderCopy(result.bytes)).catch((e: unknown) => e)).toBeInstanceOf(SealedContentStructureError);
+  });
+
+  it('refuses it once the readers\' work is spent, whatever is shown after', async () => {
+    // Glyph 1 is 4,000 components and each of 2 to 255 is glyph 1: none
+    // has an outline, and reading them in seven fonts spends the 60 million
+    // steps before the last font's box (glyph 256) is asked about.
+    const heavy = withLocFormat(trueTypeFont([EMPTY, components(4000), ...new Array<Uint8Array>(254).fill(trueTypeComposite(1)), trueTypeBox()]), 2, true);
+    const codes = Array.from({ length: 255 }, (_, i) => (i + 1).toString(16).padStart(4, '0')).join('');
+    const names = ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7'];
+    const fonts: Fonts = (doc) => ({ Font: Object.fromEntries(names.map((name) => [name, cidTrueTypeFont(doc, heavy)])) });
+    const content = `BT 100 500 Td ${names.map((name) => `/${name} 10 Tf <${codes}> Tj`).join(' ')} <0100> Tj ET`;
+    const err = await checked(await fontPagePdf(content, fonts));
+    expect(err).toMatchObject({ kind: 'font_glyph_unreadable' });
+    expect(err?.warning).toMatch(/fell back from.*more work to read/);
+  }, 120_000);
+
+  it('accepts invisible text in such a font, which no viewer draws', async () => {
+    const fonts = simple(broken({ 0x31: 1 }, [trueTypeBox()]), { encoding: 'PDFDocEncoding' });
+    expect(await verdict('BT 3 Tr /F1 100 Tf 100 500 Td (1X) Tj ET', fonts)).toMatchObject(accepted);
+  });
+
+  it.each<[string, Uint8Array]>([
+    // WeasyPrint embeds a collection whole for some families; pdf.js finds no font of the dictionary's name in it.
+    ['a TrueType collection', (() => {
+      const face = program({ 0x31: 1 }, [trueTypeBox()]);
+      const out = new Uint8Array(16 + face.length);
+      out.set([0x74, 0x74, 0x63, 0x66, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 16]);
+      out.set(face, 16);
+      const view = new DataView(out.buffer);
+      for (let i = 0; i < view.getUint16(20); i++) view.setUint32(36 + 16 * i, view.getUint32(36 + 16 * i) + 16);
+      return out;
+    })()],
+    // Chrome and Firefox embed Noto Color Emoji as `CBDT` and `CBLC`, with no `glyf` to hold an outline.
+    ['a program of bitmaps alone, with no `glyf` table', retagged(program({ 0x31: 1 }, [trueTypeBox()]), { glyf: 'CBDT', loca: 'CBLC' })],
+  ])('still accepts text in %s, which real tools embed and pdf.js makes no font of', async (_name, bytes) => {
+    expect(await verdict(TEXT, simple(bytes))).toMatchObject(accepted);
+  });
 });
 
 describe('text in a font pdf.js could not load is refused where a viewer would draw it', () => {
