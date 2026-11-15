@@ -18,7 +18,8 @@
  *
  * The cost is read from the row (canonical-source.ts), which canonicalizes a
  * legacy row once, checks an older copy once, and stores the result of
- * either; sending the same template again runs no job.
+ * either, a refusal as well as a pass; sending the same template again
+ * (or posting its public form again) runs no job.
  */
 
 import { childLogger } from '../logger';
@@ -78,8 +79,9 @@ async function itemCanonical(item: SealCheckItem): Promise<CanonicalDocument> {
       if (err.reason === 'busy' || err.reason === 'unavailable') {
         throw new EnvelopeNotSealableError(BUSY_MESSAGE, { retryable: true });
       }
-      // A crash, timeout or out-of-memory may be transient, but nothing was
-      // stored: unreadable now, tried again on the next send.
+      // A crash, timeout or out-of-memory may be transient: unreadable now.
+      // A legacy row's canonicalize job is tried again on the next send; an
+      // older copy's check is too, once, and then only after a wait (canonical-source.ts).
       throw unreadable();
     }
     // A deployment fault (no qpdf) or a missing row or file: the child's or the system's text is never shown.

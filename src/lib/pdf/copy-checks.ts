@@ -180,7 +180,7 @@ export async function assertCopyContentDrawsAlike(
  * and before one is sealed (canonical-source.ts, `ensureCanonicalChecked`):
  * a copy that passes is recorded as checked and never checked again, and a
  * copy that fails is found before anyone signs, not after the last signer
- * has. A fault is an answer; a decode or complexity limit, or a file
+ * has (its verdict is recorded too, and answers every later request). A fault is an answer; a decode or complexity limit, or a file
  * pdf-lib cannot load, is thrown. Pages that run more operators than
  * pdf.js can list are a fault (`'stops_drawing'`): that bound is no
  * setting, and the copy fails the same way on every run.

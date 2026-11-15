@@ -277,9 +277,18 @@ Flags:
   (`draws_differently`, `graphics_state`, `stops_drawing`), and `items`
   lists the envelopes that hold it: none of them can be sealed. The sender
   has to void each, upload the document again and send it again; a template
-  needs its document replaced. Nothing about a refused copy is stored. Each
+  needs its document replaced. A refused copy and its row's version are left
+  as they are; the verdict is noted beside the row's seal cost (as
+  `copyCheck`), so that later sends, seals and public-form posts are answered
+  from it without another worker job. So is a check that started and gave no
+  verdict (a timeout, out of memory, a crash): a send or seal may try it once
+  more at once, and after a second such attempt in a row none runs it again
+  until a wait has passed (5 minutes, doubling with each attempt, up to a
+  day). `--recheck` itself always checks such a copy again, so run it after
+  raising a limit or a time limit that a copy failed on. Each
   copy is checked in a worker job of its own, under the seal job's time
-  limit (`PDF_JOB_TIMEOUT_SEAL_MS`). With `--dry-run` the verdicts are the
+  limit (`PDF_JOB_TIMEOUT_SEAL_MS`), with its bytes counted against
+  `PDF_RESIDENT_BYTES`. With `--dry-run` the verdicts are the
   same and nothing is recorded.
 - `--verify`: instead of canonicalizing, reads every stored canonical copy
   and checks it against the sha256 its row records. Rows without a copy are

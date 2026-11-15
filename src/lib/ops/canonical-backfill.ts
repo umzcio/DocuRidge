@@ -180,7 +180,9 @@ async function realOutcome(id: string, hadCopy: boolean): Promise<Outcome> {
  */
 async function recheckOutcome(id: string, dryRun: boolean): Promise<Outcome> {
   try {
-    const { document } = await ensureCanonicalChecked(id, { record: !dryRun });
+    // An operator's run checks again what an earlier check noted as refused
+    // or unfinished: the answer may depend on a setting changed since.
+    const { document } = await ensureCanonicalChecked(id, { record: !dryRun, retry: true });
     return { status: 'rechecked', pageCount: document.pageCount };
   } catch (err) {
     if (err instanceof CanonicalCopyFaultError) return { status: 'copy_refused', fault: err.fault };
