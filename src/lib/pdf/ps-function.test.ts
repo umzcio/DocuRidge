@@ -92,6 +92,19 @@ describe('postScriptFunctionFault: programs the viewers may compute differently'
     expect(fault(`{ ${'dup '.repeat(49)} 50 copy }`, 1, 1)).toMatch(/copy past the stack/);
   });
 
+  // pdf.js runs a clamp word by word: its `dup` is a copy, which throws at
+  // 99 values although the clamp leaves no more than it found.
+  it.each(['gt', 'ge', 'lt', 'le'])('refuses a `%s` clamp reached with the stack full, whose `dup` pdf.js throws on', (compare) => {
+    const clamp = `dup 0.5 ${compare} { pop 0.5 } if`;
+    expect(fault(`{ ${'dup '.repeat(97)}${clamp} }`, 1, 1)).toBeUndefined();
+    expect(fault(`{ ${'dup '.repeat(98)}${clamp} }`, 1, 1)).toMatch(/past 100 values/);
+    // The same, the stack filled by the function's inputs and by a `copy`.
+    expect(fault(`{ ${clamp} }`, 98, 1)).toBeUndefined();
+    expect(fault(`{ ${clamp} }`, 99, 1)).toMatch(/past 100 values/);
+    expect(fault(`{ ${'dup '.repeat(48)}49 copy ${clamp} }`, 1, 1)).toBeUndefined();
+    expect(fault(`{ ${'dup '.repeat(48)}49 copy dup ${clamp} }`, 1, 1)).toMatch(/past 100 values/);
+  });
+
   it('refuses a /Domain or /Range that is not pairs in order', () => {
     expect(fault('{ }', 1, 1, [0])).toMatch(/\/Domain or \/Range/);
     expect(fault('{ }', 1, 1, [1, 0])).toMatch(/\/Domain or \/Range/);

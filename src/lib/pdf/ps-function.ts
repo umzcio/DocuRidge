@@ -46,8 +46,9 @@
  * evaluates; colour-check.ts leaves those alone.
  *
  * The stack is followed exactly, so it can neither run dry nor pass
- * pdf.js's 100 values, and must end holding at least the function's
- * outputs. Tokens must be separated by whitespace or braces: pdf.js splits
+ * pdf.js's 100 values (a clamp's `dup` counted, though the clamp leaves
+ * as many values as it found), and must end holding at least the
+ * function's outputs. Tokens must be separated by whitespace or braces: pdf.js splits
  * `1exch` into a number and an operator, PDFium reads one word.
  *
  * Worker-side and pure: no imports at all.
@@ -326,6 +327,15 @@ function followed(program: Uint8Array, domain: readonly number[]): Value[] | str
           const again = literal(words[i + 5]);
           if (words[i + 4] !== 'pop' || !again || again.lo !== limit.lo || words[i + 6] !== '}' || words[i + 7] !== 'if') {
             fault ??= 'a conditional other than a clamp';
+            break;
+          }
+          // pdf.js runs the clamp word by word and holds more on the way
+          // than it leaves: `dup` is a copy, which throws where it would
+          // reach 100 values; the number, and after the comparison the
+          // `if`'s jump address, are then pushes onto 99 at most, which
+          // pass. So the `dup` decides, as it does outside a clamp.
+          if (stack.length >= MAX_STACK) {
+            fault ??= 'a stack past 100 values';
             break;
           }
           const a = pop();
