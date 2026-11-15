@@ -397,7 +397,14 @@ interface Probe {
   /** The object the probe page names: the font itself, or a copy of a font dictionary held directly. */
   ref: PDFRef;
   copy?: PDFDict;
-  program: PDFRawStream;
+  /**
+   * The font files its descriptor names that are streams, in the order
+   * /FontFile, /FontFile2, /FontFile3: one, but for a descriptor that
+   * names several, or names something that is no stream beside one
+   * (`several`), where viewers need not read the same.
+   */
+  programs: PDFRawStream[];
+  several: boolean;
   /** The font dictionary itself. */
   font: PDFDict;
 }
@@ -1264,6 +1271,8 @@ export class PdfjsFontCheck {
     if (this.finding || (this.used.size === 0 && this.unloaded.size === 0)) return;
     const programs = new Map<string, Set<PDFRawStream>>();
     const dictionaries = new Map<string, Set<PDFDict>>();
+    // The fonts of a descriptor that names more than one font file.
+    const several = new Set<string>();
     if (this.realPages !== null) {
       const page = await getPage(this.realPages + 1);
       const list = await page.getOperatorList();
@@ -1275,7 +1284,8 @@ export class PdfjsFontCheck {
           if (typeof name !== 'string') return;
           let set = programs.get(name);
           if (!set) programs.set(name, (set = new Set()));
-          set.add(this.probes[i]!.program);
+          for (const program of this.probes[i]!.programs) set.add(program);
+          if (this.probes[i]!.several) several.add(name);
           let dicts = dictionaries.get(name);
           if (!dicts) dictionaries.set(name, (dicts = new Set()));
           dicts.add(this.probes[i]!.font);
@@ -1298,8 +1308,13 @@ export class PdfjsFontCheck {
       // readers' work spent), text a viewer draws is refused like a glyph
       // of a loaded font that cannot be compared. Leaving it as it was
       // let any such fault, added to a program, carry text past the rule.
+      // A descriptor that names several font files is asked about each:
+      // PDFium loads the first of /FontFile, /FontFile2 and /FontFile3
+      // that is a stream, whatever pdf.js made of the first that is
+      // there, and other viewers need not choose as it does.
       for (const [name, { font, codes, drawn, unnoted }] of this.unloaded) {
         const traced = programs.get(name);
+        // A font the probe page did not set embeds no program: every viewer draws its text from a font of its own.
         if (!traced) continue;
         const dicts = [...(dictionaries.get(name) ?? [])];
         for (const stream of traced) {
@@ -1349,7 +1364,7 @@ export class PdfjsFontCheck {
       }
       for (const [name, use] of this.used) {
         const traced = programs.get(name);
-        if (!traced || traced.size !== 1) {
+        if (!traced || traced.size !== 1 || several.has(name)) {
           this.find('font_glyph_unreadable', 'a font pdf.js draws from cannot be traced to one embedded program');
           return;
         }
@@ -2114,8 +2129,10 @@ function repairEmptiedGlyphs(original: TrueTypeProgram, rewritten: TrueTypeProgr
  * Every font dictionary of `doc` that a viewer reads an embedded program
  * for: the value of a name in any `/Font` dictionary, or the font of any
  * `/Font [font size]` array (an ExtGState's). One whose descriptor names
- * more than one font file is left out, since viewers need not agree on
- * which to read; pdf.js's font for it then traces to no program.
+ * more than one font file is listed with each that is a stream, since
+ * viewers need not agree on which to read: a font pdf.js draws from then
+ * traces to no one program, and one it fell back from is asked about
+ * every file.
  */
 function embeddedFonts(doc: PDFDocument): Probe[] {
   const { context } = doc;
@@ -2129,9 +2146,9 @@ function embeddedFonts(doc: PDFDocument): Probe[] {
     if (value instanceof PDFRef ? seenRefs.has(value) : seenDicts.has(font)) return;
     if (value instanceof PDFRef) seenRefs.add(value);
     else seenDicts.add(font);
-    const program = embeddedProgram(font, resolve);
-    if (!program) return;
-    probes.push(value instanceof PDFRef ? { ref: value, program, font } : { ref: PDFRef.of(0), copy: font, program, font });
+    const embedded = embeddedPrograms(font, resolve);
+    if (embedded.programs.length === 0) return;
+    probes.push(value instanceof PDFRef ? { ref: value, ...embedded, font } : { ref: PDFRef.of(0), copy: font, ...embedded, font });
   };
   const visited = new Set<PDFObject>();
   const pending: PDFObject[] = [];
@@ -2156,18 +2173,26 @@ function embeddedFonts(doc: PDFDocument): Probe[] {
   return probes;
 }
 
-/** The one font file `font`'s descriptor embeds (its descendant's, for a Type0 font), if it embeds exactly one. */
-function embeddedProgram(font: PDFDict, resolve: (value: PDFObject | undefined) => PDFObject | undefined): PDFRawStream | undefined {
+/**
+ * The font files `font`'s descriptor names (its descendant's, for a Type0
+ * font) that are streams, in the order PDFium looks for one: /FontFile,
+ * /FontFile2, /FontFile3, of which it loads the first that is a stream
+ * and steps over anything else (seen in PDFium 151). `several` when the
+ * descriptor names more than one file, a stream or not.
+ */
+function embeddedPrograms(
+  font: PDFDict, resolve: (value: PDFObject | undefined) => PDFObject | undefined,
+): { programs: PDFRawStream[]; several: boolean } {
+  const none = { programs: [], several: false };
   let holder: PDFObject | undefined = font;
   if (resolve(font.get(N('Subtype'))) === N('Type0')) {
     const descendants = resolve(font.get(N('DescendantFonts')));
     holder = descendants instanceof PDFArray ? resolve(descendants.size() > 0 ? descendants.get(0) : undefined) : descendants;
   }
-  if (!(holder instanceof PDFDict)) return undefined;
+  if (!(holder instanceof PDFDict)) return none;
   const descriptor = resolve(holder.get(N('FontDescriptor')));
-  if (!(descriptor instanceof PDFDict)) return undefined;
+  if (!(descriptor instanceof PDFDict)) return none;
   const files = FONT_FILE_KEYS.filter((key) => descriptor.get(N(key)) !== undefined);
-  if (files.length !== 1) return undefined;
-  const file = resolve(descriptor.get(N(files[0]!)));
-  return file instanceof PDFRawStream ? file : undefined;
+  const programs = files.map((key) => resolve(descriptor.get(N(key)))).filter((file): file is PDFRawStream => file instanceof PDFRawStream);
+  return { programs, several: files.length > 1 };
 }

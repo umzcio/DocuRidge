@@ -981,6 +981,43 @@ describe('text in an embedded font pdf.js falls back from is refused where the p
     expect(await verdict(TEXT, simple(bytes))).toMatchObject(accepted);
   });
 
+  // A descriptor may name several font files. PDFium 151 loads the first
+  // of /FontFile, /FontFile2 and /FontFile3 that is a stream (a big and a
+  // small box in each pair of slots, drawn by pypdfium2; a null, a number
+  // or a dictionary is stepped over, a stream that is no font is not).
+  // Such a font was traced to no program, and so never asked about.
+  const JUNK = new Uint8Array([1, 2, 3, 4]);
+  type Slot = Uint8Array | 'null' | 'number' | undefined;
+  const files = (slots: [Slot, Slot, Slot], over?: Parameters<typeof simpleTrueTypeFont>[2]): Fonts => (doc) => {
+    const ref = simpleTrueTypeFont(doc, JUNK, over);
+    const descriptor = doc.context.lookup(ref, PDFDict).lookup(PDFName.of('FontDescriptor'), PDFDict);
+    ['FontFile', 'FontFile2', 'FontFile3'].forEach((key, i) => {
+      const slot = slots[i];
+      if (slot === undefined) descriptor.delete(PDFName.of(key));
+      else descriptor.set(PDFName.of(key), slot === 'null' ? doc.context.obj(null) : slot === 'number' ? doc.context.obj(5) : doc.context.register(doc.context.stream(slot)));
+    });
+    return { Font: { F1: ref } };
+  };
+  const inkedProgram = () => broken({ 0x31: 1 }, [trueTypeBox()]);
+
+  it.each<[string, [Slot, Slot, Slot]]>([
+    ['/FontFile, with a second file that is no font under /FontFile2', [inkedProgram(), JUNK, undefined]],
+    ['/FontFile2, with a second file under /FontFile3', [undefined, inkedProgram(), JUNK]],
+    ['/FontFile3, after a file that is no font', [undefined, JUNK, inkedProgram()]],
+    ['/FontFile2, after a /FontFile that is null', ['null', inkedProgram(), undefined]],
+    ['/FontFile3, after a /FontFile2 that is a number', [undefined, 'number', inkedProgram()]],
+  ])('refuses text the program draws where the descriptor names it under %s', async (_name, slots) => {
+    const result = await verdict(TEXT, files(slots));
+    expect(result).toMatchObject(refused);
+    expect(result.kind).toMatch(/^font_glyph_(differs|unreadable)$/);
+    expect(await sealOne(await olderCopy(result.bytes)).catch((e: unknown) => e)).toBeInstanceOf(SealedContentStructureError);
+  });
+
+  it('accepts text in a font of two files where neither draws anything for it', async () => {
+    const blank = () => broken({ 0x31: 1 }, [trueTypeBox()]);
+    expect(await verdict('BT /F1 100 Tf 100 500 Td (X) Tj ET', files([undefined, blank(), blank()]))).toMatchObject(accepted);
+  });
+
   // Every code shown is asked about, however many come before it: a
   // composite font has 65,536 of them, and the first 256 were once all
   // that was noted.
