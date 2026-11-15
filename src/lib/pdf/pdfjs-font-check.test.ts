@@ -890,6 +890,9 @@ describe('text in an embedded font pdf.js falls back from is refused where the p
   it('accepts text in such a font for which the program draws nothing either', async () => {
     const fonts: Fonts = (doc) => ({ Font: { F1: simpleTrueTypeFont(doc, withLocFormat(program({ 0x31: 1 }, [EMPTY]), 2, true)) } });
     expect(await verdict(TEXT, fonts)).toMatchObject(accepted);
+    // And in one with an outline, for a code that does not come to it: `X` is the empty glyph 0.
+    const inked: Fonts = (doc) => ({ Font: { F1: simpleTrueTypeFont(doc, withLocFormat(program({ 0x31: 1 }, [trueTypeBox()]), 2, true)) } });
+    expect(await verdict('BT /F1 100 Tf 100 500 Td (X) Tj ET', inked)).toMatchObject(accepted);
   });
 
   it('accepts such a font that shows no text', async () => {
@@ -977,6 +980,50 @@ describe('text in an embedded font pdf.js falls back from is refused where the p
   ])('still accepts text in %s, which real tools embed and pdf.js makes no font of', async (_name, bytes) => {
     expect(await verdict(TEXT, simple(bytes))).toMatchObject(accepted);
   });
+
+  // Every code shown is asked about, however many come before it: a
+  // composite font has 65,536 of them, and the first 256 were once all
+  // that was noted.
+  const codes = (from: number, count: number, digits = 4) => Array.from({ length: count }, (_, i) => (from + i).toString(16).padStart(digits, '0')).join('');
+  // Glyph 1 is the box; identifiers from 2 on are past the last glyph, which no viewer draws anything for.
+  const composite = (glyph: Uint8Array): Fonts => (doc) => ({ Font: { F1: cidTrueTypeFont(doc, withLocFormat(trueTypeFont([EMPTY, glyph]), 2, true)) } });
+
+  it.each([
+    ['invisible, before it', `3 Tr <${codes(2, 300)}> Tj 0 Tr <0001> Tj`],
+    ['drawn, before it', `<${codes(2, 300)}> Tj <0001> Tj`],
+    ['in another text object, before it', `<${codes(2, 150)}> Tj ET BT /F1 100 Tf 3 Tr <${codes(152, 150)}> Tj 0 Tr <0001> Tj`],
+    ['after it', `<0001> Tj 3 Tr <${codes(2, 300)}> Tj`],
+  ])('refuses a code the program draws among more than 256 it does not, shown %s', async (_name, text) => {
+    const result = await verdict(`BT /F1 100 Tf 100 500 Td ${text} ET`, composite(trueTypeBox()));
+    expect(result).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(result.detail).toMatch(/fell back from/);
+    expect(await sealOne(await olderCopy(result.bytes)).catch((e: unknown) => e)).toBeInstanceOf(SealedContentStructureError);
+  });
+
+  it('accepts every other code of such a font, for which the program draws nothing', async () => {
+    const text = Array.from({ length: 16 }, (_, i) => `<${i === 0 ? `0000${codes(2, 4094)}` : codes(i * 4096, 4096)}> Tj`).join(' ');
+    expect(await verdict(`BT /F1 100 Tf 100 500 Td ${text} ET`, composite(trueTypeBox()))).toMatchObject(accepted);
+  }, 60_000);
+
+  it('refuses more distinct codes than a two-byte font has, which are not all noted', async () => {
+    // A CMap of three-byte codes, which pdf.js and PDFium cut alike only where no viewer draws the text.
+    const fonts: Fonts = (doc) => {
+      const font = doc.context.lookup(cidTrueTypeFont(doc, withLocFormat(trueTypeFont([EMPTY, trueTypeBox()]), 2, true)), PDFDict);
+      font.set(PDFName.of('Encoding'), doc.context.register(doc.context.stream(
+        '/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def '
+        + '/CMapName /Fix-H def /CMapType 1 def\n1 begincodespacerange\n<000000> <FFFFFF>\nendcodespacerange\n1 begincidrange\n<000000> <01FFFF> 0\nendcidrange\n'
+        + 'endcmap CMapName currentdict /CMap defineresource pop end end',
+        { Type: 'CMap', CMapName: 'Fix-H', CIDSystemInfo: { Registry: PDFString.of('Adobe'), Ordering: PDFString.of('Identity'), Supplement: 0 } } as never,
+      )));
+      return { Font: { F1: doc.context.getObjectRef(font)! } };
+    };
+    // From code 2 on: no glyph of the program is drawn for any.
+    const text = (count: number) => `BT /F1 100 Tf 100 500 Td 3 Tr ${Array.from({ length: Math.ceil(count / 4096) }, (_, i) => `<${codes(2 + i * 4096, Math.min(4096, count - i * 4096), 6)}> Tj`).join(' ')} ET`;
+    expect(await verdict(text(65_536), fonts)).toMatchObject(accepted);
+    const result = await verdict(text(65_537), fonts);
+    expect(result).toMatchObject({ kind: 'font_glyph_unreadable', ...refused });
+    expect(result.detail).toMatch(/fell back from.*more distinct codes/);
+  }, 60_000);
 });
 
 describe('text in a font pdf.js could not load is refused where a viewer would draw it', () => {

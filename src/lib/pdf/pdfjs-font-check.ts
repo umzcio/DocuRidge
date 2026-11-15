@@ -81,7 +81,10 @@
  * reads it, draws something for that text: the signer then reads the
  * text's characters in a system font, and PDFium draws the program's
  * glyphs, whatever they are (one byte of a TrueType `head` makes pdf.js
- * fall back from a program FreeType reads). That the program draws
+ * fall back from a program FreeType reads). Every distinct code shown in
+ * the font is asked about, in whatever order and mode it was shown; a
+ * font shown in more of them than are noted (MAX_FALLBACK_CODES) is
+ * refused, not passed on the first. That the program draws
  * nothing has to be worked out, as for a loaded font: where it cannot be
  * (a program the readers do not read as FreeType does, a glyph PDFium's
  * lookup is not followed to, the readers' work spent), text a viewer
@@ -265,8 +268,16 @@ const GLYPH_BEARING_SHIFT = 1;
 /** The largest size a glyph is taken to be shown at, where the size cannot be followed: no page is as large. */
 const MAX_SHOWN_SIZE = 20_000;
 
-/** The codes noted of the text shown in one font pdf.js has no program for: every code a simple font has, and as many of a composite one's. */
-const MAX_FALLBACK_CODES = 256;
+/**
+ * The distinct codes noted of the text shown in one font pdf.js has no
+ * program for: every code a simple font has, and every code of a composite
+ * font read two bytes at a time, the only composite fonts text a viewer
+ * draws may be shown in (`codespaceFault`). Each is asked about (`compare`).
+ * A font shown in more (invisible text under a CMap of longer codes) is
+ * not held: its copy is refused when the font embeds a program, never
+ * passed on the codes that were noted.
+ */
+const MAX_FALLBACK_CODES = 65_536;
 
 /** What a rule of the walk found: a font rule, or one of pdfjs-paint-check.ts's. */
 export interface FontFinding {
@@ -709,10 +720,11 @@ export class PdfjsFontCheck {
   private readonly used = new Map<string, FontUse>();
   /**
    * The fonts pdf.js has no program for (one not embedded, or one it fell
-   * back from), with the codes shown in each, and whether any was shown in
-   * a mode a viewer draws or clips with (any but 3).
+   * back from), with the codes shown in each, whether any was shown in a
+   * mode a viewer draws or clips with (any but 3), and whether more
+   * distinct codes were shown than are noted (`unnoted`).
    */
-  private readonly unloaded = new Map<string, { font: PdfjsFont; codes: Set<number>; drawn: boolean }>();
+  private readonly unloaded = new Map<string, { font: PdfjsFont; codes: Set<number>; drawn: boolean; unnoted: boolean }>();
   /** The largest scale each Type3 font's glyph space is drawn at on the page being read. */
   private readonly glyphSpaceScale = new Map<string, number>();
   private probes: Probe[] = [];
@@ -1195,11 +1207,15 @@ export class PdfjsFontCheck {
       // Text in a font pdf.js draws from the system: noted, for the case
       // that the font dictionary embeds a program after all (`compare`).
       let shownIn = this.unloaded.get(name);
-      if (!shownIn) this.unloaded.set(name, (shownIn = { font, codes: new Set(), drawn: false }));
+      if (!shownIn) this.unloaded.set(name, (shownIn = { font, codes: new Set(), drawn: false, unnoted: false }));
       for (const item of shown) {
         if (item === null || typeof item !== 'object') continue;
         if (mode !== 3) shownIn.drawn = true;
-        if (shownIn.codes.size < MAX_FALLBACK_CODES) shownIn.codes.add((item as PdfjsGlyph).originalCharCode);
+        const code = (item as PdfjsGlyph).originalCharCode;
+        // Every code, in whatever order and mode it is shown: a set cut
+        // off at its first codes is one the author chooses the contents of.
+        if (shownIn.codes.size < MAX_FALLBACK_CODES || shownIn.codes.has(code)) shownIn.codes.add(code);
+        else shownIn.unnoted = true;
       }
     }
     if (!hasOutlines || name === null) return clips;
@@ -1282,7 +1298,7 @@ export class PdfjsFontCheck {
       // readers' work spent), text a viewer draws is refused like a glyph
       // of a loaded font that cannot be compared. Leaving it as it was
       // let any such fault, added to a program, carry text past the rule.
-      for (const [name, { font, codes, drawn }] of this.unloaded) {
+      for (const [name, { font, codes, drawn, unnoted }] of this.unloaded) {
         const traced = programs.get(name);
         if (!traced) continue;
         const dicts = [...(dictionaries.get(name) ?? [])];
@@ -1307,6 +1323,10 @@ export class PdfjsFontCheck {
             }
             if (original instanceof FontProgramError) throw original;
             const program = original;
+            if (unnoted) {
+              this.find('font_glyph_unreadable', 'text shown in a font pdf.js fell back from in more distinct codes than a font of two-byte codes has, which are not all asked about');
+              return;
+            }
             const mapped = dicts.map((dict) => compositeMapFault(this.doc, dict)).find((fault) => fault !== null);
             if (mapped && codes.size > 0) {
               this.find('font_glyph_differs', mapped);
