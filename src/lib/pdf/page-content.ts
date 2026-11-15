@@ -54,7 +54,7 @@ import {
   type ContentFacts, type GraphicsStateBalance, type OperandSpace,
 } from './content-lexer';
 import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
-import { ResourceDrawError, dictionaryOf, everyDictionary, wholeNumberPastPdfium } from './pdf-values';
+import { ResourceDrawError, decodedName, dictionaryOf, everyDictionary, wholeNumberPastPdfium } from './pdf-values';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
 import { inheritedPageValues } from './source-policy';
 
@@ -851,9 +851,10 @@ export function assertContentRunBounded(doc: PDFDocument, content: CopyContent =
     const facts = content.factsOf(target);
     if (!facts) return 0;
     running.add(key);
+    // `name` is the lexer's, decoded once: looked up as that (`decodedName`).
     const entry = (category: string, name: string): PDFObject | undefined => {
       const dict = resources?.lookup(PDFName.of(category));
-      return isPlainDict(dict) ? doc.context.lookup(dict.get(PDFName.of(name))) : undefined;
+      return isPlainDict(dict) ? doc.context.lookup(dict.get(decodedName(name))) : undefined;
     };
     const own = (stream: PDFStream): PDFDict | undefined => {
       const value = stream.dict.lookup(RESOURCES);
@@ -861,7 +862,10 @@ export function assertContentRunBounded(doc: PDFDocument, content: CopyContent =
     };
     let total = facts.operatorCount;
     for (const [run, times] of facts.runs) {
-      const [operator, name] = run.split(' ', 2) as [string, string];
+      // The operator, a space, the name: cut at the first space only, for the name may hold others.
+      const cut = run.indexOf(' ');
+      const operator = run.slice(0, cut);
+      const name = run.slice(cut + 1);
       let stream: PDFObject | undefined;
       if (operator === 'Do') {
         stream = entry('XObject', name);
@@ -964,9 +968,10 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
     if (++visits > maxObjects) throw new PdfComplexityError('seal_objects', `PDF pages run forms in more than ${maxObjects} colour states`);
     const program = content.factsOf(target)?.colour;
     if (!program) return;
+    // `name` is the lexer's, decoded once: looked up as that (`decodedName`).
     const entry = (category: string, name: string): PDFObject | undefined => {
       const dict = resources?.lookup(PDFName.of(category));
-      return isPlainDict(dict) ? doc.context.lookup(dict.get(PDFName.of(name))) : undefined;
+      return isPlainDict(dict) ? doc.context.lookup(dict.get(decodedName(name))) : undefined;
     };
     const own = (form: PDFStream): PDFDict | undefined => {
       const value = form.dict.lookup(RESOURCES);
@@ -980,9 +985,9 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
         if (!resources) return undefined;
         const spaces = resources.lookup(PDFName.of('ColorSpace'));
         if (!isPlainDict(spaces)) return undefined;
-        const shape = colourSpaceShape(doc, spaces.get(PDFName.of(name)));
+        const shape = colourSpaceShape(doc, spaces.get(decodedName(name)));
         // A /Pattern space over another: an uncoloured pattern's colour is one of the space under it.
-        const under = shape === 'pattern' ? patternBaseShape(doc, spaces.get(PDFName.of(name))) : undefined;
+        const under = shape === 'pattern' ? patternBaseShape(doc, spaces.get(decodedName(name))) : undefined;
         return under ? { ...under, underPattern: true } : shape;
       },
       // Where PDFium looks a space up for this stream: its /ColorSpace
@@ -990,7 +995,7 @@ export function assertColourOperandsAgree(doc: PDFDocument, content: CopyContent
       // here; so a stream with none could find one anywhere.
       holds: (name) => {
         const spaces = resources?.lookup(PDFName.of('ColorSpace'));
-        return !isPlainDict(spaces) || spaces.get(PDFName.of(name), true) !== undefined;
+        return !isPlainDict(spaces) || spaces.get(decodedName(name), true) !== undefined;
       },
       xobject: (name, currentFill, currentStroke) => {
         const form = entry('XObject', name);

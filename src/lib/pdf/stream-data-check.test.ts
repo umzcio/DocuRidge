@@ -695,6 +695,29 @@ describe('where an inline image ends (find_01Fy6ApcyDCzyTa9xxm33T4c)', () => {
     )), 1],
   ]);
 
+  // The same at upload. pdf.js draws the twelve bytes as the 2 x 2 RGB image
+  // they are under `A#41` (1.00); the four bytes that would fill the twin's
+  // one component are not that image.
+  describe('in a colour space whose name holds `#` and two hex digits once decoded, next to a key that is the name decoded again', () => {
+    const twins = (doc: PDFDocument) => ({ ColorSpace: { 'A#2341': 'DeviceRGB', AA: named(doc).ColorSpace.Cs1 } });
+    refusesEach([['stored data sized for the twin', () => contentPdf(inlineImage('/W 2 /H 2 /CS /A#2341 /BPC 8', filled(4, 0)), { resources: twins })]]);
+    acceptsEach([['stored data sized for the space the viewers find', () => contentPdf(inlineImage('/W 2 /H 2 /CS /A#2341 /BPC 8', filled(12, 1)), { resources: twins }), 1]]);
+  });
+
+  // `/A#2341` is the name `A#41` to the lexer and to both viewers; decoded
+  // a second time it would be `AA`, a key the resources may hold as well.
+  it('sizes stored data by the colour space under the name as the viewers decode it, not under that name decoded again', async () => {
+    const spaces = () => ({ ColorSpace: { 'A#2341': 'DeviceRGB', AA: 'DeviceGray' } });
+    const check = async (data: Uint8Array, resources: () => Record<string, unknown> = spaces) =>
+      assertStreamDataReadsAlike(await PDFDocument.load(await contentPdf(inlineImage('/W 2 /H 2 /CS /A#2341 /BPC 8', data), { resources })));
+    // Four bytes are a 2 x 2 image in the twin's /DeviceGray, a third of one in the /DeviceRGB both viewers find.
+    await expect(check(filled(4, 0))).rejects.toThrow('An inline image\'s data is not the bytes its dictionary sizes');
+    // Not zeros: those past the size would pass for the white space before an `EI`.
+    await check(filled(12, 1));
+    await expect(check(filled(4, 0), () => ({ ColorSpace: { AA: 'DeviceGray' } })))
+      .rejects.toThrow('An inline image names a colour space its content stream\'s own resources do not hold');
+  });
+
   it('reads each inline image where pdf.js reads it, and holds its end to the dictionary\'s size', () => {
     const content = latin1(`q BI /W 3 /H 1 ${GRAY_INLINE} ID abc\nEI Q q BI /IM true /W 8 /H 2 /F /AHx ID 00ff>\nEI Q`);
     expect(inlineImagesOf(content)).toMatchObject([

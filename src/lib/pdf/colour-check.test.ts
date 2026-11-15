@@ -1042,6 +1042,54 @@ describe('a colour space pdf.js cannot resolve, or operands it does not take, is
     });
   });
 
+  // The lexer's names are decoded once, as both viewers decode them:
+  // `/A#2341` is the name `A#41`, which a resource dictionary may hold next
+  // to `AA`, what decoding it a second time gives.
+  describe('a name that holds `#` and two hex digits once it is decoded', () => {
+    const agree = async (build: ColourCase): Promise<'ok' | string> => {
+      try {
+        assertColourOperandsAgree(await colourDocument(build));
+      } catch (err) {
+        if (err instanceof ResourceDrawError) return err.message;
+        throw err;
+      }
+      return 'ok';
+    };
+    const OPERANDS = 'A page content stream gives a colour operands its colour space does not take';
+    const form = (doc: PDFDocument, content: string) => stream(doc, content, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800] });
+
+    it('is the colour space held under that name, not under the name decoded again', async () => {
+      const spaces = { ColorSpace: { 'A#2341': 'DeviceRGB', AA: 'DeviceGray' } };
+      expect(await agree(() => ({ content: `/A#2341 cs 1 sc ${FILL_SQUARE}`, resources: spaces }))).toBe(OPERANDS);
+      expect(await agree(() => ({ content: `/A#2341 cs 1 0 0 sc ${FILL_SQUARE}`, resources: spaces }))).toBe('ok');
+      // The twin alone is not the space the content names.
+      expect(await agree(() => ({ content: `/A#2341 cs 1 sc ${FILL_SQUARE}`, resources: { ColorSpace: { AA: 'DeviceGray' } } })))
+        .toBe('A page content stream sets a colour space its resources do not hold as one viewers build alike');
+      expect(await agree(() => ({ content: `/AA cs 1 sc ${FILL_SQUARE}`, resources: spaces }))).toBe('ok');
+    });
+
+    it('is the form held under that name', async () => {
+      const forms = (named: string, twin: string): ColourCase => (doc) => ({
+        content: '/DeviceRGB cs /A#2341 Do',
+        resources: { XObject: { 'A#2341': form(doc, named), AA: form(doc, twin) } },
+      });
+      expect(await agree(forms(`1 sc ${FILL_SQUARE}`, `1 0 0 sc ${FILL_SQUARE}`))).toBe('A Form XObject gives a colour operands its colour space does not take');
+      expect(await agree(forms(`1 0 0 sc ${FILL_SQUARE}`, `1 sc ${FILL_SQUARE}`))).toBe('ok');
+    });
+
+    it('is the graphics state held under that name', async () => {
+      const group = (doc: PDFDocument, content: string) => ({
+        SMask: { S: 'Luminosity', G: stream(doc, content, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Group: { S: 'Transparency', CS: 'DeviceGray' } }) },
+      });
+      const states = (named: string, twin: string): ColourCase => (doc) => ({
+        content: `/A#2341 gs ${FILL_SQUARE}`,
+        resources: { ExtGState: { 'A#2341': group(doc, named), AA: group(doc, twin) } },
+      });
+      expect(await agree(states('1 1 1 sc 0 0 600 800 re f', '1 g 0 0 600 800 re f'))).toBe('A soft mask gives a colour operands its colour space does not take');
+      expect(await agree(states('1 g 0 0 600 800 re f', '1 1 1 sc 0 0 600 800 re f'))).toBe('ok');
+    });
+  });
+
   it('follows a soft mask\'s /G from the `gs` that sets it, in both viewers\' starting spaces', async () => {
     const masked = (group: string): ColourCase => (doc) => ({
       content: `0 0 0 rg /GS0 gs ${FILL_SQUARE}`,

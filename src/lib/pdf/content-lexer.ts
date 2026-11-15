@@ -1988,7 +1988,8 @@ export interface ContentFacts {
   /**
    * What the stream runs besides its own operators, and how often: a `Do`
    * or a `gs` by its name (`Do F`, `gs GS0`), and a pattern set as a colour
-   * (`scn P0`), whose cell pdf.js reads once for the stream.
+   * (`scn P0`), whose cell pdf.js reads once for the stream. The name is
+   * everything after the first space, and may hold spaces of its own.
    */
   runs: Map<string, number>;
 }

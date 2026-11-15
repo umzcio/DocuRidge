@@ -48,7 +48,7 @@ import { PdfDecodeLimitError, chargePdfDecode, getPdfDecodeLimits, withPdfDecode
 import { ccittFault, dctFault } from './image-codec';
 import { CopyContent, contentStreamsOf } from './page-content';
 import { imagesUsedOnlyAsImages } from './pdfjs-content-check';
-import { ResourceDrawError, isPdfWhiteSpace } from './pdf-values';
+import { ResourceDrawError, decodedName, isPdfWhiteSpace } from './pdf-values';
 import {
   componentCount, decodableStages, decodeStage, hasUnknownPngTag, predictedLength, stageReadsAlike, type DecodableStage,
 } from './resource-check';
@@ -157,10 +157,10 @@ export function assertInlineImagesReadAlike(doc: PDFDocument, content: CopyConte
   });
 }
 
-/** The components of the colour space `name` in `resources`, as an inline image names one. */
+/** The components of the colour space `name` (the lexer's, decoded once) in `resources`, as an inline image names one. */
 function namedComponents(doc: PDFDocument, resources: PDFDict | undefined, name: string): number {
   const spaces = resources?.lookup(N('ColorSpace'));
-  const components = spaces instanceof PDFDict && !(spaces instanceof PDFStream) ? componentCount(doc, spaces.get(N(name))) : undefined;
+  const components = spaces instanceof PDFDict && !(spaces instanceof PDFStream) ? componentCount(doc, spaces.get(decodedName(name))) : undefined;
   if (components === undefined) {
     throw new ResourceDrawError('An inline image names a colour space its content stream\'s own resources do not hold');
   }

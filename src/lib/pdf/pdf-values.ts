@@ -11,7 +11,7 @@
  */
 
 import {
-  PDFArray, PDFContentStream, PDFDict, PDFNumber, PDFRawStream, PDFStream, decodePDFRawStream,
+  PDFArray, PDFContentStream, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFStream, decodePDFRawStream,
   type PDFDocument, type PDFObject,
 } from 'pdf-lib';
 import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
@@ -52,6 +52,25 @@ export const isPlainDict = (value: unknown): value is PDFDict => value instanceo
  */
 export const dictionaryOf = (value: unknown): PDFDict | undefined =>
   value instanceof PDFStream ? value.dict : isPlainDict(value) ? value : undefined;
+
+/**
+ * The key of a pdf-lib dictionary for a name that is already decoded: one
+ * the content lexer read (content-lexer.ts, `Lexer.getName`, which decodes
+ * the `#xx` escapes once, as pdf.js and PDFium do), or `decodeText()` of
+ * another key. The entry it finds is exactly the one whose key, decoded
+ * once, is `name`.
+ *
+ * `PDFName.of` is not that: it takes a name as a file spells it and decodes
+ * every `#` followed by two digits or capitals A to F. Given the decoded
+ * name `A#41`, which content spells `/A#2341`, it decodes again and
+ * answers the key `AA`: another entry than the one both viewers draw, where
+ * a dictionary holds the two. So every `#` is spelled `#23` first. pdf-lib
+ * replaces the escapes in one pass, each `#23` gives back its `#` and no
+ * other `#` is left for it to read, whatever follows (`#4`, `#zz`, `#e9`,
+ * the end of the name); every other character, a space or a byte above
+ * 0x7f among them, it keeps as it is given, as its parser does.
+ */
+export const decodedName = (name: string): PDFName => PDFName.of(name.replace(/#/g, '#23'));
 
 /** The entries of `value` as numbers when it is an array of direct numbers, else undefined. */
 export function directNumbers(value: PDFObject | undefined): number[] | undefined {

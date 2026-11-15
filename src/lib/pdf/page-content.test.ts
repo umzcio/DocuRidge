@@ -5,9 +5,11 @@ import { canonicalizeUploadedPdf } from './canonicalize';
 import {
   GraphicsStateError, MAX_RUN_OPERATORS, assertContentRunBounded, assertGraphicsStateBalanced, isolatePageContents, joinedPageContents,
 } from './page-content';
+import { decodedName } from './pdf-values';
 import { PdfComplexityError } from './seal-limits';
 import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
 import { checkStoredCopy } from './copy-checks';
+import { pdfJsNameValue } from './upload-syntax';
 import { olderCopy, sealOne } from './__fixtures__/stored-copy';
 
 async function doc(build: (doc: PDFDocument) => void): Promise<PDFDocument> {
@@ -372,6 +374,28 @@ describe('assertGraphicsStateBalanced', () => {
   });
 });
 
+describe('decodedName', () => {
+  // As pdf-lib's parser reads each spelling (`PDFName.of` of the token), and as it writes the key back.
+  it.each([
+    'F', 'A#2341', 'A#23', 'A#234', 'A#23zz', 'A#23e9', 'A#2323', 'A#2323#2341', 'A#23#2341', '#23', '#2341#2341',
+    'F#20G', 'F#20#20G', 'A#E9', 'A#FF#80', 'A#00B', 'A#2F#28#29', 'A#0A#25',
+  ])('answers the key pdf-lib holds for /%s from that key\'s decoded text', (spelled) => {
+    const key = PDFName.of(spelled);
+    const decoded = key.decodeText();
+    expect(decoded).toBe(pdfJsNameValue(spelled));
+    expect(decodedName(decoded)).toBe(key);
+    expect(decodedName(decoded).decodeText()).toBe(decoded);
+  });
+
+  it('is not `PDFName.of`, which decodes a decoded name again', () => {
+    expect(PDFName.of('A#2341').decodeText()).toBe('A#41');
+    expect(PDFName.of('A#41').decodeText()).toBe('AA');
+    expect(decodedName('A#41')).not.toBe(PDFName.of('AA'));
+    // One escape undone, never two: `#2341` decoded is `#41`, not `A`.
+    expect(decodedName('A#2341').decodeText()).toBe('A#2341');
+  });
+});
+
 describe('assertContentRunBounded', () => {
   /** A page that draws, `draws` times, a form of `pairs` pairs of `q Q`; `via` says how the page reaches the form. */
   async function repeated(pairs: number, draws: number, via: 'Do' | 'nested' | 'mask' | 'pattern' | 'pages' = 'Do'): Promise<PDFDocument> {
@@ -414,6 +438,57 @@ describe('assertContentRunBounded', () => {
     expect(200_000 * 200).toBeGreaterThan(MAX_RUN_OPERATORS);
     expect(await refused(await repeated(100_000, 200, via))).toBe(true);
     expect(await refused(await repeated(100_000, 100, via))).toBe(false);
+  });
+
+  // The lexer's names are decoded once, as both viewers decode them:
+  // `/A#2341` is the name `A#41`, and a resource dictionary may hold that
+  // key next to `AA`, what decoding it a second time gives.
+  it.each(['Do', 'gs', 'scn'] as const)('counts the stream under the name as the viewers decode it, not under that name decoded again (%s)', async (via) => {
+    const build = (namedHeavy: boolean) => doc((d) => {
+      const stream = (content: string, dict: Record<string, unknown>) => d.context.register(d.context.flateStream(content, dict as never));
+      const body = (pairs: number) => (via === 'scn'
+        ? stream('q Q\n'.repeat(pairs), { PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 10, 10], XStep: 10, YStep: 10, Resources: {} })
+        : stream('q Q\n'.repeat(pairs), { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], ...(via === 'gs' ? { Group: { S: 'Transparency' } } : {}) }));
+      const entry = (pairs: number) => (via === 'gs' ? { Type: 'ExtGState', SMask: { S: 'Alpha', G: body(pairs) } } : body(pairs));
+      const named = entry(namedHeavy ? 100_000 : 1);
+      const twin = entry(namedHeavy ? 1 : 100_000);
+      const page = d.addPage([600, 800]);
+      const set = (content: string, resources: Record<string, unknown>) => {
+        page.node.set(PDFName.of('Contents'), stream(content, {}));
+        page.node.set(PDFName.of('Resources'), d.context.obj(resources as never));
+      };
+      // pdf-lib spells the key `A#41` as `/A#2341`, as the content does.
+      if (via === 'Do') set('/A#2341 Do\n'.repeat(200), { XObject: { 'A#2341': named, AA: twin } });
+      if (via === 'gs') set('/A#2341 gs\n'.repeat(200), { ExtGState: { 'A#2341': named, AA: twin } });
+      if (via === 'scn') {
+        const form = stream('/Pattern cs /A#2341 scn', {
+          Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800], Resources: { Pattern: { 'A#2341': named, AA: twin } },
+        });
+        set('/F Do\n'.repeat(200), { XObject: { F: form } });
+      }
+    });
+    expect(await refused(await build(true))).toBe(true);
+    expect(await refused(await build(false))).toBe(false);
+  });
+
+  it.each([
+    ['a space', 'F#20G', 'F'],
+    ['two spaces', 'F#20#20G', 'F'],
+    // Names `PDFName.of` leaves as they are: found before as now.
+    ['a `#` no two hex digits follow', 'F#23G', 'F'],
+    ['a `#` and one hex digit', 'F#234', 'F'],
+    ['a byte above 0x7f', 'F#E9', 'F'],
+  ])('counts a form reached through a name that holds %s every time it is run', async (_what, spelled, short) => {
+    const build = (namedHeavy: boolean) => doc((d) => {
+      const form = (pairs: number) => d.context.register(d.context.flateStream('q Q\n'.repeat(pairs), {
+        Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 600, 800],
+      } as never));
+      const page = d.addPage([600, 800]);
+      page.node.set(PDFName.of('Contents'), d.context.register(d.context.flateStream(`/${spelled} Do\n`.repeat(200))));
+      page.node.set(PDFName.of('Resources'), d.context.obj({ XObject: { [spelled]: form(namedHeavy ? 100_000 : 1), [short]: form(namedHeavy ? 1 : 100_000) } } as never));
+    });
+    expect(await refused(await build(true))).toBe(true);
+    expect(await refused(await build(false))).toBe(false);
   });
 
   it('counts a form that runs itself once', async () => {
