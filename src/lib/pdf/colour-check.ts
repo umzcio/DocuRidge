@@ -170,7 +170,7 @@ import { LAB_VIEWERS_APART, labViewersApart } from './content-lexer';
 import {
   functionCounts, functionJumps, functionKnots, functionOutputs, functionResults, outputBounds, sampledReadingsFault, stitchedEndsFault,
 } from './geometry-check';
-import { iccProfileFault } from './icc-profile';
+import { iccProfileFault, type SpendSteps } from './icc-profile';
 import { bendOver, meshFigureStretches } from './mesh-function';
 import { ResourceDrawError, decodedAsPdfjs, dictionaryOf, directNumbers, everyContainer, isPlainDict } from './pdf-values';
 import { PdfComplexityError } from './seal-limits';
@@ -355,7 +355,7 @@ const LAB_WHITE_TOLERANCE = 0.02;
  * alone compensates for, of nothing or next to it.
  */
 function calRgbDictionaryFault(
-  parameters: PDFDict, resolve: (value: PDFObject | undefined) => PDFObject | undefined, measured: Map<string, boolean>,
+  parameters: PDFDict, resolve: (value: PDFObject | undefined) => PDFObject | undefined, measured: Map<string, boolean>, spend: SpendSteps,
 ): string | undefined {
   const numbers = (key: string, count: number, fallback: number[]): number[] | undefined => {
     if (parameters.get(N(key)) === undefined) return fallback;
@@ -371,10 +371,11 @@ function calRgbDictionaryFault(
   if (!gamma?.every((value) => value > 0) || !matrix) return 'has a /Gamma that is not three numbers above 0, or a /Matrix that is not nine';
   // The measurement is by the numbers, and costs some 20 ms: a file that
   // writes the same space out for every image (tiff2pdf does, for each
-  // strip and tile of a scan) has it measured once.
+  // strip and tile of a scan) has it measured once. Each set of numbers
+  // measured counts against COLOUR_STEPS_A_COPY.
   const written = [...white, ...gamma, ...matrix].join(' ');
   let far = measured.get(written);
-  if (far === undefined) measured.set(written, far = calRgbFault(white, gamma, matrix) !== undefined);
+  if (far === undefined) measured.set(written, far = calRgbFault(white, gamma, matrix, spend) !== undefined);
   return far ? 'is far from the device colours PDFium draws its images in' : undefined;
 }
 
@@ -432,6 +433,63 @@ const LAB_CALCULATOR_STRETCHES = 4096;
  * out of its time on this rule. Past it the copy is too complex.
  */
 export const LAB_CALCULATOR_STRETCHES_A_COPY = 8 * LAB_CALCULATOR_STRETCHES;
+
+/**
+ * How many steps the colour rules below may take on one copy, in all, for
+ * the work whose amount nothing else bounds: a file of a few hundred
+ * bytes more asks for another 20 ms of it. A step is what
+ * `matrixShaperFault` counts in (icc-profile.ts, SHAPER_WALK_STEPS), and
+ * takes 0.65 µs. What is counted, each as measured:
+ *
+ *   - measuring a /CalRGB space, by its numbers, as pdf.js and as PDFium
+ *     convert it, and a matrix profile of a copy that keeps its /ICCBased
+ *     spaces, by its bytes: the steps `matrixShaperFault` reports. sRGB as
+ *     /CalRGB is 32,000 steps and 20 ms; the dearest space found that
+ *     still passes, of primaries 0.9% wider, 219,289 and 141 ms. Three
+ *     hundred spaces a gamma of 0.0001 apart, all of which pass, took 7 s
+ *     a copy before this was counted;
+ *   - a stretch of a calculator function followed into /Lab:
+ *     LAB_STRETCH_STEPS, 31.7 µs;
+ *   - a point of the results of a function that is followed
+ *     (geometry-check.ts, `functionOutputs`), into /Lab or a space that
+ *     bounds its colours: FUNCTION_POINT_STEPS, 3.3 µs at the most. A
+ *     sampled tint transform of 256 samples is 765 points, and 2,000 of
+ *     them into /Lab took 4.3 s a copy;
+ *   - a /Lab colour tried otherwise (an entry of an /Indexed table, a
+ *     value of the grid a box of colours is tried by): LAB_COLOUR_STEPS,
+ *     1.05 µs at the most;
+ *   - a corner at which the two readings of a sampled tint transform of
+ *     several inputs are compared (geometry-check.ts,
+ *     `sampledReadingsFault`): SAMPLED_COMPARISONS_A_STEP of them a step,
+ *     10.5 ns each at the most. A table of four inks, 17 samples each, is
+ *     3.1 million of them and 33 ms, in a few hundred bytes once deflated.
+ *
+ * The bound is what the stretches a copy may follow came to before the
+ * rest was counted (LAB_CALCULATOR_STRETCHES_A_COPY of them: 1,605,632
+ * steps, 1.04 s), now for all of it together. So no copy that passed for
+ * its calculator functions is refused, and none takes longer over this
+ * work than one could for them alone. These rules run on every copy of an
+ * envelope at every seal, in one job with one time limit, of which the
+ * least is the 40 s of the last attempt (lifecycle.ts,
+ * FENCED_BUILD_TIMEOUT_MS; the others have 60 s), and an envelope may hold
+ * 25 documents (seal-limits.ts, DEFAULT_PDF_MAX_ENVELOPE_ITEMS): 25 times
+ * 1.04 s is 26 s between them at the most (the whole seal of 25 copies,
+ * each with as many /CalRGB spaces as the bound allows, took 28 s), where
+ * 25 documents of 300 /CalRGB spaces, at 7 s each, come to 175 s. An
+ * upload has 30 s to itself, which was all that bounded the rest before.
+ *
+ * It is 50 /CalRGB spaces of sRGB's primaries, 100 such profiles, 349
+ * sampled tint transforms into /Lab, 3,136 /Indexed tables of 256 /Lab
+ * colours or 326 tables of four inks, nine samples each, where a real
+ * document holds one or two /CalRGB spaces. Past it the copy is too
+ * complex: an upload is refused when its copy is made, not found out at
+ * the seal.
+ */
+const LAB_STRETCH_STEPS = 49;
+const FUNCTION_POINT_STEPS = 6;
+const LAB_COLOUR_STEPS = 2;
+const SAMPLED_COMPARISONS_A_STEP = 40;
+export const COLOUR_STEPS_A_COPY = LAB_CALCULATOR_STRETCHES_A_COPY * LAB_STRETCH_STEPS;
 
 /** Whether the two viewers paint the /Lab colour `l a b` of the space `lab` more than a shade apart (content-lexer.ts, `labViewersApart`). */
 const labFar = (l: number, a: number, b: number, lab: readonly number[]) => !(labViewersApart(l, a, b, lab) <= LAB_VIEWERS_APART);
@@ -669,6 +727,21 @@ export function assertMeshFunctionsDrawAlike(doc: PDFDocument): void {
 export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
   const { resolve, refuse, isType4, calculator, checkCalculatorUse } = functionReaders(doc);
 
+  // What the work that is counted has taken on this copy, against COLOUR_STEPS_A_COPY.
+  let spent = 0;
+  const spend: SpendSteps = (steps) => {
+    if ((spent += steps) > COLOUR_STEPS_A_COPY) {
+      throw new PdfComplexityError('seal_objects', `PDF colour spaces and functions take more than ${COLOUR_STEPS_A_COPY} steps to check`);
+    }
+  };
+  const spendPoints = (points: number) => spend(points * FUNCTION_POINT_STEPS);
+  const spendComparisons = (comparisons: number) => spend(Math.ceil(comparisons / SAMPLED_COMPARISONS_A_STEP));
+  /** `labBoxFar` by its whole grid, for a box that is no stretch of a calculator function's (those are counted by the stretch). */
+  const labGridFar = (bounds: readonly number[] | undefined, lab: readonly number[]): boolean => {
+    spend(LAB_GRID ** 3 * LAB_COLOUR_STEPS);
+    return labBoxFar(bounds, lab);
+  };
+
   /**
    * Whether the one-input function `fn`, run over `from` to `to`, gives a
    * /Lab colour the viewers paint more than a shade apart: each result it
@@ -678,8 +751,8 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
   const labResultsFar = (fn: PDFObject | undefined, from: number, to: number, lab: readonly number[]): boolean => {
     const target = resolve(fn);
     if (isType4(target)) return labCalculatorFar(target, [from, to], lab);
-    const results = functionOutputs(doc, fn, from, to);
-    if (!results) return labBoxFar(outputBounds(doc, fn), lab);
+    const results = functionOutputs(doc, fn, from, to, 0, spendPoints);
+    if (!results) return labGridFar(outputBounds(doc, fn), lab);
     return results.some((result) => result.length < 3 || labFar(result[0]!, result[1]!, result[2]!, lab));
   };
   /**
@@ -696,7 +769,8 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
    * and stands for the results. Most of a transform from white to an ink
    * both paint alike is settled a few cuts in (`labBoxSettled`), some forty
    * stretches an ink. The stretches of every function of the copy count
-   * against LAB_CALCULATOR_STRETCHES_A_COPY.
+   * against LAB_CALCULATOR_STRETCHES_A_COPY, and with the rest of what is
+   * counted against COLOUR_STEPS_A_COPY.
    */
   let labStretches = 0;
   const labCalculatorFar = (fn: PDFStream, over: readonly number[], lab: readonly number[]): boolean => {
@@ -706,11 +780,12 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     if (!program || !range || range.length < 6) return true;
     // How often a stretch may be cut in two along every input.
     const depth = Math.floor(Math.log2(LAB_CALCULATOR_STRETCHES) / inputs);
-    if (depth < 1) return labBoxFar(range, lab);
+    if (depth < 1) return labGridFar(range, lab);
     const far = (domain: readonly number[], cuts: number): boolean => {
       if (++labStretches > LAB_CALCULATOR_STRETCHES_A_COPY) {
         throw new PdfComplexityError('seal_objects', `PDF tint transforms take more than ${LAB_CALCULATOR_STRETCHES_A_COPY} stretches to follow into /Lab`);
       }
+      spend(LAB_STRETCH_STEPS);
       const span = postScriptFunctionSpan(program, domain, range.length / 2);
       const held = span?.slice(0, 6).map((end, i) => Math.min(Math.max(end, range[i - (i % 2)]!), range[i - (i % 2) + 1]!));
       if (!held) return true;
@@ -746,7 +821,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       const span = program && range ? postScriptFunctionSpan(program, [from, to], range.length / 2) : undefined;
       return span?.map((end, i) => Math.min(Math.max(end, range![i - (i % 2)]!), range![i - (i % 2) + 1]!));
     }
-    const results = functionOutputs(doc, fn, from, to);
+    const results = functionOutputs(doc, fn, from, to, 0, spendPoints);
     if (!results) return outputBounds(doc, fn);
     const box: number[] = [];
     for (const result of results) {
@@ -784,7 +859,11 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     if (!within) refuse(`${what} outside what its colour space takes, which the viewers bound differently`);
   };
 
+  // A profile is checked once, and one written out in many streams (a
+  // scan's, for each of its pages; a merged file's, for each of its
+  // parts) measured once, by its bytes.
   const profiles = new Map<PDFStream, string | undefined>();
+  const profilesMeasured = new Map<string, string | undefined>();
   const checkIccBased = (space: PDFArray) => {
     const profile = space.size() > 1 ? resolve(space.get(1)) : undefined;
     const n = profile instanceof PDFStream ? resolve(profile.dict.get(N('N'))) : undefined;
@@ -799,7 +878,14 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     }
     if (!profiles.has(profile)) {
       const data = decodedAsPdfjs(doc, profile);
-      profiles.set(profile, data ? iccProfileFault(data, components) : 'cannot be decoded as pdf.js decodes it');
+      let fault: string | undefined = 'cannot be decoded as pdf.js decodes it';
+      if (data) {
+        // A byte a character.
+        const written = `${components} ${Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('latin1')}`;
+        if (!profilesMeasured.has(written)) profilesMeasured.set(written, iccProfileFault(data, components, spend));
+        fault = profilesMeasured.get(written);
+      }
+      profiles.set(profile, fault);
     }
     const fault = profiles.get(profile);
     if (fault !== undefined) refuse(`An /ICCBased colour space has a profile that ${fault}`);
@@ -832,7 +918,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     // In a /Lab space: every colour the function can give, over what it is run over.
     if (lab && raw !== undefined) {
       const far = raw instanceof PDFArray
-        ? labBoxFar(functions.flatMap((fn) => outputBounds(doc, fn)?.slice(0, 2) ?? [NaN, NaN]), lab)
+        ? labGridFar(functions.flatMap((fn) => outputBounds(doc, fn)?.slice(0, 2) ?? [NaN, NaN]), lab)
         : labResultsFar(raw, t0, t1, lab);
       if (far) refuse('A shading\'s function gives its /Lab space a colour the two viewers paint more than a shade apart');
     }
@@ -949,7 +1035,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
       checkColourBox(space, ends, 'A mesh shading\'s /Decode gives a colour', true);
     }
     // A mesh in a /Lab space with no function: its vertices name the colours, anywhere in what /Decode gives.
-    else if (space.lab && labBoxFar(decode.slice(4).map((end, i, ends) => (i % 2 === 0 ? Math.min(end, ends[i + 1]!) : Math.max(end, ends[i - 1]!))), space.lab)) {
+    else if (space.lab && labGridFar(decode.slice(4).map((end, i, ends) => (i % 2 === 0 ? Math.min(end, ends[i + 1]!) : Math.max(end, ends[i - 1]!))), space.lab)) {
       refuse('A mesh shading\'s /Decode gives its /Lab space colours the two viewers paint more than a shade apart');
     }
   };
@@ -1044,7 +1130,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     const parameters = space.size() > 1 ? resolve(space.get(1)) : undefined;
     if (!isPlainDict(parameters)) return refuse(`A /${family} colour space has no dictionary`);
     if (!parameterFaults.has(parameters)) {
-      parameterFaults.set(parameters, family === 'Lab' ? labDictionaryFault(parameters, resolve) : calRgbDictionaryFault(parameters, resolve, calRgbMeasured));
+      parameterFaults.set(parameters, family === 'Lab' ? labDictionaryFault(parameters, resolve) : calRgbDictionaryFault(parameters, resolve, calRgbMeasured, spend));
     }
     const fault = parameterFaults.get(parameters);
     if (fault !== undefined) refuse(`A /${family} colour space ${fault}`);
@@ -1073,6 +1159,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
     if (base.lab) {
       const table = lookup instanceof PDFStream ? decodedAsPdfjs(doc, lookup)! : (lookup as PDFString | PDFHexString).asBytes();
       const [, , aMin, aMax, bMin, bMax] = base.lab as [number, number, number, number, number, number];
+      spend((shape.high + 1) * LAB_COLOUR_STEPS);
       for (let i = 0; i <= shape.high; i++) {
         const [l, a, b] = [table[3 * i]! / 255, table[3 * i + 1]! / 255, table[3 * i + 2]! / 255];
         if (labFar(100 * l, aMin + a * (aMax - aMin), bMin + b * (bMax - bMin), base.lab)) {
@@ -1184,7 +1271,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
           // The one use in which both viewers evaluate a function of several
           // inputs: a sampled one must then read alike in both between its samples.
           if (inputs > 1 && transform instanceof PDFStream) {
-            if (!readings.has(transform)) readings.set(transform, sampledReadingsFault(doc, transform));
+            if (!readings.has(transform)) readings.set(transform, sampledReadingsFault(doc, transform, spendComparisons));
             const fault = readings.get(transform);
             if (fault !== undefined) refuse(fault);
           }
@@ -1195,7 +1282,7 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
         // and is held to the whole box of its results.
         if (alternate && alternate !== 'pattern' && alternate.lab) {
           const far = isType4(transform) ? labCalculatorFar(transform, Array.from({ length: inputs }, () => [0, 1]).flat(), alternate.lab)
-            : inputs === 1 ? labResultsFar(transform, 0, 1, alternate.lab) : labBoxFar(outputBounds(doc, transform), alternate.lab);
+            : inputs === 1 ? labResultsFar(transform, 0, 1, alternate.lab) : labGridFar(outputBounds(doc, transform), alternate.lab);
           if (far) refuse('A tint transform gives its /Lab alternate space a colour the two viewers paint more than a shade apart');
         }
       }

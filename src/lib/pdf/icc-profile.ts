@@ -118,6 +118,18 @@ const CUT_IGNORED = 0.002;
 const CUT_LIMIT = 1.5;
 /** `cutApart` looks at the colours whose 8-bit components are multiples of this, and 255. */
 const CUT_LATTICE_STEP = 3;
+/**
+ * What one run of `matrixShaperFault` reports having spent, in steps, to
+ * whoever bounds the work of many (colour-check.ts,
+ * COLOUR_STEPS_A_COPY). A step is one colour `cutApart` takes back
+ * through the matrix and the curves, which it does for each colour of its
+ * lattice that is cut: 0.65 µs measured, and all 636,056 colours of the
+ * lattice at the most. Looking at the lattice at all, with the tone
+ * curves' own check, takes the 10 ms of this many steps, whatever is cut.
+ */
+export const SHAPER_WALK_STEPS = 16_000;
+/** What is told of the steps spent (see SHAPER_WALK_STEPS); it may throw to stop the work. */
+export type SpendSteps = (steps: number) => void;
 
 const LOOKUP_TABLE_TAGS = ['A2B0', 'A2B1', 'A2B2', 'D2B0', 'D2B1', 'D2B2', 'D2B3'];
 const SPACE_BY_COMPONENTS: Record<number, string> = { 1: 'GRAY', 3: 'RGB ', 4: 'CMYK' };
@@ -283,7 +295,7 @@ function xyz(r: Reader, tag: Tag | undefined): number[] | undefined {
  * components, could make PDFium show or hide what pdf.js does not (see the
  * module comment), or undefined when it can only shift colours.
  */
-export function iccProfileFault(bytes: Uint8Array, components: number): string | undefined {
+export function iccProfileFault(bytes: Uint8Array, components: number, spend?: SpendSteps): string | undefined {
   const malformed = 'cannot be read';
   if (bytes.length < 132) return malformed;
   // lcms reads no further than the size the header declares.
@@ -323,7 +335,7 @@ export function iccProfileFault(bytes: Uint8Array, components: number): string |
   // The profile's primaries in linear sRGB: row i, column j is how much of
   // sRGB component i the profile's primary j gives.
   const rows = [0, 1, 2].map((i) => [0, 1, 2].map((j) => XYZ_D50_TO_LINEAR_SRGB[i]!.reduce((acc, m, k) => acc + m * columns[j]![k]!, 0)));
-  return matrixShaperFault(curves as Array<(x: number) => number>, rows);
+  return matrixShaperFault(curves as Array<(x: number) => number>, rows, spend);
 }
 
 /**
@@ -343,7 +355,7 @@ export function iccProfileFault(bytes: Uint8Array, components: number): string |
  * the distance changes little from one 8-bit value to the next, and the
  * corners and edges of the cube, where the most is cut, are on it.
  */
-function cutApart(tables: Float64Array[], rows: number[][], inverse: number[][]): boolean {
+function cutApart(tables: Float64Array[], rows: number[][], inverse: number[][], spend?: SpendSteps): boolean {
   const levels: number[] = [];
   for (let level = 0; level < 255; level += CUT_LATTICE_STEP) levels.push(level);
   levels.push(255);
@@ -372,6 +384,8 @@ function cutApart(tables: Float64Array[], rows: number[][], inverse: number[][])
   const cut = [0, 0, 0];
   const back = [0, 0, 0];
   for (const red of levels) {
+    // The colours taken back since the last report: one for each level of red.
+    let taken = 0;
     for (const green of levels) {
       for (const blue of levels) {
         const linear = [tables[0]![red]!, tables[1]![green]!, tables[2]![blue]!];
@@ -382,6 +396,7 @@ function cutApart(tables: Float64Array[], rows: number[][], inverse: number[][])
           cut[i] = clamp01(value);
         }
         if (!outside) continue;
+        taken++;
         const written = [red, green, blue];
         for (let i = 0; i < 3; i++) {
           const value = clamp01(inverse[i]![0]! * cut[0]! + inverse[i]![1]! * cut[1]! + inverse[i]![2]! * cut[2]!);
@@ -390,6 +405,7 @@ function cutApart(tables: Float64Array[], rows: number[][], inverse: number[][])
         if (ciede2000(labOfSrgb(red, green, blue), labOfSrgb(back[0]!, back[1]!, back[2]!)) > CUT_LIMIT) return true;
       }
     }
+    if (taken) spend?.(taken);
   }
   return false;
 }
@@ -401,9 +417,11 @@ function cutApart(tables: Float64Array[], rows: number[][], inverse: number[][])
  * that shows the components as they are written, or undefined when it can
  * only shift colours (see the module comment). For a matrix profile, and
  * for a /CalRGB space, which is the same thing written as numbers
- * (colour-check.ts).
+ * (colour-check.ts). `spend` is told what the run takes, before the work
+ * and as it goes (SHAPER_WALK_STEPS).
  */
-export function matrixShaperFault(curves: ReadonlyArray<(x: number) => number>, rows: number[][]): string | undefined {
+export function matrixShaperFault(curves: ReadonlyArray<(x: number) => number>, rows: number[][], spend?: SpendSteps): string | undefined {
+  spend?.(SHAPER_WALK_STEPS);
   for (const curve of curves) {
     const fault = toneFault(curve, (v) => v);
     if (fault) return fault;
@@ -419,6 +437,6 @@ export function matrixShaperFault(curves: ReadonlyArray<(x: number) => number>, 
   const inverse = inverse3(rows);
   if (inverse.some((row) => row.some((value) => !Number.isFinite(value)))) return 'has primaries far from red, green and blue';
   const tables = curves.map((curve) => Float64Array.from({ length: 256 }, (_, i) => clamp01(curve(i / 255))));
-  if (cutApart(tables, rows, inverse)) return 'has primaries past sRGB\'s, where PDFium brings colours pdf.js shows apart to one';
+  if (cutApart(tables, rows, inverse, spend)) return 'has primaries past sRGB\'s, where PDFium brings colours pdf.js shows apart to one';
   return undefined;
 }

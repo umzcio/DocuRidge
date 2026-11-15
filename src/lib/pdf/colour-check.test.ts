@@ -10,10 +10,12 @@ import { describe, expect, it } from 'vitest';
 import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import {
-  assertColourResourcesDrawAlike, assertMeshFunctionsDrawAlike, colourSpaceShape, removeTransferFunctions, rewriteIccBasedColourSpaces,
+  COLOUR_STEPS_A_COPY, assertColourResourcesDrawAlike, assertMeshFunctionsDrawAlike, colourSpaceShape, removeTransferFunctions,
+  rewriteIccBasedColourSpaces,
 } from './colour-check';
 import { colourOperandFault, colourProgram, type OperandSpace } from './content-lexer';
 import { assertColourOperandsAgree, assertShadingBackgroundsAgree, assertShadingCoordsInReach } from './page-content';
+import { SHAPER_WALK_STEPS } from './icc-profile';
 import { SealedContentStructureError } from './page-tree';
 import { PDFJS_COLOUR_SPACE_REPLACED, PDFJS_EXT_GSTATE_DROPPED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
 import { everyContainer } from './pdf-values';
@@ -22,7 +24,7 @@ import { PdfComplexityError } from './seal-limits';
 import { inkFraction, rasterPage } from './__fixtures__/raster';
 import { SQUARE_REGION } from './__fixtures__/divergence-pdf';
 import {
-  FILL_SQUARE, SHADE_SQUARE, SWAPPED_PRIMARIES, TONE, axialShading, calRgb, calculator, cmykProfile, colourDocument, colourPdf,
+  FILL_SQUARE, IMAGE_ON_SQUARE, SHADE_SQUARE, SWAPPED_PRIMARIES, TONE, axialShading, calRgb, calculator, cmykProfile, colourDocument, colourPdf,
   exponential, grayProfile, iccBased, image, meshShading, rgbProfile, separation, shadingCase, shadingPatternCase, spaceFill, spaceImage,
   stateCase, stream, type ColourCase,
 } from './__fixtures__/colour-pdf';
@@ -1262,6 +1264,33 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
       expect(await ink(await sealOne(older))).toBeGreaterThan(0.99);
       expect(await sealRefused(await colourPdf(spaceFill((doc) => iccBased(doc, rgbProfile(TONE.reversed), 3), '/CS0 cs 0 0 0 sc')))).toBe(true);
     });
+
+    // A profile is measured as a /CalRGB space is, some 10 ms each, on
+    // every such copy of an envelope at every seal, and counts against the
+    // same bound (COLOUR_STEPS_A_COPY).
+    /** `count` images, each in the space of a profile stream of its own. */
+    const pictures = (count: number, data: (i: number) => Uint8Array): ColourCase => (doc) => ({
+      content: IMAGE_ON_SQUARE,
+      resources: { XObject: Object.fromEntries(Array.from({ length: count }, (_unused, i) => [`Im${i}`, image(doc, iccBased(doc, data(i), 3), Array<number>(192).fill(0))])) },
+    });
+
+    it('measures a profile written out in many streams once, as a scan holds one for every page', async () => {
+      const doc = await colourDocument(pictures(600, () => rgbProfile()));
+      const start = performance.now();
+      assertResourcesDrawAlike(doc);
+      expect(performance.now() - start).toBeLessThan(2000);
+      expect(await ink(await sealOne(await olderCopy(await colourPdf(pictures(40, () => rgbProfile())))))).toBeGreaterThan(0.99);
+    });
+
+    it('refuses a copy whose profiles take more to measure than a copy may, as too complex', async () => {
+      // Gammas from 1.9 up, a 256th apart: each profile passes, and is another to measure.
+      const each = (i: number) => rgbProfile(1.9 + i / 256);
+      const within = Math.floor(COLOUR_STEPS_A_COPY / SHAPER_WALK_STEPS);
+      expect(await drawsAlike(pictures(within, each))).toBe('ok');
+      const doc = await colourDocument(pictures(within + 1, each));
+      expect(() => assertResourcesDrawAlike(doc)).toThrow(PdfComplexityError);
+      expect(await sealOne(await olderCopy(await colourPdf(pictures(within + 1, each)))).catch((e: unknown) => e)).toBeInstanceOf(PdfComplexityError);
+    });
   });
 
   it.each<[string, ColourCase]>([
@@ -1319,6 +1348,47 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
       const start = performance.now();
       assertColourResourcesDrawAlike(doc);
       expect(performance.now() - start).toBeLessThan(2000);
+    });
+
+    // Each set of numbers is measured, some 20 ms a set, on every copy of
+    // an envelope at every seal, in one job: 300 sets that each pass took 7 s
+    // a copy, and a few such documents every seal of their envelope past
+    // its time. What a copy's spaces may take to measure is bounded, and
+    // the copy refused when it is made.
+    /** How many /CalRGB spaces of sRGB's primaries a copy may hold: each is measured twice, and nothing of it is cut. */
+    const SRGB_SPACES_A_COPY = Math.floor(COLOUR_STEPS_A_COPY / (2 * SHAPER_WALK_STEPS));
+    const calRgbMatrix = [0.4124, 0.2126, 0.0193, 0.3576, 0.7152, 0.1192, 0.1805, 0.0722, 0.9505];
+    /** `count` /CalRGB spaces, each sRGB by numbers of its own and each accepted. */
+    const spaces = (count: number, over: (i: number) => Record<string, unknown> = (i) => ({ Gamma: [2.2 + i * 1e-4, 2.2, 2.2] })): ColourCase => (doc) => ({
+      content: IMAGE_ON_SQUARE,
+      resources: { XObject: Object.fromEntries(Array.from({ length: count }, (_unused, i) => [`Im${i}`, image(doc, calRgb(over(i)), picture)])) },
+    });
+
+    it('refuses a copy whose /CalRGB spaces take more to measure than a copy may, as too complex', async () => {
+      const doc = await colourDocument(spaces(300));
+      const start = performance.now();
+      expect(() => assertResourcesDrawAlike(doc)).toThrow(PdfComplexityError);
+      // A second, where measuring all of them took seven.
+      expect(performance.now() - start).toBeLessThan(4000);
+      expect(await upload(spaces(300))).toEqual({ ok: false, key: 'pdf_too_complex' });
+    });
+
+    it('counts what a measurement takes, not only that it was made: spaces a little wider than sRGB cost several times one of sRGB\'s', async () => {
+      // Each has colours cut at the edge of sRGB, which are taken back
+      // through the matrix and the curves one by one: accepted alone, and
+      // past the bound in fewer than as many of sRGB's own primaries.
+      const wider = (i: number) => ({
+        Gamma: [2.2 + i * 1e-4, 2.2, 2.2], Matrix: calRgbMatrix.map((value, k) => (k % 4 === 0 ? value * 1.005 : value * 0.995)),
+      });
+      expect(await drawsAlike(spaces(1, wider))).toBe('ok');
+      expect(await drawsAlike(spaces(SRGB_SPACES_A_COPY))).toBe('ok');
+      const doc = await colourDocument(spaces(SRGB_SPACES_A_COPY, wider));
+      expect(() => assertResourcesDrawAlike(doc)).toThrow(PdfComplexityError);
+    });
+
+    it('accepts and seals a copy of more /CalRGB spaces than a real document holds', async () => {
+      const result = ok(await upload(spaces(SRGB_SPACES_A_COPY)));
+      expect((await sealOne(result.bytes, true)).length).toBeGreaterThan(0);
     });
 
     it.each<[string, ColourCase]>([
@@ -1583,6 +1653,68 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
       const doc = await colourDocument(book(4000));
       expect(() => assertResourcesDrawAlike(doc)).toThrow(PdfComplexityError);
       expect(await upload(book(4000))).toEqual({ ok: false, key: 'pdf_too_complex' });
+    });
+
+    it('still follows as many stretches as a copy could before its other colour work was counted with them', async () => {
+      // 1,547 of these inks take the 32,768 stretches a copy may, or nearly, and one more is past them.
+      expect(await drawsAlike(book(1547))).toBe('ok');
+      const doc = await colourDocument(book(1548));
+      expect(() => assertResourcesDrawAlike(doc)).toThrow(/stretches to follow into \/Lab/);
+    });
+
+    // The same holds for the inks whose tint transforms are followed point
+    // by point, and for /Indexed tables of /Lab colours: 2,000 sampled
+    // transforms took 4.3 s a copy, at every seal, with nothing to bound them.
+    /** A sampled tint transform of `size` samples from white to a gray both paint alike, its own for each `i`. */
+    const sampledInk = (doc: PDFDocument, size: number, i: number) => separation(stream(
+      doc, Uint8Array.from({ length: 3 * size }, (_unused, k) => (k % 3 === 0 ? 255 - ((Math.floor(k / 3) + i) % 100) : 128)),
+      { FunctionType: 0, Domain: [0, 1], Range: [0, 100, -128, 127, -128, 127], Size: [size], BitsPerSample: 8 },
+    ), LAB_D50, `Ink ${i}`);
+    const sampledBook = (count: number, size = 256): ColourCase => (doc) => ({
+      content: `/CS0 cs 1 scn ${FILL_SQUARE}`,
+      resources: { ColorSpace: Object.fromEntries(Array.from({ length: count }, (_unused, i) => [`CS${i}`, sampledInk(doc, size, i)])) },
+    });
+    const indexedBook = (count: number): ColourCase => () => ({
+      content: `/CS0 cs 1 sc ${FILL_SQUARE}`,
+      resources: {
+        ColorSpace: Object.fromEntries(Array.from({ length: count }, (_unused, i) => [`CS${i}`, [
+          'Indexed', LAB_D50, 255, PDFHexString.of(Array.from({ length: 256 }, (_u, k) => `${((k + i) % 256).toString(16).padStart(2, '0')}8080`).join('')),
+        ]])),
+      },
+    });
+
+    it('follows sixty inks whose tint transforms are sampled, and a hundred /Indexed tables of /Lab colours', async () => {
+      expect((await upload(sampledBook(60))).ok).toBe(true);
+      expect(await sealRefused(await colourPdf(sampledBook(60)))).toBe(false);
+      expect((await upload(indexedBook(100))).ok).toBe(true);
+    });
+
+    /** A /DeviceN space of four inks whose tint transform is a table of 17 samples an ink, flat, so that both viewers read it alike. */
+    const fourInkTables = (count: number): ColourCase => (doc) => ({
+      content: `/CS0 cs 1 1 1 1 scn ${FILL_SQUARE}`,
+      resources: {
+        ColorSpace: Object.fromEntries(Array.from({ length: count }, (_unused, i) => [`CS${i}`, ['DeviceN', ['A', 'B', 'C', 'D'], 'DeviceRGB', stream(
+          doc, new Uint8Array(17 ** 4 * 3).fill(i % 200),
+          { FunctionType: 0, Domain: [0, 1, 0, 1, 0, 1, 0, 1], Range: [0, 1, 0, 1, 0, 1], Size: [17, 17, 17, 17], BitsPerSample: 8 },
+        )]])),
+      },
+    });
+
+    it('follows a few tables of four inks', async () => {
+      expect(await drawsAlike(fourInkTables(4))).toBe('ok');
+    });
+
+    it.each<[string, ColourCase]>([
+      ['30 tables of four inks, 17 samples each', fourInkTables(30)],
+      ['2,000 sampled tint transforms into /Lab', sampledBook(2000)],
+      ['a few sampled tint transforms of 60,000 samples each', sampledBook(4, 60000)],
+      ['6,000 /Indexed tables of /Lab colours', indexedBook(6000)],
+    ])('refuses a copy of %s, as too complex', async (_name, build) => {
+      const doc = await colourDocument(build);
+      const started = performance.now();
+      expect(() => assertResourcesDrawAlike(doc)).toThrow(PdfComplexityError);
+      expect(performance.now() - started).toBeLessThan(4000);
+      expect(await upload(build)).toEqual({ ok: false, key: 'pdf_too_complex' });
     });
 
     it('still refuses an ink the two paint more than a shade apart, wherever on its way from white that is', async () => {

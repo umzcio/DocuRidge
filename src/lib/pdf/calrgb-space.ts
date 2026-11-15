@@ -33,7 +33,7 @@
  * Worker-side and pure: icc-profile.ts only.
  */
 
-import { inverse3, matrixShaperFault } from './icc-profile';
+import { inverse3, matrixShaperFault, type SpendSteps } from './icc-profile';
 
 /** pdf.js's constants (`CalRGBCS`): its Bradford matrix and that matrix's inverse, XYZ to linear sRGB, and the D65 it adapts to. */
 const BRADFORD = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
@@ -51,14 +51,17 @@ const diagonal = (d: number[]): number[][] => [[d[0]!, 0, 0], [0, d[1]!, 0], [0,
  * Why the /CalRGB space of the white point, gammas and matrix given (the
  * matrix as the dictionary holds it, a column after another) is one a
  * viewer draws far from its components as written, or undefined when all
- * three readings stay close (see the module comment).
+ * three readings stay close (see the module comment). `spend` is told
+ * what the two measurements take (icc-profile.ts, SHAPER_WALK_STEPS).
  */
-export function calRgbFault(whitePoint: readonly number[], gamma: readonly number[], matrix: readonly number[]): string | undefined {
+export function calRgbFault(
+  whitePoint: readonly number[], gamma: readonly number[], matrix: readonly number[], spend?: SpendSteps,
+): string | undefined {
   const toXyz = [0, 1, 2].map((i) => [0, 1, 2].map((j) => matrix[3 * j + i]!));
   const curves = gamma.map((power) => (x: number) => x ** power);
   const adapted = product(BRADFORD_INVERSE, product(diagonal(PDFJS_D65.map((value, i) => value / whitePoint[i]!)), BRADFORD));
   const pdfjs = product(XYZ_TO_LINEAR_SRGB, product(adapted, toXyz));
   const scale = inverse3(SRGB_CHROMATICITIES).map((row) => row[0]! * whitePoint[0]! + row[1]! * whitePoint[1]! + row[2]! * whitePoint[2]!);
   const pdfium = product(inverse3(product(SRGB_CHROMATICITIES, diagonal(scale))), toXyz);
-  return matrixShaperFault(curves, pdfjs) ?? matrixShaperFault(curves, pdfium);
+  return matrixShaperFault(curves, pdfjs, spend) ?? matrixShaperFault(curves, pdfium, spend);
 }
