@@ -280,11 +280,16 @@ Flags:
   needs its document replaced. A refused copy and its row's version are left
   as they are; the verdict is noted beside the row's seal cost (as
   `copyCheck`), so that later sends, seals and public-form posts are answered
-  from it without another worker job. So is a check that started and gave no
+  from it without another worker job. So is a decode or complexity limit the
+  copy is over (the sender keeps being told which limit), and so is a check
+  that started and gave no
   verdict (a timeout, out of memory, a crash): a send or seal may try it once
   more at once, and after a second such attempt in a row none runs it again
   until a wait has passed (5 minutes, doubling with each attempt, up to a
-  day). `--recheck` itself always checks such a copy again, so run it after
+  day); meanwhile the sender is told that the check could not be completed
+  and roughly when it can run again. Jobs started by public-form posts are
+  counted apart and never lengthen that wait. `--recheck` itself always
+  checks such a copy again, so run it after
   raising a limit or a time limit that a copy failed on. Each
   copy is checked in a worker job of its own, under the seal job's time
   limit (`PDF_JOB_TIMEOUT_SEAL_MS`), with its bytes counted against

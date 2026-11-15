@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 export type Row = Record<string, unknown> & { id: string };
 export const ORG = 'orgr';
@@ -19,7 +20,10 @@ export function fakeDocumentFileTable(rows: Map<string, Row>) {
     },
     updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
       const row = rows.get(where.id as string);
-      if (!row || !Object.entries(where).every(([k, v]) => row[k] === v)) return { count: 0 };
+      // A Json column is compared as `{ equals: value }`, by value, as jsonb is.
+      const holds = (have: unknown, want: unknown) =>
+        typeof want === 'object' && want !== null && 'equals' in want ? isDeepStrictEqual(have, (want as { equals: unknown }).equals) : have === want;
+      if (!row || !Object.entries(where).every(([k, v]) => holds(row[k], v))) return { count: 0 };
       Object.assign(row, structuredClone(data));
       return { count: 1 };
     },

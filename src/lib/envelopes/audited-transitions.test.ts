@@ -394,7 +394,7 @@ import { mintSigningToken } from '../signing/token';
 import { buildSealedEnvelope, persistSealedEnvelope, type SealedBuild } from '../pdf/seal';
 import { PdfComplexityError } from '../pdf/seal-limits';
 import { SealedContentStructureError } from '../pdf/page-tree';
-import { CanonicalCopyFaultSealError, CanonicalSealSourceError } from '../pdf/seal-errors';
+import { CanonicalCheckDeferredError, CanonicalCopyFaultSealError, CanonicalSealSourceError } from '../pdf/seal-errors';
 import { PdfDecodeLimitError, getPdfDecodeLimits } from '../pdf/decode-limits';
 import { PdfWorkerError } from '../pdf-worker/errors';
 import { VOID_REASON_MAX } from './void-reason';
@@ -1233,6 +1233,25 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
 
     const failure = db.state.audit.find((e) => e.type === 'envelope.seal_failed');
     expect(failure?.data).toEqual({ stage: 'build', reason: 'error' });
+  });
+
+  it('a seal waiting on the check of a stored copy tells the sender which document and when, not to try again in a minute', async () => {
+    const retryAt = Date.now() + 5 * 60_000 - 5_000;
+    vi.mocked(buildSealedEnvelope).mockRejectedValue(new CanonicalCheckDeferredError('timeout', retryAt, 'Terms.pdf'));
+    const waiting = '"Terms.pdf" was prepared by an earlier version of DocuRidge, and the check of its stored copy could not be completed. It can be checked again in about 5 minutes.';
+
+    await expect(completeRecipientSigning(submit()))
+      .resolves.toEqual({ envelopeStatus: 'IN_PROGRESS', sealFailed: true });
+
+    // Retryable, as the worker failure it stands for is.
+    expect(db.state.envelope.status).toBe('IN_PROGRESS');
+    expect(db.state.audit.at(-1)).toMatchObject({
+      type: 'envelope.seal_failed',
+      data: { stage: 'build', reason: 'worker_timeout', checkDeferredUntil: new Date(retryAt).toISOString(), message: waiting },
+    });
+    await expect(retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' })).rejects.toThrow(
+      `The final document could not be sealed yet: ${waiting} Retry sealing then; if it keeps failing, contact your administrator.`,
+    );
   });
 
   it('a busy PDF worker leaves the envelope retryable', async () => {

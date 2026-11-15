@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { PDFContext } from 'pdf-lib';
 import { prisma } from '../prisma';
 import { CanonicalIntegrityError, CanonicalUnavailableError, readCanonicalPdf, stageSealedPdf } from '../storage';
-import { CanonicalCopyFaultSealError, CanonicalSealSourceError } from './seal-errors';
+import { CanonicalCheckDeferredError, CanonicalCopyFaultSealError, CanonicalSealSourceError } from './seal-errors';
 import {
   canonicalJson,
   commitWithEnvelopeEvents,
@@ -262,6 +262,10 @@ async function canonicalSealSource(
     // A copy an earlier version wrote that this version's checks refuse:
     // permanent, and the sender is told which document and what to do.
     if (err instanceof CanonicalCopyFaultError) throw new CanonicalCopyFaultSealError(item.title, err.fault);
+    // Its check gave no verdict and is waiting to be run again: retryable as
+    // any worker failure is, and with the title, so the sender is told which
+    // document and when.
+    if (err instanceof CanonicalCheckDeferredError) throw err.withTitle(item.title);
     // What is stored was judged: the canonicalizer's refusal of the document,
     // or a copy that is not the bytes its row names.
     if (err instanceof CanonicalIntegrityError) {

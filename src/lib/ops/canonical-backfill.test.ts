@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { Prisma } from '@prisma/client';
 import { PDFDocument } from 'pdf-lib';
 import { optionalContentPdf } from '../pdf/__fixtures__/policy-pdfs';
@@ -26,11 +27,14 @@ const db = vi.hoisted(() => ({
   onGuardedClear: undefined as (() => void) | undefined,
 }));
 
-// Equality, or `{ not: null }`, per column: all the backfill's queries use.
+// Equality, `{ not: null }`, or a Json column's `{ equals: value }` (by value,
+// as jsonb compares), per column: all the backfill's queries use.
 const matches = (row: Match, where: Match) =>
-  Object.entries(where).every(([k, v]) =>
-    typeof v === 'object' && v !== null && 'not' in v ? row[k] !== (v as { not: unknown }).not : row[k] === v,
-  );
+  Object.entries(where).every(([k, v]) => {
+    if (typeof v === 'object' && v !== null && 'not' in v) return row[k] !== (v as { not: unknown }).not;
+    if (typeof v === 'object' && v !== null && 'equals' in v) return isDeepStrictEqual(row[k], (v as { equals: unknown }).equals);
+    return row[k] === v;
+  });
 const pick = (row: Match, select?: Match) =>
   structuredClone(select ? Object.fromEntries(Object.keys(select).filter((k) => k in row).map((k) => [k, row[k]])) : row);
 

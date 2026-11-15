@@ -4,6 +4,7 @@
  */
 import type { CopyFault } from './copy-fault';
 import { SealedContentStructureError } from './page-tree';
+import { PdfWorkerError } from '../pdf-worker/errors';
 
 /** The sender's text for a document whose canonical copy the seal cannot use. */
 export function canonicalSealSourceMessage(title: string): string {
@@ -69,5 +70,45 @@ export class CanonicalCopyFaultSealError extends SealedContentStructureError {
   constructor(readonly title: string, readonly fault: CopyFault) {
     super(canonicalCopyFaultMessage(title, fault), fault);
     this.name = 'CanonicalCopyFaultSealError';
+  }
+}
+
+/** Roughly how long until `retryAt` (ms since the epoch), for a sentence: "about 5 minutes", "about 2 hours". */
+export function aboutWait(retryAt: number, now: number = Date.now()): string {
+  const minutes = Math.max(1, Math.ceil((retryAt - now) / 60_000));
+  if (minutes < 60) return `about ${minutes} minute${minutes === 1 ? '' : 's'}`;
+  const hours = Math.round(minutes / 60);
+  return `about ${hours} hour${hours === 1 ? '' : 's'}`;
+}
+
+/**
+ * The sender's text for a document whose stored copy an earlier version
+ * made and whose check gave no verdict (it ran out of time or memory, or
+ * the worker crashed), while the next check waits its turn. Nothing is
+ * known to be wrong with the document, and trying again at once runs
+ * nothing: it says so, and roughly when the check can run again.
+ */
+export function canonicalCheckDeferredMessage(title: string | undefined, retryAt: number, now: number = Date.now()): string {
+  const which = title === undefined ? 'A document' : `"${title}"`;
+  return `${which} was prepared by an earlier version of DocuRidge, and the check of its stored copy could not be completed. It can be checked again in ${aboutWait(retryAt, now)}.`;
+}
+
+/**
+ * The check of a stored copy is waiting after attempts that gave no verdict
+ * (canonical-source.ts, `ensureCanonicalChecked`): no job was run for this
+ * request. A `PdfWorkerError` with the reason the last attempt ended on, so
+ * whatever treats that as retryable still does; `retryAt` is when a job may
+ * next run (ms since the epoch), and `title` the item's own title from the
+ * database, where the caller knows it.
+ */
+export class CanonicalCheckDeferredError extends PdfWorkerError {
+  constructor(private readonly unfinished: 'timeout' | 'out_of_memory' | 'crashed', readonly retryAt: number, readonly title?: string) {
+    super(unfinished, 'The check of a stored canonical copy gave no verdict and is waiting to be run again');
+    this.name = 'CanonicalCheckDeferredError';
+  }
+
+  /** The same error, naming the envelope item whose copy it is. */
+  withTitle(title: string): CanonicalCheckDeferredError {
+    return new CanonicalCheckDeferredError(this.unfinished, this.retryAt, title);
   }
 }

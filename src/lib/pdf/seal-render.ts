@@ -29,7 +29,7 @@ import {
   type SealedContentDigest,
 } from './content-digest';
 import { uiToPdf } from './coords';
-import { CopyCheckError, assertCopyContentDrawsAlike, assertCopyResourcesDrawAlike, type CopyFault } from './copy-checks';
+import { CopyCheckError, CopyCheckResourceError, assertCopyContentDrawsAlike, assertCopyResourcesDrawAlike, type CopyFault } from './copy-checks';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
 import { SEAL_IMAGE_DECODE_TOTAL_BYTES, type ImageDecodeBudget } from './resource-check';
 import { PDFJS_CONTENT_SEAL_MESSAGE } from './pdfjs-content-check';
@@ -447,7 +447,10 @@ async function sourceStep<T>(step: () => Promise<T>, message = SOURCE_STRUCTURE_
     if (
       err instanceof PdfComplexityError ||
       err instanceof PdfDecodeLimitError ||
-      err instanceof SealedContentStructureError
+      err instanceof SealedContentStructureError ||
+      // The host had no memory for a check: no finding about the file, and
+      // the seal may be tried again.
+      err instanceof CopyCheckResourceError
     ) {
       throw err;
     }

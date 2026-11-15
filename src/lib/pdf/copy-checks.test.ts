@@ -17,7 +17,7 @@ vi.mock('./content-lexer', async (orig) => {
 });
 
 const { contentFacts, graphicsStateBalance, readContent } = await import('./content-lexer');
-const { CopyCheckError, assertCopyContentDrawsAlike, assertCopyResourcesDrawAlike, checkStoredCopy, isCopyFault } = await import('./copy-checks');
+const { CopyCheckError, CopyCheckResourceError, assertCopyContentDrawsAlike, assertCopyResourcesDrawAlike, checkStoredCopy, isCopyFault } = await import('./copy-checks');
 const { PdfDecodeLimitError, withPdfDecodeBudgetUsage } = await import('./decode-limits');
 const {
   CopyContent, GraphicsStateError, assertColourOperandsAgree, assertGraphicsStateBalanced, contentStreamsOf,
@@ -229,6 +229,43 @@ describe('one stored copy, checked in a job of its own (checkStoredCopy)', () =>
 
   it('throws on what is no fault of the copy: a file that does not load, a limit', async () => {
     await expect(checkStoredCopy(latin1('not a pdf'))).rejects.toThrow();
+  });
+
+  // A fault is recorded as the copy's and never checked again
+  // (canonical-source.ts), so what the host did to the job must not be one.
+  describe('a check that the process could not give memory to', () => {
+    const sound = async () => (await copyOf(await fontPagePdf(`${SQUARE} BT /F1 40 Tf 100 400 Td (Terms) Tj ET`, (doc) => ({ Font: { F1: boxTextFont(doc) } })))).bytes;
+    const failWith = (err: Error) => vi.mocked(readContent).mockImplementationOnce(() => { throw err; });
+    const wasm = Object.assign(new Error('memory access out of bounds: out of memory'), { name: 'RuntimeError' });
+
+    it.each<[string, () => Error]>([
+      ['an allocation V8 refused', () => new RangeError('Array buffer allocation failed')],
+      ['one wrapped by the check that met it', () => new Error('could not decode', { cause: new RangeError('Array buffer allocation failed') })],
+      ['a WebAssembly decoder out of memory', () => wasm],
+    ])('is thrown, not answered as a fault: %s', async (_name, err) => {
+      const bytes = await sound();
+      failWith(err());
+      const thrown = await checkStoredCopy(bytes).catch((e: unknown) => e);
+      expect(thrown).toBeInstanceOf(CopyCheckResourceError);
+      // And as itself where the check runs inside an upload or a seal.
+      const doc = await PDFDocument.load(bytes);
+      failWith(err());
+      await expect(assertCopyContentDrawsAlike(bytes, doc)).rejects.toBeInstanceOf(CopyCheckResourceError);
+    });
+
+    // What the file decides, on every run: a length no array can have, a
+    // nesting no stack holds. Those stay the copy's fault.
+    it.each<[string, () => Error]>([
+      ['a length no typed array can have', () => new RangeError('Invalid typed array length: -1')],
+      ['a length no array can have', () => new RangeError('Invalid array length')],
+      ['a string past the longest there is', () => new RangeError('Invalid string length')],
+      ['nesting past the stack', () => new RangeError('Maximum call stack size exceeded')],
+      ['an error that only talks about memory', () => new Error('font "out of memory" is not embedded')],
+    ])('still answers a fault for %s', async (_name, err) => {
+      const bytes = await sound();
+      failWith(err());
+      expect(await checkStoredCopy(bytes)).toEqual({ ok: false, fault: expect.any(String) });
+    });
   });
 
   it('knows its own faults from any other word', () => {

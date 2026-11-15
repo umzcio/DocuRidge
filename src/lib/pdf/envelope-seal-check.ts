@@ -27,7 +27,7 @@ import { CanonicalUnavailableError } from '../storage';
 import { PdfWorkerError } from '../pdf-worker/runner';
 import { CanonicalCopyFaultError, CanonicalRefusedError, ensureCanonicalChecked, type CanonicalDocument } from './canonical-source';
 import { QpdfMissingError } from './decrypt';
-import { canonicalCopyFaultMessage } from './seal-errors';
+import { CanonicalCheckDeferredError, canonicalCheckDeferredMessage, canonicalCopyFaultMessage } from './seal-errors';
 import {
   PdfComplexityError,
   assertEnvelopeItemCount,
@@ -61,12 +61,21 @@ const BUSY_MESSAGE = 'DocuRidge is busy processing other documents. Try sending 
 const log = childLogger({ module: 'envelope-seal-check' });
 
 /** One item's canonical copy (with its seal cost), or the EnvelopeNotSealableError that names the document. */
-async function itemCanonical(item: SealCheckItem): Promise<CanonicalDocument> {
+async function itemCanonical(item: SealCheckItem, anonymous: boolean): Promise<CanonicalDocument> {
   const unreadable = () =>
     new EnvelopeNotSealableError(`"${item.title}" could not be read, so it could not be sealed. Replace it before sending.`);
   try {
-    return (await ensureCanonicalChecked(item.documentFileId)).document;
+    return (await ensureCanonicalChecked(item.documentFileId, { anonymous })).document;
   } catch (err) {
+    // The check of an older copy gave no verdict and is waiting to be run
+    // again: no job ran for this request, and none will until then. Not
+    // "replace it" (nothing is known to be wrong with it), and not
+    // `retryable` (the same request, sent again now, gets the same answer).
+    if (err instanceof CanonicalCheckDeferredError) {
+      throw new EnvelopeNotSealableError(
+        `This envelope can't be sent yet: ${canonicalCheckDeferredMessage(item.title, err.retryAt)} Try sending again then, or upload the document again and use the new upload.`,
+      );
+    }
     if (err instanceof CanonicalRefusedError) {
       throw new EnvelopeNotSealableError(`"${item.title}" can't be sent: ${err.message}`);
     }
@@ -81,7 +90,7 @@ async function itemCanonical(item: SealCheckItem): Promise<CanonicalDocument> {
       }
       // A crash, timeout or out-of-memory may be transient: unreadable now.
       // A legacy row's canonicalize job is tried again on the next send; an
-      // older copy's check is too, once, and then only after a wait (canonical-source.ts).
+      // older copy's check is too, once, and then only after a wait (above).
       throw unreadable();
     }
     // A deployment fault (no qpdf) or a missing row or file: the child's or the system's text is never shown.
@@ -102,16 +111,19 @@ async function itemCanonical(item: SealCheckItem): Promise<CanonicalDocument> {
  * and all of them within the envelope-wide caps on the number of documents
  * and on their summed cost. `extra` is the cost of a document about to be
  * added that is not in `items` yet. Returns each item's canonical copy
- * (sha256, page count, seal cost), in order.
+ * (sha256, page count, seal cost), in order. `anonymous` says the request
+ * is a public form's visitor's, whose checks of an older copy that give no
+ * verdict are counted apart from everyone else's (`ensureCanonicalChecked`).
  */
 export async function assertEnvelopeItemsSealable(
   items: readonly SealCheckItem[],
   extra: readonly PdfSealCost[] = [],
+  options: { anonymous?: boolean } = {},
 ): Promise<CanonicalDocument[]> {
   envelopeCheck(() => assertEnvelopeItemCount(items.length + extra.length));
   const documents: CanonicalDocument[] = [];
   for (const item of items) {
-    documents.push(await itemCanonical(item));
+    documents.push(await itemCanonical(item, options.anonymous === true));
   }
   envelopeCheck(() => assertEnvelopeSealCost([...documents.map((doc) => doc.sealCost), ...extra]));
   return documents;

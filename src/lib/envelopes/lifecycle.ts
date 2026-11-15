@@ -44,8 +44,10 @@ import { getParseObjectCeiling } from '../pdf/object-ceiling';
 import { SealedContentStructureError } from '../pdf/page-tree';
 import {
   COPY_FAULT_WORDS,
+  CanonicalCheckDeferredError,
   CanonicalCopyFaultSealError,
   CanonicalSealSourceError,
+  canonicalCheckDeferredMessage,
   canonicalSealSourceMessage,
   canonicalSealSourceUnavailableMessage,
 } from '../pdf/seal-errors';
@@ -2233,6 +2235,14 @@ function sealFailureData(stage: 'build' | 'claim' | 'persist', err: unknown): Re
   if (err instanceof SealedContentStructureError) {
     return { stage, reason: 'structure', message: SEAL_STRUCTURE_MESSAGE, verdict: 'stored' };
   }
+  // No job ran: a stored copy's check is waiting after attempts that gave
+  // no verdict. The worker reason those ended on, and when one may run again.
+  if (err instanceof CanonicalCheckDeferredError) {
+    return {
+      stage, reason: `worker_${err.reason}`, checkDeferredUntil: new Date(err.retryAt).toISOString(),
+      message: canonicalCheckDeferredMessage(err.title, err.retryAt),
+    };
+  }
   if (err instanceof PdfWorkerError) return { stage, reason: `worker_${err.reason}` };
   // The chain itself is too large to copy into a manifest: fixed text, from
   // this process's own ceiling.
@@ -2304,6 +2314,11 @@ function sealFailureMessage(err: unknown, completed = false): string {
   if (err instanceof CanonicalSealSourceError && err.source === 'unavailable') {
     // Storage, not the document: nothing was judged, and a retry may pass.
     return `The final document could not be sealed: ${canonicalSealSourceUnavailableMessage(err.title)}`;
+  }
+  // Not "try again in a minute": until the wait is over a retry runs
+  // nothing, and gets this answer again.
+  if (err instanceof CanonicalCheckDeferredError) {
+    return `The final document could not be sealed yet: ${canonicalCheckDeferredMessage(err.title, err.retryAt)} Retry sealing then; if it keeps failing, contact your administrator.`;
   }
   if (err instanceof CanonicalSealSourceError) {
     return `The final document could not be sealed: "${err.title}" could not be prepared for sealing. Void the envelope, replace the document, and send it again.`;

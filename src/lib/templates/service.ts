@@ -134,6 +134,13 @@ export async function instantiateTemplate(args: {
   ctx: AuthnContext;
   templateId: string;
   roleMappings: Record<string, { name: string; email: string }>;
+  /**
+   * The caller is a public form's visitor acting through the template's
+   * owner, not the owner: what its check of an older stored copy costs is
+   * counted apart from the sends and seals of the organisation's own
+   * (canonical-source.ts, `ensureCanonicalChecked`).
+   */
+  anonymous?: boolean;
 }): Promise<{ envelopeId: string }> {
   authorize(args.ctx, 'template:instantiate', { orgId: args.ctx.orgId });
 
@@ -150,7 +157,7 @@ export async function instantiateTemplate(args: {
   // predate the upload-time seal checks. Refuse before creating anything, so
   // a public-form visitor is told now rather than leaving a draft behind
   // (sendEnvelope checks again, from the stored costs).
-  await assertEnvelopeItemsSealable(tpl.items);
+  await assertEnvelopeItemsSealable(tpl.items, [], { anonymous: args.anonymous === true });
   assertFieldCaps(tpl.fields.map((f) => ({ document: f.envelopeItemId, page: f.page })));
   // A template from before the cap: refused here, not at send.
   assertRecipientCount(tpl.recipients.length);

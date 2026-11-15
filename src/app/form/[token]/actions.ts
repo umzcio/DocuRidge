@@ -95,6 +95,8 @@ export async function submitPublicFormAction(
       ctx,
       templateId: template.id,
       roleMappings: { [targetRole.id]: { name: parsed.data.name, email: parsed.data.email } },
+      // Whoever holds the link: not the owner whose `ctx` this is.
+      anonymous: true,
     });
     envelopeId = created.envelopeId;
     await sendEnvelope({ ctx, envelopeId });

@@ -72,7 +72,7 @@ vi.mock('./pdfjs-content-check', async (orig) => {
 
 const { buildSealedEnvelope } = await import('./seal');
 const { SealedContentStructureError } = await import('./page-tree');
-const { CanonicalCopyFaultSealError, CanonicalSealSourceError } = await import('./seal-errors');
+const { CanonicalCheckDeferredError, CanonicalCopyFaultSealError, CanonicalSealSourceError } = await import('./seal-errors');
 const { runPdfJob, PdfWorkerError } = await import('../pdf-worker/runner');
 const { signHex } = await import('../crypto/org-key');
 const { decryptPdf, QpdfMissingError } = await import('./decrypt');
@@ -565,6 +565,65 @@ describe('the seal-time content re-check', () => {
     expect(sealItemFlags()).toEqual([true, undefined]);
     // Once for each of those jobs.
     expect(assertGraphicsStateBalanced).toHaveBeenCalledTimes(3);
+  });
+
+  it('a seal whose older copy is waiting for its check says which document and until when, and stays retryable', async () => {
+    const { row: sound } = await seedCanonicalDocument(state.rows, uploadsDir, 'sound', await textPdf(1, 'SOUND'));
+    const row = seedLegacyDocument(state.rows, uploadsDir, 'a', await textPdf(1, 'a'));
+    await recordCopy(row, await olderCopy(await textPdf(1, 'OLDER')), 5);
+    Object.assign(row, { canonicalPageCount: 1, canonicalSealCost: sound.canonicalSealCost });
+    state.envelope = envelopeOver(['a']);
+    vi.mocked(runPdfJob).mockRejectedValue(new PdfWorkerError('timeout'));
+    // The attempt and the one retry it has at once both run the job.
+    for (let i = 0; i < 2; i++) {
+      const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PdfWorkerError);
+      expect(err).not.toBeInstanceOf(CanonicalCheckDeferredError);
+    }
+    expect(jobKinds()).toEqual(['checkCopy', 'checkCopy']);
+
+    const before = Date.now();
+    const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(CanonicalCheckDeferredError);
+    expect(err).toBeInstanceOf(PdfWorkerError);
+    expect(err).toMatchObject({ reason: 'timeout', title: 'doc-0.pdf' });
+    expect((err as InstanceType<typeof CanonicalCheckDeferredError>).retryAt).toBeGreaterThan(before + 4 * 60_000);
+    expect(jobKinds()).toEqual(['checkCopy', 'checkCopy']);
+  });
+
+  // A check the host had no memory for is no verdict on the document: not
+  // a stored refusal of a legacy upload, and not a seal that can never be retried.
+  describe('a copy check that the process could not give memory to', () => {
+    const noMemory = () => { throw new RangeError('Array buffer allocation failed'); };
+
+    it('while a legacy item is canonicalized: nothing is stored, and the seal stays retryable', async () => {
+      const row = seedLegacyDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'LEGACY'));
+      state.envelope = envelopeOver(['df1']);
+      vi.mocked(assertPdfjsDrawsAllContent).mockImplementationOnce(noMemory);
+
+      const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(PdfWorkerError);
+      expect((err as InstanceType<typeof PdfWorkerError>).reason).toBe('crashed');
+      expect(row).toMatchObject({ canonicalRefusal: null, canonicalSha256: null });
+      // The next attempt canonicalizes it and seals.
+      await expect(buildSealedEnvelope({ envelopeId: 'env1' })).resolves.toBeDefined();
+    });
+
+    it('inside the seal job: not a document to void and replace', async () => {
+      seedLegacyDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'LEGACY'));
+      state.envelope = envelopeOver(['df1']);
+      const real = vi.mocked(assertPdfjsDrawsAllContent).getMockImplementation()!;
+      // The copy made while sealing is checked when it is written, then again inside the seal.
+      vi.mocked(assertPdfjsDrawsAllContent).mockImplementationOnce(real).mockImplementationOnce(noMemory);
+
+      const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
+
+      expect(jobKinds()).toEqual(['canonicalize', 'seal']);
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toBeInstanceOf(SealedContentStructureError);
+    });
   });
 
   it('never skips the check for bytes other than the ones the current-version row names', async () => {

@@ -29,7 +29,7 @@ import { checkPdfStructure } from '../verify/pdf-structure';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
 import { flattenPdfFormAppearances } from './form-appearance';
 import { removeTransferFunctions, rewriteIccBasedColourSpaces } from './colour-check';
-import { CopyCheckError, assertCopyContentDrawsAlike, assertCopyResourcesDrawAlike } from './copy-checks';
+import { CopyCheckError, CopyCheckResourceError, assertCopyContentDrawsAlike, assertCopyResourcesDrawAlike } from './copy-checks';
 import { isolatePageContents } from './page-content';
 import { pageTreeLeaves, sealedMaxParseObjects } from './page-tree';
 import { PdfComplexityError, assertSealCost, getPdfSealLimits, type PdfSealCost } from './seal-limits';
@@ -398,7 +398,11 @@ async function canonicalize(bytes: Uint8Array, ignoreEncryption: boolean): Promi
  * Canonicalize an upload, or say why it is refused. Never throws for a
  * property of the PDF: decode and complexity limits are `pdf_too_complex`, the
  * source policy's findings carry their own key, and anything else pdf-lib
- * throws while reading or copying the pages is `unreadable_pdf`.
+ * throws while reading or copying the pages is `unreadable_pdf`. It does
+ * throw when a copy check stopped for want of memory
+ * (`CopyCheckResourceError`): that is no property of the PDF, and a refusal
+ * of a legacy row is stored for good (canonical-source.ts), so the job
+ * fails instead and nothing is stored.
  */
 export async function canonicalizeUploadedPdf(
   bytes: Uint8Array,
@@ -408,6 +412,7 @@ export async function canonicalizeUploadedPdf(
     return await canonicalize(bytes, opts.ignoreEncryption === true);
   } catch (err) {
     if (err instanceof Refusal) return err.result;
+    if (err instanceof CopyCheckResourceError) throw err;
     if (err instanceof SourcePolicyError) return { ok: false, key: err.reason };
     if (isLimitError(err)) return { ok: false, key: 'pdf_too_complex' };
     return { ok: false, key: 'unreadable_pdf' };

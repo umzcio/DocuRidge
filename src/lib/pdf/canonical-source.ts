@@ -19,7 +19,12 @@ import { PdfWorkerError, pdfWorkerQueueMs, runPdfJob } from '../pdf-worker/runne
 import { ResidentBytesBusyError, reserveResidentBytes } from '../resident-bytes';
 import { isCopyFault, type CopyFault } from './copy-fault';
 import { CANONICAL_REFUSAL_MESSAGES, type CanonicalRefusalKey, type CanonicalizeResult } from './canonical-result';
-import { getPdfSealLimits, type PdfSealCost } from './seal-limits';
+import { PdfComplexityError, getPdfSealLimits, type PdfSealCost } from './seal-limits';
+import { PdfDecodeLimitError } from './decode-limits';
+import { SealedContentStructureError } from './page-tree';
+import { CanonicalCheckDeferredError } from './seal-errors';
+import { reviveError } from '../pdf-worker/errors';
+import { isSerializedError, serializeError, type SerializedError } from '../pdf-worker/protocol';
 
 // The canonicalizer version, defined beside the check that the worker
 // reports it (canonical-result.ts).
@@ -280,6 +285,41 @@ async function copyFaultOf(bytes: Buffer): Promise<CopyFault | null> {
 type UnfinishedCheck = 'timeout' | 'out_of_memory' | 'crashed';
 
 /**
+ * A limit the copy is over, or a structure the checks cannot read: what the
+ * check job throws on such a copy, and would throw again on the same bytes
+ * under the same settings. A verdict, then, like a fault, and the sender is
+ * told which limit by the error itself (lifecycle.ts), so it is kept whole.
+ */
+function isThrownVerdict(err: unknown): err is PdfComplexityError | PdfDecodeLimitError | SealedContentStructureError {
+  return err instanceof PdfComplexityError || err instanceof PdfDecodeLimitError || err instanceof SealedContentStructureError;
+}
+
+/** The most of a thrown verdict's message that is kept: it is the worker's text, of a file it does not trust. */
+const THROWN_VERDICT_MESSAGE_CHARS = 300;
+
+/** A thrown verdict as it is noted: the fields `reviveError` builds the same error from (pdf-worker/errors.ts). */
+function thrownVerdictNote(err: Error): SerializedError {
+  const serialized = serializeError(err);
+  return { ...serialized, message: serialized.message.slice(0, THROWN_VERDICT_MESSAGE_CHARS) };
+}
+
+/** The error a noted thrown verdict stands for, or null when the note is not one: nothing in a row is taken on trust. */
+function thrownVerdict(note: unknown): Error | null {
+  if (!isSerializedError(note)) return null;
+  const err = reviveError(note);
+  return isThrownVerdict(err) ? err : null;
+}
+
+interface UnfinishedNote {
+  unfinished: UnfinishedCheck;
+  /** Jobs in a row, asked for by a send, a seal or the backfill, that gave no verdict; the last at `at` (ms since the epoch). */
+  attempts: number;
+  at: number;
+  /** The same count for jobs a public form's visitor asked for, kept apart (`ensureCanonicalChecked`). */
+  anonymous?: { attempts: number; at: number };
+}
+
+/**
  * What the current checks made of an older copy that did not pass them,
  * kept in the row beside the seal cost (as `copyCheck`, where `writtenBy`
  * is kept: the row has no column of its own for it), so that it outlives
@@ -291,8 +331,10 @@ type UnfinishedCheck = 'timeout' | 'out_of_memory' | 'crashed';
  *   - `fault`: the checks' verdict. It is the copy's: the same bytes fail
  *     the same version's checks the same way, so it is answered from the
  *     row from then on, with no job.
+ *   - `error`: a verdict the job threw (`isThrownVerdict`), answered the
+ *     same way, by throwing the same error again.
  *   - `unfinished`: the job started on the copy and gave no verdict
- *     (`attempts` times in a row, last at `at`, ms since the epoch). That
+ *     (`attempts` times in a row, last at `at`). That
  *     may be the host's doing or the copy's, and the parent cannot tell
  *     which: a copy that always runs past the time limit looks, each time,
  *     like one checked on a loaded host. So it is neither final nor free
@@ -300,9 +342,8 @@ type UnfinishedCheck = 'timeout' | 'out_of_memory' | 'crashed';
  *     job waits, twice as long after each attempt
  *     (`unfinishedCheckWaitMs`).
  */
-type StoredCopyCheck =
-  | { version: number; sha256: string; fault: CopyFault }
-  | { version: number; sha256: string; unfinished: UnfinishedCheck; attempts: number; at: number };
+type CopyCheckNote = { fault: CopyFault } | { error: SerializedError } | UnfinishedNote;
+type StoredCopyCheck = { version: number; sha256: string } & CopyCheckNote;
 
 /** The wait before a third check job on a copy whose first two gave no verdict; it doubles with each further one. */
 export const UNFINISHED_CHECK_WAIT_MS = 5 * 60 * 1000;
@@ -319,46 +360,115 @@ function unfinishedCheckWaitMs(attempts: number): number {
   return Math.min(UNFINISHED_CHECK_MAX_WAIT_MS, UNFINISHED_CHECK_WAIT_MS * 2 ** Math.min(attempts - 2, 30));
 }
 
+/** The same for a public form's visitor, who is owed no retry at once: the waits start with the first job. */
+function anonymousCheckWaitMs(attempts: number): number {
+  return attempts < 1 ? 0 : unfinishedCheckWaitMs(attempts + 1);
+}
+
+/**
+ * How long a check that gave no verdict still has to wait before a job may
+ * run again, in ms; 0 when one may run now. A visitor's request waits out
+ * both counts, anyone else's only the one that sends and seals advance.
+ * Either side of `at`: a clock set back must not make a wait longer than
+ * it is.
+ */
+function unfinishedCheckRemainingMs(note: UnfinishedNote, anonymous: boolean, now: number): number {
+  let remaining = unfinishedCheckWaitMs(note.attempts) - Math.abs(now - note.at);
+  if (anonymous && note.anonymous) {
+    remaining = Math.max(remaining, anonymousCheckWaitMs(note.anonymous.attempts) - Math.abs(now - note.anonymous.at));
+  }
+  return Math.max(0, remaining);
+}
+
 function isUnfinishedCheck(value: unknown): value is UnfinishedCheck {
   return value === 'timeout' || value === 'out_of_memory' || value === 'crashed';
 }
 
-function jsonObject(value: Prisma.JsonValue | null): Record<string, unknown> | null {
+function jsonObject(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
+type NotedRow = Pick<Row, 'canonicalSha256' | 'canonicalSealCost'>;
+
 /** The row's note of a check that did not pass, if it is of the copy the row names and of this version's checks. */
-function storedCopyCheck(row: Row): StoredCopyCheck | null {
+function storedCopyCheck(row: NotedRow): StoredCopyCheck | null {
   const cost = jsonObject(row.canonicalSealCost);
   if (!cost || !Object.prototype.hasOwnProperty.call(cost, 'copyCheck')) return null;
-  const note = jsonObject(cost.copyCheck as Prisma.JsonValue);
+  const note = jsonObject(cost.copyCheck);
   if (!note || note.version !== CURRENT_CANONICAL_VERSION || row.canonicalSha256 === null || note.sha256 !== row.canonicalSha256) {
     return null;
   }
   const { version, sha256 } = note as { version: number; sha256: string };
   if (isCopyFault(note.fault)) return { version, sha256, fault: note.fault };
-  if (isUnfinishedCheck(note.unfinished) && isCount(note.attempts) && note.attempts >= 1 && isCount(note.at)) {
-    return { version, sha256, unfinished: note.unfinished, attempts: note.attempts, at: note.at };
+  if (thrownVerdict(note.error)) return { version, sha256, error: note.error as SerializedError };
+  if (isUnfinishedCheck(note.unfinished) && isCount(note.attempts) && isCount(note.at)) {
+    const visitor = jsonObject(note.anonymous);
+    return {
+      version, sha256, unfinished: note.unfinished, attempts: note.attempts, at: note.at,
+      ...(visitor && isCount(visitor.attempts) && isCount(visitor.at) ? { anonymous: { attempts: visitor.attempts, at: visitor.at } } : {}),
+    };
   }
   return null;
 }
+
+/** What a noted verdict throws: the fault, or the error the job threw. Null for a note that is no verdict. */
+function verdictError(noted: StoredCopyCheck): Error | null {
+  if ('fault' in noted) return new CanonicalCopyFaultError(noted.fault);
+  if ('error' in noted) return thrownVerdict(noted.error);
+  return null;
+}
+
+/** How often a note is written again over a row that changed under it, before it is given up (the answer is still given). */
+const RECORD_COPY_CHECK_TRIES = 3;
 
 /**
  * Note a check that did not pass on the row that was read, if it still
  * holds the copy that was checked and no pass has been recorded since.
  * Everything else the row keeps beside the seal cost stays (`writtenBy`);
  * the copy's own columns are not written.
+ *
+ * The row was read before a job that may have run for a minute, so the
+ * write is conditional on the seal cost still being what was read: a note
+ * another request (or the backfill, in another process) wrote meanwhile is
+ * never overwritten unseen. When it has changed the row is read again and
+ * the two answers are weighed: a verdict is written over a note that there
+ * was none; a check that gave no verdict is not written over a verdict
+ * (which is returned, to answer with) unless `retry` asked for the check,
+ * nor over another's note of the same kind (one attempt that several
+ * requests saw fail counts once). Returns `'passed'` when the copy has
+ * been recorded as passing meanwhile, a newer verdict to answer with, or
+ * null.
  */
 async function recordCopyCheck(
-  row: Row,
-  note: { fault: CopyFault } | { unfinished: UnfinishedCheck; attempts: number; at: number },
-): Promise<void> {
-  if (row.canonicalSha256 === null) return;
-  const copyCheck = { version: CURRENT_CANONICAL_VERSION, sha256: row.canonicalSha256, ...note };
-  await prisma.documentFile.updateMany({
-    where: { id: row.id, canonicalSha256: row.canonicalSha256, canonicalVersion: row.canonicalVersion },
-    data: { canonicalSealCost: { ...(jsonObject(row.canonicalSealCost) ?? {}), copyCheck } as Prisma.InputJsonObject },
-  });
+  read: Row,
+  note: CopyCheckNote,
+  retry: boolean,
+): Promise<StoredCopyCheck | 'passed' | null> {
+  const { id, canonicalSha256: sha256, canonicalVersion: version } = read;
+  if (sha256 === null) return null;
+  let cost: Prisma.JsonValue | null = read.canonicalSealCost;
+  for (let tries = 0; tries < RECORD_COPY_CHECK_TRIES; tries++) {
+    const held = jsonObject(cost);
+    // `settled` took the row's seal cost as one: there is always an object to write beside.
+    if (!held) return null;
+    const written = await prisma.documentFile.updateMany({
+      where: { id, canonicalSha256: sha256, canonicalVersion: version, canonicalSealCost: { equals: held as Prisma.InputJsonObject } },
+      data: { canonicalSealCost: { ...held, copyCheck: { version: CURRENT_CANONICAL_VERSION, sha256, ...note } } as Prisma.InputJsonObject },
+    });
+    if (written.count > 0) return null;
+    const now = await prisma.documentFile.findUnique({ where: { id }, select: ROW_SELECT });
+    // Another copy now, or none: the answer was of bytes the row no longer names.
+    if (!now || now.canonicalSha256 !== sha256) return null;
+    if (now.canonicalVersion === CURRENT_CANONICAL_VERSION) return 'passed';
+    if (now.canonicalVersion !== version) return null;
+    const newer = storedCopyCheck(now);
+    if ('unfinished' in note && newer) {
+      if ('unfinished' in newer) return null;
+      if (!retry) return newer;
+    }
+    cost = now.canonicalSealCost;
+  }
+  return null;
 }
 
 /**
@@ -366,14 +476,29 @@ async function recordCopyCheck(
  * unavailable worker (or one built with another version of the checks)
  * never started on the copy, and a copy that could not be read may come
  * back. A job that started and timed out, ran out of memory or crashed is
- * noted as that; an error the job itself threw (a decode or complexity
- * limit, a file pdf-lib cannot load) or an answer that is no verdict, as
- * `crashed`, as `canonicalizeStored` reports one.
+ * noted as that; any other error the job itself threw (a file pdf-lib
+ * cannot load, a check the process could not give memory to) or an answer
+ * that is no verdict, as `crashed`, as `canonicalizeStored` reports one.
+ * (A limit or a structure error is a verdict, not this: `isThrownVerdict`.)
  */
 function unfinishedCheckOf(err: unknown): UnfinishedCheck | null {
   if (err instanceof PdfWorkerError) return isUnfinishedCheck(err.reason) ? err.reason : null;
   if (err instanceof CanonicalUnavailableError) return null;
   return 'crashed';
+}
+
+/** The note of one more job that gave no verdict, counted to whoever asked for it. */
+function unfinishedNote(noted: StoredCopyCheck | null, unfinished: UnfinishedCheck, anonymous: boolean, at: number): UnfinishedNote {
+  const before = noted && 'unfinished' in noted ? noted : null;
+  if (!anonymous) {
+    return { unfinished, attempts: (before?.attempts ?? 0) + 1, at, ...(before?.anonymous ? { anonymous: before.anonymous } : {}) };
+  }
+  return {
+    unfinished,
+    attempts: before?.attempts ?? 0,
+    at: before?.at ?? at,
+    anonymous: { attempts: (before?.anonymous?.attempts ?? 0) + 1, at },
+  };
 }
 
 // The checks in flight, by stored copy. Shared through globalThis, like the
@@ -439,12 +564,31 @@ async function checkStoredCopyHeld(doc: CanonicalDocument): Promise<CopyFault | 
  * such attempt in a row it is not run again until a wait has passed (5
  * minutes, doubling with each further attempt, up to a day): a copy that
  * no job can finish would otherwise hold a worker slot for the whole time
- * limit on every request. Within the wait the same `PdfWorkerError` is
- * thrown.
+ * limit on every request. Within the wait no job runs and
+ * `CanonicalCheckDeferredError` is thrown: a `PdfWorkerError` of the same
+ * reason that also says when a job may next run, so the sender is told
+ * that the check is waiting and not that the document is at fault.
+ * A limit the copy is over, or a structure the checks cannot read, is the
+ * job's verdict as a fault is (`isThrownVerdict`): the error is noted whole
+ * and thrown again as itself, with no job and no wait, so every retry
+ * names the same limit.
  * `retry` (the backfill's `--recheck`, an operator's own run) checks
  * again whatever is noted: a verdict or a limit may depend on a setting
  * that has since been changed. A busy or unavailable worker is never
  * noted.
+ *
+ * `anonymous` is a request made by a public form's visitor, who acts as
+ * the template's owner without being anyone. The template's row is shared
+ * with envelopes already signed, whose seals wait on the same note, so a
+ * visitor's jobs that give no verdict are counted apart: they never move
+ * the count or the time that sends and seals wait on. A visitor waits on
+ * both counts, from the first such job on (no retry at once), and is
+ * told, and has recorded, a verdict like anyone.
+ *
+ * The note is written only over the row as it was read, or with what
+ * another request wrote meanwhile taken into account (`recordCopyCheck`):
+ * a check that gave no verdict never replaces a verdict, and is answered
+ * with it.
  *
  * At most one check of a stored copy runs at a time in this process.
  * Requests that ask while one runs wait for its answer and take it, each
@@ -460,18 +604,24 @@ async function checkStoredCopyHeld(doc: CanonicalDocument): Promise<CopyFault | 
  */
 export async function ensureCanonicalChecked(
   documentFileId: string,
-  options: { record?: boolean; retry?: boolean } = {},
+  options: { record?: boolean; retry?: boolean; anonymous?: boolean } = {},
 ): Promise<{ document: CanonicalDocument; rechecked: boolean }> {
   const row = await loadRow(documentFileId);
   const existing = settled(row);
   // No copy yet: the one made now is this version's own.
   if (!existing) return { document: await ensureCanonicalDocument(documentFileId), rechecked: false };
   if (row.canonicalVersion === CURRENT_CANONICAL_VERSION) return { document: existing, rechecked: false };
+  const retry = options.retry === true;
+  const anonymous = options.anonymous === true && !retry;
   const noted = storedCopyCheck(row);
-  if (noted && !options.retry) {
-    if ('fault' in noted) throw new CanonicalCopyFaultError(noted.fault);
-    // Either side of `at`: a clock set back must not make the wait longer than it is.
-    if (Math.abs(Date.now() - noted.at) < unfinishedCheckWaitMs(noted.attempts)) throw new PdfWorkerError(noted.unfinished);
+  if (noted && !retry) {
+    const verdict = verdictError(noted);
+    if (verdict) throw verdict;
+    if ('unfinished' in noted) {
+      const now = Date.now();
+      const remaining = unfinishedCheckRemainingMs(noted, anonymous, now);
+      if (remaining > 0) throw new CanonicalCheckDeferredError(noted.unfinished, now + remaining);
+    }
   }
   // A dry run of the backfill asks for the verdict alone (`record: false`).
   const record = options.record !== false;
@@ -489,15 +639,24 @@ export async function ensureCanonicalChecked(
     try {
       fault = await check;
     } catch (err) {
+      if (!record) throw err;
+      if (isThrownVerdict(err)) {
+        await recordCopyCheck(row, { error: thrownVerdictNote(err) }, retry);
+        throw err;
+      }
       const unfinished = unfinishedCheckOf(err);
-      if (unfinished && record) {
-        const attempts = (noted && 'unfinished' in noted ? noted.attempts : 0) + 1;
-        await recordCopyCheck(row, { unfinished, attempts, at: Date.now() });
+      if (unfinished) {
+        const newer = await recordCopyCheck(row, unfinishedNote(noted, unfinished, anonymous, Date.now()), retry);
+        // These same bytes, recorded meanwhile as passing this version's checks.
+        if (newer === 'passed') return { document: existing, rechecked: true };
+        // Or as failing them: the verdict answers, not the job that gave none.
+        const verdict = newer && verdictError(newer);
+        if (verdict) throw verdict;
       }
       throw err;
     }
     if (fault) {
-      if (record) await recordCopyCheck(row, { fault });
+      if (record) await recordCopyCheck(row, { fault }, retry);
       throw new CanonicalCopyFaultError(fault);
     }
     // Only the row that was read, holding the copy that was checked. The

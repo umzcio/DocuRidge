@@ -100,7 +100,55 @@ function faultOf(err: unknown): CopyFault | undefined {
 }
 
 /**
- * Run one check. A limit or a source-policy finding passes through; anything
+ * A check stopped because the process could not get memory for it. That
+ * says nothing about the copy: the same check may finish on a host with
+ * room. Never a `CopyCheckError`, which is recorded as the copy's verdict
+ * and not checked again (canonical-source.ts); it crosses from the worker
+ * as a failed job, which is noted as a check that gave no verdict and
+ * tried again after a wait. The message is fixed: what failed is not said.
+ */
+export class CopyCheckResourceError extends Error {
+  constructor() {
+    super('A copy check ran out of memory before it could give a verdict');
+    this.name = 'CopyCheckResourceError';
+  }
+}
+
+/** What V8 and a WebAssembly decoder say when an allocation was refused for want of memory. */
+const OUT_OF_MEMORY = /Array buffer allocation failed|out of memory|could not allocate memory/i;
+
+/**
+ * Whether `err`, or what it was thrown for, is the host refusing memory.
+ * Only that, each kind decided on its own:
+ *
+ *   - `RangeError: Array buffer allocation failed`, and a WebAssembly
+ *     `RuntimeError` or `RangeError` that says out of memory: the
+ *     allocator had none to give at that moment. The host's doing.
+ *   - `RangeError: Invalid typed array length` / `Invalid array length` /
+ *     `Invalid string length`: the length asked for is one no array or
+ *     string can have (negative, fractional, past the engine's maximum),
+ *     whatever memory is free. It comes from the file, the same on every
+ *     run: the copy's fault, as before.
+ *   - `RangeError: Maximum call stack size exceeded`: the nesting comes
+ *     from the file and the stack is the same size in every worker, so it
+ *     too fails the same way each time: the copy's fault. Calling it the
+ *     host's would only move a crafted file from one refusal to a check
+ *     repeated for ever.
+ *
+ * (A heap the V8 limit ends kills the process: the parent sees
+ * `out_of_memory`, never an error here.) By class and message both, so
+ * that an error whose text merely quotes the file cannot pass for one.
+ */
+function ranOutOfMemory(err: unknown): boolean {
+  for (let cause = err, depth = 0; cause instanceof Error && depth < 4; cause = cause.cause, depth++) {
+    if ((cause instanceof RangeError || cause.name === 'RuntimeError') && OUT_OF_MEMORY.test(cause.message)) return true;
+  }
+  return false;
+}
+
+/**
+ * Run one check. A limit or a source-policy finding passes through; a
+ * check the host had no memory for is `CopyCheckResourceError`; anything
  * else it throws on the untrusted file (its own error, or pdf-lib's) is the
  * copy's fault: the one the error names, else the step's.
  */
@@ -110,10 +158,12 @@ async function step(fault: CopyFault, check: () => Promise<void>): Promise<void>
   } catch (err) {
     if (
       err instanceof PdfDecodeLimitError || err instanceof PdfComplexityError ||
-      err instanceof SourcePolicyError || err instanceof CopyCheckError
+      err instanceof SourcePolicyError || err instanceof CopyCheckError ||
+      err instanceof CopyCheckResourceError
     ) {
       throw err;
     }
+    if (ranOutOfMemory(err)) throw new CopyCheckResourceError();
     throw new CopyCheckError(faultOf(err) ?? fault, err);
   }
 }
