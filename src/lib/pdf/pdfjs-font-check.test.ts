@@ -541,11 +541,11 @@ describe('a code of a simple TrueType font must find one glyph in pdf.js and in 
 describe('painting under a clip of text in a font pdf.js has no outlines for is refused', () => {
   /** Clip to a large glyph, then fill the page: pdf.js clips everything away, PDFium fills the glyph. */
   const CLIP = 'q BT 7 Tr /F1 600 Tf 1 0 0 1 20 200 Tm (W) Tj ET 0 g 0 0 600 800 re f Q';
-  const junk = (doc: PDFDocument): PDFRef => doc.context.register(doc.context.obj({
+  const junk = (doc: PDFDocument, file = 'A'.repeat(400)): PDFRef => doc.context.register(doc.context.obj({
     Type: 'Font', Subtype: 'TrueType', BaseFont: 'Junk', FirstChar: 87, LastChar: 87, Widths: [944], Encoding: 'WinAnsiEncoding',
     FontDescriptor: doc.context.register(doc.context.obj({
       Type: 'FontDescriptor', FontName: 'Junk', Flags: 32, FontBBox: [0, -200, 1000, 800], ItalicAngle: 0, Ascent: 800, Descent: -200,
-      CapHeight: 700, StemV: 80, FontFile2: fontPageStream(doc, 'A'.repeat(400)),
+      CapHeight: 700, StemV: 80, FontFile2: fontPageStream(doc, file),
     } as never)),
   } as never));
 
@@ -688,7 +688,10 @@ describe('painting under a clip of text in a font pdf.js has no outlines for is 
 
   it('accepts text that does not clip in a font without outlines: filled, invisible, or one pdf.js fell back from', async () => {
     expect(await verdict('BT /F1 10 Tf 100 500 Td (W) Tj 3 Tr (W) Tj ET', (doc) => ({ Font: { F1: helveticaFont(doc) } }))).toMatchObject(accepted);
-    expect(await verdict('BT /F1 10 Tf 100 500 Td (W) Tj ET', (doc) => ({ Font: { F1: junk(doc) } }))).toMatchObject(accepted);
+    // One whose file is empty, which is no font to any viewer; bytes that
+    // are not known to be none are refused with the fonts pdf.js falls back from, below.
+    expect(await verdict('BT /F1 10 Tf 100 500 Td (W) Tj ET', (doc) => ({ Font: { F1: junk(doc, '') } }))).toMatchObject(accepted);
+    expect(await verdict('BT /F1 10 Tf 100 500 Td 3 Tr (W) Tj ET', (doc) => ({ Font: { F1: junk(doc) } }))).toMatchObject(accepted);
   });
 });
 
@@ -1011,6 +1014,32 @@ describe('text in an embedded font pdf.js falls back from is refused where the p
     expect(result).toMatchObject(refused);
     expect(result.kind).toMatch(/^font_glyph_(differs|unreadable)$/);
     expect(await sealOne(await olderCopy(result.bytes)).catch((e: unknown) => e)).toBeInstanceOf(SealedContentStructureError);
+  });
+
+  // What FreeType opens is not told by a list of headers: it asks every
+  // driver it was built with, and its TrueType driver takes the tags
+  // 0xA5 `kbd` and 0xA5 `lst` (PDFium 151 drew the box under the first).
+  // So bytes are no font to any viewer only when there are none.
+  const tagged = (bytes: Uint8Array, tag: number[]): Uint8Array => {
+    const out = Uint8Array.from(bytes);
+    out.set(tag);
+    return out;
+  };
+  it.each<[string, Uint8Array]>([
+    ['the sfnt tag 0xA5 `kbd`', tagged(inkedProgram(), [0xa5, 0x6b, 0x62, 0x64])],
+    ['the sfnt tag 0xA5 `lst`', tagged(inkedProgram(), [0xa5, 0x6c, 0x73, 0x74])],
+    ['a header the readers know no font by', tagged(inkedProgram(), [0x77, 0x4f, 0x46, 0x46])],
+    ['bytes that are no font program', new TextEncoder().encode('A'.repeat(400))],
+  ])('refuses text in such a font whose program starts with %s', async (_name, bytes) => {
+    const result = await verdict(TEXT, simple(bytes));
+    expect(result).toMatchObject({ kind: 'font_glyph_unreadable', ...refused });
+    expect(result.detail).toMatch(/fell back from/);
+    expect(await sealOne(await olderCopy(result.bytes)).catch((e: unknown) => e)).toBeInstanceOf(SealedContentStructureError);
+  });
+
+  it('accepts text in a font whose file is empty, or is no font program and shows only invisible text', async () => {
+    expect(await verdict(TEXT, simple(EMPTY))).toMatchObject(accepted);
+    expect(await verdict('BT 3 Tr /F1 100 Tf 100 500 Td (1X) Tj ET', simple(new TextEncoder().encode('A'.repeat(400))))).toMatchObject(accepted);
   });
 
   it('accepts text in a font of two files where neither draws anything for it', async () => {

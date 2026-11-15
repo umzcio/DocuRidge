@@ -89,7 +89,11 @@
  * (a program the readers do not read as FreeType does, a glyph PDFium's
  * lookup is not followed to, the readers' work spent), text a viewer
  * draws in the font is refused (`font_glyph_unreadable`), but for the two
- * such programs real tools embed (below, not covered).
+ * such programs real tools embed (below, not covered). Only a file with
+ * no bytes is taken for no font to any viewer: what FreeType opens is
+ * whatever one of its drivers takes, which no list of headers settles,
+ * so bytes the readers know no font by are a program that is not read.
+ * A descriptor that names several font files is asked about each.
  *
  * Where a TrueType glyph is drawn has one more term. FreeType, like every
  * TrueType rasterizer, moves an outline so that its left side bearing
@@ -1322,8 +1326,13 @@ export class PdfjsFontCheck {
             let original = originals.get(stream);
             if (!original) {
               const data = decodePDFRawStream(stream).decode();
-              // Bytes that are no font program to FreeType either: every viewer then draws from a font of its own.
-              if (!looksLikeFontProgram(data)) continue;
+              // No bytes are no font program to FreeType either: every
+              // viewer then draws from a font of its own. Nothing else
+              // is taken for none: FreeType asks every driver it was
+              // built with, and bytes the readers here know no font by
+              // (the sfnt tags 0xA5 `kbd` and 0xA5 `lst`, which its
+              // TrueType driver opens) are a program that is not read.
+              if (data.length === 0) continue;
               // The two programs real tools embed that pdf.js makes no
               // font of and the readers here do not read are left as
               // they were: see the module comment for what that leaves open.
@@ -1916,21 +1925,6 @@ function unmappedCodeDrawn(
 }
 
 /**
- * Whether `data` starts as a font program of a kind FreeType opens: an
- * sfnt (TrueType, OpenType, a collection), a Type 1 program in text or in
- * PFB segments, or a bare CFF table. Anything else is no font to FreeType,
- * and PDFium, like pdf.js, draws the text from a font of its own.
- */
-function looksLikeFontProgram(data: Uint8Array): boolean {
-  if (data.length < 4) return false;
-  const tag = ((data[0]! << 24) | (data[1]! << 16) | (data[2]! << 8) | data[3]!) >>> 0;
-  const text = String.fromCharCode(data[0]!, data[1]!, data[2]!, data[3]!);
-  if (tag === 0x00010000 || tag === 0x00020000 || text === 'OTTO' || text === 'true' || text === 'typ1' || text === 'ttcf') return true;
-  if (text.startsWith('%!') || (data[0] === 0x80 && data[1] === 0x01)) return true;
-  return data[0] === 1 && data[2]! >= 4 && data[3]! >= 1 && data[3]! <= 4;
-}
-
-/**
  * Whether `data` is one of the two font programs that real tools embed,
  * pdf.js makes no font of and the readers here do not read. A TrueType
  * collection: WeasyPrint embeds one whole for some families (Noto Sans
@@ -1943,7 +1937,7 @@ function looksLikeFontProgram(data: Uint8Array): boolean {
  * program that cannot be read refuses it.
  */
 function embeddedByRealTools(data: Uint8Array): boolean {
-  if (String.fromCharCode(data[0]!, data[1]!, data[2]!, data[3]!) === 'ttcf') return true;
+  if (data.length >= 4 && String.fromCharCode(data[0]!, data[1]!, data[2]!, data[3]!) === 'ttcf') return true;
   if (sfntFlavour(data) !== 'truetype') return false;
   try {
     return sfntTable(data, 'glyf') === undefined;
