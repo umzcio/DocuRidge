@@ -6,9 +6,12 @@
 import { readFileSync } from 'node:fs';
 import { CANONICALIZER_VERSION, canonicalizeUploadedPdf } from '../pdf/canonicalize';
 import { checkStoredCopy } from '../pdf/copy-checks';
+import { PdfDecodeLimitError } from '../pdf/decode-limits';
+import { SealedContentStructureError } from '../pdf/page-tree';
+import { PdfComplexityError } from '../pdf/seal-limits';
 import { runSealJob } from '../pdf/seal-render';
 import { inspectImagesForEmbedding } from '../signing/png-decode-check';
-import { PING_REPLY, type DiagnosticInput, type DiagnosticOutput, type PdfJobContext, type PdfJobHandler, type PdfJobKind } from './protocol';
+import { PING_REPLY, serializeError, type DiagnosticInput, type DiagnosticOutput, type PdfJobContext, type PdfJobHandler, type PdfJobKind } from './protocol';
 
 type HandlerTable = { [K in PdfJobKind]?: PdfJobHandler<K> };
 
@@ -21,8 +24,22 @@ const HANDLERS: HandlerTable = {
     version: CANONICALIZER_VERSION,
   }),
   // The checks are the canonicalizer's own, so they carry its version: the
-  // parent records a copy as checked only by the version it expects.
-  checkCopy: async (input) => ({ ...(await checkStoredCopy(input.bytes)), version: CANONICALIZER_VERSION }),
+  // parent records a copy as checked only by the version it expects. A
+  // limit the copy is over, or a structure the checks cannot read, is this
+  // version's verdict as well, and the parent records it as one
+  // (canonical-source.ts): it is answered, with the version, not thrown,
+  // since a thrown error crosses with none and the parent could not tell
+  // whose rules it came from.
+  checkCopy: async (input) => {
+    try {
+      return { ...(await checkStoredCopy(input.bytes)), version: CANONICALIZER_VERSION };
+    } catch (err) {
+      if (err instanceof PdfComplexityError || err instanceof PdfDecodeLimitError || err instanceof SealedContentStructureError) {
+        return { ok: false, error: serializeError(err), version: CANONICALIZER_VERSION };
+      }
+      throw err;
+    }
+  },
   seal: (input, ctx) => runSealJob(input, ctx),
   // The whole rule for an image the seal may embed (png-decode-check.ts):
   // each is decompressed, read strictly and run through the seal's own

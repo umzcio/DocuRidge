@@ -26,7 +26,10 @@ import { childLogger } from '../logger';
 import { CanonicalUnavailableError } from '../storage';
 import { PdfWorkerError } from '../pdf-worker/runner';
 import { CanonicalCopyFaultError, CanonicalRefusedError, ensureCanonicalChecked, type CanonicalDocument } from './canonical-source';
+import { PdfDecodeLimitError } from './decode-limits';
 import { QpdfMissingError } from './decrypt';
+import { SealedContentStructureError } from './page-tree';
+import { sealLimitMessage } from './seal-limit-message';
 import { CanonicalCheckDeferredError, canonicalCheckDeferredMessage, canonicalCopyFaultMessage } from './seal-errors';
 import {
   PdfComplexityError,
@@ -93,6 +96,24 @@ async function itemCanonical(item: SealCheckItem, anonymous: boolean): Promise<C
       // older copy's check is too, once, and then only after a wait (above).
       throw unreadable();
     }
+    // A limit the stored copy is over, by the current checks' own verdict
+    // (answered now, or noted in the row earlier): the limit is named, as
+    // the seal's failure names it, in this process's words and numbers
+    // (the error's own text is the worker's). An answer about the
+    // document, not a failed check: nothing to log as an error.
+    if (err instanceof PdfComplexityError && err.limit === 'colour_work') {
+      // A fixed bound, which no setting moves: only another copy of the document helps.
+      throw new EnvelopeNotSealableError(
+        `"${item.title}" can't be sent: ${sealLimitMessage(err)}. Replace the document with a re-saved or printed-to-PDF copy.`,
+      );
+    }
+    if (err instanceof PdfComplexityError || err instanceof PdfDecodeLimitError) {
+      throw new EnvelopeNotSealableError(
+        `"${item.title}" can't be sent: ${sealLimitMessage(err)}. Ask your administrator about the PDF limits, or replace the document with a re-saved or printed-to-PDF copy.`,
+      );
+    }
+    // Likewise a copy whose structure the checks cannot read: the document's, and one to replace.
+    if (err instanceof SealedContentStructureError) throw unreadable();
     // A deployment fault (no qpdf) or a missing row or file: the child's or the system's text is never shown.
     if (err instanceof CanonicalUnavailableError || err instanceof QpdfMissingError) throw unreadable();
     // Anything else (a database or file-system error) may carry paths or

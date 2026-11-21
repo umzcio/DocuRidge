@@ -82,8 +82,13 @@ export interface PdfJobInputMap {
 /** Job output by kind; see PdfJobInputMap. */
 export interface PdfJobOutputMap {
   canonicalize: CanonicalizeResult & { version: number };
-  /** With the version of the checks this worker was built with, as `canonicalize` reports its own. */
-  checkCopy: CopyCheckResult & { version: number };
+  /**
+   * With the version of the checks this worker was built with, as
+   * `canonicalize` reports its own. `error` is a limit the copy is over, or
+   * a structure the checks cannot read: a verdict of that version too, so
+   * it is answered here, with the version, and not thrown (jobs.ts).
+   */
+  checkCopy: (CopyCheckResult | { ok: false; error: SerializedError }) & { version: number };
   seal: SealJobOutput;
   /**
    * One verdict per image, in order: that it cannot be drawn, or its size and the

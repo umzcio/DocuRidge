@@ -265,10 +265,26 @@ export class CanonicalCopyFaultError extends Error {
  * answer here: the child parses the untrusted file, so nothing it sends is
  * taken on trust, and an answer from a worker built with another version of
  * the checks is no answer.
+ *
+ * That holds for every kind of verdict. A limit the copy is over, or a
+ * structure the checks cannot read (`isThrownVerdict`), is answered by the
+ * job with its version (pdf-worker/jobs.ts) and thrown from here as the
+ * error it is: the only such errors that leave this function, so whoever
+ * catches one may record it as this version's verdict. One the job throws
+ * instead crossed with no version: a worker of another build threw it,
+ * under rules that may not be this version's, so it is no verdict and no
+ * limit of the document's. It leaves as a `crashed` worker (noted as a
+ * check that gave none, and tried again), never as itself.
  */
 async function copyFaultOf(bytes: Buffer): Promise<CopyFault | null> {
-  // A view of the bytes read, not a second copy of them.
-  const output: unknown = await runPdfJob('checkCopy', { bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) });
+  let output: unknown;
+  try {
+    // A view of the bytes read, not a second copy of them.
+    output = await runPdfJob('checkCopy', { bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) });
+  } catch (err) {
+    if (isThrownVerdict(err)) throw new PdfWorkerError('crashed');
+    throw err;
+  }
   const answer = (typeof output === 'object' && output !== null ? output : {}) as Record<string, unknown>;
   if (answer.version !== CURRENT_CANONICAL_VERSION) {
     throw new PdfWorkerError(
@@ -278,6 +294,11 @@ async function copyFaultOf(bytes: Buffer): Promise<CopyFault | null> {
   }
   if (answer.ok === true) return null;
   if (answer.ok === false && isCopyFault(answer.fault)) return answer.fault;
+  if (answer.ok === false) {
+    // Rebuilt from its fields, as any error from the worker is: only a real limit or a structure error.
+    const thrown = thrownVerdict(answer.error);
+    if (thrown) throw thrown;
+  }
   throw new Error('The PDF worker gave no verdict on a canonical copy');
 }
 
@@ -286,9 +307,11 @@ type UnfinishedCheck = 'timeout' | 'out_of_memory' | 'crashed';
 
 /**
  * A limit the copy is over, or a structure the checks cannot read: what the
- * check job throws on such a copy, and would throw again on the same bytes
+ * checks meet on such a copy, and would meet again on the same bytes
  * under the same settings. A verdict, then, like a fault, and the sender is
- * told which limit by the error itself (lifecycle.ts), so it is kept whole.
+ * told which limit by the error itself (lifecycle.ts,
+ * envelope-seal-check.ts), so it is kept whole. Only as the job answers it,
+ * with its version (`copyFaultOf`).
  */
 function isThrownVerdict(err: unknown): err is PdfComplexityError | PdfDecodeLimitError | SealedContentStructureError {
   return err instanceof PdfComplexityError || err instanceof PdfDecodeLimitError || err instanceof SealedContentStructureError;
