@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   /** Set to hold the verification open until released. */
   hold: null as null | Promise<void>,
   session: { user: { id: 'u1' }, orgId: 'org1', role: 'VIEWER' },
+  status: 'IN_PROGRESS',
 }));
 
 vi.mock('@/lib/auth/session', () => ({ getSession: async () => mocks.session }));
@@ -24,7 +25,7 @@ vi.mock('@/lib/prisma', () => ({
   prisma: {
     envelope: {
       findFirst: async () => ({
-        id: 'env1', orgId: mocks.session.orgId, createdById: 'owner', title: 'Contract', status: 'IN_PROGRESS',
+        id: 'env1', orgId: mocks.session.orgId, createdById: 'owner', title: 'Contract', status: mocks.status,
         routingMode: 'PARALLEL', createdAt: new Date('2026-01-05T09:00:00.000Z'), sentAt: null, completedAt: null, voidedAt: null, declinedAt: null,
       }),
     },
@@ -63,31 +64,41 @@ vi.mock('@/lib/ratelimit', () => ({
 vi.mock('@/lib/env', () => ({ getEnv: () => ({}) }));
 
 import { GET } from './route';
-import { EnvelopeChainFullError, getChainSealMax } from '@/lib/audit/chain-budget';
-import { CHAIN_VERIFY_WAIT_MS, chainVerificationsInFlight } from '@/lib/audit/verify-gate';
+import { CHAIN_SEND_MAX, EnvelopeChainFullError, getChainSealMax } from '@/lib/audit/chain-budget';
+import { CHAIN_VERIFY_WAIT_MS, chainVerificationsInFlight, forgetChainVerificationUse } from '@/lib/audit/verify-gate';
+import { GENESIS_PREV_HASH, hashAuditEventBody } from '@/lib/audit/canonical';
 
 const get = (signal?: AbortSignal) =>
   GET(new Request('https://docs.example.edu/dashboard/envelopes/env1/audit.json', { signal }) as never, {
     params: Promise.resolve({ id: 'env1' }),
   });
-function chainOf(length: number) {
-  mocks.events = Array.from({ length }, (_, i) => ({
-    seq: i + 1, type: 'envelope.field_added', createdAt: new Date(1_700_000_000_000 + i * 1000),
-    actorUserId: 'u1', actorRecipientId: null, actorEmail: null, actorName: 'Ünï "quoted"\nname',
-    ipAddress: '203.0.113.9', userAgent: 'vitest', data: i % 2 ? { fieldId: `f${i}`, list: [1, 2] } : null,
-    prevHash: `p${i}`, eventHash: `h${i + 1}`, signature: 'sig', signedByKeyId: 'k1',
-  }));
+/** A chain of `length` events, each hashed after the one before, as stored. */
+async function chainOf(length: number) {
+  mocks.events = [];
+  let prevHash = GENESIS_PREV_HASH;
+  for (let i = 0; i < length; i++) {
+    const body = {
+      envelopeId: 'env1', seq: i + 1, type: 'envelope.field_added', actorUserId: 'u1', actorRecipientId: null,
+      actorEmail: null, actorName: 'Ünï "quoted"\nname', ipAddress: '203.0.113.9', userAgent: 'vitest',
+      data: i % 2 ? { fieldId: `f${i}`, list: [1, 2] } : null, prevHash,
+    };
+    const eventHash = await hashAuditEventBody(body);
+    mocks.events.push({ ...body, eventHash, signature: 'sig', signedByKeyId: 'k1', createdAt: new Date(1_700_000_000_000 + i * 1000) });
+    prevHash = eventHash;
+  }
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.clearAllMocks();
   mocks.allowed = true;
   mocks.chain = { events: 3, bytes: 3000 };
   mocks.verification = { ok: true };
   mocks.hold = null;
+  mocks.status = 'IN_PROGRESS';
   mocks.log.length = 0;
   mocks.session = { user: { id: 'u1' }, orgId: 'org1', role: 'VIEWER' };
-  chainOf(3);
+  forgetChainVerificationUse();
+  await chainOf(3);
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -100,13 +111,13 @@ describe('GET audit.json', () => {
     expect(res.status).toBe(200);
     expect(res.headers.get('content-disposition')).toBe('attachment; filename="Contract.audit.json"');
     const body = JSON.parse(await res.text());
-    expect(body.chain).toMatchObject({ length: 3, head: 'h3', verification: { ok: true } });
+    expect(body.chain).toMatchObject({ length: 3, head: mocks.events[2]!.eventHash, verification: { ok: true } });
     expect(body.chain.events.map((e: { seq: number }) => e.seq)).toEqual([1, 2, 3]);
     expect(mocks.recordEnvelopeEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'envelope.verified', data: { verification: { ok: true } } }));
   });
 
   it.each([0, 1, 5])('writes %i events byte for byte as the export always was', async (length) => {
-    chainOf(length);
+    await chainOf(length);
     mocks.verification = { ok: false, brokenAtSeq: 2, reason: 'eventHash mismatch' };
     const text = await (await get()).text();
     const expected = JSON.stringify({
@@ -118,7 +129,7 @@ describe('GET audit.json', () => {
       recipients: [{ id: 'r1', name: 'Alice', email: 'alice@example.com', signingOrder: 1, signingStatus: 'NOT_SIGNED', signedAt: null, declinedAt: null, ipAddress: null, userAgent: null }],
       chain: {
         length,
-        head: length ? `h${length}` : null,
+        head: length ? mocks.events[length - 1]!.eventHash : null,
         verification: mocks.verification,
         events: mocks.events.map((e) => ({
           seq: e.seq, type: e.type, createdAt: (e.createdAt as Date).toISOString(),
@@ -132,7 +143,7 @@ describe('GET audit.json', () => {
   });
 
   it('SECURITY: measures, then takes its place, then verifies, and reads the events only as it writes them', async () => {
-    chainOf(5);
+    await chainOf(5);
     const res = await get();
     // No event is read before the verdict; then the stream reads ahead a page at most.
     expect(mocks.log.slice(0, 3)).toEqual(['measure', 'verify', 'recipients']);
@@ -232,6 +243,69 @@ describe('GET audit.json', () => {
       expect(res.status).toBe(200);
       await res.text();
       await finishFirst();
+    });
+  });
+
+  it('SECURITY: does not export a DRAFT over the send ceiling, which is the cheap way to a long chain', async () => {
+    mocks.status = 'DRAFT';
+    mocks.chain = { events: CHAIN_SEND_MAX.events + 1, bytes: 1000 };
+    const res = await get();
+    expect(res.status).toBe(409);
+    expect(await res.text()).toMatch(/Clone it/);
+    expect(mocks.log).toEqual(['measure']);
+    // A draft under it, and a sent envelope of the same length, are exported.
+    mocks.chain = { events: CHAIN_SEND_MAX.events, bytes: 1000 };
+    expect((await get()).status).toBe(200);
+    mocks.status = 'IN_PROGRESS';
+    mocks.chain = { events: CHAIN_SEND_MAX.events + 1, bytes: 1000 };
+    expect((await get()).status).toBe(200);
+  });
+
+  describe('SECURITY: rows that change between the verification and the export never ship as verified', () => {
+    const read = async (res: Response) => {
+      try {
+        return { text: await res.text(), failed: false };
+      } catch {
+        return { text: '', failed: true };
+      }
+    };
+
+    /** Replace the event at `index` by a changed one that hashes correctly on its own. */
+    const replace = async (index: number, change: Record<string, unknown>) => {
+      const { eventHash: _hash, signature, signedByKeyId, createdAt, ...body } = { ...mocks.events[index]!, ...change };
+      mocks.events[index] = { ...body, eventHash: await hashAuditEventBody(body as never), signature, signedByKeyId, createdAt };
+    };
+
+    it.each([
+      ['an event\'s content is changed', async () => { mocks.events[3] = { ...mocks.events[3]!, userAgent: 'forged' }; }],
+      ['an event is removed', async () => { mocks.events.splice(3, 1); }],
+      ['an event is replaced by one that hashes correctly on its own', () => replace(3, { actorName: 'someone else' })],
+      ['the last event is replaced, so the chain ends at another head', () => replace(5, { data: { fieldId: 'other' } })],
+    ])('cuts the download short when %s', async (_what, tamper) => {
+      await chainOf(6);
+      // The verdict (ok) and the head in the answer are those of the rows as they are now...
+      const res = await get();
+      expect(res.status).toBe(200);
+      // ...and the rows change before they are written (the stream has read its first page of two events at most).
+      await tamper();
+      const out = await read(res);
+      expect(out.failed).toBe(true);
+    });
+
+    it('writes a chain that did not change, whole', async () => {
+      await chainOf(6);
+      const out = await read(await get());
+      expect(out.failed).toBe(false);
+      expect(JSON.parse(out.text).chain.events).toHaveLength(6);
+    });
+
+    it('exports a chain whose verdict is not ok as it is, without the check', async () => {
+      await chainOf(6);
+      mocks.events[3] = { ...mocks.events[3]!, userAgent: 'forged' };
+      mocks.verification = { ok: false, brokenAtSeq: 4, reason: 'eventHash mismatch' };
+      const out = await read(await get());
+      expect(out.failed).toBe(false);
+      expect(JSON.parse(out.text).chain).toMatchObject({ verification: { ok: false, brokenAtSeq: 4 } });
     });
   });
 });

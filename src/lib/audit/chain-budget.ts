@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
-import { USER_AGENT_MAX_LENGTH } from '../util';
+import { UNKNOWN_CLIENT_ADDRESS, USER_AGENT_MAX_LENGTH } from '../util';
 import { getEnv } from '../env';
 import { resolveShareViewWindowMs } from '../share/view-policy';
 import { cutOnCodePoint } from '../storable-text';
@@ -120,16 +120,20 @@ const DEFAULT_SEAL_MAX: ChainFootprint = { events: 10_000, bytes: 32 * MIB };
  * signatures again: the cost is the app process's memory during that seal,
  * several times the chain's size.
  *
- * Read through `getEnv`, the one parser of settings: it refuses, at boot, a
- * value that is not a whole number or is below the default, so a setting is
- * never silently ignored. Where no app env is loaded at all (a script, a
- * unit test) the default applies.
+ * Read through `getEnv`, the one parser of settings, which refuses a value
+ * that is not a whole number or is below the default; the entrypoint loads
+ * the environment once before the app starts (src/lib/ops/boot-env.ts), so
+ * such a value stops the boot. It is never ignored here either: when the
+ * environment does not load and one of these two is set, the error is the
+ * caller's. Only where neither is set and no app env is loaded at all (a
+ * script, a unit test) does the default apply on its own.
  */
 export function getChainSealMax(): ChainFootprint {
   let env: Partial<Record<'AUDIT_CHAIN_SEAL_MAX_EVENTS' | 'AUDIT_CHAIN_SEAL_MAX_BYTES', unknown>>;
   try {
     env = getEnv();
-  } catch {
+  } catch (err) {
+    if (process.env.AUDIT_CHAIN_SEAL_MAX_EVENTS || process.env.AUDIT_CHAIN_SEAL_MAX_BYTES) throw err;
     env = {};
   }
   const raised = (value: unknown, floor: number) => (typeof value === 'number' && value > floor ? value : floor);
@@ -190,8 +194,16 @@ export const ONCE_EVENT_MAX_BYTES = 16 * 1024;
 const ANY_EVENT_MAX_BYTES = 32 * 1024;
 const BYTES_UNMEASURED_UP_TO = Math.floor(CHAIN_APPEND_MAX.bytes / ANY_EVENT_MAX_BYTES);
 
-/** The most an event of `type` may measure, fixed part included; null for a change, which is measured against the append ceiling instead (and refused over ANY_EVENT_MAX_BYTES). */
+/**
+ * The most an event of `type` may measure, fixed part included; null for a
+ * change, which is measured against the append ceiling instead (and refused
+ * over ANY_EVENT_MAX_BYTES). An attachment upload is the exception among
+ * changes: a holder's first upload to a field is recorded past the append
+ * ceiling, unmeasured, so it is held to the size of the other events the
+ * reserve counts.
+ */
 export function eventMaxBytes(type: EnvelopeEventType): number | null {
+  if (type === 'recipient.attachment_uploaded') return OTHER_EVENT_MAX_BYTES;
   if (EVENT_POLICY[type].kind === 'change') return null;
   return ONCE_PER_ENVELOPE.has(type) ? ONCE_EVENT_MAX_BYTES : OTHER_EVENT_MAX_BYTES;
 }
@@ -377,6 +389,9 @@ type EventWhere = Prisma.AuditEventWhereInput;
 /** A thinned type's key: the earlier events a new one is a repeat of. Null: no key applies, so the event is recorded. */
 type ThinKey = (args: RecordEnvelopeEventArgs) => EventWhere | null;
 
+/** What the chain decides about an event: left out (false), recorded as it is (true), or recorded with `data` added to its own. */
+export type Admission = boolean | { data: Record<string, unknown> };
+
 export type EventPolicy =
   | {
       kind: 'always';
@@ -402,13 +417,7 @@ export type EventPolicy =
       key: ThinKey;
       baseMs: number | (() => number);
       maxMs: number;
-      /**
-       * For a key that includes something its actor chooses (an address): once
-       * `scope` (the key without it) has `perDay` events in the last 24
-       * hours, a first for a new key is thinned by the scope's own base
-       * window instead, so new keys cannot be minted without bound.
-       */
-      crowd?: { scope: ThinKey; perDay: number };
+
       /** Who causes it: a recipient's first per holder is reserved; a user's first is refused or left out from the signer floor on. */
       actor: 'recipient' | 'user' | 'anyone';
       /** A first that cannot be recorded (unsealed chain at the signer floor): refuse the request, or let it go on unrecorded. */
@@ -422,10 +431,16 @@ export const THIN_STEP = 6;
 export const SEAL_FAILED_MAX = 200;
 /** Forwards of one envelope in any 24 hours. */
 export const FORWARDS_PER_DAY = 20;
+/** Times a forward whose mail failed may be tried again on its own share, which does not count as another forward. */
+export const FORWARD_RETRIES = 5;
+/** How long after a forward a retry of the same addresses reuses its share. */
+export const FORWARD_RETRY_WINDOW_MS = 30 * MINUTE;
 /** Times in any 24 hours a sender may resend the signing links of all pending signers of one envelope. */
 export const BULK_RESENDS_PER_DAY = 3;
-/** Share-link views from new addresses that one link records in any 24 hours before they are thinned by the link alone. */
-export const SHARE_VIEWER_FIRSTS_PER_DAY = 25;
+/** Distinct addresses whose first view of one share link is always recorded, over the link's life: four times the 25 people a link is mailed to at most. */
+export const SHARE_ADDRESSES_RECORDED = 100;
+/** Failed mails to one recipient row, in any 24 hours, after which a resend to all pending signers is refused until mail works again. */
+export const BULK_RESEND_FAILED_PER_DAY = 10;
 
 const once = (what: string) => `once per ${what}`;
 const draftOnly = 'only on a DRAFT, whose chain the send ceiling bounds';
@@ -490,7 +505,7 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     kind: 'always',
     reserve: true,
     precheck: true,
-    bound: `one per mail: the invite at send or advance (recipient rows); a reassignment's or correction's invite (behind that change); a reminder or a resend to all pending signers, checked before it is mailed (assertReinviteAllowed, assertBulkResendAllowed): any number below the append ceiling, ${MAILS_RESERVED_PER_RECIPIENT} per recipient row above it (reserved), and ${BULK_RESENDS_PER_DAY} resends to all a day`,
+    bound: `one per mail: the invite at send or advance (recipient rows); a reassignment's or correction's invite (behind that change); a reminder or a resend to all pending signers, checked before it is mailed (assertReinviteAllowed, assertBulkResendAllowed): any number below the append ceiling, ${MAILS_RESERVED_PER_RECIPIENT} per recipient row above it (reserved), ${BULK_RESENDS_PER_DAY} resends to all a day and ${BULK_RESEND_FAILED_PER_DAY} failed ones per row; one per forward attempt that could not mail someone (${FORWARDS_PER_DAY} forwards a day, ${FORWARD_RETRIES} retries each)`,
   },
   'email.failed': { kind: 'always', reserve: true, precheck: true, bound: 'as email.sent: one or the other per mail' },
 
@@ -550,21 +565,25 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     bound: 'first per user; repeats one per hour, widening to one per day',
   },
   'envelope.share_viewed': {
-    // One link is mailed to up to 25 people, and nothing identifies an
-    // unauthenticated viewer but the address, which the event stores anyway.
-    // So the key is the link and the address: people at different addresses
-    // do not thin each other's views (people behind one address do, within
-    // a window, as one person reloading does). An address is the viewer's
-    // to choose, so a link takes SHARE_VIEWER_FIRSTS_PER_DAY views a day
-    // before a new address is thinned by the link alone (`crowd`): rotating
-    // addresses cannot mint events without bound, and cannot silence the
-    // link either, which still records a view in every base window in which
-    // it is viewed. This is the only rule: the page asks on every view.
+    // A rule of its own (`admitShareView`), which is the only one: the page
+    // offers every view. Per link the chain records
+    //   - the first view from each distinct address, for the first
+    //     SHARE_ADDRESSES_RECORDED addresses the link ever sees;
+    //   - a view in every base window in which the link is viewed at all;
+    //   - once that many addresses have been seen, one view per base window
+    //     from an address beyond them, marked `beyondAddressCap`.
+    // A link is mailed to at most 25 people, and nothing identifies an
+    // unauthenticated viewer but the address (which the event stores in any
+    // case), so under the cap no viewer can keep another's first view off
+    // the chain: only by spending all hundred addresses, which the chain
+    // then shows, and even then the link is never silent and new viewers
+    // still leave a marked view every window. An address counts only when
+    // it is one the proxy vouches for (`getClientIp`); otherwise the link's
+    // window alone applies. Stored per link: the hundred, plus two a window.
     kind: 'thinned',
-    key: (a) => ({ ...shareKey(a), ipAddress: a.ipAddress ?? null }),
-    crowd: { scope: shareKey, perDay: SHARE_VIEWER_FIRSTS_PER_DAY },
+    key: shareKey,
     baseMs: resolveShareViewWindowMs, maxMs: DAY, actor: 'anyone', unrecordable: 'skip',
-    bound: `first per share link and address; repeats one per SHARE_VIEW_AUDIT_WINDOW_MINUTES (an hour), widening to one per day; past ${SHARE_VIEWER_FIRSTS_PER_DAY} views of a link in 24 hours a new address is thinned by the link's own window; until the link expires`,
+    bound: `per share link: the first view from each of its first ${SHARE_ADDRESSES_RECORDED} distinct addresses, one view per SHARE_VIEW_AUDIT_WINDOW_MINUTES (an hour) while it is viewed, and past those addresses one marked view per window from a new one; until the link expires (admitShareView)`,
   },
   'envelope.seal_failed': {
     kind: 'always',
@@ -682,20 +701,66 @@ async function admitThinned(
   const last = earlier._max.createdAt;
   const first = recorded === 0 || !last;
   if (!first && now.getTime() - last.getTime() < thinWindowMs(recorded, baseMs, maxMs)) return false;
-  if (first && policy.crowd) {
-    const scope: EventWhere = { envelopeId, type, ...policy.crowd.scope(args) };
-    const today = await tx.auditEvent.count({ where: { ...scope, createdAt: { gt: new Date(now.getTime() - DAY) } } });
-    if (today >= policy.crowd.perDay && (await tx.auditEvent.findFirst({ where: { ...scope, ...lastBase }, select: { id: true } }))) {
-      return false;
-    }
-  }
+  return underThresholds(tx, policy, args, chainEvents, first);
+}
 
-  // Below the append ceiling, and after the seal, the window is the only bound.
-  if (chainEvents < CHAIN_APPEND_MAX.events || (await isSealed(tx, envelopeId))) return true;
+/**
+ * The thresholds of an unsealed chain, for a thinned event its window has
+ * let through. Below the append ceiling, and after the seal, the window is
+ * the only bound; from the ceiling on repeats are left out, and from the
+ * signer floor on so is a first that is not a signer's (or it is refused).
+ */
+async function underThresholds(
+  tx: BudgetClient,
+  policy: Extract<EventPolicy, { kind: 'thinned' }>,
+  args: RecordEnvelopeEventArgs,
+  chainEvents: number,
+  first: boolean,
+): Promise<boolean> {
+  if (chainEvents < CHAIN_APPEND_MAX.events || (await isSealed(tx, args.envelopeId))) return true;
   if (!first) return false;
   if (policy.actor === 'recipient' || chainEvents < CHAIN_SIGNER_FLOOR) return true;
-  if (policy.unrecordable === 'refuse') throw new EnvelopeChainFullError(envelopeId, ACCESS_NOT_RECORDABLE_MESSAGE);
+  if (policy.unrecordable === 'refuse') throw new EnvelopeChainFullError(args.envelopeId, ACCESS_NOT_RECORDABLE_MESSAGE);
   return false;
+}
+
+/**
+ * `envelope.share_viewed` (see its entry in EVENT_POLICY for what is
+ * recorded and why). Returns what to add to the event's data when it is
+ * recorded: `newAddress` for an address's first view, `beyondAddressCap`
+ * for a new address past the link's hundred.
+ *
+ * Cost: one or two reads of the link's rows by address or by window, and for
+ * a new address one count of the link's first views.
+ */
+async function admitShareView(
+  tx: BudgetClient,
+  policy: Extract<EventPolicy, { kind: 'thinned' }>,
+  args: RecordEnvelopeEventArgs,
+  chainEvents: number,
+  now: Date,
+): Promise<Admission> {
+  const { envelopeId, type } = args;
+  const link: EventWhere = shareKey(args) ?? {};
+  const baseMs = typeof policy.baseMs === 'function' ? policy.baseMs() : policy.baseMs;
+  const inWindow = { createdAt: { gt: new Date(now.getTime() - baseMs) } };
+  const seen = (extra: EventWhere) => tx.auditEvent.findFirst({ where: { envelopeId, type, AND: [link, extra] }, select: { id: true } });
+
+  // An address the proxy does not vouch for says nothing about who is viewing.
+  const address = args.ipAddress && args.ipAddress !== UNKNOWN_CLIENT_ADDRESS ? args.ipAddress : null;
+  if (address && !(await seen({ ipAddress: address }))) {
+    const firsts = await tx.auditEvent.count({ where: { envelopeId, type, AND: [link, dataIs('newAddress', true)] } });
+    if (firsts < SHARE_ADDRESSES_RECORDED) {
+      return (await underThresholds(tx, policy, args, chainEvents, true)) ? { data: { newAddress: true } } : false;
+    }
+    // Past the cap: new addresses share one marked view a window, apart from the link's own.
+    if (await seen({ ...dataIs('beyondAddressCap', true), ...inWindow })) return false;
+    return (await underThresholds(tx, policy, args, chainEvents, false)) ? { data: { beyondAddressCap: true } } : false;
+  }
+  // A known address, or none to go by: one view of the link per window.
+  if (await seen(inWindow)) return false;
+  // The link's first view of all is a first, whatever is known of its viewer.
+  return underThresholds(tx, policy, args, chainEvents, !(await seen({})));
 }
 
 /**
@@ -717,7 +782,8 @@ async function admitSealFailure(tx: BudgetClient, args: RecordEnvelopeEventArgs,
 /**
  * Whether `args` may be appended to a chain `chainEvents` long, decided
  * under the envelope's chain lock (so the counts cannot move): false for a
- * thinned repeat, which is left out while its request goes on; throws
+ * thinned repeat, which is left out while its request goes on; `{ data }`
+ * for an event recorded with a mark added to its data; throws
  * `EnvelopeEventBudgetError` or `EnvelopeChainFullError` for a change, or an
  * access, that is refused instead. `args` is the event as it will be stored
  * (already clamped).
@@ -733,11 +799,12 @@ export async function admitEnvelopeEvent(
   args: RecordEnvelopeEventArgs,
   chainEvents: number,
   now: Date = new Date(),
-): Promise<boolean> {
+): Promise<Admission> {
   if (args.type === 'envelope.seal_failed') return admitSealFailure(tx, args, now);
   const policy = EVENT_POLICY[args.type];
   if (policy.kind === 'always') return true;
   if (policy.kind === 'change') return admitChange(tx, policy, args, chainEvents, now);
+  if (args.type === 'envelope.share_viewed') return admitShareView(tx, policy, args, chainEvents, now);
   return admitThinned(tx, policy, args, chainEvents, now);
 }
 
@@ -795,7 +862,10 @@ export interface BulkResendGrant {
  * spread into its `data`.
  *
  *  - At most BULK_RESENDS_PER_DAY uses per envelope in any 24 hours, counted
- *    from the mails that carry `eventData`: `EnvelopeEventBudgetError`.
+ *    from the mails that were sent and carry `eventData` (a failed mail is
+ *    not a use); and at most BULK_RESEND_FAILED_PER_DAY failed ones per
+ *    row in 24 hours, so a broken mail backend cannot grow the chain:
+ *    `EnvelopeEventBudgetError` for either.
  *  - From the append ceiling on, only rows with a reserved mail left
  *    (`assertReinviteAllowed`'s rule) are returned; when none is,
  *    `EnvelopeChainFullError`.
@@ -811,17 +881,30 @@ export async function assertBulkResendAllowed(
   const eventData = { bulkResend: true } as const;
   const rows = [...new Set(recipientIds)];
   if (rows.length === 0) return { recipientIds: [], eventData };
-  // A use mails a row at most once, so the day's uses are the most such mails any one row has had.
-  const mailedToday = await prisma.auditEvent.groupBy({
-    by: ['actorRecipientId'],
+  // A use mails a row at most once, so the day's uses are the most such mails
+  // any one row has been SENT. A mail that failed is not a use: three clicks
+  // while the mail backend is down must not lock the action for a day.
+  const today = await prisma.auditEvent.groupBy({
+    by: ['actorRecipientId', 'type'],
     where: { envelopeId, ...MAIL_TYPES, ...dataIs('bulkResend', true), createdAt: { gt: new Date(now.getTime() - DAY) } },
     _count: { _all: true },
   });
-  if (Math.max(0, ...mailedToday.map((row) => row._count._all)) >= BULK_RESENDS_PER_DAY) {
+  const most = (failed: boolean) =>
+    Math.max(0, ...today.filter((row) => (row.type === 'email.failed') === failed).map((row) => row._count._all));
+  if (most(false) >= BULK_RESENDS_PER_DAY) {
     throw new EnvelopeEventBudgetError(
       envelopeId,
       'email.sent',
       `The signing links of this document have been sent again ${BULK_RESENDS_PER_DAY} times in the last 24 hours. Try again tomorrow.`,
+    );
+  }
+  // Failures have a looser bound of their own, so a broken mail backend
+  // cannot be used to grow the chain one failed mail per row per click.
+  if (most(true) >= BULK_RESEND_FAILED_PER_DAY) {
+    throw new EnvelopeEventBudgetError(
+      envelopeId,
+      'email.failed',
+      `Mail to this document's signers has failed ${BULK_RESEND_FAILED_PER_DAY} times in the last 24 hours. Check the mail settings, then try again tomorrow.`,
     );
   }
   if ((await chainLength(envelopeId)) < CHAIN_APPEND_MAX.events) return { recipientIds: rows, eventData };

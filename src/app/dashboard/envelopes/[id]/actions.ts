@@ -35,6 +35,7 @@ import { revalidatePath } from 'next/cache';
 import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { chainRefusalMessage } from '@/lib/audit/chain-budget';
+import { forwardOutcome, retryableForward } from '@/lib/share/forward-retry';
 import { EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE, isEmailAddress } from '@/lib/email-address';
 
 export interface VoidActionState {
@@ -352,6 +353,9 @@ export interface ForwardActionState {
   ok: boolean;
   error?: string;
   success?: string;
+  /** The addresses the mail reached, and those it could not be sent to. */
+  delivered?: string[];
+  failed?: string[];
 }
 
 /** Most addresses one share is forwarded to. */
@@ -445,65 +449,103 @@ export async function forwardCompletedAction(
     }
   }
 
-  const token = cryptoNode.randomBytes(32).toString('base64url');
-  const expiresAt = new Date(Date.now() + parsed.data.expiresInDays * 24 * 60 * 60 * 1000);
-
-  // The share and its `envelope.forwarded` in one transaction, before any
-  // mail: the chain decides under its lock whether it takes the event (so
-  // concurrent forwards cannot pass the day's number together), and a
-  // refused forward leaves no share behind.
-  try {
-    await commitWithEnvelopeEvents(env.id, async (tx, record) => {
-      await tx.envelopeShare.create({
-        data: {
+  // The same form sent again after its mail failed is a retry of the share
+  // it made, not another forward (src/lib/share/forward-retry.ts).
+  const retry = await retryableForward({ envelopeId: env.id, userId: session.user.id, addresses: valid });
+  let attempt: { shareId: string; token: string; expiresAt: Date; note: string | null; mailTo: string[] };
+  if (retry) {
+    attempt = retry;
+  } else {
+    const token = cryptoNode.randomBytes(32).toString('base64url');
+    const expiresAt = new Date(Date.now() + parsed.data.expiresInDays * 24 * 60 * 60 * 1000);
+    // The share and its `envelope.forwarded` in one transaction, before any
+    // mail: the chain decides under its lock whether it takes the event (so
+    // concurrent forwards cannot pass the day's number together), and a
+    // refused forward leaves no share behind.
+    try {
+      const shareId = await commitWithEnvelopeEvents(env.id, async (tx, record) => {
+        const share = await tx.envelopeShare.create({
+          data: {
+            envelopeId: env.id,
+            token,
+            recipientEmails: valid.join(', '),
+            note: parsed.data.note ?? null,
+            createdById: session.user.id,
+            expiresAt,
+          },
+        });
+        await record({
           envelopeId: env.id,
-          token,
-          recipientEmails: valid.join(', '),
-          note: parsed.data.note ?? null,
-          createdById: session.user.id,
-          expiresAt,
-        },
+          type: 'envelope.forwarded',
+          actorUserId: session.user.id,
+          data: { shareId: share.id, recipientCount: valid.length, expiresAt: expiresAt.toISOString() },
+        });
+        return share.id;
       });
-      await record({
-        envelopeId: env.id,
-        type: 'envelope.forwarded',
-        actorUserId: session.user.id,
-        data: { recipientCount: valid.length, expiresAt: expiresAt.toISOString() },
-      });
-    });
-  } catch (err) {
-    const refused = chainRefusalMessage(err);
-    if (refused) return { ok: false, error: refused };
-    throw err;
+      attempt = { shareId, token, expiresAt, note: parsed.data.note ?? null, mailTo: valid };
+    } catch (err) {
+      const refused = chainRefusalMessage(err);
+      if (refused) return { ok: false, error: refused };
+      throw err;
+    }
   }
 
-  const viewUrl = `${getEnv().PUBLIC_URL}/share/${encodeURIComponent(token)}`;
+  const viewUrl = `${getEnv().PUBLIC_URL}/share/${encodeURIComponent(attempt.token)}`;
   const forwarderName = env.createdBy?.name ?? session.user.name ?? 'A DocuRidge user';
 
-  for (const email of valid) {
+  // Each address has its own outcome: a mail that is not delivered, or
+  // whose sending throws, is a failure for that address and no reason to
+  // stop mailing the rest.
+  const delivered: string[] = [];
+  const failed: string[] = [];
+  for (const email of attempt.mailTo) {
     const tmpl = envelopeForwardTemplate({
       recipientEmail: email,
       forwarderName,
       documentTitle: env.title,
       viewUrl,
-      note: parsed.data.note,
-      expiresAt,
+      note: attempt.note ?? undefined,
+      expiresAt: attempt.expiresAt,
       emailFooter: env.org?.emailFooter ?? undefined,
       brandColor: env.org?.brandColor ?? undefined,
     });
-    await sendMail({
-      to: email,
-      subject: tmpl.subject,
-      text: tmpl.text,
-      html: tmpl.html,
-      orgId: env.orgId,
-      envelopeId: env.id,
-    });
+    try {
+      const result = await sendMail({
+        to: email,
+        subject: tmpl.subject,
+        text: tmpl.text,
+        html: tmpl.html,
+        orgId: env.orgId,
+        envelopeId: env.id,
+      });
+      (result.delivered ? delivered : failed).push(email);
+    } catch (err) {
+      log.error({ envelopeId: env.id, err: err instanceof Error ? err.name : 'unknown' }, 'forward mail failed');
+      failed.push(email);
+    }
   }
 
-  log.info({ envelopeId: env.id, recipients: valid.length }, 'envelope forwarded');
+  // What happened to the mail is part of the record: the link exists, and
+  // was counted, whether or not anyone received it.
+  const outcome = forwardOutcome({ shareId: attempt.shareId, retry: !!retry, delivered, failed });
+  if (outcome) {
+    await recordEnvelopeEvent({ envelopeId: env.id, type: outcome.type, actorUserId: session.user.id, data: outcome.data });
+  }
+
+  log.info({ envelopeId: env.id, delivered: delivered.length, failed: failed.length, retry: !!retry }, 'envelope forwarded');
   revalidatePath(`/dashboard/envelopes/${env.id}`);
-  return { ok: true, success: `Forwarded to ${valid.length} recipient${valid.length === 1 ? '' : 's'}.` };
+  const count = (n: number) => `${n} recipient${n === 1 ? '' : 's'}`;
+  if (failed.length > 0) {
+    return {
+      ok: false,
+      delivered,
+      failed,
+      error:
+        `${delivered.length > 0 ? `Forwarded to ${count(delivered.length)}, but the` : 'The'} email to ${failed.join(', ')} could not be sent. ` +
+        'The link exists; forward to the same addresses again within 30 minutes to retry those, which does not count as another forward.',
+    };
+  }
+  return { ok: true, delivered, failed, success: `${retry ? 'Sent again' : 'Forwarded'} to ${count(delivered.length)}.` };
 }
 
 /**

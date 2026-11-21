@@ -16,7 +16,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
  *
  * Use a throwaway database: audit events cannot be deleted (the table is
  * append-only by trigger), so every run leaves its rows behind (about
- * 25,000 events), under an organisation and envelopes of its own.
+ * 35,000 events, 60 MB), under an organisation and envelopes of its own. The
+ * last test alone appends some 5,300 events one transaction at a time and
+ * takes a minute or more.
  *
  * Every event in these chains is a real row with the hash the append path
  * would give it. Events under test go through the append path itself
@@ -56,6 +58,7 @@ import {
   type RecordEnvelopeEventArgs,
 } from './envelope';
 import { GENESIS_PREV_HASH, hashAuditEventBody } from './canonical';
+import { DEFAULT_ENVELOPE_MAX_FIELDS } from '../envelopes/field-caps';
 import {
   CHAIN_APPEND_MAX,
   CHAIN_SEND_MAX,
@@ -64,8 +67,11 @@ import {
   EnvelopeChainFullError,
   EnvelopeEventBudgetError,
   FORWARDS_PER_DAY,
+  ENVELOPE_MAX_RECIPIENTS,
   MAILS_RESERVED_PER_RECIPIENT,
-  SHARE_VIEWER_FIRSTS_PER_DAY,
+  OTHER_EVENT_MAX_BYTES,
+  SEAL_FAILED_MAX,
+  SHARE_ADDRESSES_RECORDED,
   admitEnvelopeEvent,
   assertBulkResendAllowed,
   assertChainSealable,
@@ -90,7 +96,8 @@ const alice = { actorRecipientId: 'r1', actorEmail: 'alice@example.com' };
 /** Whether the chain would take `args` at `at`, as an append under the lock decides it. */
 async function admitted(type: EnvelopeEventType, over: Partial<RecordEnvelopeEventArgs>, at: Date): Promise<boolean> {
   const head = await prisma.auditEvent.findFirst({ where: { envelopeId }, orderBy: { seq: 'desc' }, select: { seq: true } });
-  return admitEnvelopeEvent(prisma, { envelopeId, type, ...over }, head?.seq ?? 0, at);
+  // An event the chain would record with a mark added counts as recorded.
+  return (await admitEnvelopeEvent(prisma, { envelopeId, type, ...over }, head?.seq ?? 0, at)) !== false;
 }
 
 type Seeded = Pick<RecordEnvelopeEventArgs, 'actorUserId' | 'actorRecipientId' | 'actorEmail' | 'actorName' | 'ipAddress' | 'userAgent' | 'data'> & {
@@ -245,32 +252,41 @@ describe.skipIf(!TEST_DATABASE_URL)('the audit chain against Postgres', () => {
     expect(await admitted('recipient.opened', alice, new Date(Date.now() + 30 * 60_000))).toBe(false);
   });
 
-  it('SECURITY: records a share link\'s views by link and address, from the last RECORDED view, as the page offers them', async () => {
-    // What src/app/share/[token]/page.tsx records on every view.
+  it('SECURITY: records a share link\'s first view from each address, a view per window, and marked views past its hundred addresses', async () => {
+    // What src/app/share/[token]/page.tsx offers on every view.
     const view = (shareId: string, ipAddress: string, viewCount: number) =>
       record('envelope.share_viewed', { ipAddress, userAgent: 'Mozilla/5.0', data: { shareId, viewCount } });
+    const stored = async (shareId: string) => (await rows('envelope.share_viewed')).filter((e) => (e.data as { shareId: string }).shareId === shareId);
     let views = 0;
     for (let i = 0; i < 3; i++) {
       await view('share-a', '198.51.100.7', ++views);
       await view('share-a', '203.0.113.9', ++views);
       await view('share-b', '198.51.100.7', ++views);
     }
-    expect((await rows('envelope.share_viewed')).map((e) => [(e.data as { shareId: string }).shareId, e.ipAddress])).toEqual([
-      ['share-a', '198.51.100.7'], ['share-a', '203.0.113.9'], ['share-b', '198.51.100.7'],
+    expect((await rows('envelope.share_viewed')).map((e) => [(e.data as { shareId: string }).shareId, e.ipAddress, (e.data as { newAddress?: boolean }).newAddress])).toEqual([
+      ['share-a', '198.51.100.7', true], ['share-a', '203.0.113.9', true], ['share-b', '198.51.100.7', true],
     ]);
+    // A known address: recorded when the link has not been for a window.
     const again = { ipAddress: '198.51.100.7', data: { shareId: 'share-a', viewCount: 99 } };
     expect(await admitted('envelope.share_viewed', again, new Date(Date.now() + 59 * 60_000))).toBe(false);
     expect(await admitted('envelope.share_viewed', again, new Date(Date.now() + 61 * 60_000))).toBe(true);
+    // An address the proxy does not vouch for is no address: the link's window alone.
+    expect(await admitted('envelope.share_viewed', { ipAddress: 'unknown', data: { shareId: 'share-a' } }, new Date())).toBe(false);
 
-    // Addresses are the viewer's to choose: a link takes so many a day, then thins new ones by its own window.
-    for (let i = 0; i < SHARE_VIEWER_FIRSTS_PER_DAY + 15; i++) await view('share-a', `2001:db8::${i.toString(16)}`, ++views);
-    const recorded = (await rows('envelope.share_viewed')).filter((e) => (e.data as { shareId: string }).shareId === 'share-a');
-    expect(recorded).toHaveLength(SHARE_VIEWER_FIRSTS_PER_DAY);
+    // Rotating addresses: the link's hundred are each recorded, then one marked view a window.
+    for (let i = 0; i < SHARE_ADDRESSES_RECORDED + 20; i++) await view('share-a', `2001:db8::${i.toString(16)}`, ++views);
+    const a = await stored('share-a');
+    expect(a.filter((e) => (e.data as { newAddress?: boolean }).newAddress)).toHaveLength(SHARE_ADDRESSES_RECORDED);
+    expect(a.filter((e) => (e.data as { beyondAddressCap?: boolean }).beyondAddressCap)).toHaveLength(1);
+    expect(a).toHaveLength(SHARE_ADDRESSES_RECORDED + 1);
+    // A genuine new viewer past the cap: thinned within the window of the last marked view, recorded after it.
     const stranger = { ipAddress: '192.0.2.44', data: { shareId: 'share-a', viewCount: 1 } };
-    expect(await admitted('envelope.share_viewed', stranger, new Date())).toBe(false);
-    expect(await admitted('envelope.share_viewed', stranger, new Date(Date.now() + 61 * 60_000))).toBe(true);
+    expect(await admitEnvelopeEvent(prisma, { envelopeId, type: 'envelope.share_viewed', ...stranger }, views, new Date())).toBe(false);
+    expect(await admitEnvelopeEvent(prisma, { envelopeId, type: 'envelope.share_viewed', ...stranger }, views, new Date(Date.now() + 61 * 60_000)))
+      .toEqual({ data: { beyondAddressCap: true } });
     // The other link is not affected.
-    expect(await admitted('envelope.share_viewed', { ipAddress: '192.0.2.44', data: { shareId: 'share-b' } }, new Date())).toBe(true);
+    expect(await admitEnvelopeEvent(prisma, { envelopeId, type: 'envelope.share_viewed', ipAddress: '192.0.2.44', data: { shareId: 'share-b' } }, views, new Date()))
+      .toEqual({ data: { newAddress: true } });
   });
 
   it('records a seal failure whose cause changed, comparing the stored JSON whatever its key order', async () => {
@@ -444,4 +460,95 @@ describe.skipIf(!TEST_DATABASE_URL)('the audit chain against Postgres', () => {
     await record('recipient.signed', alice);
     await expect(assertChainSealable(envelopeId)).rejects.toMatchObject({ stage: 'seal', footprint: { events: ceiling.events + 1 } });
   }, 180_000);
+
+  it('SECURITY: the worst chain the rules admit, in bytes as in events, still seals, and no signer was refused on the way', async () => {
+    // Every text at its clamp, every `data` padded past its size (so it is cut to exactly its bound).
+    const max = { userAgent: 'U'.repeat(512), ipAddress: '9'.repeat(64), actorName: 'n'.repeat(320) };
+    const padded = (data: Record<string, unknown>) => ({ ...data, pad: 'p'.repeat(4000) });
+    const holder = (r: number) => ({ actorRecipientId: `recipient-${r}`, actorEmail: `${'e'.repeat(300)}${r}@example.com` });
+
+    // 1. Changes, through the append path, until the append ceiling in bytes refuses the next: corrections of the largest size a change may have.
+    const message = 'm'.repeat(15_000);
+    let changes = 0;
+    for (;;) {
+      try {
+        await record('envelope.corrected', { actorUserId: userId, ...max, data: { operation: 'updateMessage', before: `${changes}${message}`, after: `${changes + 1}${message}` } });
+        changes += 1;
+      } catch (err) {
+        expect(err).toBeInstanceOf(EnvelopeChainFullError);
+        break;
+      }
+    }
+    expect(changes).toBeGreaterThan(150);
+    const afterChanges = await envelopeChainFootprint(prisma, envelopeId);
+    expect(afterChanges.bytes).toBeGreaterThan(CHAIN_APPEND_MAX.bytes - 40_000);
+    expect(afterChanges.bytes).toBeLessThanOrEqual(CHAIN_APPEND_MAX.bytes);
+
+    // 2. Up to the signer floor with events that are not changes, each at the most such an event may measure (seeded: nothing decides on these).
+    const filler = 'f'.repeat(OTHER_EVENT_MAX_BYTES - 512 - 512 - 64 - 320 - 320 - 64);
+    await seedChain(CHAIN_SIGNER_FLOOR, () => ({
+      type: 'envelope.downloaded', actorUserId: userId, actorEmail: 'e'.repeat(320), ...max, data: { itemId: filler, variant: 'original' },
+    }));
+    const atFloor = await envelopeChainFootprint(prisma, envelopeId);
+    expect(atFloor.events).toBe(CHAIN_SIGNER_FLOOR);
+    expect(atFloor.bytes / atFloor.events).toBeGreaterThan(OTHER_EVENT_MAX_BYTES - 32);
+
+    // 3. From the signer floor, a whole signing at the caps on fields and recipients, through the append path:
+    //    every decision the chain makes about a signer is made here, on a chain as full as it gets.
+    const fields = DEFAULT_ENVELOPE_MAX_FIELDS;
+    const recipients = ENVELOPE_MAX_RECIPIENTS;
+    for (let r = 0; r < recipients; r++) {
+      const who = { ...holder(r), ...max };
+      // The invite and every link sent again (decided by assertReinviteAllowed), then one more, refused.
+      for (let m = 0; m < MAILS_RESERVED_PER_RECIPIENT; m++) {
+        await assertReinviteAllowed(envelopeId, who.actorRecipientId);
+        await record(m === 0 ? 'email.failed' : 'email.sent', { ...who, actorUserId: userId, data: padded({ reminder: true, messageId: `m${m}` }) });
+      }
+      await expect(assertReinviteAllowed(envelopeId, who.actorRecipientId)).rejects.toBeInstanceOf(EnvelopeChainFullError);
+      // Thinned types: each holder's first is recorded (a decision on the key's earlier events), a repeat is not.
+      for (const type of ['recipient.access_code_locked', 'recipient.access_code_unlocked', 'recipient.opened'] as const) {
+        await record(type, { ...who, data: padded({ lockouts: 1 }) });
+        await record(type, { ...who, data: padded({ lockouts: 2 }) });
+      }
+      await record('recipient.consent_given', { ...who, data: padded({ disclosureVersion: 'v1' }) });
+      for (let f = r; f < fields; f += recipients) {
+        // The first upload to each ATTACHMENT field is taken on a full chain (a decision on the field's earlier uploads).
+        await record('recipient.attachment_uploaded', { ...who, data: padded({ fieldId: `field-${f}`, recipientId: who.actorRecipientId, filename: 'x'.repeat(128), sha256: 'a'.repeat(64), sizeBytes: 10_485_760, mimeType: 'application/pdf' }) });
+        await record('recipient.field_filled', { ...who, data: padded({ fieldId: `field-${f}`, type: 'ATTACHMENT' }) });
+      }
+      await record('recipient.signed', { ...who, data: padded({ hasTypedSignature: true }) });
+      await record('envelope.advanced', { ...who, data: padded({ nextRecipientId: `recipient-${r + 1}` }) });
+    }
+    // A replacement upload is still a change, refused up here.
+    await expect(record('recipient.attachment_uploaded', { ...holder(0), data: { fieldId: 'field-0', filename: 'again.pdf' } })).rejects.toBeInstanceOf(EnvelopeChainFullError);
+    // Every seal attempt fails with a new cause, as often as the chain records; then it completes and seals.
+    for (let i = 0; i < SEAL_FAILED_MAX + 10; i++) await record('envelope.seal_failed', { data: padded({ stage: 'build', reason: `cause-${i}` }) });
+    await record('envelope.completed', { ...max, actorUserId: userId });
+
+    const signing = (await rows()).filter((e) => e.seq > CHAIN_SIGNER_FLOOR);
+    const count = (type: string) => signing.filter((e) => e.type === type).length;
+    // Nothing a signer did was refused or left out; repeats were.
+    expect(count('recipient.attachment_uploaded')).toBe(fields);
+    expect(count('recipient.field_filled')).toBe(fields);
+    expect(count('email.sent') + count('email.failed')).toBe(recipients * MAILS_RESERVED_PER_RECIPIENT);
+    for (const type of ['recipient.access_code_locked', 'recipient.access_code_unlocked', 'recipient.opened', 'recipient.consent_given', 'recipient.signed', 'envelope.advanced']) {
+      expect(count(type), type).toBe(recipients);
+    }
+    expect(count('envelope.seal_failed')).toBe(SEAL_FAILED_MAX);
+    expect(signing).toHaveLength(2 * fields + (6 + MAILS_RESERVED_PER_RECIPIENT) * recipients + SEAL_FAILED_MAX + 1);
+    // Each of them is as large as its type may be, and no larger.
+    const largest = Math.max(...signing.map((e) => eventTextBytes({ ...e, data: (e.data ?? undefined) as Record<string, unknown> | undefined }) + EVENT_FIXED_BYTES));
+    expect(largest).toBeLessThanOrEqual(OTHER_EVENT_MAX_BYTES);
+    expect(largest).toBeGreaterThan(OTHER_EVENT_MAX_BYTES - 16);
+
+    // 4. The chain is under the seal ceiling in both measures, close to it in bytes, and verifies.
+    const ceiling = getChainSealMax();
+    const end = await envelopeChainFootprint(prisma, envelopeId);
+    expect(end.events).toBeLessThanOrEqual(ceiling.events);
+    expect(end.events).toBe(CHAIN_SIGNER_FLOOR + signing.length);
+    expect(end.bytes).toBeLessThanOrEqual(ceiling.bytes);
+    expect(end.bytes).toBeGreaterThan(ceiling.bytes * 0.85);
+    await expect(assertChainSealable(envelopeId)).resolves.toBeUndefined();
+    await expect(verifyEnvelopeChain(envelopeId)).resolves.toEqual({ ok: true });
+  }, 900_000);
 });

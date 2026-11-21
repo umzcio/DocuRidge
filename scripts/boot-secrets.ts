@@ -4,11 +4,23 @@
  * dist/boot-secrets.cjs. The entrypoint runs it before anything else; an
  * operator runs it with --check (SECURITY.md §3.9, DEPLOYMENT.md §6).
  *
+ * After the secrets, the same run loads the whole environment once, so a
+ * setting the app would refuse stops the boot (src/lib/ops/boot-env.ts).
+ *
  * Required instead of run, it only exposes `requireSecret`, the shared reader
  * the entrypoint's bootstrap step uses for BOOTSTRAP_TOKEN.
  */
 import { main } from '../src/lib/ops/boot-secrets';
+import { checkEnvironment } from '../src/lib/ops/boot-env';
 
 export { requireSecret } from '../src/lib/secret-store';
 
-if (require.main === module) process.exit(main(process.argv.slice(2)));
+if (require.main === module) {
+  const argv = process.argv.slice(2);
+  let code = main(argv);
+  // With the secrets in place, load every other setting once: one the app
+  // would refuse stops the boot here (src/lib/ops/boot-env.ts). Not for
+  // --check-env-file, which judges a file, not this environment.
+  if (code === 0 && !argv.includes('--check-env-file')) code = checkEnvironment();
+  process.exit(code);
+}

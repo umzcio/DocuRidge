@@ -76,9 +76,14 @@ vi.mock('../prisma', () => {
       findFirst: async ({ where }: { where: Record<string, unknown> }) => select(where).at(-1) ?? null,
       count: async ({ where }: { where: Record<string, unknown> }) => select(where).length,
       groupBy: async ({ where }: { where: Record<string, unknown> }) => {
-        const byRow = new Map<unknown, number>();
-        for (const r of select(where)) byRow.set(r.actorRecipientId, (byRow.get(r.actorRecipientId) ?? 0) + 1);
-        return [...byRow].map(([actorRecipientId, n]) => ({ actorRecipientId, _count: { _all: n } }));
+        const groups = new Map<string, { actorRecipientId: unknown; type: string; n: number }>();
+        for (const r of select(where)) {
+          const key = `${String(r.actorRecipientId)} ${r.type}`;
+          const group = groups.get(key) ?? { actorRecipientId: r.actorRecipientId, type: r.type, n: 0 };
+          group.n += 1;
+          groups.set(key, group);
+        }
+        return [...groups.values()].map(({ n, ...by }) => ({ ...by, _count: { _all: n } }));
       },
       aggregate: async ({ where }: { where: Record<string, unknown> }) => {
         const found = select(where);
@@ -118,7 +123,8 @@ import {
   BULK_RESENDS_PER_DAY,
   FORWARDS_PER_DAY,
   MAILS_RESERVED_PER_RECIPIENT,
-  SHARE_VIEWER_FIRSTS_PER_DAY,
+  BULK_RESEND_FAILED_PER_DAY,
+  SHARE_ADDRESSES_RECORDED,
   ONCE_EVENT_MAX_BYTES,
   OTHER_EVENT_MAX_BYTES,
   SEAL_FAILED_MAX,
@@ -402,23 +408,6 @@ describe('SECURITY: no actor can spend another actor\'s, or another artifact\'s,
     expect(longestSilence('envelope.downloaded')).toBeLessThanOrEqual(DAY + 20 * MINUTE);
   });
 
-  it('records views of every share link, whatever one link\'s holder does', async () => {
-    const view = (shareId: string) => record('envelope.share_viewed', { data: { shareId, viewCount: 1 } });
-    // One link holder reloads hourly for 60 days (the page itself records at most one view an hour).
-    for (let i = 0; i < 60 * 24; i++) {
-      await view('share-a');
-      advance(HOUR);
-    }
-    const a = ofType('envelope.share_viewed').length;
-    expect(a).toBeLessThan(110);
-    expect(longestSilence('envelope.share_viewed')).toBeLessThanOrEqual(DAY + HOUR);
-    // Another link on the same envelope is recorded at once, and again the next hour.
-    await view('share-b');
-    advance(HOUR);
-    await view('share-b');
-    expect(ofType('envelope.share_viewed').length).toBe(a + 2);
-  });
-
   it('counts a recipient\'s comments per holder, and never the sender\'s', async () => {
     const comment = (actor: Partial<RecordEnvelopeEventArgs>) => record('comment.added', actor);
     for (let i = 0; i < 50; i++) await comment(alice);
@@ -648,6 +637,69 @@ describe('SECURITY: the room kept for signers is enough, by the caps on fields a
     await expect(assertChainSealable('env1')).resolves.toBeUndefined();
   }, 60_000);
 
+  it('SECURITY: the worst chain the rules admit, in bytes as in events, is under the seal ceiling (the integration test runs the same on Postgres)', async () => {
+    const max = { userAgent: 'U'.repeat(512), ipAddress: '9'.repeat(64), actorName: 'n'.repeat(320) };
+    const padded = (data: Record<string, unknown>) => ({ ...data, pad: 'p'.repeat(4000) });
+    // 1. Changes of the largest size, until the append ceiling in bytes refuses the next.
+    const message = 'm'.repeat(15_000);
+    let changes = 0;
+    for (;;) {
+      try {
+        await record('envelope.corrected', { actorUserId: 'u1', ...max, data: { operation: 'updateMessage', before: `${changes}${message}`, after: `${changes + 1}${message}` } });
+        changes += 1;
+      } catch (err) {
+        expect(err).toBeInstanceOf(EnvelopeChainFullError);
+        break;
+      }
+    }
+    expect(changes).toBeGreaterThan(150);
+    // 2. Up to the signer floor with events that are not changes, each at the most one may measure.
+    const filler = 'f'.repeat(OTHER_EVENT_MAX_BYTES - 512 - 512 - 64 - 320 - 320 - 64);
+    for (let seq = changes + 1; seq <= CHAIN_SIGNER_FLOOR; seq++) {
+      mocks.rows.push({
+        envelopeId: 'env1', seq, type: 'envelope.downloaded', eventHash: `seed${seq}`, prevHash: 'x', actorUserId: 'u0', actorRecipientId: null,
+        actorEmail: 'e'.repeat(320), ...max, data: { itemId: filler, variant: 'original' }, createdAt: new Date(Date.now() - 2 * DAY),
+      });
+    }
+    // 3. A whole signing at the caps, every text at its clamp and every data padded past its size.
+    const fields = DEFAULT_ENVELOPE_MAX_FIELDS;
+    const recipients = ENVELOPE_MAX_RECIPIENTS;
+    for (let r = 0; r < recipients; r++) {
+      const who = { actorRecipientId: `recipient-${r}`, actorEmail: `${'e'.repeat(300)}${r}@example.com`, ...max };
+      for (let m = 0; m < MAILS_RESERVED_PER_RECIPIENT; m++) {
+        await assertReinviteAllowed('env1', who.actorRecipientId);
+        await record(m === 0 ? 'email.failed' : 'email.sent', { ...who, actorUserId: 'u1', data: padded({ reminder: true }) });
+      }
+      for (const type of ['recipient.access_code_locked', 'recipient.access_code_unlocked', 'recipient.opened'] as const) {
+        await record(type, { ...who, data: padded({ lockouts: 1 }) });
+        await record(type, { ...who, data: padded({ lockouts: 2 }) });
+      }
+      await record('recipient.consent_given', { ...who, data: padded({ disclosureVersion: 'v1' }) });
+      for (let f = r; f < fields; f += recipients) {
+        await record('recipient.attachment_uploaded', { ...who, data: padded({ fieldId: `field-${f}`, filename: 'x'.repeat(128) }) });
+        await record('recipient.field_filled', { ...who, data: padded({ fieldId: `field-${f}`, type: 'ATTACHMENT' }) });
+      }
+      await record('recipient.signed', { ...who, data: padded({ hasTypedSignature: true }) });
+      await record('envelope.advanced', { ...who, data: padded({ next: r + 1 }) });
+    }
+    for (let i = 0; i < SEAL_FAILED_MAX + 10; i++) await record('envelope.seal_failed', { data: padded({ stage: 'build', reason: `cause-${i}` }) });
+    await record('envelope.completed', { ...max, actorUserId: 'u1' });
+
+    const signing = mocks.rows.filter((r) => r.seq > CHAIN_SIGNER_FLOOR);
+    expect(signing).toHaveLength(2 * fields + (6 + MAILS_RESERVED_PER_RECIPIENT) * recipients + SEAL_FAILED_MAX + 1);
+    const sizes = signing.map((r) => eventTextBytes(r as never) + EVENT_FIXED_BYTES);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(OTHER_EVENT_MAX_BYTES);
+    expect(Math.max(...sizes)).toBeGreaterThan(OTHER_EVENT_MAX_BYTES - 16);
+
+    const ceiling = getChainSealMax();
+    const bytes = mocks.rows.reduce((n, r) => n + eventTextBytes(r as never) + EVENT_FIXED_BYTES, 0);
+    expect(mocks.rows.at(-1)!.seq).toBeLessThanOrEqual(ceiling.events);
+    expect(bytes).toBeLessThanOrEqual(ceiling.bytes);
+    // Close to it: the arithmetic is not passing by a wide margin of its own making.
+    expect(bytes).toBeGreaterThan(ceiling.bytes * 0.85);
+    await expect(assertChainSealable('env1')).resolves.toBeUndefined();
+  }, 300_000);
+
   it('refuses, at send, an envelope with more recipients or fields than the room covers', () => {
     expect(() => assertSignerReserve(DEFAULT_ENVELOPE_MAX_FIELDS, ENVELOPE_MAX_RECIPIENTS)).not.toThrow();
     expect(() => assertSignerReserve(10, ENVELOPE_MAX_RECIPIENTS + 1)).toThrow(/at most 100 recipients/);
@@ -700,6 +752,30 @@ describe('a resend of the signing links of all pending signers', () => {
     await expect(resend()).resolves.toEqual(pending);
   });
 
+  it('SECURITY: a mail that failed is not a use, so a mail backend that is down does not lock the action for a day', async () => {
+    const failing = async () => {
+      const grant = await assertBulkResendAllowed('env1', pending);
+      for (const row of grant.recipientIds) {
+        await record('email.failed', { actorUserId: 'u1', actorRecipientId: row, data: { ...grant.eventData, refusedByAllowlist: false } });
+      }
+    };
+    for (let i = 0; i < BULK_RESENDS_PER_DAY + 2; i++) await failing();
+    // Mail works again: the day's uses are all still there.
+    for (let i = 0; i < BULK_RESENDS_PER_DAY; i++) await expect(resend()).resolves.toEqual(pending);
+    await expect(resend()).rejects.toThrow(/sent again 3 times/);
+  });
+
+  it('SECURITY: bounds the failures too, so a broken backend cannot be used to grow the chain', async () => {
+    for (let i = 0; i < BULK_RESEND_FAILED_PER_DAY; i++) {
+      const grant = await assertBulkResendAllowed('env1', pending);
+      for (const row of grant.recipientIds) await record('email.failed', { actorRecipientId: row, data: { ...grant.eventData } });
+    }
+    await expect(assertBulkResendAllowed('env1', pending)).rejects.toThrow(/has failed 10 times in the last 24 hours/);
+    expect(ofType('email.failed')).toHaveLength(BULK_RESEND_FAILED_PER_DAY * pending.length);
+    advance(DAY + MINUTE);
+    await expect(assertBulkResendAllowed('env1', pending)).resolves.toMatchObject({ recipientIds: pending });
+  });
+
   it('asks for nothing, and counts a row once', async () => {
     await expect(assertBulkResendAllowed('env1', [])).resolves.toEqual({ recipientIds: [], eventData: { bulkResend: true } });
     await expect(resend(['r1', 'r1', 'r2'])).resolves.toEqual(['r1', 'r2']);
@@ -725,68 +801,116 @@ describe('a resend of the signing links of all pending signers', () => {
   });
 });
 
-describe('SECURITY: one viewer of a share link cannot keep its views off the chain', () => {
+describe('SECURITY: what the chain records of a share link\'s views', () => {
   const view = (ipAddress: string, shareId = 'share-a') =>
     record('envelope.share_viewed', { ipAddress, userAgent: 'Mozilla/5.0', data: { shareId, viewCount: 1 } });
+  const views = (shareId = 'share-a') => ofType('envelope.share_viewed').filter((r) => (r.data as { shareId: string }).shareId === shareId);
+  const marked = (flag: string) => views().filter((r) => (r.data as Record<string, unknown>)[flag] === true);
 
   it('records a view in every window in which the link is viewed, however the views are spaced', async () => {
-    // The spacing that silenced the old gate for good: back every 59 minutes.
+    // The spacing that silenced the page's old gate for good: back every 59 minutes.
     for (let i = 0; i < 30 * 24; i++) {
       await view('198.51.100.7');
       advance(59 * MINUTE);
     }
-    const recorded = ofType('envelope.share_viewed').length;
-    expect(recorded).toBeGreaterThan(30);
-    expect(longestSilence('envelope.share_viewed')).toBeLessThanOrEqual(DAY + 59 * MINUTE);
+    expect(views().length).toBeGreaterThanOrEqual(30 * 24 / 2 - 1);
+    expect(longestSilence('envelope.share_viewed')).toBeLessThanOrEqual(2 * 59 * MINUTE);
   });
 
-  it('records each address\'s first view at once, and thins each address by its own last recorded view', async () => {
+  it('records the first view from each address at once, marked, and a known address by the link\'s window', async () => {
     await view('198.51.100.7');
     await view('203.0.113.9');
     await view('198.51.100.7');
     advance(30 * MINUTE);
     await view('2001:db8::1');
     await view('203.0.113.9');
-    expect(ofType('envelope.share_viewed').map((r) => r.ipAddress)).toEqual(['198.51.100.7', '203.0.113.9', '2001:db8::1']);
-    advance(31 * MINUTE);
-    await view('198.51.100.7'); // 61 minutes after its last recorded view
-    await view('2001:db8::1'); // 31 minutes after its own
-    expect(ofType('envelope.share_viewed')).toHaveLength(4);
+    expect(views().map((r) => [r.ipAddress, (r.data as { newAddress?: boolean }).newAddress])).toEqual([
+      ['198.51.100.7', true], ['203.0.113.9', true], ['2001:db8::1', true],
+    ]);
+    advance(61 * MINUTE);
+    await view('198.51.100.7'); // known: the link has not been recorded for an hour
+    await view('203.0.113.9'); // known, and the link was just recorded
+    expect(views()).toHaveLength(4);
+    expect((views().at(-1)!.data as Record<string, unknown>).newAddress).toBeUndefined();
   });
 
-  it('does not let rotating addresses mint events without bound, nor silence the link', async () => {
-    // A thousand addresses in ten minutes.
+  it('SECURITY: a viewer who keeps the link\'s window busy cannot keep a new viewer\'s first view off the chain', async () => {
+    // One holder views every minute for two days, from one address.
+    for (let i = 0; i < 2 * 24 * 60; i++) {
+      await view('198.51.100.7');
+      advance(MINUTE);
+      // A new viewer arrives now and then, always inside the window of the holder's last recorded view.
+      if (i % 300 === 7) await view(`2001:db8:1::${i.toString(16)}`);
+    }
+    const firsts = marked('newAddress').map((r) => r.ipAddress);
+    expect(firsts).toHaveLength(1 + Math.ceil((2 * 24 * 60 - 7) / 300));
+    // The holder's own views: one a window, not one a minute.
+    expect(views().length - firsts.length).toBeLessThanOrEqual(2 * 24);
+  });
+
+  it('SECURITY: an attacker rotating addresses spends the link\'s hundred, visibly, and still cannot silence it or a new viewer', async () => {
+    // A thousand addresses in a few minutes.
     for (let i = 0; i < 1000; i++) {
       await view(`2001:db8::${i.toString(16)}`);
       if (i % 100 === 99) advance(MINUTE);
     }
-    expect(ofType('envelope.share_viewed')).toHaveLength(SHARE_VIEWER_FIRSTS_PER_DAY);
-    // A genuine viewer after that: thinned by the link's window, not silenced.
-    await view('203.0.113.9');
-    expect(ofType('envelope.share_viewed')).toHaveLength(SHARE_VIEWER_FIRSTS_PER_DAY);
+    // The first hundred are each recorded; the rest share one marked view a window.
+    expect(marked('newAddress')).toHaveLength(SHARE_ADDRESSES_RECORDED);
+    expect(marked('beyondAddressCap')).toHaveLength(1);
+    expect(views()).toHaveLength(SHARE_ADDRESSES_RECORDED + 1);
+
+    // A genuine new viewer, while the attacker goes on at one fresh address an hour and reloads from a known one.
     advance(HOUR);
     await view('203.0.113.9');
-    expect(ofType('envelope.share_viewed').at(-1)!.ipAddress).toBe('203.0.113.9');
+    expect(views().at(-1)).toMatchObject({ ipAddress: '203.0.113.9', data: { beyondAddressCap: true } });
+    for (let hour = 0; hour < 48; hour++) {
+      advance(HOUR);
+      await view(`198.51.100.${hour}`);
+      await view('2001:db8::1');
+      // The genuine viewer comes back: known by now, recorded by the link's window when it is free.
+      if (hour % 12 === 5) await view('203.0.113.9');
+    }
+    // The link was never silent, and every window shows a viewer beyond the cap.
+    // (The flood took ten minutes, all inside the window of its first marked view.)
+    expect(longestSilence('envelope.share_viewed')).toBeLessThanOrEqual(HOUR + 10 * MINUTE);
+    expect(marked('beyondAddressCap').length).toBeGreaterThanOrEqual(48);
+    // What all of that stored: the hundred, and at most two a window.
+    expect(views().length).toBeLessThanOrEqual(SHARE_ADDRESSES_RECORDED + 2 * 50 + 2);
     // Another link on the envelope is untouched by all of it.
     await view('203.0.113.9', 'share-b');
-    expect(ofType('envelope.share_viewed')).toHaveLength(SHARE_VIEWER_FIRSTS_PER_DAY + 2);
-    // A day of the attack, every minute a new address: one a window, no more.
-    const before = ofType('envelope.share_viewed').length;
-    for (let i = 0; i < 24 * 60; i++) {
-      await view(`198.51.100.${i % 250}-${i}`);
-      advance(MINUTE);
-    }
-    expect(ofType('envelope.share_viewed').length - before).toBeLessThanOrEqual(SHARE_VIEWER_FIRSTS_PER_DAY + 24);
+    expect(views('share-b')[0]).toMatchObject({ data: { newAddress: true } });
   });
 
-  it('follows SHARE_VIEW_AUDIT_WINDOW_MINUTES for its base window', async () => {
+  it('SECURITY: goes by the link alone when the address is not one the proxy vouches for', async () => {
+    // 'unknown' is what getClientIp answers when the headers disagree or nothing is trusted.
+    for (let i = 0; i < 50; i++) await view('unknown');
+    expect(views()).toHaveLength(1);
+    expect((views()[0]!.data as Record<string, unknown>).newAddress).toBeUndefined();
+    // So nobody can use up the hundred, or pass for a known viewer, with addresses of their own invention.
+    expect(marked('newAddress')).toHaveLength(0);
+    advance(HOUR);
+    await view('unknown');
+    expect(views()).toHaveLength(2);
+  });
+
+  it('follows SHARE_VIEW_AUDIT_WINDOW_MINUTES for its window', async () => {
     vi.stubEnv('SHARE_VIEW_AUDIT_WINDOW_MINUTES', '5');
     await view('198.51.100.7');
     advance(4 * MINUTE);
     await view('198.51.100.7');
     advance(2 * MINUTE);
     await view('198.51.100.7');
-    expect(ofType('envelope.share_viewed')).toHaveLength(2);
+    expect(views()).toHaveLength(2);
+  });
+
+  it('stores what it marks: the mark is in the hash', async () => {
+    await view('198.51.100.7');
+    const row = mocks.rows[0]!;
+    expect(row.data).toEqual({ shareId: 'share-a', viewCount: 1, newAddress: true });
+    expect(row.eventHash).toBe(await hashAuditEventBody({
+      envelopeId: 'env1', seq: 1, type: 'envelope.share_viewed', actorUserId: null, actorRecipientId: null, actorEmail: null,
+      actorName: null, ipAddress: '198.51.100.7', userAgent: 'Mozilla/5.0', data: row.data as Record<string, unknown>, prevHash: GENESIS_PREV_HASH,
+    }));
   });
 });
 
@@ -882,11 +1006,13 @@ describe('SECURITY: the size the byte arithmetic gives each event is enforced wh
   it('gives every type a size, or measures it as a change', () => {
     for (const type of ENVELOPE_EVENT_TYPES) {
       const max = eventMaxBytes(type);
-      if (EVENT_POLICY[type].kind === 'change') expect(max, type).toBeNull();
+      // A change is measured against the append ceiling; all but the upload, whose first per field is recorded past it.
+      if (EVENT_POLICY[type].kind === 'change' && type !== 'recipient.attachment_uploaded') expect(max, type).toBeNull();
       else expect([OTHER_EVENT_MAX_BYTES, ONCE_EVENT_MAX_BYTES], type).toContain(max);
     }
     expect(eventMaxBytes('recipient.field_filled')).toBe(OTHER_EVENT_MAX_BYTES);
     expect(eventMaxBytes('recipient.declined')).toBe(ONCE_EVENT_MAX_BYTES);
+    expect(eventMaxBytes('recipient.attachment_uploaded')).toBe(OTHER_EVENT_MAX_BYTES);
   });
 
   it('records an event whose data is over its size, cut to fit and marked, rather than refusing a signer', async () => {

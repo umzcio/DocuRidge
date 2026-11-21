@@ -15,11 +15,15 @@ import { ChainVerifyAbandonedError, ChainVerifyBusyError, withChainVerification 
 import { childLogger } from '@/lib/logger';
 import { getClientIp } from '@/lib/util';
 import { checkRateLimit } from '@/lib/ratelimit';
-import { chainRefusalMessage, envelopeChainFootprint, getChainSealMax } from '@/lib/audit/chain-budget';
+import { CHAIN_SEND_MAX, chainRefusalMessage, envelopeChainFootprint, getChainSealMax } from '@/lib/audit/chain-budget';
 
 /** The answer for a chain over the seal ceiling: it is not read into this process to be exported. */
 const AUDIT_EXPORT_TOO_LARGE_MESSAGE =
   "This document's audit trail is too large to export here. A sealed document carries its audit trail in the PDF itself; for this one, ask your administrator to raise AUDIT_CHAIN_SEAL_MAX_EVENTS and AUDIT_CHAIN_SEAL_MAX_BYTES.";
+
+/** The answer for a draft whose chain is over the send ceiling. */
+const DRAFT_EXPORT_TOO_LARGE_MESSAGE =
+  "This draft has been edited too many times for its audit trail to be exported, or for it to be sent. Clone it: the copy starts a trail of its own.";
 
 /**
  * Download the per-envelope audit trail as JSON. Includes the chain head,
@@ -30,10 +34,11 @@ const AUDIT_EXPORT_TOO_LARGE_MESSAGE =
  *
  *  - the chain is measured (one aggregate query), and one over the seal
  *    ceiling is not exported from here;
- *  - the verification runs inside `withChainVerification`: a few at a time
- *    process-wide, one per organisation, a bounded line with a deadline that
- *    a request leaves when its client goes away (503 when there is no
- *    place);
+ *  - a DRAFT over the send ceiling is not exported either;
+ *  - the verification runs inside `withChainVerification`: two places
+ *    process-wide, one per organisation, given to whoever has cost least
+ *    lately; a line bounded per organisation with a deadline, which a
+ *    request leaves when its client goes away (503 when there is no place);
  *  - the chain is verified a page at a time and then streamed a page at a
  *    time, so the request holds one page of events and their JSON whatever
  *    the chain's length. At the ceiling of 10,000 full-size events that is
@@ -41,7 +46,10 @@ const AUDIT_EXPORT_TOO_LARGE_MESSAGE =
  *
  * The verification's verdict comes before the events in the output, so the
  * chain is read twice: once to verify, once to write. Both reads stop at the
- * head the verification began with, so they are of the same events.
+ * head the verification began with, and the second holds every row to that
+ * head by its hashes as it is written (`exportStream`), so what ships under
+ * a verdict of ok is what was verified; rows that changed in between cut
+ * the download short.
  */
 export async function GET(
   req: NextRequest,
@@ -71,12 +79,23 @@ export async function GET(
   if (footprint.events > ceiling.events || footprint.bytes > ceiling.bytes) {
     return new NextResponse(AUDIT_EXPORT_TOO_LARGE_MESSAGE, { status: 409 });
   }
+  // A draft's chain is the cheap way to a long one (one builder save appends
+  // an event per field), and a draft over the send ceiling cannot be sent
+  // as it is: its export is not worth the seconds of verification it costs
+  // everyone else.
+  if (env.status === 'DRAFT' && footprint.events > CHAIN_SEND_MAX.events) {
+    return new NextResponse(DRAFT_EXPORT_TOO_LARGE_MESSAGE, { status: 409 });
+  }
 
   let verified: VerifiedChain;
   try {
     // The place is taken before any event is read; a request turned away has read none.
-    verified = await withChainVerification({ orgId: ctx.orgId, userId: ctx.userId }, req.signal, () =>
-      verifyEnvelopeChainPaged(env.id, { signal: req.signal }),
+    // The chain's length ranks the job: who has cost least lately goes first (verify-gate.ts).
+    verified = await withChainVerification(
+      { orgId: ctx.orgId, userId: ctx.userId },
+      req.signal,
+      () => verifyEnvelopeChainPaged(env.id, { signal: req.signal }),
+      footprint.events,
     );
   } catch (err) {
     if (err instanceof ChainVerifyBusyError) {
@@ -148,7 +167,21 @@ export async function GET(
   );
 
   // The events the verification covered: through its head, not the event just recorded.
-  const body = exportStream(payload, auditEventPages(env.id, verified.head?.seq ?? 0));
+  // A verdict of ok was reached on the first read; the rows are held to it as they are written.
+  const body = exportStream(
+    payload,
+    auditEventPages(env.id, verified.head?.seq ?? 0),
+    verification.ok
+      ? {
+          headHash: verified.head?.eventHash ?? null,
+          onChanged: (detail) =>
+            childLogger({ route: 'audit-json' }).error(
+              { envelopeId: env.id, userId: ctx.userId, ...detail },
+              'audit chain changed between its verification and its export; export cut short',
+            ),
+        }
+      : undefined,
+  );
   return new NextResponse(body, {
     status: 200,
     headers: {

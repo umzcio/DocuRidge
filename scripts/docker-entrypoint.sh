@@ -3,7 +3,8 @@
 #
 # Responsibilities:
 #   1. Refuse secrets that are not plausibly random; generate the ones left
-#      blank and keep them on the data volume (SECRETS_DIR).
+#      blank and keep them on the data volume (SECRETS_DIR). Then refuse an
+#      environment the app could not load.
 #   2. Ensure /data subdirectories exist with correct permissions.
 #   3. Run database migrations (prisma migrate deploy).
 #   4. If the bootstrap state row is absent, create the org + admin (with
@@ -30,6 +31,11 @@ log() {
 # bootstrap row or the app can use it. For each one left empty it generates a
 # value and keeps it in SECRETS_DIR (default /data/secrets) on the data
 # volume, so it is the same on the next boot. See SECURITY.md §3.9.
+#
+# With the secrets in place the same step loads every other setting once
+# (src/lib/ops/boot-env.ts): a value the app's env schema refuses, such as a
+# limit that is not a number or a seal ceiling below its default, stops the
+# boot here too, instead of failing requests later.
 #
 # Nothing is exported from here. The app, the bootstrap step below and every
 # script run later with `docker exec` read the secrets through the same

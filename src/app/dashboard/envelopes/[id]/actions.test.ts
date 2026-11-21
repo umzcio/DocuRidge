@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => ({
   rateLimit: { allowed: true, retryAfterSeconds: 60 },
   rateLimitKeys: [] as string[],
   shareCreate: vi.fn(),
+  retryableForward: vi.fn(),
   sendMail: vi.fn(),
   mayMailRecipient: vi.fn(),
 }));
@@ -72,6 +73,10 @@ vi.mock('@/lib/prisma', () => ({
   },
 }));
 vi.mock('@/lib/mail', () => ({ sendMail: mocks.sendMail, mayMailRecipient: mocks.mayMailRecipient }));
+vi.mock('@/lib/share/forward-retry', async (actual) => ({
+  ...(await actual<typeof import('@/lib/share/forward-retry')>()),
+  retryableForward: mocks.retryableForward,
+}));
 vi.mock('@/lib/email/templates', () => ({
   envelopeForwardTemplate: () => ({ subject: 'Forwarded', text: 'text', html: '<p>html</p>' }),
 }));
@@ -143,6 +148,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.rateLimit = { allowed: true, retryAfterSeconds: 60 };
   mocks.rateLimitKeys.length = 0;
+  mocks.retryableForward.mockResolvedValue(null);
+  mocks.shareCreate.mockResolvedValue({ id: 'share_1' });
+  mocks.sendMail.mockResolvedValue({ delivered: true, refusedByAllowlist: false });
   actAs('u_owner', 'SENDER');
   mocks.envelopeFindFirst.mockImplementation(async () => inFlightEnvelope());
   mocks.txRecipientCreate.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
@@ -336,7 +344,7 @@ describe('forwardCompletedAction — recipient list', () => {
       { ok: false },
       forwardForm('Finance@Example.com, hr@example.com;\nfinance@example.com\n legal@example.com ,'),
     );
-    expect(result).toEqual({ ok: true, success: 'Forwarded to 3 recipients.' });
+    expect(result).toMatchObject({ ok: true, success: 'Forwarded to 3 recipients.' });
     expect(mocks.shareCreate).toHaveBeenCalledWith({
       data: expect.objectContaining({
         envelopeId: 'env_1',
@@ -350,9 +358,9 @@ describe('forwardCompletedAction — recipient list', () => {
 
   it('creates the share and records the forward in one transaction, before any mail', async () => {
     const order: string[] = [];
-    mocks.shareCreate.mockImplementation(async () => { order.push('share'); });
+    mocks.shareCreate.mockImplementation(async () => { order.push('share'); return { id: 'share_1' }; });
     mocks.record.mockImplementation(async (e: { type: string }) => { order.push(e.type); });
-    mocks.sendMail.mockImplementation(async () => { order.push('mail'); });
+    mocks.sendMail.mockImplementation(async () => { order.push('mail'); return { delivered: true, refusedByAllowlist: false }; });
     await forwardCompletedAction({ ok: false }, forwardForm('finance@example.com, hr@example.com'));
     expect(order).toEqual(['share', 'envelope.forwarded', 'mail', 'mail']);
     expect(mocks.commitWithEnvelopeEvents).toHaveBeenCalledTimes(1);
@@ -367,6 +375,46 @@ describe('forwardCompletedAction — recipient list', () => {
     const result = await forwardCompletedAction({ ok: false }, forwardForm('finance@example.com'));
     expect(result).toEqual({ ok: false, error: expect.stringMatching(/forwarded 20 times in the last 24 hours/) });
     expect(mocks.sendMail).not.toHaveBeenCalled();
+  });
+
+  it('SECURITY: tells the sender which addresses the mail did not reach, and records the failure', async () => {
+    mocks.sendMail.mockImplementation(async ({ to }: { to: string }) => {
+      if (to === 'hr@example.com') throw new Error('connection refused');
+      return { delivered: to !== 'legal@example.com', refusedByAllowlist: false };
+    });
+    const result = await forwardCompletedAction({ ok: false }, forwardForm('finance@example.com, hr@example.com, legal@example.com'));
+    expect(result).toMatchObject({ ok: false, delivered: ['finance@example.com'], failed: ['hr@example.com', 'legal@example.com'] });
+    expect(result.error).toMatch(/Forwarded to 1 recipient, but the email to hr@example.com, legal@example.com could not be sent/);
+    expect(result.error).toMatch(/does not count as another forward/);
+    // A thrown error did not stop the rest from being mailed.
+    expect(mocks.sendMail).toHaveBeenCalledTimes(3);
+    expect(mocks.recordEnvelopeEvent).toHaveBeenCalledWith({
+      envelopeId: 'env_1', type: 'email.failed', actorUserId: 'u_owner',
+      data: { forward: true, shareId: 'share_1', deliveredCount: 1, failedCount: 2, failedTo: ['hr@example.com', 'legal@example.com'] },
+    });
+  });
+
+  it('records nothing more than the forward when every mail was delivered', async () => {
+    const result = await forwardCompletedAction({ ok: false }, forwardForm('finance@example.com'));
+    expect(result).toEqual({ ok: true, delivered: ['finance@example.com'], failed: [], success: 'Forwarded to 1 recipient.' });
+    expect(mocks.recordEnvelopeEvent).not.toHaveBeenCalled();
+  });
+
+  it('SECURITY: a retry reuses the share whose mail failed: no new share, no second envelope.forwarded, only those it failed for', async () => {
+    mocks.retryableForward.mockResolvedValue({
+      shareId: 'share_1', token: 'tok-of-share-1', expiresAt: new Date('2099-01-01T00:00:00.000Z'), note: 'see attached', mailTo: ['hr@example.com'],
+    });
+    const result = await forwardCompletedAction({ ok: false }, forwardForm('finance@example.com, hr@example.com'));
+    expect(mocks.retryableForward).toHaveBeenCalledWith({ envelopeId: 'env_1', userId: 'u_owner', addresses: ['finance@example.com', 'hr@example.com'] });
+    expect(result).toEqual({ ok: true, delivered: ['hr@example.com'], failed: [], success: 'Sent again to 1 recipient.' });
+    expect(mocks.shareCreate).not.toHaveBeenCalled();
+    expect(mocks.commitWithEnvelopeEvents).not.toHaveBeenCalled();
+    expect(mocks.sendMail.mock.calls.map(([mail]) => mail.to)).toEqual(['hr@example.com']);
+    // That it got through is recorded, so the same form sent once more is a new forward.
+    expect(mocks.recordEnvelopeEvent).toHaveBeenCalledWith({
+      envelopeId: 'env_1', type: 'email.sent', actorUserId: 'u_owner',
+      data: { forward: true, shareId: 'share_1', deliveredCount: 1, failedCount: 0, retry: true },
+    });
   });
 
   it('names an address that is not one', async () => {
@@ -439,7 +487,7 @@ describe('forwardCompletedAction — size of the recipient list', () => {
       { ok: false },
       forwardForm([...twentyFive, ...twentyFive.map((e) => e.toUpperCase())].join('\n')),
     );
-    expect(result).toEqual({ ok: true, success: 'Forwarded to 25 recipients.' });
+    expect(result).toMatchObject({ ok: true, success: 'Forwarded to 25 recipients.' });
     expect(mocks.sendMail).toHaveBeenCalledTimes(25);
   });
 
@@ -449,7 +497,7 @@ describe('forwardCompletedAction — size of the recipient list', () => {
     expect(longest(0).length).toBe(320);
     expect(list.length).toBeLessThanOrEqual(10_000);
     const result = await forwardCompletedAction({ ok: false }, forwardForm(list));
-    expect(result).toEqual({ ok: true, success: 'Forwarded to 25 recipients.' });
+    expect(result).toMatchObject({ ok: true, success: 'Forwarded to 25 recipients.' });
   });
 });
 

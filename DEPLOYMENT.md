@@ -17,6 +17,16 @@ reload nginx; that file also documents the case-canonicalization redirect
 DocuRidge needs (`/DocuRidge` vs `/docuridge`) and the trailing-slash gotcha
 with Next.js.
 
+The app takes each client's address from the headers that snippet sets
+(`X-Real-IP` and `X-Forwarded-For`), and believes them only as far as
+`TRUSTED_PROXY_HOPS` says it should: `1`, the default, is this deployment.
+Set it to the number of proxies if another sits in front of nginx (a CDN),
+and to `0` if the app is ever reached with no proxy at all, in which case no
+header is believed and every client is recorded as `unknown`. With `1`, a
+request whose two headers name different addresses is `unknown` too: that
+happens only when the proxy in front does not set both, so keep both
+`proxy_set_header` lines.
+
 ## 2. Mail allowlist removal
 
 The allowlist is a code-level gate, not just an env var:

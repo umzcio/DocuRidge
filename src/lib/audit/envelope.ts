@@ -153,30 +153,33 @@ export async function appendEnvelopeEvent(
   /** The token of a seal fence the caller raised itself: that fence does not refuse this append. */
   ownSealFence?: string,
 ): Promise<AppendedEnvelopeEvent | null> {
-  const args = storableEventArgs(rawArgs);
+  const storable = storableEventArgs(rawArgs);
   const envelope = await tx.envelope.findUnique({
-    where: { id: args.envelopeId },
+    where: { id: storable.envelopeId },
     select: { orgId: true },
   });
   if (!envelope) {
-    throw new Error(`Cannot record audit event: envelope ${args.envelopeId} not found`);
+    throw new Error(`Cannot record audit event: envelope ${storable.envelopeId} not found`);
   }
   if (envelope.orgId !== signer.orgId) {
     throw new Error(
-      `Cannot record audit event: envelope ${args.envelopeId} belongs to a different org than the transaction's signing key`,
+      `Cannot record audit event: envelope ${storable.envelopeId} belongs to a different org than the transaction's signing key`,
     );
   }
   const orgKey = signer.key;
 
-  await lockChainForAppend(tx, args.envelopeId, ownSealFence);
+  await lockChainForAppend(tx, storable.envelopeId, ownSealFence);
 
   const prior = await tx.auditEvent.findFirst({
-    where: { envelopeId: args.envelopeId },
+    where: { envelopeId: storable.envelopeId },
     orderBy: { seq: 'desc' },
     select: { seq: true, eventHash: true },
   });
   // `seq` counts from 1 and nothing is ever deleted, so the head's is the chain's length.
-  if (!(await admitEnvelopeEvent(tx, args, prior?.seq ?? 0))) return null;
+  const admission = await admitEnvelopeEvent(tx, storable, prior?.seq ?? 0);
+  if (!admission) return null;
+  // The chain may mark what it records (a share link's first view from an address).
+  const args = admission === true ? storable : boundEventData({ ...storable, data: { ...storable.data, ...admission.data } });
   const event = await chainedEvent(orgKey, prior, args);
 
   await tx.auditEvent.create({ data: eventRowData(event) });

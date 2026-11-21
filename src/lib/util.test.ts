@@ -26,12 +26,17 @@ describe('getClientIp', () => {
     expect(getClientIp(headers)).toBe('203.0.113.9');
   });
 
-  it('prefers x-real-ip over the right-most x-forwarded-for entry when they differ', () => {
-    const headers = makeHeaders({
-      'x-forwarded-for': '1.2.3.4, 198.51.100.7',
-      'x-real-ip': '203.0.113.9',
-    });
+  it('believes x-real-ip and the right-most x-forwarded-for entry when they agree, as the shipped nginx sets them', () => {
+    const headers = makeHeaders({ 'x-forwarded-for': '1.2.3.4, 203.0.113.9', 'x-real-ip': '203.0.113.9' });
     expect(getClientIp(headers)).toBe('203.0.113.9');
+  });
+
+  it('SECURITY: believes neither header when they differ: one of them came from the client', () => {
+    // A proxy that sets only X-Forwarded-For passes a client's X-Real-IP through...
+    expect(getClientIp(makeHeaders({ 'x-forwarded-for': '198.51.100.7', 'x-real-ip': '203.0.113.9' }))).toBe('unknown');
+    // ...and one that sets only X-Real-IP passes a client's X-Forwarded-For through.
+    expect(getClientIp(makeHeaders({ 'x-forwarded-for': '203.0.113.9', 'x-real-ip': '198.51.100.7' }))).toBe('unknown');
+    // So nobody is recorded at, or rate-limited as, an address of their choosing.
   });
 
   it('returns x-real-ip when there is no x-forwarded-for header at all', () => {
@@ -60,10 +65,17 @@ describe('getClientIp', () => {
     expect(getClientIp(headers)).toBe('198.51.100.7');
   });
 
-  it('with TRUSTED_PROXY_HOPS=2 and a one-entry chain, clamps to that entry', () => {
+  it('with TRUSTED_PROXY_HOPS=2, does not believe a list that did not come through both proxies', () => {
     process.env.TRUSTED_PROXY_HOPS = '2';
     const headers = makeHeaders({ 'x-forwarded-for': '203.0.113.9' });
-    expect(getClientIp(headers)).toBe('203.0.113.9');
+    expect(getClientIp(headers)).toBe('unknown');
+  });
+
+  it('with TRUSTED_PROXY_HOPS=2, ignores x-real-ip, which is the address of the proxy in front of nginx', () => {
+    process.env.TRUSTED_PROXY_HOPS = '2';
+    const headers = makeHeaders({ 'x-forwarded-for': '1.2.3.4, 198.51.100.7, 203.0.113.9', 'x-real-ip': '203.0.113.9' });
+    expect(getClientIp(headers)).toBe('198.51.100.7');
+    expect(getClientIp(makeHeaders({ 'x-real-ip': '203.0.113.9' }))).toBe('unknown');
   });
 
   it('returns "unknown" when no headers are present', () => {
@@ -96,10 +108,16 @@ describe('getClientIp', () => {
     expect(getClientIp(headers)).toBe('203.0.113.9');
   });
 
-  it('falls back to 1-hop behavior when TRUSTED_PROXY_HOPS is "0"', () => {
+  it('SECURITY: with TRUSTED_PROXY_HOPS=0 (no proxy) believes no header at all', () => {
     process.env.TRUSTED_PROXY_HOPS = '0';
-    const headers = makeHeaders({ 'x-forwarded-for': '1.2.3.4, 203.0.113.9' });
-    expect(getClientIp(headers)).toBe('203.0.113.9');
+    expect(getClientIp(makeHeaders({ 'x-forwarded-for': '1.2.3.4, 203.0.113.9' }))).toBe('unknown');
+    expect(getClientIp(makeHeaders({ 'x-real-ip': '203.0.113.9' }))).toBe('unknown');
+    expect(getClientIp(makeHeaders({ 'x-forwarded-for': '203.0.113.9', 'x-real-ip': '203.0.113.9' }))).toBe('unknown');
+  });
+
+  it('reads an empty TRUSTED_PROXY_HOPS as unset', () => {
+    process.env.TRUSTED_PROXY_HOPS = '';
+    expect(getClientIp(makeHeaders({ 'x-forwarded-for': '1.2.3.4, 203.0.113.9' }))).toBe('203.0.113.9');
   });
 
   it('falls back to 1-hop behavior when TRUSTED_PROXY_HOPS is negative', () => {

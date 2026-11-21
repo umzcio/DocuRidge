@@ -397,7 +397,11 @@ describe('boot-secrets.cjs', () => {
     return () => rmSync(bundleDir, { recursive: true, force: true });
   });
 
-  const env = () => ({ PATH: process.env.PATH ?? '', SECRETS_DIR: dir }) as unknown as NodeJS.ProcessEnv;
+  // After its secrets the bundle loads the whole environment (boot-env.ts), so the boot is given what a container has.
+  const env = () => ({
+    PATH: process.env.PATH ?? '', SECRETS_DIR: dir,
+    PUBLIC_URL: 'https://docuridge.example.com/DocuRidge', DATABASE_URL: 'postgresql://user:pass@db.example.com:5432/docuridge',
+  }) as unknown as NodeJS.ProcessEnv;
 
   it.each([
     ['hard links', []],

@@ -47,7 +47,7 @@ import {
   verifyEnvelopeChainPaged,
   type StoredAuditEvent,
 } from './envelope';
-import { exportStream } from './export';
+import { AuditExportChangedError, exportStream } from './export';
 import { GENESIS_PREV_HASH, hashAuditEventBody, hexToBytes } from './canonical';
 
 const privateKey = ed.utils.randomPrivateKey();
@@ -213,3 +213,71 @@ describe('exportStream', () => {
     expect(readsAtCancel).toBeLessThan(4);
   });
 });
+
+describe('SECURITY: exportStream holds the rows it writes to the head that was verified', () => {
+  const head = { version: 1, envelope: { id: 'env1' }, recipients: [] };
+  const payload = () => ({ ...head, chain: { length: mocks.rows.length, head: mocks.rows.at(-1)?.eventHash ?? null, verification: { ok: true }, events: [] as never[] } });
+  /** Read the export to its end, or to where it fails. */
+  async function read(stream: ReadableStream<Uint8Array>) {
+    const decoder = new TextDecoder();
+    const reader = stream.getReader();
+    let out = '';
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return { out, error: null as unknown };
+        out += decoder.decode(value, { stream: true });
+      }
+    } catch (error) {
+      return { out, error };
+    }
+  }
+  /** Start an export of the chain as verified now, then change the rows before they are read. */
+  async function exportAfter(length: number, tamper: () => void | Promise<void>) {
+    await seed(length);
+    const body = payload();
+    const whole = JSON.stringify({ ...body, chain: { ...body.chain, events: [] } }, null, 2);
+    const changes: Array<{ seq: number | null; reason: string }> = [];
+    const verified = { headHash: mocks.rows.at(-1)?.eventHash as string | null ?? null, onChanged: (detail: { seq: number | null; reason: string }) => changes.push(detail) };
+    const length0 = mocks.rows.length;
+    await tamper();
+    const result = await read(exportStream(body, auditEventPages('env1', length0), verified));
+    return { ...result, changes, whole };
+  }
+  const rehash = async (index: number, change: Record<string, unknown>) => {
+    const { eventHash: _hash, signature, signedByKeyId, createdAt, id, ...body } = { ...mocks.rows[index]!, ...change } as Record<string, unknown> & { seq: number };
+    mocks.rows[index] = { ...body, id, eventHash: await hashAuditEventBody(body as never), signature, signedByKeyId, createdAt } as never;
+  };
+
+  it('writes an unchanged chain whole, byte for byte, with the check on', async () => {
+    const result = await exportAfter(2 * CHAIN_PAGE_EVENTS + 30, () => undefined);
+    expect(result.error).toBeNull();
+    expect(result.changes).toEqual([]);
+    expect(JSON.parse(result.out).chain.events).toHaveLength(2 * CHAIN_PAGE_EVENTS + 30);
+  });
+
+  it.each([
+    ['an event\'s content changed', () => { mocks.rows[CHAIN_PAGE_EVENTS + 5] = { ...mocks.rows[CHAIN_PAGE_EVENTS + 5]!, userAgent: 'forged' }; }, CHAIN_PAGE_EVENTS + 6, 'eventHash mismatch'],
+    ['an event changed and rehashed', () => rehash(CHAIN_PAGE_EVENTS + 5, { actorName: 'someone else' }), CHAIN_PAGE_EVENTS + 7, 'prevHash mismatch'],
+    ['an event removed', () => { mocks.rows.splice(CHAIN_PAGE_EVENTS + 5, 1); }, CHAIN_PAGE_EVENTS + 7, 'an event is missing or out of order'],
+    ['the last event changed and rehashed', () => rehash(2 * CHAIN_PAGE_EVENTS + 29, { data: { fieldId: 'other' } }), null, 'the chain no longer ends at the head that was verified'],
+    ['the first event changed and rehashed', () => rehash(0, { type: 'envelope.created' }), 2, 'prevHash mismatch'],
+  ] as const)('fails the stream, never completing it, when %s between the verdict and the write', async (_what, tamper, seq, reason) => {
+    const result = await exportAfter(2 * CHAIN_PAGE_EVENTS + 30, tamper);
+    expect(result.error).toBeInstanceOf(AuditExportChangedError);
+    expect(result.changes).toEqual([{ seq, reason }]);
+    // What reached the client is cut short: not the whole export, and not JSON.
+    expect(() => JSON.parse(result.out)).toThrow();
+    // Nothing of the page with the changed row was written.
+    if (seq !== null && seq > CHAIN_PAGE_EVENTS) expect(result.out).not.toContain(`"seq": ${CHAIN_PAGE_EVENTS + 1},`);
+  });
+
+  it('fails when every row is gone, and passes an empty chain that was verified empty', async () => {
+    const gone = await exportAfter(5, () => { mocks.rows.length = 0; });
+    expect(gone.error).toBeInstanceOf(AuditExportChangedError);
+    const empty = await exportAfter(0, () => undefined);
+    expect(empty.error).toBeNull();
+    expect(JSON.parse(empty.out).chain.events).toEqual([]);
+  });
+});
+
