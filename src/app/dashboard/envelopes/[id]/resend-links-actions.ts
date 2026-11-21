@@ -2,8 +2,8 @@
 
 import { revalidatePath } from 'next/cache';
 import { getSession } from '@/lib/auth/session';
-import { chainRefusalMessage } from '@/lib/audit/chain-budget';
-import { resendSigningLinks } from '@/lib/envelopes/resend-links';
+import { chainRefusalMessage, EnvelopeEventBudgetError } from '@/lib/audit/chain-budget';
+import { describeResend, resendSigningLinks } from '@/lib/envelopes/resend-links';
 import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
 
@@ -13,15 +13,13 @@ export interface ResendLinksActionState {
   messageText?: string;
 }
 
-const people = (names: string[]) => `${names.length} signer${names.length === 1 ? '' : 's'}`;
-
 /**
  * "Resend signing links": mail a new link to every signer the envelope is
- * waiting on (see `resendSigningLinks` for who that is and why each is
- * mailed at most once, and how often an envelope allows it). Anyone who may
- * send the envelope, as for a reminder. Counted in
- * the `envelope_event` bucket per user and envelope, like the other
- * dashboard requests that append to an envelope's audit chain.
+ * waiting on (see `resendSigningLinks` for who that is, why each is mailed
+ * at most once, and how often an envelope allows it). The envelope's sender
+ * or an ADMIN of its organisation. Counted in the `envelope_event` bucket
+ * per user and envelope, like the other dashboard requests that append to an
+ * envelope's audit chain.
  */
 export async function resendLinksAction(
   _prev: ResendLinksActionState,
@@ -44,27 +42,23 @@ export async function resendLinksAction(
     const result = await resendSigningLinks({ ctx, envelopeId });
     revalidatePath(`/dashboard/envelopes/${envelopeId}`);
     log.info(
-      { envelopeId, sent: result.sent.length, failed: result.failed.length, skipped: result.skipped.length },
+      {
+        envelopeId,
+        sent: result.sent.length,
+        failed: result.failed.length,
+        inProgress: result.inProgress.length,
+        notReached: result.notReached.length,
+      },
       'signing links resent',
     );
-    const parts: string[] = [];
-    if (result.sent.length > 0) parts.push(`New signing links sent to ${people(result.sent)}. Their earlier links no longer work.`);
-    if (result.failed.length > 0) {
-      parts.push(`The email to ${result.failed.join(', ')} was not delivered; use Send reminder to try again.`);
-    }
-    if (result.skipped.length > 0) {
-      parts.push(`${people(result.skipped)} already received a link in the last 10 minutes and ${result.skipped.length === 1 ? 'was' : 'were'} not mailed again.`);
-    }
-    if (result.notRecordable.length > 0) {
-      parts.push(
-        `${result.notRecordable.join(', ')}: not mailed, because this document's audit trail is full and cannot record another mail to them. They can use the latest link they have; otherwise void the document and send a new copy.`,
-      );
-    }
-    return result.sent.length > 0
-      ? { ok: true, messageText: parts.join(' ') }
-      : { ok: false, error: parts.join(' ') || 'No links were sent.' };
+    const text = describeResend(result) || 'No links were sent.';
+    return result.sent.length > 0 ? { ok: true, messageText: text } : { ok: false, error: text };
   } catch (err) {
-    const message = chainRefusalMessage(err) ?? (err instanceof Error ? err.message : 'Failed to resend signing links');
+    let message = chainRefusalMessage(err) ?? (err instanceof Error ? err.message : 'Failed to resend signing links');
+    // The daily limit is on resending to everyone; one signer at a time is still possible.
+    if (err instanceof EnvelopeEventBudgetError) {
+      message += ' Send reminder still mails one signer per click: the first whose email failed, otherwise the first who has not signed.';
+    }
     log.error({ err: message, envelopeId }, 'resend links failed');
     revalidatePath(`/dashboard/envelopes/${envelopeId}`);
     return { ok: false, error: message };

@@ -117,7 +117,18 @@ vi.mock('../prisma', () => {
           Object.assign(r, data);
           return { ...r };
         },
-        updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+        updateMany: async ({ where: full, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+          // `envelope: {...}` is a relation filter on the row's envelope: a
+          // link is pinned only while it is open (status, and not expired).
+          const { envelope: onEnvelope, ...where } = full as {
+            envelope?: { status: { in: string[] }; OR: [{ expiresAt: null }, { expiresAt: { gt: Date } }] };
+          };
+          if (onEnvelope) {
+            const expiresAt = envelope.expiresAt as Date | null | undefined;
+            const open = onEnvelope.status.in.includes(envelope.status as string)
+              && (!expiresAt || expiresAt > onEnvelope.OR[1].expiresAt.gt);
+            if (!open) return { count: 0 };
+          }
           let count = 0;
           for (const r of holder.recipients.values()) {
             if (matches(r as Record<string, unknown>, where)) {

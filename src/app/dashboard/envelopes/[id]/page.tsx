@@ -14,6 +14,7 @@ import { RetrySealButton } from './retry-seal-button';
 import { SaveAsTemplateButton } from './save-template-button';
 import { SendReminderButton } from './send-reminder-button';
 import { ResendLinksButton } from './resend-links-button';
+import { lastResend } from '@/lib/envelopes/resend-links';
 import { SignNowButton } from '../sign-now-button';
 import { CloneButton } from './clone-button';
 import { ForwardButton } from './forward-button';
@@ -141,7 +142,14 @@ export default async function EnvelopeDetailPage({
   ).length;
   const signersDue = env.routingMode === 'PARALLEL' ? signersPending : Math.min(signersPending, 1);
   // The same check the action makes, so the button is not offered to someone it would refuse.
-  const mayResendLinks = can(ctx, 'envelope:send', ownerScope);
+  const mayResendLinks = can(ctx, 'envelope:resend_links', ownerScope);
+  // The outcome of the last "Resend signing links", from the audit trail: it
+  // is here after a reload even when the request that ran it timed out.
+  const resent = lastResend(auditEvents);
+  const recipientLabel = (id: string) => {
+    const r = env.recipients.find((x) => x.id === id);
+    return r ? r.name || r.email : 'a former recipient';
+  };
   const canSignNow =
     !!myRecipient &&
     myRecipient.signingStatus === 'NOT_SIGNED' &&
@@ -214,6 +222,24 @@ export default async function EnvelopeDetailPage({
           )}
         </div>
       </div>
+
+      {resent && (env.status === 'SENT' || env.status === 'IN_PROGRESS') && (
+        <Banner tone={resent.failed.length > 0 ? 'error' : 'info'} role="status" className="mt-3">
+          <div>
+            <p className="font-medium">
+              Signing links were resent on {fmtDate(resent.at)}: {resent.sent.length} delivered
+              {resent.failed.length > 0 ? `, ${resent.failed.length} not delivered` : ''}.
+            </p>
+            {resent.sent.length > 0 && <p>New links went to {resent.sent.map(recipientLabel).join(', ')}.</p>}
+            {resent.failed.length > 0 && (
+              <p>
+                Not delivered to {resent.failed.map(recipientLabel).join(', ')}: they have no new link. Use Send reminder to mail
+                each of them one.
+              </p>
+            )}
+          </div>
+        </Banner>
+      )}
 
       {failedDeliveries.length > 0 && (env.status === 'SENT' || env.status === 'IN_PROGRESS') && (
         <Banner tone="error" role="alert" className="mt-3">

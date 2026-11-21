@@ -471,6 +471,13 @@ export interface InviteAudit {
  * the caller read. Returns false, having written nothing, when a concurrent
  * sign, decline, reassignment, correction or re-pin won, so a stale caller
  * can neither undo a newer pin nor hand out a live link to someone else's row.
+ *
+ * The same statement requires the envelope to be open: awaiting signature
+ * and not past its deadline. Voiding, a decline by another signer and expiry
+ * close the envelope without touching its other recipient rows, which stay
+ * NOT_SIGNED; without this, a reminder, an advance, a correction's invite or
+ * a resend that was already under way would still pin a link and mail
+ * "please sign" for a document that had just been closed.
  */
 async function pinSigningToken(args: {
   envelopeId: string;
@@ -486,6 +493,10 @@ async function pinSigningToken(args: {
       signingStatus: 'NOT_SIGNED',
       email: args.expect.email,
       ...(args.expect.tokenJti !== undefined ? { tokenJti: args.expect.tokenJti } : {}),
+      envelope: {
+        status: { in: ['SENT', 'IN_PROGRESS'] },
+        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+      },
     },
     data: {
       ...args.data,

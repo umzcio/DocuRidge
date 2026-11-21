@@ -49,6 +49,20 @@ describe('can() — envelope permissions', () => {
   });
 });
 
+describe('can() — envelope:resend_links (mails every pending signer; owner-scoped for SENDER)', () => {
+  it('SENDER may resend the links of their own envelope only', () => {
+    expect(can(senderCtx, 'envelope:resend_links', ownEnv)).toBe(true);
+    expect(can(senderCtx, 'envelope:resend_links', otherEnv)).toBe(false);
+    expect(can(senderCtx, 'envelope:resend_links')).toBe(false);
+  });
+
+  it('ADMIN may for any envelope of their org, VIEWER never', () => {
+    expect(can(adminCtx, 'envelope:resend_links', otherEnv)).toBe(true);
+    expect(can(adminCtx, 'envelope:resend_links', crossOrgEnv)).toBe(false);
+    expect(can(viewerCtx, 'envelope:resend_links', { orgId: 'org_1', createdById: 'u_viewer' })).toBe(false);
+  });
+});
+
 describe('can() — envelope:correct (post-send correction is owner-scoped for SENDER)', () => {
   it('sender can correct their own envelope', () => {
     expect(can(senderCtx, 'envelope:correct', ownEnv)).toBe(true);
@@ -274,7 +288,7 @@ describe('matrix completeness', () => {
   // the matrix is complete by construction. This test is a runtime backstop.
   it('all known actions return a boolean for at least one role', () => {
     const actions: Action[] = [
-      'envelope:create', 'envelope:read', 'envelope:update', 'envelope:send',
+      'envelope:create', 'envelope:read', 'envelope:update', 'envelope:send', 'envelope:resend_links',
       'envelope:void', 'envelope:correct', 'envelope:delete', 'envelope:download_sealed', 'envelope:audit_view',
       'template:create', 'template:read', 'template:update', 'template:delete', 'template:instantiate',
       'bulksend:create', 'bulksend:read', 'bulksend:cancel',
@@ -296,7 +310,7 @@ describe('matrix completeness', () => {
 
   it('PERMISSIONS has exactly one entry per known action, including the newly added ones', () => {
     const expectedActions: Action[] = [
-      'envelope:create', 'envelope:read', 'envelope:update', 'envelope:send',
+      'envelope:create', 'envelope:read', 'envelope:update', 'envelope:send', 'envelope:resend_links',
       'envelope:void', 'envelope:correct', 'envelope:delete', 'envelope:download_sealed', 'envelope:audit_view',
       'template:create', 'template:read', 'template:update', 'template:delete', 'template:instantiate',
       'bulksend:create', 'bulksend:read', 'bulksend:cancel',

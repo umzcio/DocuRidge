@@ -382,9 +382,11 @@ chain and the org signing key are not affected by any of the four.
 ### 6.3 Order of steps
 
 1. Run the check in 6.1. If nothing is refused, deploy as usual and go to step 7.
-2. If `JWS_SIGNING_TOKEN_SECRET` is refused, pick a quiet time and list the
-   envelopes that are out for signature (the envelope list, filtered to In
-   progress, in each organisation): their signers will need new links.
+2. If `JWS_SIGNING_TOKEN_SECRET` is refused, pick a quiet time and warn the
+   admins of every organisation on the instance: the signers of each envelope
+   that is out for signature (the envelope list, filtered to In progress)
+   will need new links, and only that organisation's own people can send
+   them (6.4).
 3. Keep what a rollback needs (6.5): back up the database and the data
    volume as before any deploy, and
 
@@ -433,28 +435,47 @@ chain and the org signing key are not affected by any of the four.
 
 A rotated `JWS_SIGNING_TOKEN_SECRET` kills every outstanding signing link at
 once. Nothing re-sends them automatically: that would mail people outside
-your organisation on a restart. The sender of each envelope, or an admin of
-its organisation, opens the envelope and clicks **Resend signing links**:
+your organisation on a restart. And there is no operator-wide resend: the
+operator of the instance cannot do this for the organisations on it. For each
+envelope that is out for signature, **its sender, or an admin of its own
+organisation**, opens the envelope and clicks **Resend signing links**. No
+one else is offered the button, and another sender of the same organisation
+is refused. As the operator, your part is to tell every organisation's admins
+that their open envelopes need it.
+
+What the button does:
 
 - It mails a new link to every signer the envelope is waiting on: all who
   have not signed when it was sent to everyone at once, the one whose turn it
   is when it goes in order (later signers get theirs when their turn comes,
-  as always).
-- Each of them is mailed once. A second click, or two people clicking at the
-  same moment, mails no one again for 10 minutes; a signer who was just sent
-  a reminder is left alone for the same time.
-- An envelope allows this 3 times in any 24 hours. The fourth is refused with
-  a message saying so; try again the next day.
+  as always). It asks for confirmation first.
+- Each of them is mailed once. Anyone who was sent an invitation, a link or a
+  reminder in the last 10 minutes is left alone, so a second click, or two
+  people clicking at the same moment, mails no one twice.
+- A signer whose email the mail server did not accept is named. Nothing
+  changed for them: no new link reached them and the one they had is as it
+  was (dead, after a rotation). Click again, or use **Send reminder**, to try
+  them again; they are not held back by the 10 minutes.
+- If the envelope is voided, declined or expires while the mails are going
+  out, the rest are not sent.
+- It takes at most 45 seconds, however many signers there are and however
+  slow the mail server is: mails go out 8 at a time, none is started after 30
+  seconds, and a batch in which none got through ends the run. Whoever was
+  not reached is named, with their links untouched; click again to continue.
+  The envelope page shows the outcome of the last run (who was mailed, whose
+  mail failed), also after a reload.
+- An envelope allows this 3 times in any 24 hours. After that it is refused
+  with a message saying so, and **Send reminder** still works.
 - Each mail is recorded in the envelope's audit trail with the signer it went
   to and the user who asked for it. On an envelope whose trail is full, only
   signers who can still have a mail recorded are mailed; the others are
-  listed by name, and can use the latest link they have, or the envelope is
-  voided and sent again as a new copy.
-- A delivery the mail server refused is listed by name; **Send reminder**
-  retries it.
+  named, their links are unchanged, and if those no longer work the envelope
+  has to be voided and sent again as a new copy.
 
-**Send reminder** is not a substitute: it mails one recipient per click, and
-on an envelope sent to everyone at once it is always the same one.
+**Send reminder** is not a substitute for a whole envelope: it mails one
+recipient per click, the first whose email failed and otherwise the first who
+has not signed, so on an envelope sent to everyone at once it keeps choosing
+the same one.
 
 ### 6.5 Rolling back
 
