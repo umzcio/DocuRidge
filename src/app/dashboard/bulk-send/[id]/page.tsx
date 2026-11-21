@@ -228,7 +228,7 @@ function RowStatus({ status, error }: { status: string; error: string | null }) 
       </span>
       {detail && (
         <span
-          className={view === 'not_sent' ? 'text-[10.5px] text-faint max-w-[40ch]' : 'text-[10.5px] text-destructive max-w-[40ch]'}
+          className={view === 'not_sent' || view === 'sent' ? 'text-[10.5px] text-faint max-w-[40ch]' : 'text-[10.5px] text-destructive max-w-[40ch]'}
           title={error ?? undefined}
         >
           {detail}

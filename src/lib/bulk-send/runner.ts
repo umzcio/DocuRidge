@@ -31,12 +31,20 @@ import { hasBulkSendEntry, isBulkSendLive, type BulkSendSignal } from './queue';
  *   PENDING, error = ROW_SENDING     begun: its envelope is being made.
  *   PENDING, ROW_SENDING, envelopeId the envelope exists and was recorded
  *                                    BEFORE sendEnvelope was called.
- *   DISPATCHED                       sendEnvelope returned.
+ *   DISPATCHED                       sendEnvelope returned, or it threw after
+ *                                    the invitation was recorded as sent
+ *                                    (the row then carries a note).
  *   FAILED, "Not sent: …"            certainly no mail went.
  *   FAILED, "May have been sent: …"  a send was begun and its outcome is not
  *                                    known; the envelope is linked.
- *   FAILED, anything else            the row's own error (envelope linked
- *                                    when there is one).
+ *   FAILED, anything else            no envelope was made (the error says
+ *                                    why), or the envelope's mail is on
+ *                                    record as not delivered.
+ *
+ * An error from sendEnvelope is not proof that nothing was sent, so a row
+ * whose envelope has left DRAFT is never plain "Failed" on the strength of
+ * an error alone: rowOutcome decides it from the envelope's record, for the
+ * flight that caught the error and for the sweep alike.
  *
  * A begun row is settled by the flight that began it. When no flight is
  * left to do that (the process restarted, or the loop lost its place), it
@@ -102,6 +110,8 @@ export const MAY_HAVE_BEEN_SENT =
 export const MAY_STILL_BE_SENT =
   `${MAY_HAVE}this envelope did not finish sending in time and may still go out. Open the envelope to check before sending to this recipient again.`;
 /** The envelope left DRAFT but its invitation is recorded as not delivered. */
+/** Before the error text, on a row that is Sent although `sendEnvelope` threw after the invitation went out. */
+export const SENT_LATER_STEP_FAILED = 'Sent. A later step failed: ';
 export const NOT_DELIVERED =
   'The envelope was created but its email was not delivered. Open the envelope and use Send reminder; do not send to this recipient again.';
 
@@ -141,6 +151,23 @@ async function rowCounts(db: Db, jobId: string): Promise<{ succeededRows: number
 }
 
 /**
+ * Run `change` and bring the job's sent and failed counts up to its rows,
+ * in one transaction that holds the job's row lock from its first
+ * statement. Every write that changes a row's status goes through here, so
+ * the counts are never computed from rows another such write is still
+ * changing: two of them on one job run one after the other, and the later
+ * one counts what the earlier one committed.
+ */
+async function withJobCounts<T>(jobId: string, change: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT 1 FROM "bulk_send_job" WHERE "id" = ${jobId} FOR UPDATE`;
+    const out = await change(tx);
+    await tx.bulkSendJob.updateMany({ where: { id: jobId }, data: await rowCounts(tx, jobId) });
+    return out;
+  });
+}
+
+/**
  * End a job that is still PENDING or RUNNING as `status`, in one
  * transaction: untouched rows become FAILED with `notSent`, the counts are
  * taken from the rows, and the job is closed. A job that has already ended
@@ -155,7 +182,7 @@ export async function endBulkSendJob(
   status: 'COMPLETED' | 'FAILED' | 'CANCELLED',
   notSent: string,
 ): Promise<boolean> {
-  return prisma.$transaction(async (tx) => {
+  return withJobCounts(jobId, async (tx) => {
     // Compare-and-set: of two ends racing (a cancel and the loop's own), one
     // closes the job and the other changes nothing.
     const { count } = await tx.bulkSendJob.updateMany({
@@ -167,14 +194,8 @@ export async function endBulkSendJob(
       where: { jobId, status: 'PENDING', error: null, envelopeId: null },
       data: { status: 'FAILED', error: notSent },
     });
-    await tx.bulkSendJob.updateMany({ where: { id: jobId }, data: await rowCounts(tx, jobId) });
     return true;
   });
-}
-
-/** Bring a job's sent and failed counts up to its rows (a row that was in flight when the job ended is settled after it). */
-export async function recountBulkSendJob(jobId: string): Promise<void> {
-  await prisma.bulkSendJob.updateMany({ where: { id: jobId }, data: await rowCounts(prisma, jobId) });
 }
 
 // Rows whose sendEnvelope call is in progress in this process. A send that
@@ -183,51 +204,77 @@ export async function recountBulkSendJob(jobId: string): Promise<void> {
 const SENDING = Symbol.for('docuridge.bulkSend.sendingRows');
 const sendingRows: Set<string> = ((globalThis as Record<symbol, unknown>)[SENDING] ??= new Set<string>()) as Set<string>;
 
+type RowOutcome = { status: 'FAILED' | 'DISPATCHED'; error: string | null };
+
 /**
- * Settle the begun rows of a job that no flight will settle, from what is
- * durably recorded, and never beyond it:
+ * What is known of a row whose work was begun and did not end in a plain
+ * success, from what is durably recorded and never beyond it. The one
+ * place this is decided: for a row whose flight caught an error (`failure`
+ * is that error's text) and for a row no flight is left to settle.
  *
- *   no envelope recorded          no send was begun               Not sent
- *   envelope still DRAFT          sendEnvelope moves an envelope out of
- *                                 DRAFT before it dispatches any invite
- *                                                                 Not sent, draft linked
- *   a recipient marked SENT       the invitation was handed over  Sent
- *   a recipient marked FAILED,    the mail was refused or failed  not delivered,
- *   none SENT                                                     envelope linked
- *   out of DRAFT, nothing more    the outcome is not recorded     May have been sent,
- *   (or the envelope is gone)                                     envelope linked
+ *   its send is still in progress   it may complete, whatever the envelope
+ *   in this process                 reads so far              May still be sent
+ *   no envelope recorded            no send was begun         Not sent
+ *   envelope still DRAFT            sendEnvelope moves an envelope out of
+ *                                   DRAFT before it dispatches any invite
+ *                                                             Not sent, draft linked
+ *   a recipient marked SENT         the invitation was handed over
+ *                                                             Sent (with a note if a
+ *                                                             later step failed)
+ *   a recipient marked FAILED,      the mail was refused or failed
+ *   none SENT                                                 not delivered, envelope linked
+ *   out of DRAFT, nothing more      the outcome is not recorded
+ *   (or the envelope is gone)                                 May have been sent, envelope linked
  *
- * A row whose sendEnvelope call is still in progress in this process is
- * "may still be sent" whatever the envelope says: its flight corrects the
- * row if it ever returns.
+ * A row with an envelope that has left DRAFT is therefore never plain
+ * "Failed" unless the failure of its mail is itself on record.
+ */
+async function rowOutcome(
+  db: Db,
+  row: { id: string; envelopeId: string | null },
+  failure?: string,
+): Promise<RowOutcome> {
+  const why = failure?.trim().replace(/\.$/, '').slice(0, 300);
+  if (sendingRows.has(row.id)) return { status: 'FAILED', error: MAY_STILL_BE_SENT };
+  if (!row.envelopeId) return { status: 'FAILED', error: why ?? NOT_SENT_NO_ENVELOPE };
+  const envelope = await db.envelope.findUnique({
+    where: { id: row.envelopeId },
+    select: { status: true, recipients: { select: { sendStatus: true } } },
+  });
+  if (envelope?.status === 'DRAFT') {
+    return {
+      status: 'FAILED',
+      error: why ? `${NOT_SENT}${why} (its draft is linked here and was not sent)` : NOT_SENT_DRAFT_LEFT,
+    };
+  }
+  if (envelope?.recipients.some((r) => r.sendStatus === 'SENT')) {
+    return { status: 'DISPATCHED', error: why ? `${SENT_LATER_STEP_FAILED}${why}` : null };
+  }
+  if (envelope?.recipients.some((r) => r.sendStatus === 'FAILED' || r.sendStatus === 'BOUNCED')) {
+    return { status: 'FAILED', error: NOT_DELIVERED };
+  }
+  return { status: 'FAILED', error: why ? `${MAY_HAVE_BEEN_SENT} (${why})` : MAY_HAVE_BEEN_SENT };
+}
+
+/**
+ * Settle the begun rows of a job that no flight will settle, each by
+ * rowOutcome. A row whose flight returns meanwhile has said what happened
+ * and is left as the flight wrote it.
  */
 export async function settleBegunRows(jobId: string): Promise<number> {
-  const begun = await prisma.bulkSendRow.findMany({
-    where: { jobId, status: 'PENDING', error: ROW_SENDING },
-    select: { id: true, envelopeId: true },
-  });
-  for (const row of begun) {
-    let data: { status: 'FAILED' | 'DISPATCHED'; error: string | null };
-    if (sendingRows.has(row.id)) {
-      data = { status: 'FAILED', error: MAY_STILL_BE_SENT };
-    } else if (!row.envelopeId) {
-      data = { status: 'FAILED', error: NOT_SENT_NO_ENVELOPE };
-    } else {
-      const envelope = await prisma.envelope.findUnique({
-        where: { id: row.envelopeId },
-        select: { status: true, recipients: { select: { sendStatus: true } } },
+  return withJobCounts(jobId, async (tx) => {
+    const begun = await tx.bulkSendRow.findMany({
+      where: { jobId, status: 'PENDING', error: ROW_SENDING },
+      select: { id: true, envelopeId: true },
+    });
+    for (const row of begun) {
+      await tx.bulkSendRow.updateMany({
+        where: { id: row.id, status: 'PENDING', error: ROW_SENDING },
+        data: await rowOutcome(tx, row),
       });
-      if (envelope?.status === 'DRAFT') data = { status: 'FAILED', error: NOT_SENT_DRAFT_LEFT };
-      else if (envelope?.recipients.some((r) => r.sendStatus === 'SENT')) data = { status: 'DISPATCHED', error: null };
-      else if (envelope?.recipients.some((r) => r.sendStatus === 'FAILED' || r.sendStatus === 'BOUNCED')) {
-        data = { status: 'FAILED', error: NOT_DELIVERED };
-      } else data = { status: 'FAILED', error: MAY_HAVE_BEEN_SENT };
     }
-    // Only if it is still as it was read: a flight that returned meanwhile has said what happened.
-    await prisma.bulkSendRow.updateMany({ where: { id: row.id, status: 'PENDING', error: ROW_SENDING }, data });
-  }
-  if (begun.length > 0) await recountBulkSendJob(jobId);
-  return begun.length;
+    return begun.length;
+  });
 }
 
 class RowTimeout extends Error {}
@@ -295,25 +342,44 @@ export async function runBulkSendJob(args: {
 
     const m = row.recipientMap as { name: string; email: string };
     if (!mayMailRecipient(m.email)) {
-      await prisma.bulkSendRow.updateMany({
-        where: { id: row.id, status: 'PENDING', error: null },
-        data: { status: 'SKIPPED_ALLOWLIST', error: 'Email not on allowlist (smtp_relay mode)' },
-      });
+      await withJobCounts(jobId, (tx) =>
+        tx.bulkSendRow.updateMany({
+          where: { id: row.id, status: 'PENDING', error: null },
+          data: { status: 'SKIPPED_ALLOWLIST', error: 'Email not on allowlist (smtp_relay mode)' },
+        }));
       continue;
     }
 
-    // Begin the row, compare-and-set on "untouched": a row that an end of
-    // the job has just marked "Not sent" is not begun, so that mark stays true.
+    // Begin the row. The signal is read again here, not only at the top of
+    // the loop: a cancel may have arrived during the reads above. Then one
+    // statement, compare-and-set on "untouched, in a job that is still
+    // RUNNING": a row that an end of the job has just marked "Not sent" is
+    // not begun, so that mark stays true, and no row of an ended job is begun.
+    if (signal.stopped()) { reachedEnd = false; break; }
     const begun = await prisma.bulkSendRow.updateMany({
-      where: { id: row.id, status: 'PENDING', error: null },
+      where: { id: row.id, status: 'PENDING', error: null, job: { status: 'RUNNING' } },
       data: { error: ROW_SENDING },
     });
     if (begun.count === 0) { reachedEnd = false; break; }
+    // And once more before any work is done for it: a stop that arrived
+    // while the row was being begun leaves it with no envelope at all.
+    if (signal.stopped()) {
+      await withJobCounts(jobId, (tx) =>
+        tx.bulkSendRow.updateMany({
+          where: { id: row.id, status: 'PENDING', error: ROW_SENDING },
+          data: { status: 'FAILED', error: NOT_SENT_NO_ENVELOPE },
+        }));
+      reachedEnd = false;
+      break;
+    }
 
     // `abandoned`: the row's deadline passed and nobody waits for it any
     // more. `phase` says how far it had got, which decides what is known.
     const flight = { abandoned: false, phase: 'preparing' as 'preparing' | 'sending' | 'settled' };
     const halted = () => flight.abandoned || signal.stopped();
+    // Every way the flight ends writes the row and the job's counts together.
+    const settle = (data: { status: 'FAILED' | 'DISPATCHED'; error: string | null; envelopeId?: string }) =>
+      withJobCounts(jobId, (tx) => tx.bulkSendRow.update({ where: { id: row.id }, data }));
     const sendRow = async (): Promise<void> => {
       let envelopeId: string | undefined;
       try {
@@ -328,10 +394,7 @@ export async function runBulkSendJob(args: {
         // passed deadline, no send is started. The draft stays, linked.
         if (halted()) {
           flight.phase = 'settled';
-          await prisma.bulkSendRow.update({
-            where: { id: row.id },
-            data: { status: 'FAILED', error: NOT_SENT_DRAFT_LEFT },
-          });
+          await settle({ status: 'FAILED', error: NOT_SENT_DRAFT_LEFT });
           return;
         }
         flight.phase = 'sending';
@@ -342,20 +405,23 @@ export async function runBulkSendJob(args: {
           sendingRows.delete(row.id);
         }
         flight.phase = 'settled';
-        await prisma.bulkSendRow.update({
-          where: { id: row.id },
-          data: { status: 'DISPATCHED', envelopeId, error: null },
-        });
+        await settle({ status: 'DISPATCHED', envelopeId, error: null });
       } catch (err) {
         flight.phase = 'settled';
+        // An error is not proof that nothing was sent: sendEnvelope can
+        // throw after it has committed the send, or after the mail has
+        // gone. The row says what the envelope's own record supports
+        // (rowOutcome, as for a row no flight is left to settle), with the
+        // error kept as the reason. Whatever this row said before (it may
+        // have timed out as "may still be sent"), it is never made plain
+        // "Failed" while its envelope has left DRAFT.
         const msg = err instanceof Error ? err.message : String(err);
-        await prisma.bulkSendRow.update({
-          where: { id: row.id },
-          data: { status: 'FAILED', error: msg.slice(0, 500), ...(envelopeId ? { envelopeId } : {}) },
-        });
-      } finally {
-        // The job may have ended while this row was in flight: its counts follow the row.
-        if (halted()) await recountBulkSendJob(jobId).catch(() => undefined);
+        const known = envelopeId ?? null;
+        await withJobCounts(jobId, async (tx) =>
+          tx.bulkSendRow.update({
+            where: { id: row.id },
+            data: { ...(await rowOutcome(tx, { id: row.id, envelopeId: known }, msg)), ...(known ? { envelopeId: known } : {}) },
+          }));
       }
     };
 
@@ -371,26 +437,21 @@ export async function runBulkSendJob(args: {
       // flight reads `abandoned` before it sends). Sending: it may yet go
       // out. Either way the flight corrects the row if it returns.
       if (flight.phase !== 'settled') {
-        await prisma.bulkSendRow.updateMany({
-          where: { id: row.id, status: 'PENDING', error: ROW_SENDING },
-          data: {
-            status: 'FAILED',
-            error: flight.phase === 'sending' ? MAY_STILL_BE_SENT : NOT_SENT_NO_ENVELOPE,
-          },
-        });
+        const error = flight.phase === 'sending' ? MAY_STILL_BE_SENT : NOT_SENT_NO_ENVELOPE;
+        await withJobCounts(jobId, (tx) =>
+          tx.bulkSendRow.updateMany({
+            where: { id: row.id, status: 'PENDING', error: ROW_SENDING },
+            data: { status: 'FAILED', error },
+          }));
       }
       await endBulkSendJob(jobId, 'FAILED', NOT_SENT_ROW_STALLED);
-      await recountBulkSendJob(jobId);
       return;
     }
   }
 
   // A loop that was told to stop does not call the job complete: whoever
   // stopped it ends it (a cancel), or the next look at it does.
-  if (!reachedEnd || signal.stopped() || !(await endBulkSendJob(jobId, 'COMPLETED', NOT_SENT_CANCELLED))) {
-    // The rows this loop finished still count.
-    await recountBulkSendJob(jobId);
-  }
+  if (reachedEnd && !signal.stopped()) await endBulkSendJob(jobId, 'COMPLETED', NOT_SENT_CANCELLED);
 }
 
 /**
@@ -445,12 +506,12 @@ export async function endInterruptedBulkSends(scope: { orgId?: string; jobId?: s
     if (held(job)) continue;
     // Untouched rows of an ended job (an end that was cut short before this
     // code wrote it in one transaction), then the begun ones.
-    await prisma.bulkSendRow.updateMany({
-      where: { jobId: job.id, status: 'PENDING', error: null, envelopeId: null },
-      data: { status: 'FAILED', error: NOT_SENT_INTERRUPTED },
-    });
+    await withJobCounts(job.id, (tx) =>
+      tx.bulkSendRow.updateMany({
+        where: { jobId: job.id, status: 'PENDING', error: null, envelopeId: null },
+        data: { status: 'FAILED', error: NOT_SENT_INTERRUPTED },
+      }));
     await settleBegunRows(job.id);
-    await recountBulkSendJob(job.id);
   }
   return ended;
 }

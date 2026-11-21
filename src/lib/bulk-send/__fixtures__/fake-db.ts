@@ -62,6 +62,10 @@ export function createFakeDb() {
   let seq = 0;
   /** Set to make every call fail, as a database that is down does. */
   const fault: { error: Error | null } = { error: null };
+  /** `job: {...}` on a row. */
+  const rowMatches = (row: FakeRow, where: Where) =>
+    matches(row, where, (key, want) =>
+      key === 'job' ? jobs.some((j) => j.id === row.jobId && matches(j, want as Where)) : undefined);
   const check = () => {
     if (fault.error) throw fault.error;
   };
@@ -119,14 +123,14 @@ export function createFakeDb() {
       },
       update: async ({ where, data }: { where: Where; data: Partial<FakeRow> }) => {
         check();
-        const row = rows.find((r) => matches(r, where));
+        const row = rows.find((r) => rowMatches(r, where));
         if (!row) throw new Error('row not found');
         Object.assign(row, data);
         return { ...row };
       },
       updateMany: async ({ where, data }: { where: Where; data: Partial<FakeRow> }) => {
         check();
-        const hit = rows.filter((r) => matches(r, where));
+        const hit = rows.filter((r) => rowMatches(r, where));
         for (const r of hit) Object.assign(r, data);
         return { count: hit.length };
       },
@@ -143,6 +147,11 @@ export function createFakeDb() {
         const envelope = envelopes.get(where.id);
         return envelope ? structuredClone(envelope) : null;
       },
+    },
+    /** The job's row lock (`SELECT … FOR UPDATE`): nothing to hold here, one event loop. */
+    $queryRaw: async () => {
+      check();
+      return [];
     },
     $transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
       check();

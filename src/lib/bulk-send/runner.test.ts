@@ -130,8 +130,12 @@ describe('runBulkSendJob — an ordinary job', () => {
     mocks.mayMailRecipient.mockImplementation((email: string) => email !== 'signer1@example.com');
     await run(job.id);
     expect(statuses(job.id)).toEqual(['FAILED', 'SKIPPED_ALLOWLIST', 'DISPATCHED']);
-    expect(db.rowsOf(job.id)[0]).toMatchObject({ error: 'Envelope has no required fields', envelopeId: 'env_1' });
-    expect(views(job.id)).toEqual(['failed', 'skipped', 'sent']);
+    // The send was refused while the envelope was still a draft: certainly not sent, and the row says why.
+    expect(db.rowsOf(job.id)[0]).toMatchObject({
+      error: 'Not sent: Envelope has no required fields (its draft is linked here and was not sent)',
+      envelopeId: 'env_1',
+    });
+    expect(views(job.id)).toEqual(['not_sent', 'skipped', 'sent']);
     expect(db.job(job.id)).toMatchObject({ status: 'COMPLETED', succeededRows: 1, failedRows: 2 });
   });
 
@@ -151,6 +155,131 @@ describe('runBulkSendJob — an ordinary job', () => {
     // Six rows of 25 ms: three times the row deadline in total.
     await run(job.id, { rowDeadlineMs: 50 });
     expect(db.job(job.id)).toMatchObject({ status: 'COMPLETED', succeededRows: 6, failedRows: 0 });
+  });
+});
+
+describe('a row whose instantiate or send throws', () => {
+  it('instantiate throws: no envelope exists, the row is Failed with the error', async () => {
+    const job = db.addJob({ rowCount: 1 });
+    mocks.instantiateTemplate.mockRejectedValueOnce(new Error('Template not found'));
+    await run(job.id);
+    expect(db.rowsOf(job.id)[0]).toMatchObject({ status: 'FAILED', error: 'Template not found', envelopeId: null });
+    expect(views(job.id)).toEqual(['failed']);
+  });
+
+  it('the send throws after the invitation went out: the row is Sent, with a note, never Failed', async () => {
+    const job = db.addJob({ rowCount: 2 });
+    mocks.sendEnvelope.mockImplementationOnce(async ({ envelopeId }: { envelopeId: string }) => {
+      recordSent(envelopeId);
+      throw new Error('Timed out waiting for the audit chain lock');
+    });
+    await run(job.id);
+    expect(mailed).toEqual(['env_1', 'env_2']);
+    expect(db.rowsOf(job.id)[0]).toMatchObject({
+      status: 'DISPATCHED',
+      envelopeId: 'env_1',
+      error: 'Sent. A later step failed: Timed out waiting for the audit chain lock',
+    });
+    expect(views(job.id)).toEqual(['sent', 'sent']);
+    expect(db.job(job.id)).toMatchObject({ status: 'COMPLETED', succeededRows: 2, failedRows: 0 });
+  });
+
+  it('the send throws after the envelope left DRAFT with nothing recorded of the mail: "May have been sent", error kept', async () => {
+    const job = db.addJob({ rowCount: 1 });
+    mocks.sendEnvelope.mockImplementationOnce(async ({ envelopeId }: { envelopeId: string }) => {
+      db.setEnvelope(envelopeId, 'SENT', 'NOT_SENT');
+      throw new Error('prisma: connection reset');
+    });
+    await run(job.id);
+    const row = db.rowsOf(job.id)[0]!;
+    expect(row).toMatchObject({ status: 'FAILED', envelopeId: 'env_1' });
+    expect(row.error).toBe(`${MAY_HAVE_BEEN_SENT} (prisma: connection reset)`);
+    expect(bulkRowView(row)).toBe('check');
+  });
+
+  it('the send throws with the invitation recorded as failed: not delivered, envelope linked', async () => {
+    const job = db.addJob({ rowCount: 1 });
+    mocks.sendEnvelope.mockImplementationOnce(async ({ envelopeId }: { envelopeId: string }) => {
+      db.setEnvelope(envelopeId, 'SENT', 'FAILED');
+      throw new Error('The email was not delivered.');
+    });
+    await run(job.id);
+    expect(db.rowsOf(job.id)[0]).toMatchObject({ status: 'FAILED', error: NOT_DELIVERED, envelopeId: 'env_1' });
+  });
+
+  it('a throw after the row deadline never turns "may still be sent" into Failed', async () => {
+    const job = db.addJob({ rowCount: 1 });
+    let fire!: () => void;
+    mocks.sendEnvelope.mockImplementationOnce(async ({ envelopeId }: { envelopeId: string }) => {
+      db.setEnvelope(envelopeId, 'SENT', 'NOT_SENT');
+      mailed.push(envelopeId);
+      await new Promise<void>((resolve) => { fire = resolve; });
+      throw new Error('prisma: connection reset');
+    });
+    await run(job.id, { rowDeadlineMs: 30 });
+    expect(db.rowsOf(job.id)[0]).toMatchObject({ status: 'FAILED', error: MAY_STILL_BE_SENT });
+    fire();
+    await sleep(30);
+    const row = db.rowsOf(job.id)[0]!;
+    expect(bulkRowView(row)).toBe('check');
+    expect(row.error).toBe(`${MAY_HAVE_BEEN_SENT} (prisma: connection reset)`);
+    expect(db.job(job.id)).toMatchObject({ status: 'FAILED', succeededRows: 0, failedRows: 1 });
+  });
+});
+
+describe('a cancel and the next row', () => {
+  it('a signal set while the loop reads the job: no row is begun and no draft is made', async () => {
+    const job = db.addJob({ rowCount: 2 });
+    const findUnique = db.client.bulkSendJob.findUnique;
+    const spy = vi.spyOn(db.client.bulkSendJob, 'findUnique').mockImplementationOnce(async (args) => {
+      const found = await findUnique(args);
+      signalBulkSend(job.id); // the cancel's signal lands while this read is in flight
+      return found;
+    });
+    const loop = runQueued(job.id);
+    await sleep(0);
+    await cancelAsTheActionDoes(job.id);
+    await loop;
+    spy.mockRestore();
+    expect(mocks.instantiateTemplate).not.toHaveBeenCalled();
+    expect(mailed).toEqual([]);
+    expect(errors(job.id)).toEqual([NOT_SENT_CANCELLED, NOT_SENT_CANCELLED]);
+    expect(db.job(job.id)).toMatchObject({ status: 'CANCELLED', succeededRows: 0, failedRows: 2 });
+  });
+
+  it('a signal set while the row is being begun: the row is not prepared, and says it was not sent', async () => {
+    const job = db.addJob({ rowCount: 2 });
+    const updateMany = db.client.bulkSendRow.updateMany;
+    const spy = vi.spyOn(db.client.bulkSendRow, 'updateMany').mockImplementationOnce(async (args) => {
+      const out = await updateMany(args);
+      signalBulkSend(job.id); // lands while the begin is in flight
+      return out;
+    });
+    const loop = runQueued(job.id);
+    await sleep(0);
+    await cancelAsTheActionDoes(job.id);
+    await loop;
+    spy.mockRestore();
+    expect(mocks.instantiateTemplate).not.toHaveBeenCalled();
+    expect(views(job.id)).toEqual(['not_sent', 'not_sent']);
+    expect(errors(job.id)).toEqual([NOT_SENT_NO_ENVELOPE, NOT_SENT_CANCELLED]);
+    expect(db.job(job.id)).toMatchObject({ status: 'CANCELLED', succeededRows: 0, failedRows: 2 });
+  });
+
+  it('a job ended in the database is not begun on, whatever the loop last read', async () => {
+    const job = db.addJob({ rowCount: 2 });
+    const findUnique = db.client.bulkSendJob.findUnique;
+    const spy = vi.spyOn(db.client.bulkSendJob, 'findUnique').mockImplementationOnce(async (args) => {
+      const found = await findUnique(args);
+      // Ended by another path, with no signal, right after the read; its rows are deliberately left untouched here.
+      db.job(job.id).status = 'CANCELLED';
+      return found;
+    });
+    await run(job.id);
+    spy.mockRestore();
+    expect(mocks.instantiateTemplate).not.toHaveBeenCalled();
+    expect(statuses(job.id)).toEqual(['PENDING', 'PENDING']);
+    expect(errors(job.id)).toEqual([null, null]);
   });
 });
 
