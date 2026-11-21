@@ -93,7 +93,10 @@
  * no bytes is taken for no font to any viewer: what FreeType opens is
  * whatever one of its drivers takes, which no list of headers settles,
  * so bytes the readers know no font by are a program that is not read.
- * A descriptor that names several font files is asked about each.
+ * A descriptor that names several font files is asked about each. And a
+ * font file, or a /CIDToGIDMap, written under a /Predictor is not read
+ * (`viewerBytes`): the viewers undo it and the decoder used here does
+ * not, so a glyph shown through one cannot be compared, in any font.
  *
  * Where a TrueType glyph is drawn has one more term. FreeType, like every
  * TrueType rasterizer, moves an outline so that its left side bearing
@@ -171,7 +174,7 @@ import {
   PDFArray, PDFDict, PDFHexString, PDFName, PDFNumber, PDFRawStream, PDFRef, PDFStream, PDFString, decodePDFRawStream,
   type PDFDocument, type PDFObject,
 } from 'pdf-lib';
-import { withPdfDecodeBudget } from './decode-limits';
+import { usesPredictor, withPdfDecodeBudget } from './decode-limits';
 import { CffProgram } from './font-cff';
 import { cmapSubtables } from './font-cmap';
 import { coverageDifference, outlineEdges, sameEdges, samePath, transposed } from './font-coverage';
@@ -497,6 +500,22 @@ const NOT_PAINTING = [
 
 const N = (name: string) => PDFName.of(name);
 const FONT_FILE_KEYS = ['FontFile', 'FontFile2', 'FontFile3'];
+
+/**
+ * A font file's or a /CIDToGIDMap's bytes as the viewers decode them.
+ * pdf-lib, which decodes here, does not undo a /Predictor, which pdf.js and
+ * PDFium do (nor read the /F and /DP pdf.js goes by): under one the bytes
+ * read here would not be the program the viewers load. A TrueType program
+ * written under a TIFF predictor of four bytes to a sample keeps its first
+ * four and is differences after them, which read as a program with none of
+ * the tables it names, where PDFium undoes it and draws its glyphs. So
+ * such a stream is not read at all (`FontProgramError`), and what is shown
+ * through it is refused like any glyph that cannot be compared.
+ */
+function viewerBytes(doc: PDFDocument, stream: PDFRawStream): Uint8Array {
+  if (usesPredictor(doc, stream)) throw new FontProgramError('a font file or /CIDToGIDMap under a /Predictor, which is not undone here');
+  return decodePDFRawStream(stream).decode();
+}
 
 /** A font program read as FreeType reads it. */
 type Original =
@@ -1325,7 +1344,7 @@ export class PdfjsFontCheck {
           try {
             let original = originals.get(stream);
             if (!original) {
-              const data = decodePDFRawStream(stream).decode();
+              const data = viewerBytes(this.doc, stream);
               // No bytes are no font program to FreeType either: every
               // viewer then draws from a font of its own. Nothing else
               // is taken for none: FreeType asks every driver it was
@@ -1381,7 +1400,7 @@ export class PdfjsFontCheck {
         let original = originals.get(stream);
         if (!original) {
           try {
-            original = readOriginal(decodePDFRawStream(stream).decode());
+            original = readOriginal(viewerBytes(this.doc, stream));
           } catch (err) {
             if (!(err instanceof FontProgramError)) throw err;
             original = err;
@@ -1395,12 +1414,12 @@ export class PdfjsFontCheck {
           this.find('font_glyph_differs', 'two font dictionaries that differ, which pdf.js draws as one font and other viewers as two');
           return;
         }
-        const mapped = dicts.map((dict) => compositeMapFault(this.doc, dict)).find((fault) => fault !== null);
-        if (mapped && use.glyphs.size > 0) {
-          this.find('font_glyph_differs', mapped);
-          return;
-        }
         try {
+          const mapped = dicts.map((dict) => compositeMapFault(this.doc, dict)).find((fault) => fault !== null);
+          if (mapped && use.glyphs.size > 0) {
+            this.find('font_glyph_differs', mapped);
+            return;
+          }
           if (original instanceof FontProgramError) throw original;
           this.compareFont(use, original, dicts);
         } catch (err) {
@@ -1749,7 +1768,7 @@ function compositeMapFault(doc: PDFDocument, dict: PDFDict): string | null {
     return 'text shown in a composite font with a /CIDToGIDMap stream on a font that is not /CIDFontType2, which pdf.js and PDFium read differently';
   }
   if (!(map instanceof PDFRawStream)) return 'text shown in a composite font whose /CIDToGIDMap cannot be read';
-  return decodedMap(map).length % 2 === 1
+  return decodedMap(doc, map).length % 2 === 1
     ? 'text shown in a composite font with a /CIDToGIDMap of an odd number of bytes, whose last pdf.js alone makes a glyph of' : null;
 }
 
@@ -1793,9 +1812,9 @@ function subtablesOf(data: Uint8Array): ReturnType<typeof cmapSubtables> {
   return SUBTABLES.get(data);
 }
 const DECODED_MAPS = new WeakMap<PDFRawStream, Uint8Array>();
-function decodedMap(map: PDFRawStream): Uint8Array {
+function decodedMap(doc: PDFDocument, map: PDFRawStream): Uint8Array {
   let bytes = DECODED_MAPS.get(map);
-  if (!bytes) DECODED_MAPS.set(map, (bytes = decodePDFRawStream(map).decode()));
+  if (!bytes) DECODED_MAPS.set(map, (bytes = viewerBytes(doc, map)));
   return bytes;
 }
 
@@ -1909,7 +1928,7 @@ function unmappedCodeDrawn(
     if (map === undefined || map === N('Identity')) {
       gid = cid;
     } else if (map instanceof PDFRawStream) {
-      const bytes = decodedMap(map);
+      const bytes = decodedMap(doc, map);
       // Past the end of the map viewers need not agree.
       if (2 * cid + 1 >= bytes.length) throw new FontProgramError('a shown code past the end of the font\'s /CIDToGIDMap');
       gid = (bytes[2 * cid]! << 8) | bytes[2 * cid + 1]!;

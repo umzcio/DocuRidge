@@ -7,6 +7,7 @@
  * What FreeType draws for each program here was checked against PDFium 151
  * (pypdfium2); the reader tests (font-*.test.ts) pin it.
  */
+import { deflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFString, type PDFRef } from 'pdf-lib';
 import { canonicalizeUploadedPdf } from './canonicalize';
@@ -1040,6 +1041,64 @@ describe('text in an embedded font pdf.js falls back from is refused where the p
   it('accepts text in a font whose file is empty, or is no font program and shows only invisible text', async () => {
     expect(await verdict(TEXT, simple(EMPTY))).toMatchObject(accepted);
     expect(await verdict('BT 3 Tr /F1 100 Tf 100 500 Td (1X) Tj ET', simple(new TextEncoder().encode('A'.repeat(400))))).toMatchObject(accepted);
+  });
+
+  // A stream may be written under a /Predictor, which pdf.js and PDFium
+  // undo and pdf-lib, which the font rules decode with, does not. So the
+  // bytes read here were not the program the viewers load: under a TIFF
+  // predictor of four bytes to a sample the first four stay as they are
+  // and the rest are differences, a TrueType program with no table it
+  // names, `glyf` included, where PDFium 151 undid it and drew the box.
+  type Coded = { raw: Uint8Array; parms: Record<string, number> };
+  /** `data` as a TIFF predictor of `colors` bytes to a sample writes it, in one row. */
+  const tiff = (data: Uint8Array, colors: number): Coded => {
+    const padded = new Uint8Array(Math.ceil(data.length / colors) * colors);
+    padded.set(data);
+    const raw = Uint8Array.from(padded, (byte, i) => (i < colors ? byte : (byte - padded[i - colors]!) & 0xff));
+    return { raw, parms: { Predictor: 2, Colors: colors, BitsPerComponent: 8, Columns: padded.length / colors } };
+  };
+  /** `data` as a PNG predictor writes it, in one row whose tag says "up": the bytes themselves on a first row. */
+  const png = (data: Uint8Array, predictor: number): Coded => ({ raw: Uint8Array.from([2, ...data]), parms: { Predictor: predictor, Colors: 1, BitsPerComponent: 8, Columns: data.length } });
+  const coded = (doc: PDFDocument, { raw, parms }: Coded) =>
+    doc.context.register(doc.context.stream(deflateSync(raw), { Filter: 'FlateDecode', DecodeParms: parms } as never));
+  const predicted = (file: Coded): Fonts => (doc) => {
+    const ref = simpleTrueTypeFont(doc, JUNK);
+    doc.context.lookup(ref, PDFDict).lookup(PDFName.of('FontDescriptor'), PDFDict).set(PDFName.of('FontFile2'), coded(doc, file));
+    return { Font: { F1: ref } };
+  };
+  /** A composite font over the box program, its /CIDToGIDMap written under a predictor: CID 1 is glyph 0 as written and glyph 1 undone. */
+  const predictedMap = (bytes: Uint8Array): Fonts => (doc) => {
+    const ref = cidTrueTypeFont(doc, bytes, [0, 0]);
+    const descendant = doc.context.lookup(ref, PDFDict).lookup(PDFName.of('DescendantFonts'), PDFArray).lookup(0, PDFDict);
+    descendant.set(PDFName.of('CIDToGIDMap'), coded(doc, { raw: Uint8Array.from([0, 1, 0, 0]), parms: { Predictor: 2, Colors: 2, BitsPerComponent: 8, Columns: 2 } }));
+    return { Font: { F1: ref } };
+  };
+  const MAPPED = 'BT /F1 100 Tf 100 500 Td <0001> Tj ET';
+
+  it.each<[string, string, Fonts]>([
+    ['file is under a TIFF predictor of four bytes to a sample', TEXT, predicted(tiff(inkedProgram(), 4))],
+    ['file is under a TIFF predictor of one', TEXT, predicted(tiff(inkedProgram(), 1))],
+    ['file is under a PNG predictor', TEXT, predicted(png(inkedProgram(), 12))],
+    ['/CIDToGIDMap is under a predictor', MAPPED, predictedMap(withLocFormat(trueTypeFont([EMPTY, trueTypeBox()]), 2, true))],
+    // pdf.js makes a font of these two: its glyphs are not compared with bytes the viewers do not load.
+    ['file is under a predictor, in a font pdf.js loads', TEXT, predicted(tiff(program({ 0x31: 1, 0x58: 1 }, [trueTypeBox()]), 4))],
+    ['/CIDToGIDMap is under a predictor, in a font pdf.js loads', MAPPED, predictedMap(trueTypeFont([EMPTY, trueTypeBox()]))],
+  ])('refuses text in a font whose %s, which is not undone here', async (_name, text, fonts) => {
+    const result = await verdict(text, fonts);
+    expect(result).toMatchObject({ kind: 'font_glyph_unreadable', ...refused });
+    expect(result.detail).toMatch(/\/Predictor/);
+    expect(await sealOne(await olderCopy(result.bytes)).catch((e: unknown) => e)).toBeInstanceOf(SealedContentStructureError);
+  });
+
+  it('accepts a font file whose parameters name no predictor, and invisible text in one under a predictor', async () => {
+    const plain: Fonts = (doc) => {
+      const ref = simpleTrueTypeFont(doc, JUNK);
+      doc.context.lookup(ref, PDFDict).lookup(PDFName.of('FontDescriptor'), PDFDict).set(PDFName.of('FontFile2'), coded(doc, { raw: inkedProgram(), parms: { Predictor: 1 } }));
+      return { Font: { F1: ref } };
+    };
+    expect(await verdict('BT /F1 100 Tf 100 500 Td (X) Tj ET', plain)).toMatchObject(accepted);
+    expect(await verdict(TEXT, plain)).toMatchObject({ kind: 'font_glyph_differs', ...refused });
+    expect(await verdict('BT 3 Tr /F1 100 Tf 100 500 Td (1X) Tj ET', predicted(tiff(inkedProgram(), 4)))).toMatchObject(accepted);
   });
 
   it('accepts text in a font of two files where neither draws anything for it', async () => {
