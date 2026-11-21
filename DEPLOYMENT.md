@@ -524,3 +524,41 @@ with the container stopped and starting again (a new one is generated), or
 by setting a value in `.env`. A value in `.env` wins over a stored one;
 `--check` warns while both exist and differ, because emptying the `.env`
 line again would bring the stored value back.
+
+## 7. Request body limits (2026-11)
+
+The app holds a request body to a limit set by its path, from the declared
+`Content-Length`, before anything reads it (`src/middleware.ts`,
+`src/lib/net/body-limits.ts`): 50 MiB for the envelope builder
+(`/dashboard/envelopes/new`, signed in), 36 MiB for the signing page
+(`/sign/<token>`: the larger of `SEAL_MAX_IMAGE_BYTES` and
+`MAX_ATTACHMENT_BYTES`, plus 4 MiB), 2 MiB for bulk send, about 6 MiB for AI
+field suggestions, and 1 MiB for everything else. A larger body gets 413; a
+body with no `Content-Length` (chunked) gets 411. Before this, Next held a
+copy of any body up to 50 MB sent to any path, read or not.
+
+**What to change in an existing nginx config.** The snippet in
+`deploy/nginx/docuridge.conf` used to set `client_max_body_size 50m` on every
+`/DocuRidge` location. The app's own limit now protects it either way, but
+nginx still reads and spools up to its limit before the app can refuse, so:
+
+1. In the three existing locations (`= /DocuRidge`, `= /DocuRidge/`,
+   `^~ /DocuRidge/`), change `client_max_body_size 50m;` to `1m`.
+2. Inside `location ^~ /DocuRidge/ { ... }`, add the four nested locations
+   from the snippet (`= /DocuRidge/dashboard/envelopes/new` at `50m`,
+   `^~ /DocuRidge/sign/` at `36m`, `^~ /DocuRidge/dashboard/bulk-send` at
+   `2m`, `= /DocuRidge/api/ai/field-suggestions` at `7m`), each with its own
+   `proxy_pass` line. Nested locations inherit the headers and timeouts.
+3. In `http { }`, add the `limit_conn_zone` and `limit_req_zone` lines, and
+   the `limit_conn` / `limit_req` lines in the locations as the snippet has
+   them. The signing page takes its 36 MiB without a login; these
+   per-address limits are what bound how much of that one client can send
+   at once. Tune the numbers to your users (an office behind one address
+   signs from one address).
+4. Keep `proxy_request_buffering` at its default (on): nginx then always
+   sends the app a `Content-Length`, which the app requires.
+5. `nginx -t`, then reload.
+
+If you raise `SEAL_MAX_IMAGE_BYTES` or `MAX_ATTACHMENT_BYTES`, the app's
+limit for the signing page follows (up to 50 MiB); raise the `36m` to match.
+

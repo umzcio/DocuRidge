@@ -1,12 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { bodyRefusal } from '@/lib/net/body-limits';
 
 /**
- * Edge middleware. Two responsibilities:
+ * Edge middleware. Three responsibilities:
  *
  *   1. Request ID propagation — every response carries an x-request-id so
  *      logs can be correlated.
  *
  *   2. Origin allowlist for state-changing requests.
+ *
+ *   3. A limit on the request body by path, from its declared length,
+ *      before anything reads it (src/lib/net/body-limits.ts). Next keeps a
+ *      copy of every body that passes here, up to 50 MB so that uploads
+ *      arrive whole; without this an unread 50 MB POST to any path was held
+ *      in memory. Every path stays in the matcher, upload paths included:
+ *      a path left out would skip the copy, but also this check and the
+ *      Origin check, and its body would be read to the same 50 MB by the
+ *      server action anyway.
  *
  * Server Actions in Next.js 15 already validate Origin against
  * `experimental.serverActions.allowedOrigins` in next.config.js — that is
@@ -15,6 +25,9 @@ import { NextRequest, NextResponse } from 'next/server';
  * Origin from a third party). Empty/null Origin (same-origin form
  * navigation) is allowed since Next will validate the action ref.
  */
+
+/** The session cookie's name (src/lib/auth/session.ts, which the edge runtime cannot import). */
+const SESSION_COOKIE = 'docuridge_session';
 
 function originIsAllowed(origin: string): boolean {
   // Trust the public URL origin.
@@ -52,6 +65,22 @@ function originIsAllowed(origin: string): boolean {
 
 export function middleware(req: NextRequest) {
   const reqId = req.headers.get('x-request-id') || crypto.randomUUID();
+
+  // Before anything else, and for every path and method: a body larger than
+  // its path takes is refused unread.
+  const refused = bodyRefusal({
+    method: req.method,
+    pathname: req.nextUrl.pathname,
+    contentLength: req.headers.get('content-length'),
+    transferEncoding: req.headers.get('transfer-encoding'),
+    hasSessionCookie: req.cookies.has(SESSION_COOKIE),
+  });
+  if (refused) {
+    return new NextResponse(refused.message, {
+      status: refused.status,
+      headers: { 'x-request-id': reqId, connection: 'close' },
+    });
+  }
 
   // REST API v1 routes authenticate via bearer token (no cookies), so the
   // Origin allowlist below — a CSRF defense for cookie-based server actions —
