@@ -34,7 +34,8 @@ vi.mock('../pdf-worker/runner', async (orig) => {
   };
 });
 
-const { STAMPS_TOO_LARGE_MESSAGE, STAMP_UNREADABLE_MESSAGE, checkStampImages } = await import('./stamp-images');
+const { STAMPS_TOO_LARGE_MESSAGE, STAMP_UNREADABLE_MESSAGE, checkStampImages: checkStampImagesFor } = await import('./stamp-images');
+const checkStampImages = (fields: Parameters<typeof checkStampImagesFor>[0]) => checkStampImagesFor(fields, 'user:u1');
 const { runPdfJob, PdfWorkerError } = await import('../pdf-worker/runner');
 const { assertSealImagePixels, checkEmbeddableImage, inspectEmbeddableImageHeader } = await import(
   '../signing/signature-image'
@@ -87,10 +88,17 @@ describe('checkStampImages', () => {
 
   it('gives the job a time limit from the pixels the headers declare', async () => {
     await checkStampImages([png(makePng({ width: 300, height: 300 }))]);
-    expect(vi.mocked(runPdfJob).mock.calls[0]![2]).toMatchObject({ timeoutMs: 3500 });
+    // An ordinary image: the lane for short jobs, in the caller's name.
+    expect(vi.mocked(runPdfJob).mock.calls[0]![2]).toEqual({ lane: 'images', caller: 'user:u1', queueMs: 5000, timeoutMs: 3500 });
     vi.mocked(runPdfJob).mockClear();
+    // Past two megapixels declared: the other lane, so seconds of work cannot hold up the short jobs.
     await checkStampImages([png(maximalPng()), png(maximalPng('second'))]);
-    expect(vi.mocked(runPdfJob).mock.calls[0]![2]).toMatchObject({ timeoutMs: 3000 + 17 * 500 });
+    expect(vi.mocked(runPdfJob).mock.calls[0]![2]).toEqual({
+      lane: 'images-large',
+      caller: 'user:u1',
+      queueMs: 20_000,
+      timeoutMs: 3000 + 17 * 500,
+    });
   }, 20_000);
 
   it('refuses an image only the seal could not draw: image data cut short, a bad filter, a colour the palette lacks', async () => {

@@ -28,7 +28,11 @@ export interface StampField {
   stampMimeType?: 'image/png' | 'image/jpeg';
 }
 
-export async function checkStampImages(fields: ReadonlyArray<StampField>): Promise<StampCheck> {
+export async function checkStampImages(
+  fields: ReadonlyArray<StampField>,
+  /** Whose request this is (the user): one caller's images are inspected one request at a time. */
+  caller: string,
+): Promise<StampCheck> {
   const unreadable = (field: number | null): StampCheck => ({
     ok: false,
     reason: 'unreadable',
@@ -38,6 +42,7 @@ export async function checkStampImages(fields: ReadonlyArray<StampField>): Promi
   const checked = await checkImageSet(
     fields.map((f) => f.stampImageBase64),
     ['png', 'jpeg'],
+    caller,
   );
   if (!checked.ok) {
     if (checked.reason === 'busy') return { ok: false, reason: 'busy' };

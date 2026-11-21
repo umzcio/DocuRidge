@@ -27,6 +27,17 @@
  * limit set from the pixels the headers declare, since a decoder that does
  * not return can only be stopped with its process. An image is accepted here
  * only if a seal will draw it, and draw what was checked.
+ *
+ * The job does not use the worker's main slots, which seals hold for up to a
+ * minute each: a signer with a drawn signature would wait behind them, and
+ * anyone who kept two seals running would stop every such signer. It runs in
+ * a lane of its own (pdf-worker/runner.ts), chosen by what the headers
+ * declare: a set of at most IMAGE_SET_SMALL_PIXELS (any ordinary signature,
+ * initials and a drawing or two) goes to the `images` lane, whose jobs are
+ * short by construction and whose child is already started (tens of
+ * milliseconds for a 600 x 200 signature); anything larger goes to
+ * `images-large`, so a set that takes seconds cannot hold up the short
+ * ones. In each lane one caller runs one job at a time.
  * Between steps that touch bytes it gives way to other requests about every
  * MiB. The caller has already capped the number of images.
  *
@@ -62,6 +73,16 @@ export type ImageSetCheck =
   /** The worker had no slot, or cannot start: nothing was decided about the images. */
   | { ok: false; reason: 'busy' };
 
+/**
+ * The most a set may declare and still go to the lane for short jobs: two
+ * megapixels, which is sixteen 600 x 200 signatures, and at the measured
+ * 0.1 to 0.2 s a megapixel under half a second of work.
+ */
+export const IMAGE_SET_SMALL_PIXELS = 2_000_000;
+/** Longest wait for a slot in the lane for short jobs, and in the one for the rest. */
+export const IMAGE_SET_QUEUE_MS = 5_000;
+export const IMAGE_SET_LARGE_QUEUE_MS = 20_000;
+
 /** Bytes hashed or decoded on this thread between two turns of the event loop. */
 const GIVE_WAY_BYTES = 1024 * 1024;
 
@@ -85,6 +106,8 @@ export function inspectionTimeoutMs(pixels: number): number {
 export async function checkImageSet(
   images: ReadonlyArray<string | undefined>,
   allowed: readonly EmbeddableImageFormat[],
+  /** Who the images are from (a signing recipient, a user): one caller runs one inspection at a time. */
+  caller: string,
 ): Promise<ImageSetCheck> {
   // 1. Every copy's stored size, from the strings' lengths alone.
   const byteLimit = getSealImageByteLimit();
@@ -172,7 +195,9 @@ export async function checkImageSet(
     const output: unknown = await runPdfJob(
       'inspectImages',
       { images: distinct.map((p) => p.bytes) },
-      { timeoutMs: inspectionTimeoutMs(pixels) },
+      pixels <= IMAGE_SET_SMALL_PIXELS
+        ? { lane: 'images', caller, queueMs: IMAGE_SET_QUEUE_MS, timeoutMs: inspectionTimeoutMs(pixels) }
+        : { lane: 'images-large', caller, queueMs: IMAGE_SET_LARGE_QUEUE_MS, timeoutMs: inspectionTimeoutMs(pixels) },
     );
     results = (typeof output === 'object' && output !== null ? (output as { results?: unknown }) : {}).results;
   } catch (err) {

@@ -14,7 +14,7 @@ vi.mock('../logger', () => ({
 
 import { PdfWorkerError, reviveError } from './errors';
 import { serializeError } from './protocol';
-import { pdfWorkerChildEnv, pdfWorkerExecArgv, runPdfJob } from './runner';
+import { PDF_WORKER_LANES, pdfWorkerChildEnv, pdfWorkerExecArgv, pdfWorkerLaneState, runPdfJob } from './runner';
 
 const SAVED_ENV = { ...process.env };
 
@@ -332,6 +332,106 @@ describe('runPdfJob in process mode', () => {
     expect(err).not.toBeInstanceOf(PdfWorkerError);
     expect((err as Error).message).toMatch(/echo needs a Uint8Array/);
   }, 10_000);
+});
+
+describe('runPdfJob lanes', () => {
+  beforeEach(() => {
+    restoreEnv();
+    process.env.PDF_WORKER_MODE = 'process';
+    process.env.PDF_WORKER_DIAGNOSTICS = '1';
+    logs.warn.mockClear();
+    logs.error.mockClear();
+  });
+  afterEach(restoreEnv);
+
+  const pid = (opts: Parameters<typeof runPdfJob>[2]) => runPdfJob('diagnostic', { op: 'pid' }, opts).then((o) => o.pid!);
+  const spin = (opts: Parameters<typeof runPdfJob>[2]) => runPdfJob('diagnostic', { op: 'spin' }, opts).catch((e: unknown) => e);
+  async function standbyReady(): Promise<number> {
+    for (let i = 0; i < 400; i++) {
+      const { standbyPid } = pdfWorkerLaneState('images');
+      if (standbyPid !== null) return standbyPid;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error('the lane never had a child waiting');
+  }
+
+  it('a lane job is not delayed by jobs holding every main slot (as seals do), nor are they by it', async () => {
+    process.env.PDF_WORKER_CONCURRENCY = '2';
+    const seals = [spin({ timeoutMs: 4000 }), spin({ timeoutMs: 4000 })];
+    await new Promise((r) => setTimeout(r, 200));
+    // The main pool is full: a third main job waits out its queue and is refused...
+    expect(await workerReason(runPdfJob('diagnostic', { op: 'pid' }, { queueMs: 300 }))).toBe('busy');
+    // ...while a lane job runs at once.
+    const started = Date.now();
+    await pid({ lane: 'images', caller: 'sign:r1', queueMs: 300 });
+    expect(Date.now() - started).toBeLessThan(2500);
+    for (const seal of await Promise.all(seals)) expect((seal as PdfWorkerError).reason).toBe('timeout');
+  }, 20_000);
+
+  it('keeps a child started for the next job in the images lane: one job each, replaced when used', async () => {
+    await pid({ lane: 'images', caller: 'sign:r1' });
+    const waiting = await standbyReady();
+    expect(childPids()).toContain(waiting);
+    // The next job runs in that child, at once, and another is started behind it.
+    const started = performance.now();
+    expect(await pid({ lane: 'images', caller: 'sign:r1' })).toBe(waiting);
+    const warm = performance.now() - started;
+    const next = await standbyReady();
+    expect(next).not.toBe(waiting);
+    expect(await pid({ lane: 'images', caller: 'sign:r2' })).toBe(next);
+    // No process start in its path: far under what forking one costs here.
+    const cold = performance.now();
+    await pid({ lane: 'images-large', caller: 'sign:r1' });
+    expect(warm).toBeLessThan(Math.max(60, (performance.now() - cold) / 2));
+  }, 30_000);
+
+  it('a waiting child that has died is not used', async () => {
+    await pid({ lane: 'images', caller: 'sign:r1' });
+    const waiting = await standbyReady();
+    process.kill(waiting, 'SIGKILL');
+    await new Promise((r) => setTimeout(r, 200));
+    const used = await pid({ lane: 'images', caller: 'sign:r1' });
+    expect(used).not.toBe(waiting);
+  }, 20_000);
+
+  it('applies the time limit to a job in a waiting child, from when it gets the job', async () => {
+    await pid({ lane: 'images', caller: 'sign:r1' });
+    await standbyReady();
+    const started = Date.now();
+    expect(await workerReason(runPdfJob('diagnostic', { op: 'spin' }, { lane: 'images', caller: 'sign:r1', timeoutMs: 400 }))).toBe('timeout');
+    expect(Date.now() - started).toBeLessThan(2000);
+  }, 20_000);
+
+  it('one caller runs one job at a time in a lane and cannot fill it; another caller is not held up', async () => {
+    expect(PDF_WORKER_LANES.images.concurrency).toBe(2);
+    const first = spin({ lane: 'images', caller: 'sign:greedy', timeoutMs: 1500 });
+    await new Promise((r) => setTimeout(r, 150));
+    // Its next jobs wait behind its own, though a slot is free...
+    const second = pid({ lane: 'images', caller: 'sign:greedy', queueMs: 5000 });
+    const third = pid({ lane: 'images', caller: 'sign:greedy', queueMs: 5000 });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(pdfWorkerLaneState('images')).toMatchObject({ active: 1, waiting: 2 });
+    // ...one more than it may have waiting is refused at once...
+    const started = Date.now();
+    expect(await workerReason(pid({ lane: 'images', caller: 'sign:greedy', queueMs: 5000 }))).toBe('busy');
+    expect(Date.now() - started).toBeLessThan(100);
+    // ...and another caller takes the free slot now.
+    await pid({ lane: 'images', caller: 'sign:other', queueMs: 300 });
+    expect(((await first) as PdfWorkerError).reason).toBe('timeout');
+    await second;
+    await third;
+    expect(pdfWorkerLaneState('images')).toMatchObject({ active: 0, waiting: 0 });
+  }, 30_000);
+
+  it('a job in the lane for large image sets does not hold up the lane for short ones', async () => {
+    const large = spin({ lane: 'images-large', caller: 'sign:a', timeoutMs: 1500 });
+    await new Promise((r) => setTimeout(r, 150));
+    // The large lane has one slot: the next large job waits and is refused...
+    expect(await workerReason(pid({ lane: 'images-large', caller: 'sign:b', queueMs: 200 }))).toBe('busy');
+    // ...while short jobs go through.
+    await pid({ lane: 'images', caller: 'sign:b', queueMs: 300 });
+    expect(((await large) as PdfWorkerError).reason).toBe('timeout');
+  }, 20_000);
 });
 
 describe('runPdfJob in inline mode', () => {

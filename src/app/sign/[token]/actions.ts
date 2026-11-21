@@ -215,7 +215,7 @@ export async function submitSigningAction(
     images.push({ base64: payload, kind: 'drawing' });
   }
   if (images.length > 0) {
-    const checked = await checkImageSet(images.map((image) => image.base64), ['png']);
+    const checked = await checkImageSet(images.map((image) => image.base64), ['png'], `sign:${session.recipient.id}`);
     if (!checked.ok) {
       if (checked.reason === 'busy') return { ok: false, error: CANONICAL_BUSY_MESSAGE };
       if (checked.reason === 'too_large') return { ok: false, error: SIGNING_IMAGES_TOO_LARGE_MESSAGE };

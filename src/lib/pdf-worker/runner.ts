@@ -9,6 +9,21 @@
  * the handler in this process (unit tests only); it shares the error
  * round trip, so callers see the same error classes in both modes.
  *
+ * Lanes. A job given a `lane` does not use those slots at all. It has the
+ * lane's own few, so work a person is waiting on a page for (checking the
+ * images of a signing submission) neither queues behind seals, which hold
+ * the main slots for up to a minute each, nor takes a slot from them:
+ *   images        image sets declaring little (an ordinary signature):
+ *                 short jobs. One child is kept started and waiting, so a
+ *                 job costs its own work and not a process start (about
+ *                 120 ms); it is replaced as soon as it is used, still one
+ *                 job per child, and ended after a few idle minutes.
+ *   images-large  image sets declaring more, which take up to seconds, kept
+ *                 apart so they cannot hold up the short ones.
+ * In a lane each `caller` runs one job at a time and may have a few waiting;
+ * the next free slot goes to the earliest job of a caller that has none
+ * running, so one caller cannot occupy a lane.
+ *
  * Failures of the worker itself reject with PdfWorkerError:
  *   timeout        the job ran past its limit; the child got SIGKILL
  *   out_of_memory  the child died of a V8 heap OOM (stderr / SIGABRT / 134)
@@ -58,7 +73,30 @@ export interface RunPdfJobOptions {
   heapMb?: number;
   /** Answers the child's `askParent(body)`. */
   onRequest?: (req: unknown) => Promise<unknown>;
+  /** Run in this lane's own slots, not the main ones (see the lanes above). */
+  lane?: PdfWorkerLane;
+  /** With `lane`: who the job is for. One caller runs one job at a time in a lane. */
+  caller?: string;
 }
+
+export type PdfWorkerLane = 'images' | 'images-large';
+
+interface LaneRules {
+  /** Children running at once. */
+  concurrency: number;
+  /** Jobs one caller may have waiting behind its running one; one more is refused as busy. */
+  waitingPerCaller: number;
+  /** Keep one child started and waiting. */
+  warm: boolean;
+}
+
+export const PDF_WORKER_LANES: Record<PdfWorkerLane, LaneRules> = {
+  images: { concurrency: 2, waitingPerCaller: 2, warm: true },
+  'images-large': { concurrency: 1, waitingPerCaller: 1, warm: false },
+};
+
+/** How long a started child waits unused before it is ended. */
+export const PDF_WORKER_STANDBY_IDLE_MS = 5 * 60_000;
 
 function positiveInt(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -166,6 +204,171 @@ function acquireSlot(queueMs: number): Promise<() => void> {
   });
 }
 
+// ─── Lanes ──────────────────────────────────────────────────────────────
+
+interface Standby {
+  child: ChildProcess;
+  ready: boolean;
+  dead: boolean;
+  idle: ReturnType<typeof setTimeout>;
+  detach(): void;
+}
+
+interface LanePool {
+  active: number;
+  /** Callers with a job running. */
+  running: Set<string>;
+  waiting: Array<{ caller: string; grant: () => void }>;
+  standby: Standby | null;
+}
+
+// Shared through globalThis, like the main slots.
+const LANE_POOLS = Symbol.for('docuridge.pdfWorker.lanes');
+const lanePools: Partial<Record<PdfWorkerLane, LanePool>> = ((globalThis as Record<symbol, unknown>)[LANE_POOLS] ??=
+  {}) as Partial<Record<PdfWorkerLane, LanePool>>;
+
+function lanePool(lane: PdfWorkerLane): LanePool {
+  return (lanePools[lane] ??= { active: 0, running: new Set(), waiting: [], standby: null });
+}
+
+function admitLaneWaiting(lane: PdfWorkerLane): void {
+  const pool = lanePool(lane);
+  for (let i = 0; i < pool.waiting.length && pool.active < PDF_WORKER_LANES[lane].concurrency; ) {
+    const entry = pool.waiting[i]!;
+    if (pool.running.has(entry.caller)) {
+      i++;
+      continue;
+    }
+    pool.waiting.splice(i, 1);
+    entry.grant();
+  }
+}
+
+/** A slot in `lane` for `caller`: a one-shot release, or `busy` after `queueMs` (at once past the caller's waiting cap). */
+function acquireLaneSlot(lane: PdfWorkerLane, caller: string, queueMs: number): Promise<() => void> {
+  const pool = lanePool(lane);
+  const rules = PDF_WORKER_LANES[lane];
+  return new Promise((resolve, reject) => {
+    if (pool.waiting.filter((w) => w.caller === caller).length >= rules.waitingPerCaller) {
+      return reject(new PdfWorkerError('busy'));
+    }
+    const entry = {
+      caller,
+      grant: () => {
+        clearTimeout(timer);
+        pool.active++;
+        pool.running.add(caller);
+        let released = false;
+        resolve(() => {
+          if (released) return;
+          released = true;
+          pool.active--;
+          pool.running.delete(caller);
+          admitLaneWaiting(lane);
+        });
+      },
+    };
+    const timer = setTimeout(() => {
+      const at = pool.waiting.indexOf(entry);
+      if (at >= 0) pool.waiting.splice(at, 1);
+      reject(new PdfWorkerError('busy'));
+    }, queueMs);
+    pool.waiting.push(entry);
+    admitLaneWaiting(lane);
+  });
+}
+
+function forkChild(entry: PdfWorkerEntry, heapMb: number): ChildProcess {
+  return fork(entry.file, [], {
+    execArgv: pdfWorkerExecArgv(entry, heapMb),
+    env: pdfWorkerChildEnv() as NodeJS.ProcessEnv,
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    serialization: 'advanced',
+  });
+}
+
+type Unrefable = { ref?: () => void; unref?: () => void } | null | undefined;
+
+/** Let this process exit (or not) while `child` is alive: the child, its IPC channel and its pipes. */
+function holdOpen(child: ChildProcess, hold: boolean): void {
+  const handles: Unrefable[] = [child, child.channel as Unrefable, child.stdout as Unrefable, child.stderr as Unrefable];
+  for (const handle of handles) {
+    if (hold) handle?.ref?.();
+    else handle?.unref?.();
+  }
+}
+
+/**
+ * Start the lane's waiting child, unless it has one. It is the same child a
+ * job would fork, stopped at `ready`; it never keeps this process alive, and
+ * it exits with it (the child ends when its IPC channel closes).
+ */
+function prewarmLane(lane: PdfWorkerLane, entry: PdfWorkerEntry, heapMb: number): void {
+  const pool = lanePool(lane);
+  if (pool.standby && !pool.standby.dead) return;
+  let child: ChildProcess;
+  try {
+    child = forkChild(entry, heapMb);
+  } catch {
+    return; // the next job forks its own, and reports why it cannot
+  }
+  holdOpen(child, false);
+  child.stdout?.resume();
+  child.stderr?.resume();
+  const gone = () => {
+    standby.dead = true;
+    clearTimeout(standby.idle);
+    if (pool.standby === standby) pool.standby = null;
+  };
+  const onMessage = (raw: unknown) => {
+    if (parseChildMessage(raw)?.t === 'ready') standby.ready = true;
+    else if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  };
+  const standby: Standby = {
+    child,
+    ready: false,
+    dead: false,
+    idle: setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }, PDF_WORKER_STANDBY_IDLE_MS),
+    detach: () => {
+      child.off('message', onMessage);
+      child.off('exit', gone);
+      child.off('error', gone);
+      child.off('disconnect', gone);
+    },
+  };
+  standby.idle.unref?.();
+  child.on('message', onMessage);
+  child.on('exit', gone);
+  child.on('error', gone);
+  child.on('disconnect', gone);
+  pool.standby = standby;
+}
+
+/** The lane's waiting child, if it is started and ready: now the caller's, to run one job. */
+function takeStandby(lane: PdfWorkerLane): ChildProcess | null {
+  const pool = lanePool(lane);
+  const standby = pool.standby;
+  if (!standby || standby.dead || !standby.ready || !standby.child.connected) return null;
+  pool.standby = null;
+  clearTimeout(standby.idle);
+  standby.detach();
+  holdOpen(standby.child, true);
+  return standby.child;
+}
+
+/** A lane's state (tests and diagnostics). */
+export function pdfWorkerLaneState(lane: PdfWorkerLane): { active: number; waiting: number; standbyPid: number | null } {
+  const pool = lanePool(lane);
+  const standby = pool.standby;
+  return {
+    active: pool.active,
+    waiting: pool.waiting.length,
+    standbyPid: standby && !standby.dead && standby.ready ? (standby.child.pid ?? null) : null,
+  };
+}
+
 // ─── Child flags ────────────────────────────────────────────────────────
 
 /** Node's permission-model flag for the running Node, or null if it has none. */
@@ -220,9 +423,22 @@ export async function runPdfJob<K extends PdfJobKind>(
   }
   const entry = resolvePdfWorkerEntry();
   if (!entry) throw new PdfWorkerError('unavailable');
-  const release = await acquireSlot(opts.queueMs ?? pdfWorkerQueueMs());
+  const lane = opts.lane;
+  if (!lane) {
+    const release = await acquireSlot(opts.queueMs ?? pdfWorkerQueueMs());
+    try {
+      return (await runInChild(entry, kind, input, opts)) as PdfJobOutput<K>;
+    } finally {
+      release();
+    }
+  }
+  const release = await acquireLaneSlot(lane, opts.caller ?? '', opts.queueMs ?? pdfWorkerQueueMs());
   try {
-    return (await runInChild(entry, kind, input, opts)) as PdfJobOutput<K>;
+    const heapMb = opts.heapMb ?? positiveInt('PDF_WORKER_HEAP_MB', DEFAULT_PDF_WORKER_HEAP_MB);
+    const started = PDF_WORKER_LANES[lane].warm ? takeStandby(lane) : null;
+    // The next job's child starts now, while this one runs.
+    if (PDF_WORKER_LANES[lane].warm) prewarmLane(lane, entry, heapMb);
+    return (await runInChild(entry, kind, input, opts, started ?? undefined)) as PdfJobOutput<K>;
   } finally {
     release();
   }
@@ -261,7 +477,18 @@ type Outcome =
 
 type SendResult = 'sent' | 'closed' | 'unsendable';
 
-function runInChild(entry: PdfWorkerEntry, kind: PdfJobKind, input: unknown, opts: RunPdfJobOptions): Promise<unknown> {
+/**
+ * Run one job in a child and end it. `started`: a child already forked and
+ * past `ready` (a lane's waiting child), which gets the job at once; the
+ * time limit then counts from here.
+ */
+function runInChild(
+  entry: PdfWorkerEntry,
+  kind: PdfJobKind,
+  input: unknown,
+  opts: RunPdfJobOptions,
+  started?: ChildProcess,
+): Promise<unknown> {
   const timeoutMs = opts.timeoutMs ?? defaultTimeoutMs(kind);
   const heapMb = opts.heapMb ?? positiveInt('PDF_WORKER_HEAP_MB', DEFAULT_PDF_WORKER_HEAP_MB);
   const ask = askWith(opts);
@@ -269,12 +496,7 @@ function runInChild(entry: PdfWorkerEntry, kind: PdfJobKind, input: unknown, opt
   return new Promise((resolve, reject) => {
     let child: ChildProcess;
     try {
-      child = fork(entry.file, [], {
-        execArgv: pdfWorkerExecArgv(entry, heapMb),
-        env: pdfWorkerChildEnv() as NodeJS.ProcessEnv,
-        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-        serialization: 'advanced',
-      });
+      child = started ?? forkChild(entry, heapMb);
     } catch (err) {
       getLogger().error(
         { kind, reason: 'unavailable', err: err instanceof Error ? err.message : String(err) },
@@ -379,6 +601,15 @@ function runInChild(entry: PdfWorkerEntry, kind: PdfJobKind, input: unknown, opt
     // 'close' fires after exit and after stdio is drained, so the stderr
     // tail is complete when the exit is classified.
     child.on('close', (code: number | null, signal: NodeJS.Signals | null) => finish(code, signal));
+
+    if (started) {
+      // Already past `ready`: the job goes now. A child that died while it
+      // waited fails the send, and the exit that follows reports it.
+      ready = true;
+      jobSent = true;
+      if (started.exitCode !== null || started.signalCode !== null) finish(started.exitCode, started.signalCode);
+      else if (trySend({ t: 'job', kind, input }) !== 'sent') failWorker('crashed', 'the job could not be sent');
+    }
 
     function finish(code: number | null, signal: NodeJS.Signals | null): void {
       if (settled) return;
