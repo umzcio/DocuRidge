@@ -240,6 +240,15 @@ const Schema = z.object({
    */
   SEAL_MAX_IMAGE_BYTES: z.coerce.number().int().positive().default(33554432),
   ENVELOPE_MAX_FIELDS: z.coerce.number().int().positive().default(2000),
+  /**
+   * The seal ceiling on an envelope's audit chain, in events and in measured
+   * bytes. Read directly by `src/lib/audit/chain-budget.ts`, which takes a
+   * value only when it is above the default: the ceiling can be raised (to
+   * seal an oversize chain without collecting its signatures again), never
+   * lowered.
+   */
+  AUDIT_CHAIN_SEAL_MAX_EVENTS: z.coerce.number().int().positive().default(10000),
+  AUDIT_CHAIN_SEAL_MAX_BYTES: z.coerce.number().int().positive().default(33554432),
   ENVELOPE_MAX_FIELDS_PER_PAGE: z.coerce.number().int().positive().default(200),
   /** One recipient's fields with a validation pattern. Read directly by `src/lib/envelopes/field-caps.ts`. */
   ENVELOPE_MAX_PATTERN_FIELDS_PER_RECIPIENT: z.coerce.number().int().positive().default(200),

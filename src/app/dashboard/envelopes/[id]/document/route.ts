@@ -3,6 +3,7 @@ import { getSession } from '@/lib/auth/session';
 import { getEnvelopeForOwner } from '@/lib/envelopes/service';
 import {
   documentRefusalResponse,
+  downloadNotRecordedStatus,
   isHeadRequest,
   serveCanonicalDocument,
   serveStoredPdf,
@@ -22,9 +23,13 @@ import { checkRateLimit } from '@/lib/ratelimit';
  * (what signers saw). Pass ?upload=1 for the bytes as uploaded, sealed or
  * not; that download is recorded as `envelope.downloaded` with
  * `variant: 'original'` (ordinary previews are not recorded), so it is
- * rate-limited per user and envelope, and the chain records a fixed number
- * of downloads per user (`REPEAT_BUDGETS`, audit/chain-budget.ts): the file
- * is still served past that number, the event is not added. Whichever file
+ * rate-limited per user and envelope. The chain thins that record
+ * (`EVENT_POLICY`, audit/chain-budget.ts): a user's first download of each
+ * upload is always recorded, and a repeat when their last recorded download
+ * of the same upload is older than a window that starts at an hour and
+ * widens to a day; a repeat in between is served and adds no event. A first
+ * download the chain cannot record (an unsealed chain down to the room it
+ * keeps for signers) is answered 409, not served. Whichever file
  * it is, the request also counts against the user's `document_read` limit
  * and the process-wide limit on reads in flight, and the file is streamed
  * (documents/serve.ts).
@@ -107,6 +112,8 @@ async function respond(
   } catch (err) {
     // Not recorded, so not served; the open file and its slot are given back.
     served.body.discard();
+    const refused = downloadNotRecordedStatus(err);
+    if (refused) return new Response(refused.message, { status: refused.status });
     throw err;
   }
   return storedPdfResponse(served.body, headers);

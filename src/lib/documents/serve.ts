@@ -20,6 +20,7 @@ import { PdfWorkerError } from '../pdf-worker/runner';
 import { childLogger } from '../logger';
 import { prisma } from '../prisma';
 import { checkRateLimit } from '../ratelimit';
+import { chainRefusalMessage } from '../audit/chain-budget';
 import {
   CanonicalIntegrityError,
   CanonicalUnavailableError,
@@ -229,6 +230,18 @@ export function storedPdfHeadResponse(headers: Record<string, string>): Response
 /** The 200 response that streams `body`, with its length declared. */
 export function storedPdfResponse(body: StoredPdfBody, headers: Record<string, string>): Response {
   return new Response(body.stream, { status: 200, headers: { ...headers, 'content-length': String(body.size) } });
+}
+
+/**
+ * The answer when the audit chain refuses to record a download (a user's
+ * first of a file on an unsealed chain that keeps its remaining room for
+ * signers; audit/chain-budget.ts): the chain's own text and 409, since the
+ * file is not served unrecorded. Null for any other error, which the caller
+ * lets propagate.
+ */
+export function downloadNotRecordedStatus(err: unknown): { status: 409; message: string } | null {
+  const message = chainRefusalMessage(err);
+  return message === null ? null : { status: 409, message };
 }
 
 /** The plain-text response for a refused `serveCanonicalDocument` or `serveStoredPdf`. */

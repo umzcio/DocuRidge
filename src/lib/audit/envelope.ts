@@ -13,6 +13,7 @@ import {
   AUDIT_IP_MAX_BYTES,
   AUDIT_USER_AGENT_MAX_BYTES,
   admitEnvelopeEvent,
+  boundEventData,
   clampAuditText,
 } from './chain-budget';
 import {
@@ -443,14 +444,15 @@ function storableEventArgs(args: RecordEnvelopeEventArgs): RecordEnvelopeEventAr
     const cut = clampAuditText(v, max);
     return typeof cut === 'string' ? toStorableText(cut) : cut;
   };
-  return {
+  // Last, `data` is held to its type's size (`boundEventData`).
+  return boundEventData({
     ...args,
     actorEmail: text(args.actorEmail, AUDIT_ACTOR_TEXT_MAX_BYTES),
     actorName: text(args.actorName, AUDIT_ACTOR_TEXT_MAX_BYTES),
     ipAddress: text(args.ipAddress, AUDIT_IP_MAX_BYTES),
     userAgent: text(args.userAgent, AUDIT_USER_AGENT_MAX_BYTES),
     data: args.data ? (toStorableJson(args.data) as Record<string, unknown>) : args.data,
-  };
+  });
 }
 
 /**
@@ -639,16 +641,67 @@ async function advisoryLockKey(s: string): Promise<bigint> {
   return BigInt(`0x${hex}`) - (1n << 63n);
 }
 
+/** Verifications in flight and waiting, process-wide. */
+const verifying = { active: 0, waiting: [] as Array<() => void> };
+/** Chain verifications that run at once, and how many more may wait their turn. */
+export const CHAIN_VERIFY_CONCURRENCY = 1;
+export const CHAIN_VERIFY_MAX_WAITING = 8;
+/** Events verified between two turns of the event loop. */
+const VERIFY_YIELD_EVERY = 100;
+
+/** Too many chain verifications are already waiting: answer 503 and let the caller retry. */
+export class ChainVerifyBusyError extends Error {
+  constructor() {
+    super('The audit trail is being verified for other requests. Try again shortly.');
+    this.name = 'ChainVerifyBusyError';
+  }
+}
+
+/** A stored audit event, as verification reads it. */
+type StoredAuditEvent = Awaited<ReturnType<typeof prisma.auditEvent.findMany>>[number];
+
 /**
  * Verify the chain end-to-end for a single envelope. Returns true iff every
  * event's eventHash matches its body and prevHash, AND the chain is unbroken
  * by sequential prevHash references. Phase 4 also checks signatures.
+ *
+ * The cost is one hash and one Ed25519 verification per event, about a
+ * millisecond each in this process: some 11 s for a chain at the seal
+ * ceiling of 10,000 events, against 0.06 s for the 41 events of the longest
+ * real chain. So verifications run one at a time (CHAIN_VERIFY_CONCURRENCY),
+ * at most CHAIN_VERIFY_MAX_WAITING more wait (past that:
+ * `ChainVerifyBusyError`), and a long one gives the event loop a turn every
+ * VERIFY_YIELD_EVERY events. Pass `events` (the envelope's, in `seq` order)
+ * when the caller has read them already, so they are held in memory once.
  */
-export async function verifyEnvelopeChain(envelopeId: string): Promise<{
-  ok: boolean;
-  brokenAtSeq?: number;
-  reason?: string;
-}> {
+export async function verifyEnvelopeChain(
+  envelopeId: string,
+  events?: readonly StoredAuditEvent[],
+): Promise<{ ok: boolean; brokenAtSeq?: number; reason?: string }> {
+  if (verifying.active >= CHAIN_VERIFY_CONCURRENCY) {
+    if (verifying.waiting.length >= CHAIN_VERIFY_MAX_WAITING) throw new ChainVerifyBusyError();
+    await new Promise<void>((resolve) => verifying.waiting.push(resolve));
+  } else {
+    verifying.active++;
+  }
+  try {
+    return await verifyChain(envelopeId, events);
+  } finally {
+    // Hand the place straight to the next in line, or give it back.
+    const next = verifying.waiting.shift();
+    if (next) next();
+    else verifying.active--;
+  }
+}
+
+function eventLoopTurn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function verifyChain(
+  envelopeId: string,
+  given?: readonly StoredAuditEvent[],
+): Promise<{ ok: boolean; brokenAtSeq?: number; reason?: string }> {
   const envelope = await prisma.envelope.findUnique({
     where: { id: envelopeId },
     select: { orgId: true },
@@ -659,15 +712,17 @@ export async function verifyEnvelopeChain(envelopeId: string): Promise<{
   if (!verifier) {
     // No key registered yet — chain integrity can still be verified, just no
     // signature check. Surface a softer status.
-    return verifyChainHashesOnly(envelopeId);
+    return verifyChainHashesOnly(envelopeId, given);
   }
 
-  const events = await prisma.auditEvent.findMany({
+  const events = given ?? await prisma.auditEvent.findMany({
     where: { envelopeId },
     orderBy: { seq: 'asc' },
   });
   let prev = GENESIS_PREV_HASH;
+  let done = 0;
   for (const e of events) {
+    if (++done % VERIFY_YIELD_EVERY === 0) await eventLoopTurn();
     if (e.prevHash !== prev) {
       return { ok: false, brokenAtSeq: e.seq, reason: 'prevHash mismatch' };
     }
@@ -704,17 +759,19 @@ export async function verifyEnvelopeChain(envelopeId: string): Promise<{
   return { ok: true };
 }
 
-async function verifyChainHashesOnly(envelopeId: string): Promise<{
+async function verifyChainHashesOnly(envelopeId: string, given?: readonly StoredAuditEvent[]): Promise<{
   ok: boolean;
   brokenAtSeq?: number;
   reason?: string;
 }> {
-  const events = await prisma.auditEvent.findMany({
+  const events = given ?? await prisma.auditEvent.findMany({
     where: { envelopeId },
     orderBy: { seq: 'asc' },
   });
   let prev = GENESIS_PREV_HASH;
+  let done = 0;
   for (const e of events) {
+    if (++done % VERIFY_YIELD_EVERY === 0) await eventLoopTurn();
     if (e.prevHash !== prev) {
       return { ok: false, brokenAtSeq: e.seq, reason: 'prevHash mismatch (no key registered)' };
     }

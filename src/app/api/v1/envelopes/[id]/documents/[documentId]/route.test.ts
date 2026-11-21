@@ -34,8 +34,11 @@ vi.mock('@/lib/authz/can', () => ({
   authorize: () => undefined,
   AuthorizationError: class extends Error {},
 }));
+/** What recording the download throws, if anything. */
+const auditFailure = vi.hoisted(() => ({ error: null as Error | null }));
 vi.mock('@/lib/audit/envelope', () => ({
   recordEnvelopeEvent: async (e: unknown) => {
+    if (auditFailure.error) throw auditFailure.error;
     state.audit.push(e);
   },
 }));
@@ -66,6 +69,7 @@ function envelopeOf(id: string) {
 beforeEach(() => {
   state.rows.clear();
   state.audit.length = 0;
+  auditFailure.error = null;
   vi.mocked(runPdfJob).mockClear();
 });
 afterEach(() => {
@@ -167,4 +171,19 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
       expect(state.rows.get('dfh')!.canonicalSha256).toBeNull();
     },
   );
+
+  it('answers 409 in the JSON error shape, serving nothing, when the chain cannot record the download', async () => {
+    seedLegacyDocument(state.rows, uploadsDir, 'df1', await generatedTextFormPdf({ text: 'Alice' }));
+    state.env = envelopeOf('df1');
+    const { EnvelopeChainFullError } = await import('@/lib/audit/chain-budget');
+    auditFailure.error = new EnvelopeChainFullError('e1', 'This download cannot be recorded and is not served.');
+    for (const query of ['', '?original=1']) {
+      const res = await get(query);
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: 'This download cannot be recorded and is not served.' });
+    }
+    expect(state.audit).toHaveLength(0);
+    auditFailure.error = new Error('audit chain unavailable');
+    await expect(get()).rejects.toThrow('audit chain unavailable');
+  });
 });

@@ -5,6 +5,7 @@ import { resolveApiActor } from '@/lib/api/auth';
 import { authorize, AuthorizationError } from '@/lib/authz/can';
 import {
   CANONICAL_UNAVAILABLE_MESSAGE,
+  downloadNotRecordedStatus,
   isHeadRequest,
   serveCanonicalDocument,
   serveStoredPdf,
@@ -119,6 +120,8 @@ async function respond(req: NextRequest, { params }: RouteContext, head: boolean
   } catch (err) {
     // Not recorded, so not served; the open file and its slot are given back.
     served.body.discard();
+    const refused = downloadNotRecordedStatus(err);
+    if (refused) return NextResponse.json({ error: refused.message }, { status: refused.status });
     throw err;
   }
   childLogger({ route: 'api-document-download' }).info(

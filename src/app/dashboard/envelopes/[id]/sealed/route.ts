@@ -5,6 +5,7 @@ import { prisma } from '@/lib/prisma';
 import { authorize } from '@/lib/authz/can';
 import {
   documentRefusalResponse,
+  downloadNotRecordedStatus,
   isHeadRequest,
   serveStoredPdf,
   storedPdfHeadResponse,
@@ -72,6 +73,8 @@ async function respond(
   } catch (err) {
     // Not recorded, so not served; the open file and its slot are given back.
     served.body.discard();
+    const refused = downloadNotRecordedStatus(err);
+    if (refused) return new Response(refused.message, { status: refused.status });
     throw err;
   }
   childLogger({ route: 'envelope-sealed-download' }).info(

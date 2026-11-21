@@ -487,10 +487,11 @@ export interface CommentActionState {
 /**
  * Recipient posts a comment from inside the signing ceremony. Token-gated;
  * rate-limited per IP under the existing signing-token bucket. The comment
- * is recorded in the audit chain via the `comment.added` event, which the
- * chain takes a fixed number of times per recipient (`REPEAT_BUDGETS`): the
- * IP bucket alone bounds neither the events nor the comment rows a link
- * holder can add over time.
+ * is recorded in the audit chain via the `comment.added` event, a change
+ * the chain refuses with nothing written (`EVENT_POLICY`,
+ * audit/chain-budget.ts) once this holder of the recipient row has posted 50
+ * or the chain is at its append ceiling: the IP bucket alone bounds neither
+ * the events nor the comment rows a link holder can add over time.
  */
 export async function addCommentRecipientAction(
   _prev: CommentActionState,

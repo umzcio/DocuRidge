@@ -25,6 +25,8 @@ const state = vi.hoisted(() => ({
   rateLimit: { allowed: true, retryAfterSeconds: 60 },
   rateLimitKeys: [] as string[],
   auditFails: false,
+  /** What recording the download throws, when not the generic failure. */
+  auditError: null as Error | null,
   /** The `document_read` limiter (every stored PDF served): the calls to it, and whether it allows them. */
   limited: [] as Array<[string, string]>,
   allowed: true,
@@ -55,6 +57,7 @@ vi.mock('@/lib/auth/session', () => ({
 vi.mock('@/lib/envelopes/service', () => ({ getEnvelopeForOwner: async () => state.env }));
 vi.mock('@/lib/audit/envelope', () => ({
   recordEnvelopeEvent: async (e: unknown) => {
+    if (state.auditError) throw state.auditError;
     if (state.auditFails) throw new Error('audit chain unavailable');
     state.audit.push(e);
   },
@@ -62,6 +65,7 @@ vi.mock('@/lib/audit/envelope', () => ({
 
 const { GET, HEAD } = await import('./route');
 const { documentReadsInFlight } = await import('@/lib/documents/read-gate');
+const { EnvelopeChainFullError } = await import('@/lib/audit/chain-budget');
 
 const UNAVAILABLE = "This document can't be shown right now. Contact the sender.";
 const get = (query = '') =>
@@ -78,6 +82,7 @@ beforeEach(() => {
   state.rateLimit = { allowed: true, retryAfterSeconds: 60 };
   state.rateLimitKeys.length = 0;
   state.auditFails = false;
+  state.auditError = null;
   state.limited.length = 0;
   state.allowed = true;
 });
@@ -219,6 +224,16 @@ describe('GET /dashboard/envelopes/[id]/document', () => {
     state.env = envelopeOf('df1');
     state.auditFails = true;
     await expect(get('?upload=1')).rejects.toThrow('audit chain unavailable');
+  });
+
+  it('answers 409 with the chain\'s own text, serving nothing, when the chain cannot record the download', async () => {
+    seedLegacyDocument(state.rows, uploadsDir, 'df1', await generatedTextFormPdf({ text: 'Alice' }));
+    state.env = envelopeOf('df1');
+    state.auditError = new EnvelopeChainFullError('e1', 'This download cannot be recorded and is not served.');
+    const res = await get('?upload=1');
+    expect(res.status).toBe(409);
+    expect(await res.text()).toBe('This download cannot be recorded and is not served.');
+    expect(state.audit).toHaveLength(0);
   });
 
   it.each(['', '?original=1', '?upload=1'])(

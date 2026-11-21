@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
   env: null as Record<string, unknown> | null,
   audit: [] as unknown[],
   limited: [] as Array<[string, string]>,
+  auditError: null as Error | null,
 }));
 vi.mock('@/lib/prisma', () => ({ prisma: { envelope: { findFirst: async () => state.env } } }));
 vi.mock('@/lib/env', () => ({ getEnv: () => ({ SEALED_DIR: sealedDir, UPLOADS_DIR: sealedDir }) }));
@@ -27,6 +28,7 @@ vi.mock('@/lib/ratelimit', () => ({
 }));
 vi.mock('@/lib/audit/envelope', () => ({
   recordEnvelopeEvent: async (e: unknown) => {
+    if (state.auditError) throw state.auditError;
     state.audit.push(e);
   },
 }));
@@ -34,6 +36,7 @@ vi.mock('@/lib/logger', () => ({ childLogger: () => ({ info: vi.fn(), warn: vi.f
 
 const { GET, HEAD } = await import('./route');
 const { documentReadsInFlight } = await import('@/lib/documents/read-gate');
+const { EnvelopeChainFullError } = await import('@/lib/audit/chain-budget');
 
 const sealed = randomBytes(200_000);
 writeFileSync(join(sealedDir, 'e1.pdf'), sealed);
@@ -44,6 +47,7 @@ beforeEach(() => {
   state.env = { id: 'e1', orgId: 'orgr', createdById: 'u1', title: 'Lease 2026', sealed: { documentFile: { storagePath: 'e1.pdf' } } };
   state.audit.length = 0;
   state.limited.length = 0;
+  state.auditError = null;
 });
 afterEach(() => expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 }));
 afterAll(() => rmSync(sealedDir, { recursive: true, force: true }));
@@ -78,5 +82,18 @@ describe('GET /dashboard/envelopes/[id]/sealed', () => {
     state.env = null;
     expect((await GET(request(), params)).status).toBe(404);
     expect((await HEAD(request('HEAD'), params)).status).toBe(404);
+  });
+
+  it('answers 409, serving nothing and keeping no read slot, when the chain cannot record the download', async () => {
+    state.auditError = new EnvelopeChainFullError('e1', 'This download cannot be recorded and is not served.');
+    const res = await GET(request(), params);
+    expect(res.status).toBe(409);
+    expect(await res.text()).toBe('This download cannot be recorded and is not served.');
+  });
+
+  it('still fails on any other error from the chain, and HEAD records nothing so is not affected', async () => {
+    state.auditError = new Error('audit chain unavailable');
+    await expect(GET(request(), params)).rejects.toThrow('audit chain unavailable');
+    expect((await HEAD(request('HEAD'), params)).status).toBe(200);
   });
 });

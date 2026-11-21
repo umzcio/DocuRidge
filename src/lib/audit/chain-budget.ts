@@ -58,8 +58,9 @@ import type { EnvelopeEventType, RecordEnvelopeEventArgs } from './envelope';
  * Bytes follow from counts: every event's request text is cut to a fixed
  * byte length before it is hashed (`clampAuditText`), changes are admitted
  * against the append ceiling in bytes, and every other event's `data` has a
- * small fixed shape, so the seal ceiling in bytes is the append ceiling in
- * bytes plus the seal ceiling in events at `OTHER_EVENT_MAX_BYTES` each.
+ * small fixed shape, held to `OTHER_EVENT_MAX_BYTES` where events are made
+ * storable (`boundEventData`), so the seal ceiling in bytes is the append
+ * ceiling in bytes plus the seal ceiling in events at that size each.
  *
  * After the seal nothing depends on the chain's length, so thinned events
  * are no longer held to the thresholds: their windows alone bound them.
@@ -151,6 +152,18 @@ export const EVENT_FIXED_BYTES = 512;
  */
 export const OTHER_EVENT_MAX_BYTES = 2_560;
 /**
+ * Types that happen once per envelope and may carry free text of their own
+ * (a decline or void reason of up to 2000 characters, the documents of
+ * `envelope.sent`): held to ONCE_EVENT_MAX_BYTES each, which the reserve's
+ * slack covers eight times over.
+ */
+const ONCE_PER_ENVELOPE: ReadonlySet<EnvelopeEventType> = new Set<EnvelopeEventType>([
+  'envelope.created', 'envelope.sent', 'envelope.deleted', 'envelope.completed', 'envelope.sealed',
+  'envelope.voided_by_sender', 'envelope.expired', 'recipient.declined',
+]);
+export const ONCE_EVENT_MAX_BYTES = 16 * 1024;
+
+/**
  * No stored event is larger than this, whenever it was written: before the
  * clamps existed a User-Agent could be as long as the server's header limit
  * (16 KiB). A chain of at most this many events is therefore under the
@@ -158,6 +171,53 @@ export const OTHER_EVENT_MAX_BYTES = 2_560;
  */
 const ANY_EVENT_MAX_BYTES = 32 * 1024;
 const BYTES_UNMEASURED_UP_TO = Math.floor(CHAIN_APPEND_MAX.bytes / ANY_EVENT_MAX_BYTES);
+
+/** The most an event of `type` may measure, fixed part included; null for a change, which is measured against the append ceiling instead (and refused over ANY_EVENT_MAX_BYTES). */
+export function eventMaxBytes(type: EnvelopeEventType): number | null {
+  if (EVENT_POLICY[type].kind === 'change') return null;
+  return ONCE_PER_ENVELOPE.has(type) ? ONCE_EVENT_MAX_BYTES : OTHER_EVENT_MAX_BYTES;
+}
+
+/** The longest string anywhere inside a JSON-like value, with the path to it. */
+function longestString(value: unknown, path: Array<string | number> = []): { path: Array<string | number>; text: string } | null {
+  if (typeof value === 'string') return { path, text: value };
+  if (!value || typeof value !== 'object') return null;
+  let best: { path: Array<string | number>; text: string } | null = null;
+  for (const [key, child] of Array.isArray(value) ? value.entries() : Object.entries(value)) {
+    const found = longestString(child, [...path, key]);
+    if (found && (!best || found.text.length > best.text.length)) best = found;
+  }
+  return best;
+}
+
+/**
+ * The event with its `data` held to its type's size (`eventMaxBytes`), which
+ * the chain's byte arithmetic rests on. An event that is always recorded or
+ * thinned cannot be refused for its size without losing the record that the
+ * thing happened, so its data is cut instead: the longest string in it is
+ * shortened, again and again, until the event fits, and `truncated: true`
+ * says so. No shape recorded today comes near the size; this is what holds
+ * if one ever does. Throws only for data that is over the size with no
+ * string left to cut, which is a programming error, not input.
+ */
+export function boundEventData(args: RecordEnvelopeEventArgs): RecordEnvelopeEventArgs {
+  const max = eventMaxBytes(args.type);
+  if (max === null || !args.data) return args;
+  let over = eventTextBytes(args) + EVENT_FIXED_BYTES - max;
+  if (over <= 0) return args;
+  const data = structuredClone({ ...args.data, truncated: true }) as Record<string, unknown>;
+  for (let pass = 0; pass < 64; pass++) {
+    over = eventTextBytes({ ...args, data }) + EVENT_FIXED_BYTES - max;
+    if (over <= 0) return { ...args, data };
+    const longest = longestString(data);
+    if (!longest || longest.text.length === 0) break;
+    const keep = Math.max(0, Buffer.byteLength(longest.text, 'utf8') - over);
+    let holder: Record<string | number, unknown> = data;
+    for (const key of longest.path.slice(0, -1)) holder = holder[key] as Record<string | number, unknown>;
+    holder[longest.path.at(-1)!] = clampAuditText(longest.text, keep);
+  }
+  throw new Error(`Audit event ${args.type} carries data too large to record`);
+}
 
 /** The measured bytes of one event's free text: the same sum `envelopeChainFootprint` takes in SQL. */
 export function eventTextBytes(args: Pick<RecordEnvelopeEventArgs, 'userAgent' | 'actorEmail' | 'actorName' | 'ipAddress' | 'data'>): number {
@@ -511,6 +571,10 @@ async function admitChange(
     if ((await tx.recipient.count({ where: { envelopeId } })) > ENVELOPE_MAX_RECIPIENTS) {
       throw new EnvelopeEventBudgetError(envelopeId, type, `An envelope can have at most ${ENVELOPE_MAX_RECIPIENTS} recipients.`);
     }
+  }
+  // What lets a short chain go unmeasured: no single change is larger than this.
+  if (eventTextBytes(args) + EVENT_FIXED_BYTES > ANY_EVENT_MAX_BYTES) {
+    throw new EnvelopeChainFullError(envelopeId, 'This change is too large to record in the document\'s audit trail. Shorten the text and try again.');
   }
   if (!(await atAppendCeiling(tx, envelopeId, chainEvents, eventTextBytes(args)))) return true;
   // A signer with a required ATTACHMENT field must be able to finish: the

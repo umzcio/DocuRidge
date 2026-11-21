@@ -106,6 +106,7 @@ import {
   EnvelopeChainFullError,
   EnvelopeEventBudgetError,
   FORWARDS_PER_DAY,
+  ONCE_EVENT_MAX_BYTES,
   OTHER_EVENT_MAX_BYTES,
   SEAL_FAILED_MAX,
   THIN_STEP,
@@ -115,7 +116,9 @@ import {
   assertChainSendable,
   assertForwardAllowed,
   assertSignerReserve,
+  boundEventData,
   clampAuditText,
+  eventMaxBytes,
   eventTextBytes,
   getChainSealMax,
   signerReserveEvents,
@@ -552,7 +555,9 @@ describe('SECURITY: the room kept for signers is enough, by the caps on fields a
     expect(CHAIN_SEND_MAX.bytes).toBeLessThan(CHAIN_APPEND_MAX.bytes);
     // Bytes follow from counts: changes are measured against the append
     // ceiling, and no other event is larger than OTHER_EVENT_MAX_BYTES.
-    expect(CHAIN_APPEND_MAX.bytes + seal.events * OTHER_EVENT_MAX_BYTES).toBeLessThanOrEqual(seal.bytes);
+    // The eight once-per-envelope types may each be larger, by this much in all.
+    const onceExtra = 8 * (ONCE_EVENT_MAX_BYTES - OTHER_EVENT_MAX_BYTES);
+    expect(CHAIN_APPEND_MAX.bytes + seal.events * OTHER_EVENT_MAX_BYTES + onceExtra).toBeLessThanOrEqual(seal.bytes);
   });
 
   it('holds the largest events a signing records to OTHER_EVENT_MAX_BYTES', () => {
@@ -670,6 +675,77 @@ describe('measuring a chain before sending or sealing it', () => {
     await expect(assertChainSealable('env1')).resolves.toBeUndefined();
     vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_EVENTS', '10');
     vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_BYTES', 'nonsense');
+    expect(getChainSealMax()).toEqual(standard);
+  });
+
+});
+
+describe('SECURITY: the size the byte arithmetic gives each event is enforced where events are made storable', () => {
+  const stored = () => mocks.rows.at(-1)!;
+  const measured = (row: Record<string, unknown>) => eventTextBytes(row as never) + EVENT_FIXED_BYTES;
+
+  it('gives every type a size, or measures it as a change', () => {
+    for (const type of ENVELOPE_EVENT_TYPES) {
+      const max = eventMaxBytes(type);
+      if (EVENT_POLICY[type].kind === 'change') expect(max, type).toBeNull();
+      else expect([OTHER_EVENT_MAX_BYTES, ONCE_EVENT_MAX_BYTES], type).toContain(max);
+    }
+    expect(eventMaxBytes('recipient.field_filled')).toBe(OTHER_EVENT_MAX_BYTES);
+    expect(eventMaxBytes('recipient.declined')).toBe(ONCE_EVENT_MAX_BYTES);
+  });
+
+  it('records an event whose data is over its size, cut to fit and marked, rather than refusing a signer', async () => {
+    await record('recipient.field_filled', {
+      ...alice, userAgent: 'U'.repeat(5000),
+      data: { fieldId: 'f1', type: 'TEXT', note: 'x'.repeat(50_000), nested: { more: ['y'.repeat(9000), 'short'] } },
+    });
+    const row = stored();
+    expect(measured(row)).toBeLessThanOrEqual(OTHER_EVENT_MAX_BYTES);
+    expect(row.data).toMatchObject({ fieldId: 'f1', type: 'TEXT', truncated: true, nested: { more: [expect.any(String), 'short'] } });
+    // What is stored is what was hashed: the chain verifies.
+    expect(row.eventHash).toBe(await hashAuditEventBody({
+      envelopeId: 'env1', seq: 1, type: 'recipient.field_filled', actorUserId: null, actorRecipientId: 'r1',
+      actorEmail: 'alice@example.com', actorName: null, ipAddress: null, userAgent: row.userAgent as string,
+      data: row.data as Record<string, unknown>, prevHash: GENESIS_PREV_HASH,
+    }));
+  });
+
+  it('leaves every shape recorded today untouched', async () => {
+    const reason = '\uD83D\uDE00'.repeat(1000); // a decline reason of 2000 UTF-16 units, 4000 bytes
+    await record('recipient.declined', { ...alice, data: { reason } });
+    expect(stored().data).toEqual({ reason });
+    const upload = { fieldId: 'c'.repeat(25), recipientId: 'c'.repeat(25), filename: '\uD83D\uDE00'.repeat(128), sha256: 'f'.repeat(64), sizeBytes: 1, mimeType: 'application/pdf' };
+    await record('recipient.attachment_uploaded', { ...alice, data: upload });
+    expect(stored().data).toEqual(upload);
+    const documents = Array.from({ length: 25 }, (_, i) => ({ itemId: `${'c'.repeat(24)}${i % 10}`, canonicalSha256: 'a'.repeat(64) }));
+    await record('envelope.sent', { actorUserId: 'u1', data: { routingMode: 'PARALLEL', recipientCount: 100, documents } });
+    expect(stored().data).toEqual({ routingMode: 'PARALLEL', recipientCount: 100, documents });
+  });
+
+  it('holds a once-per-envelope event to its own, larger size', async () => {
+    await record('envelope.voided_by_sender', { actorUserId: 'u1', data: { reason: 'z'.repeat(100_000) } });
+    expect(measured(stored())).toBeLessThanOrEqual(ONCE_EVENT_MAX_BYTES);
+    expect(measured(stored())).toBeGreaterThan(ONCE_EVENT_MAX_BYTES - 64);
+    expect(stored().data).toMatchObject({ truncated: true });
+  });
+
+  it('refuses a change too large to record, writing nothing, and takes one of ordinary size', async () => {
+    await expect(record('envelope.corrected', { actorUserId: 'u1', data: { operation: 'updateMessage', before: 'a'.repeat(20_000), after: 'b'.repeat(20_000) } }))
+      .rejects.toThrow(/too large to record/);
+    expect(mocks.rows).toHaveLength(0);
+    await record('envelope.corrected', { actorUserId: 'u1', data: { operation: 'updateMessage', before: 'a'.repeat(4000), after: 'b'.repeat(4000) } });
+    expect(stored().data).toMatchObject({ before: 'a'.repeat(4000) });
+  });
+
+  it('throws, as a programming error, for data over the size with no text left to cut', () => {
+    const numbers = Array.from({ length: 2000 }, (_, i) => i);
+    expect(() => boundEventData({ envelopeId: 'env1', type: 'recipient.signed', data: { numbers } })).toThrow(/too large to record/);
+  });
+
+  it('reads an empty seal-ceiling setting as unset', () => {
+    const standard = getChainSealMax();
+    vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_EVENTS', '');
+    vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_BYTES', '');
     expect(getChainSealMax()).toEqual(standard);
   });
 });

@@ -3,11 +3,15 @@ import { redirectTo } from '@/lib/request-origin';
 import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { authorize } from '@/lib/authz/can';
-import { recordEnvelopeEvent, verifyEnvelopeChain } from '@/lib/audit/envelope';
+import { ChainVerifyBusyError, recordEnvelopeEvent, verifyEnvelopeChain } from '@/lib/audit/envelope';
 import { childLogger } from '@/lib/logger';
 import { getClientIp } from '@/lib/util';
 import { checkRateLimit } from '@/lib/ratelimit';
-import { chainRefusalMessage } from '@/lib/audit/chain-budget';
+import { chainRefusalMessage, envelopeChainFootprint, getChainSealMax } from '@/lib/audit/chain-budget';
+
+/** The answer for a chain over the seal ceiling: it is not read into this process to be exported. */
+const AUDIT_EXPORT_TOO_LARGE_MESSAGE =
+  "This document's audit trail is too large to export here. A sealed document carries its audit trail in the PDF itself; for this one, ask your administrator to raise AUDIT_CHAIN_SEAL_MAX_EVENTS and AUDIT_CHAIN_SEAL_MAX_BYTES.";
 
 /**
  * Download the per-envelope audit trail as JSON. Includes the chain head,
@@ -37,6 +41,18 @@ export async function GET(
     });
   }
 
+  // The export reads the whole chain into this process, verifies every event
+  // and serializes it all, so the chain is measured first (one aggregate
+  // query): one over the seal ceiling is not exported from here. At the
+  // ceiling the request costs about 11 s of CPU, nearly all of it signature
+  // checks, and some 150 MB while it runs (the rows, the payload, 27 MiB of
+  // JSON); `verifyEnvelopeChain` runs one at a time, process-wide.
+  const ceiling = getChainSealMax();
+  const footprint = await envelopeChainFootprint(prisma, env.id);
+  if (footprint.events > ceiling.events || footprint.bytes > ceiling.bytes) {
+    return new NextResponse(AUDIT_EXPORT_TOO_LARGE_MESSAGE, { status: 409 });
+  }
+
   const events = await prisma.auditEvent.findMany({
     where: { envelopeId: env.id },
     orderBy: { seq: 'asc' },
@@ -45,7 +61,14 @@ export async function GET(
     where: { envelopeId: env.id },
     orderBy: { signingOrder: 'asc' },
   });
-  const verification = await verifyEnvelopeChain(env.id);
+  let verification: Awaited<ReturnType<typeof verifyEnvelopeChain>>;
+  try {
+    // The rows just read, so they are held once.
+    verification = await verifyEnvelopeChain(env.id, events);
+  } catch (err) {
+    if (!(err instanceof ChainVerifyBusyError)) throw err;
+    return new NextResponse(err.message, { status: 503, headers: { 'retry-after': '30' } });
+  }
 
   const payload = {
     version: 1,

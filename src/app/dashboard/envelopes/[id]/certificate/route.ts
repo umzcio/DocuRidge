@@ -7,6 +7,7 @@ import { recordEnvelopeEvent } from '@/lib/audit/envelope';
 import { buildCompletionCertificate } from '@/lib/completion-certificate';
 import { childLogger } from '@/lib/logger';
 import { getClientIp } from '@/lib/util';
+import { downloadNotRecordedStatus } from '@/lib/documents/serve';
 
 /**
  * Download the completion package certificate: a one-page, human-readable
@@ -77,14 +78,21 @@ export async function GET(
         "<your organization's signing-key fingerprint> <sealed.pdf>. Without it the verifier reports UNTRUSTED.",
   });
 
-  await recordEnvelopeEvent({
-    envelopeId: env.id,
-    type: 'envelope.downloaded',
-    actorUserId: ctx.userId,
-    ipAddress: getClientIp(req.headers),
-    userAgent: req.headers.get('user-agent') ?? 'unknown',
-    data: { artifact: 'completion_certificate' },
-  });
+  try {
+    await recordEnvelopeEvent({
+      envelopeId: env.id,
+      type: 'envelope.downloaded',
+      actorUserId: ctx.userId,
+      ipAddress: getClientIp(req.headers),
+      userAgent: req.headers.get('user-agent') ?? 'unknown',
+      data: { artifact: 'completion_certificate' },
+    });
+  } catch (err) {
+    // Not recorded, so not served.
+    const refused = downloadNotRecordedStatus(err);
+    if (refused) return new NextResponse(refused.message, { status: refused.status });
+    throw err;
+  }
   childLogger({ route: 'envelope-certificate' }).info(
     { envelopeId: env.id, userId: ctx.userId },
     'completion certificate downloaded',
