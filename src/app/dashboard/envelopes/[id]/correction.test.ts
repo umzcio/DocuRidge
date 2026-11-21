@@ -9,6 +9,7 @@ import {
   CorrectEnvelopeSchema,
   parseExpirationInput,
   type CorrectionRecipient,
+  sealRecovery,
 } from './correction';
 
 function recip(overrides: Partial<CorrectionRecipient> = {}): CorrectionRecipient {
@@ -207,3 +208,35 @@ describe('needsSealRetry (the envelope page offers Retry sealing)', () => {
     expect(needsSealRetry({ ...base, recipients: [recip({ recipientRole: 'CC' })] })).toBe(false);
   });
 });
+
+describe('sealRecovery (what the envelope page offers when the seal is missing)', () => {
+  it('offers a retry when there is no failure on record, or one that sealing again may get past', () => {
+    expect(sealRecovery('IN_PROGRESS', null)).toEqual({ retry: true });
+    expect(sealRecovery('IN_PROGRESS', undefined)).toEqual({ retry: true });
+    for (const data of [
+      { stage: 'build', reason: 'worker_busy' },
+      { stage: 'build', reason: 'worker_timeout' },
+      { stage: 'persist', reason: 'error' },
+      // A limit an administrator can raise: retrying after that succeeds.
+      { stage: 'build', reason: 'pdf_too_complex', limit: 'seal_image_pixels' },
+      { stage: 'build', reason: 'audit_chain' },
+    ]) {
+      expect(sealRecovery('IN_PROGRESS', data), JSON.stringify(data)).toEqual({ retry: true });
+    }
+  });
+
+  it.each([
+    ['a stored image the seal cannot draw', { stage: 'build', reason: 'pdf_too_complex', limit: 'seal_image_unreadable' }],
+    ['a document the seal cannot read', { stage: 'build', reason: 'structure' }],
+    ['a stored copy the copy checks refuse', { stage: 'build', reason: 'copy_check', fault: 'draws_differently' }],
+  ])('offers no retry for %s, and says what does recover', (_what, data) => {
+    const open = sealRecovery('IN_PROGRESS', data);
+    expect(open).toEqual({ retry: false, advice: expect.stringMatching(/^Sealing again cannot fix this\. Void this envelope, then use Clone/) });
+    // A completed envelope cannot be voided: the advice must not say to.
+    const completed = sealRecovery('COMPLETED', data);
+    expect(completed.retry).toBe(false);
+    expect(!completed.retry && completed.advice).toMatch(/cannot be voided\. Use Clone/);
+    expect(!completed.retry && completed.advice).not.toMatch(/Void this envelope/);
+  });
+});
+

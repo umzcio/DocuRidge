@@ -9,7 +9,7 @@ import { Banner } from '@/components/ui/banner';
 import { VoidEnvelopeButton } from './void-button';
 import { CorrectButton } from './correct-button';
 import { CertificateButton } from './certificate-button';
-import { canCorrectEnvelope, needsSealRetry } from './correction';
+import { canCorrectEnvelope, needsSealRetry, sealRecovery } from './correction';
 import { RetrySealButton } from './retry-seal-button';
 import { SaveAsTemplateButton } from './save-template-button';
 import { SendReminderButton } from './send-reminder-button';
@@ -122,7 +122,9 @@ export default async function EnvelopeDetailPage({
     const data = lastSealFailure?.data as { message?: unknown } | null | undefined;
     return typeof data?.message === 'string' ? data.message : null;
   })();
-  const canRetrySeal = sealMissing && can(ctx, 'envelope:correct', ownerScope);
+  // Retry is offered only for a failure that sealing again can get past.
+  const recovery = sealRecovery(env.status, lastSealFailure?.data);
+  const canRetrySeal = sealMissing && recovery.retry && can(ctx, 'envelope:correct', ownerScope);
 
   // Show "Sign now" if the current user is a pending signer on this document
   // and (in sequential mode) it's their turn.
@@ -262,9 +264,11 @@ export default async function EnvelopeDetailPage({
             </p>
             {sealFailureDetail && <p>{sealFailureDetail}.</p>}
             <p>
-              {canRetrySeal
-                ? 'Retry sealing to finish it; completion emails go out once the sealed document is stored.'
-                : 'Ask the sender or an administrator to retry sealing.'}
+              {!recovery.retry
+                ? recovery.advice
+                : canRetrySeal
+                  ? 'Retry sealing to finish it; completion emails go out once the sealed document is stored.'
+                  : 'Ask the sender or an administrator to retry sealing.'}
             </p>
             {canRetrySeal && <RetrySealButton envelopeId={env.id} />}
           </div>
