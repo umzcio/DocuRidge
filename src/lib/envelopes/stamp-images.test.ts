@@ -127,6 +127,38 @@ describe('checkStampImages', () => {
     expect(runPdfJob).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['base64 interleaved with spaces', (b64: string, n: number) => b64.split('').join(' ').padEnd(n, ' ')],
+    ['an image followed by white space', (b64: string, n: number) => b64 + ' '.repeat(n - b64.length)],
+    ['one long run of base64', (_b64: string, n: number) => 'A'.repeat(n)],
+  ])('refuses a 32 MB string (%s) by its length, walking none of it', async (_what, build) => {
+    // One string just under SEAL_MAX_IMAGE_BYTES: stripped of white space first, then measured,
+    // this held the event loop a quarter of a second and the padded image was accepted.
+    const base64 = build(makePng({ width: 30, height: 30 }).toString('base64'), 32 * 1024 * 1024 - 16);
+    let longest = 0;
+    let last = performance.now();
+    const ticking = setInterval(() => {
+      const now = performance.now();
+      longest = Math.max(longest, now - last);
+      last = now;
+    }, 1);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    longest = 0;
+    const started = performance.now();
+    const result = await checkStampImages([{ stampImageBase64: base64, stampMimeType: 'image/png' }]);
+    const took = performance.now() - started;
+    clearInterval(ticking);
+    expect(result).toEqual(unreadableAt(0));
+    expect(took).toBeLessThan(50);
+    expect(longest).toBeLessThan(50);
+    expect(runPdfJob).not.toHaveBeenCalled();
+  });
+
+  it('still takes an image whose base64 is wrapped in lines, as mail and some tools write it', async () => {
+    const wrapped = makePng({ width: 30, height: 30 }).toString('base64').replace(/(.{76})/g, '$1\r\n');
+    expect(await checkStampImages([{ stampImageBase64: wrapped, stampMimeType: 'image/png' }])).toEqual({ ok: true });
+  });
+
   it('a string that is not an image never passes as a copy of one that is', async () => {
     const good = png(makePng({ width: 10, height: 10 }));
     // The same characters with one outside ASCII: another string, whatever a narrower digest would make of it.

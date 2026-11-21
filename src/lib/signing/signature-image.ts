@@ -339,6 +339,17 @@ export function checkEmbeddableImageHeader(
   return checkImage(base64, allowed, inspectEmbeddableImageHeader);
 }
 
+/**
+ * The longest string an image under the size cap can arrive as: its base64,
+ * plus one character in sixteen of white space. That is twice what MIME line
+ * wrapping adds (a CRLF every 76 characters); nothing DocuRidge's own pages
+ * send has any.
+ */
+export function maxImageBase64Length(maxBytes: number = getMaxBytes()): number {
+  const encoded = Math.ceil(maxBytes / 3) * 4;
+  return encoded + Math.ceil(encoded / 16);
+}
+
 function tooLarge(maxBytes: number, byteLength: number): SignatureImageCheck {
   const maxMb = (maxBytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, '');
   return {
@@ -354,15 +365,21 @@ function checkImage(
   allowed: readonly EmbeddableImageFormat[],
   inspect: (bytes: Uint8Array) => ImageInspection,
 ): EmbeddableImageHeaderCheck {
+  // Longer than any file under the size cap encodes to, line breaks
+  // included: refused by its length as it arrived, before anything walks it.
+  // Stripping white space first walked a string of any size (a 32 MB string
+  // of base64 and spaces held the event loop for a quarter of a second, and
+  // was then accepted).
+  const maxBytes = getMaxBytes();
+  if (base64.length > maxImageBase64Length(maxBytes)) {
+    return tooLarge(maxBytes, Math.floor((base64.length / 4) * 3));
+  }
   const cleaned = base64.replace(/\s+/g, '');
 
   if (cleaned.length === 0) {
     return EMPTY_RESULT;
   }
 
-  // Longer than any file under the size cap encodes to: refused by its
-  // length, before the shape check and the decode walk a string of any size.
-  const maxBytes = getMaxBytes();
   if (cleaned.length > Math.ceil(maxBytes / 3) * 4) {
     return tooLarge(maxBytes, Math.floor((cleaned.length / 4) * 3));
   }

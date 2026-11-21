@@ -32,6 +32,7 @@ import { createHash } from 'node:crypto';
 import { PdfWorkerError, runPdfJob } from '../pdf-worker/runner';
 import {
   IMAGE_UNREADABLE_CHECK,
+  maxImageBase64Length,
   SIGNING_IMAGES_TOO_LARGE_MESSAGE,
   checkEmbeddableImageHeader,
   getSealImageByteLimit,
@@ -71,11 +72,24 @@ export async function checkImageSet(
 ): Promise<ImageSetCheck> {
   // 1. Every copy's stored size, from the strings' lengths alone.
   const byteLimit = getSealImageByteLimit();
+  const longest = maxImageBase64Length();
   let stored = 0;
-  for (const base64 of images) {
+  let overlong = -1;
+  for (let i = 0; i < images.length; i++) {
+    const base64 = images[i];
     if (!base64) continue;
     stored += base64.length;
     if (stored > byteLimit) return { ok: false, reason: 'too_large' };
+    if (overlong < 0 && base64.length > longest) overlong = i;
+  }
+  // One string longer than any image may be is refused here, by the check
+  // that words it, before the digests below walk it in one piece.
+  if (overlong >= 0) {
+    const { bytes: _bytes, width: _width, height: _height, format: _format, ...check } = checkEmbeddableImageHeader(
+      images[overlong]!,
+      allowed,
+    );
+    return { ok: false, reason: 'unreadable', index: overlong, check: check.ok ? IMAGE_UNREADABLE_CHECK : check };
   }
 
   // 2. Identical images are one image, by digest.
