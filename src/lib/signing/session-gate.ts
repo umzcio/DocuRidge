@@ -88,6 +88,8 @@ export async function unlockSigningSession(args: {
       envelopeId,
       type: 'recipient.access_code_locked',
       actorRecipientId: recipientId,
+      // The row's current holder: the next holder's lockouts are theirs.
+      actorEmail: session.recipient.email,
       ipAddress: args.ipAddress,
       userAgent: args.userAgent,
       data: {
@@ -111,6 +113,7 @@ export async function unlockSigningSession(args: {
   await recordAccessCodeUnlock({
     envelopeId,
     recipientId,
+    recipientEmail: session.recipient.email,
     ipAddress: args.ipAddress,
     userAgent: args.userAgent,
   });

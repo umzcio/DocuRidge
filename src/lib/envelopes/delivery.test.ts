@@ -8,6 +8,8 @@ vi.mock('../prisma', () => ({ prisma: {
   envelope: { findFirst: mocks.envelopeFind },
   user: { findUnique: async () => ({ name: 'Sender' }) },
   organisation: { findUnique: async () => null },
+  // The chain's head, read before a reminder is mailed (chain-budget.ts): an empty chain.
+  auditEvent: { findFirst: async () => null },
 } }));
 vi.mock('../authz/can', () => ({ authorize: vi.fn() }));
 vi.mock('../signing/token', () => ({ mintSigningToken: async () => ({ token: 'token', jti: 'jti', expiresAt: new Date() }) }));

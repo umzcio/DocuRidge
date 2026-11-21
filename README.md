@@ -301,7 +301,7 @@ The chain is the heart of DocuRidge. Every audit event is a row:
 The sealed PDF carries:
 1. **Stamped fields** — signature images, typed cursive (rendered to PNG client-side so pdf-lib doesn't need custom font embedding), checkmarks (drawn as vector strokes because pdf-lib's standard fonts can't encode U+2713), date / text / formula values
 2. **Human-readable audit page** appended at the end with the full event timeline
-3. **Signed JSON manifest** embedded as a PDF attachment containing every event, the chain head hash, and the manifest's own ed25519 signature. Because the manifest carries the whole chain, a chain's size is bounded: repeated views, downloads and the like are recorded a fixed number of times per person, and an envelope whose chain is over the seal ceiling is refused at send or fails the seal with its own message (see [SECURITY.md](SECURITY.md) §3.6)
+3. **Signed JSON manifest** embedded as a PDF attachment containing every event, the chain head hash, and the manifest's own ed25519 signature. Because the manifest carries the whole chain, a chain's size is bounded: evidence is always recorded, repeats that add none (a reload, a second download of the same file within the hour) are thinned by actor and file, and room is kept so a signer can always finish (see [SECURITY.md](SECURITY.md) §3.6)
 4. **Document hash** bound into the chain so the sealed PDF is non-substitutable
 
 Verify any sealed PDF against the org's signing key:

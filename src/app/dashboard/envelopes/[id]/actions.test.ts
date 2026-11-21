@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   voidEnvelope: vi.fn(),
   sendReminderToNextSigner: vi.fn(),
   retryEnvelopeSealing: vi.fn(),
+  forwardsToday: 0,
   rateLimit: { allowed: true, retryAfterSeconds: 60 },
   rateLimitKeys: [] as string[],
   shareCreate: vi.fn(),
@@ -70,6 +71,9 @@ vi.mock('@/lib/prisma', () => ({
       updateMany: mocks.envelopeUpdateMany,
     },
     envelopeShare: { create: mocks.shareCreate },
+    // What bounds a forward (chain-budget.ts): the forwards of the last day, and a sealed envelope.
+    auditEvent: { count: async () => mocks.forwardsToday, findFirst: async () => null },
+    sealedDocument: { findUnique: async () => ({ id: 'sealed_1' }) },
   },
 }));
 vi.mock('@/lib/mail', () => ({ sendMail: mocks.sendMail, mayMailRecipient: mocks.mayMailRecipient }));
@@ -143,6 +147,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.rateLimit = { allowed: true, retryAfterSeconds: 60 };
   mocks.rateLimitKeys.length = 0;
+  mocks.forwardsToday = 0;
   actAs('u_owner', 'SENDER');
   mocks.envelopeFindFirst.mockImplementation(async () => inFlightEnvelope());
   mocks.txRecipientCreate.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
@@ -347,6 +352,13 @@ describe('forwardCompletedAction — recipient list', () => {
     ]);
   });
 
+  it('refuses the 21st forward of a day before a share exists or a mail goes out', async () => {
+    mocks.forwardsToday = 20;
+    const result = await forwardCompletedAction({ ok: false }, forwardForm('finance@example.com'));
+    expect(result).toEqual({ ok: false, error: expect.stringMatching(/forwarded 20 times in the last 24 hours/) });
+    expectNothingSharedOrMailed();
+  });
+
   it('names an address that is not one', async () => {
     const result = await forwardCompletedAction({ ok: false }, forwardForm('finance@example.com, hr.example.com'));
     expect(result).toEqual({ ok: false, error: '"hr.example.com" is not a valid email address.' });
@@ -485,12 +497,12 @@ describe('retrySealingAction — each attempt is a full seal build and may appen
     return retrySealingAction({ ok: false }, data);
   };
 
-  it('runs the retry under the per-user, per-envelope audit-event limit', async () => {
+  it('runs the retry under a limit of its own, per user and envelope, which downloads and comments do not spend', async () => {
     mocks.retryEnvelopeSealing.mockResolvedValue('sealed');
 
     await expect(retry()).resolves.toMatchObject({ ok: true });
 
-    expect(mocks.rateLimitKeys).toEqual(['envelope_event u_owner:env_1']);
+    expect(mocks.rateLimitKeys).toEqual(['seal_retry u_owner:env_1']);
     expect(mocks.retryEnvelopeSealing).toHaveBeenCalledOnce();
   });
 

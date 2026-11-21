@@ -29,6 +29,7 @@ vi.mock('@/lib/ratelimit', () => ({
 }));
 
 import { GET } from './route';
+import { EnvelopeChainFullError } from '@/lib/audit/chain-budget';
 
 const get = () =>
   GET(new Request('https://docs.example.edu/dashboard/envelopes/env1/audit.json') as never, {
@@ -56,5 +57,17 @@ describe('GET audit.json', () => {
     expect(limited.status).toBe(429);
     expect(limited.headers.get('retry-after')).toBe('42');
     expect(mocks.recordEnvelopeEvent).not.toHaveBeenCalled();
+  });
+
+  it('answers 409, serving nothing, when the chain cannot record the export', async () => {
+    mocks.recordEnvelopeEvent.mockRejectedValueOnce(new EnvelopeChainFullError('env1', 'This download cannot be recorded and is not served.'));
+    const res = await get();
+    expect(res.status).toBe(409);
+    expect(await res.text()).toBe('This download cannot be recorded and is not served.');
+  });
+
+  it('still fails on any other error', async () => {
+    mocks.recordEnvelopeEvent.mockRejectedValueOnce(new Error('database is down'));
+    await expect(get()).rejects.toThrow('database is down');
   });
 });

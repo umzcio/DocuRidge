@@ -27,6 +27,8 @@ export type Action =
   | 'document_read'
   /** Dashboard requests that append to an envelope's audit chain (audit JSON, comments), per user and envelope. */
   | 'envelope_event'
+  /** "Retry sealing" (a full seal build each), per user and envelope: its own bucket, so downloads and comments cannot hold a retry back. */
+  | 'seal_retry'
   /** Adding a webhook subscription (one name lookup each), per org. */
   | 'webhook_create';
 
@@ -48,6 +50,7 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   share_view: () => getEnv().RL_SHARE_VIEW_PER_MIN,
   document_read: () => getEnv().RL_DOCUMENT_READ_PER_MIN,
   envelope_event: () => 10,
+  seal_retry: () => 5,
   // The per-org subscription limit by default (WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG), so an admin can set an org up in one go.
   webhook_create: () => 10,
 };

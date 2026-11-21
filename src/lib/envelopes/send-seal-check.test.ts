@@ -317,10 +317,23 @@ describe('SECURITY: send refuses a draft whose audit chain could not be sealed',
     mocks.envelope = envelopeWith(['org1/ok.pdf'], {
       fields: [{ id: 'f1', recipientId: 'r1', required: true, envelopeItemId: 'item0', page: 1 }],
     });
-    // 2000 fields, each added, moved and removed once, and added again.
-    mocks.chain = { events: 8000, bytes: 8000 * 100 };
+    // 2000 fields added, and several hundred removed and added again.
+    mocks.chain = { events: 2900, bytes: 2900 * 700 };
     mocks.commit.mockRejectedValueOnce(new Error('stop at the commit'));
 
     await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toThrow('stop at the commit');
+  });
+
+  it('refuses more recipients than the chain keeps room to record the signing of', async () => {
+    const recipients = Array.from({ length: 101 }, (_, i) => ({
+      id: `r${i}`, email: `signer${i}@example.com`, name: `Signer ${i}`, recipientRole: 'SIGNER', signingOrder: i + 1, tokenJti: null, signatures: [],
+    }));
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], {
+      recipients,
+      fields: recipients.map((r, i) => ({ id: `f${i}`, recipientId: r.id, required: true, envelopeItemId: 'item0', page: 1 })),
+    });
+
+    await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toThrow(/at most 100 recipients/);
+    expect(mocks.commit).not.toHaveBeenCalled();
   });
 });

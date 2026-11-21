@@ -1,30 +1,46 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * The audit chain is append-only, signed per event, and read whole by the
- * seal. These tests hold the two ends of that: nobody with only a signing
- * link, a share link or read access can grow one envelope's chain without
- * bound, and a chain that is too large anyway is refused by one aggregate
+ * seal. These tests hold three things about it: evidence is always recorded
+ * and only repeats that add none are thinned; nobody can grow one
+ * envelope's chain past what its seal can carry, while a signer can always
+ * finish; and a chain that is too large anyway is refused by one aggregate
  * query before any of it is loaded.
+ *
+ * The database is an in-memory stand-in here (its filters re-implemented
+ * below). chain-budget.integration.test.ts runs the same queries, and the
+ * chain lock, against a real Postgres.
  */
 
-type Row = Record<string, unknown> & { seq: number; type: string };
+type Row = Record<string, unknown> & { seq: number; type: string; createdAt: Date };
 
 const mocks = vi.hoisted(() => ({
-  rows: [] as Array<Record<string, unknown> & { seq: number; type: string }>,
-  /** Added to what the footprint query reports, to stand in for a chain too large to build in a test. */
-  extra: { events: 0, bytes: 0 },
+  rows: [] as Array<Record<string, unknown> & { seq: number; type: string; createdAt: Date }>,
+  /** Added to the bytes the footprint query reports. */
+  extraBytes: 0,
+  footprintQueries: 0,
+  recipients: 1,
+  sealed: false,
 }));
+
+function matchesData(data: unknown, cond: { path?: string[]; equals: unknown }): boolean {
+  if (!cond.path) return data === null || data === undefined; // `equals: Prisma.AnyNull`
+  return (data as Record<string, unknown> | null)?.[cond.path[0]!] === cond.equals;
+}
 
 function matches(row: Row, where: Record<string, unknown>): boolean {
   for (const [key, want] of Object.entries(where)) {
     if (key === 'OR') {
       if (!(want as Array<Record<string, unknown>>).some((w) => matches(row, w))) return false;
+    } else if (key === 'AND') {
+      if (!(want as Array<Record<string, unknown>>).every((w) => matches(row, w))) return false;
     } else if (key === 'data') {
-      const { path, equals } = want as { path: string[]; equals: unknown };
-      if ((row.data as Record<string, unknown> | null)?.[path[0]!] !== equals) return false;
-    } else if (key === 'seq' && typeof want === 'object' && want !== null) {
-      if (!(row.seq > (want as { gt: number }).gt)) return false;
+      if (!matchesData(row.data, want as { path?: string[]; equals: unknown })) return false;
+    } else if (want && typeof want === 'object' && 'gt' in want) {
+      const gt = (want as { gt: number | Date }).gt;
+      const have = row[key] as number | Date;
+      if (!(Number(have) > Number(gt))) return false;
     } else if (row[key] !== want) {
       return false;
     }
@@ -34,25 +50,34 @@ function matches(row: Row, where: Record<string, unknown>): boolean {
 
 vi.mock('../prisma', () => {
   const text = (v: unknown) => (typeof v === 'string' ? Buffer.byteLength(v) : 0);
+  const select = (where: Record<string, unknown>) => mocks.rows.filter((r) => matches(r, where));
   const tx = {
     $executeRaw: async () => 0,
     $queryRaw: async (strings: TemplateStringsArray) => {
       // The seal-fence check reads "envelope"; the footprint reads "audit_event".
       if (!strings.join('').includes('"audit_event"')) return [];
+      mocks.footprintQueries += 1;
       const bytes = mocks.rows.reduce(
         (n, r) => n + text(r.userAgent) + text(r.actorEmail) + text(r.actorName) + text(r.ipAddress)
           + (r.data ? Buffer.byteLength(JSON.stringify(r.data)) : 0),
         0,
       );
-      return [{ events: mocks.rows.length + mocks.extra.events, bytes: bytes + mocks.extra.bytes }];
+      // A seeded head row stands for a chain as long as its `seq`.
+      return [{ events: mocks.rows.at(-1)?.seq ?? 0, bytes: bytes + mocks.extraBytes }];
     },
     envelope: { findUnique: async () => ({ orgId: 'org1' }) },
+    recipient: { count: async () => mocks.recipients },
+    sealedDocument: { findUnique: async () => (mocks.sealed ? { id: 'sealed1' } : null) },
     auditEvent: {
-      findFirst: async ({ where }: { where: Record<string, unknown> }) =>
-        [...mocks.rows].reverse().find((r) => matches(r, where)) ?? null,
-      count: async ({ where }: { where: Record<string, unknown> }) => mocks.rows.filter((r) => matches(r, where)).length,
+      findFirst: async ({ where }: { where: Record<string, unknown> }) => select(where).at(-1) ?? null,
+      count: async ({ where }: { where: Record<string, unknown> }) => select(where).length,
+      aggregate: async ({ where }: { where: Record<string, unknown> }) => {
+        const found = select(where);
+        return { _count: { _all: found.length }, _max: { createdAt: found.at(-1)?.createdAt ?? null } };
+      },
       create: async ({ data }: { data: Row }) => {
-        mocks.rows.push({ ...data, data: (data.data as unknown) ?? null });
+        const plain = data.data && Object.getPrototypeOf(data.data) === Object.prototype ? data.data : null;
+        mocks.rows.push({ ...data, data: plain, createdAt: data.createdAt ?? new Date() });
         return data;
       },
     },
@@ -65,226 +90,586 @@ vi.mock('../crypto/org-key', () => ({
 }));
 vi.mock('../webhooks/dispatch', () => ({ dispatchWebhooks: vi.fn() }));
 
-import { recordEnvelopeEvent, type RecordEnvelopeEventArgs } from './envelope';
+import { ENVELOPE_EVENT_TYPES, recordEnvelopeEvent, type EnvelopeEventType, type RecordEnvelopeEventArgs } from './envelope';
 import { GENESIS_PREV_HASH, hashAuditEventBody } from './canonical';
 import {
+  AUDIT_ACTOR_TEXT_MAX_BYTES,
+  AUDIT_IP_MAX_BYTES,
+  AUDIT_USER_AGENT_MAX_BYTES,
   AuditChainTooLargeError,
   CHAIN_APPEND_MAX,
-  CHAIN_SEAL_MAX,
   CHAIN_SEND_MAX,
+  CHAIN_SIGNER_FLOOR,
+  ENVELOPE_MAX_RECIPIENTS,
+  EVENT_FIXED_BYTES,
+  EVENT_POLICY,
   EnvelopeChainFullError,
   EnvelopeEventBudgetError,
-  REPEAT_BUDGETS,
+  FORWARDS_PER_DAY,
+  OTHER_EVENT_MAX_BYTES,
+  SEAL_FAILED_MAX,
+  THIN_STEP,
+  SignerReserveError,
+  assertChainOpenForChange,
   assertChainSealable,
   assertChainSendable,
+  assertForwardAllowed,
+  assertSignerReserve,
+  clampAuditText,
+  eventTextBytes,
+  getChainSealMax,
+  signerReserveEvents,
+  thinWindowMs,
 } from './chain-budget';
-import { USER_AGENT_MAX_LENGTH } from '../util';
+import { DEFAULT_ENVELOPE_MAX_FIELDS } from '../envelopes/field-caps';
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const START = new Date('2026-01-05T09:00:00.000Z').getTime();
 
 const ofType = (type: string) => mocks.rows.filter((r) => r.type === type);
-const opened = (over: Partial<RecordEnvelopeEventArgs> = {}): RecordEnvelopeEventArgs => ({
-  envelopeId: 'env1', type: 'recipient.opened', actorRecipientId: 'r1', ipAddress: '203.0.113.9', userAgent: 'Mozilla/5.0', ...over,
-});
+const record = (type: EnvelopeEventType, over: Partial<RecordEnvelopeEventArgs> = {}) =>
+  recordEnvelopeEvent({ envelopeId: 'env1', type, ...over });
+const alice = { actorRecipientId: 'r1', actorEmail: 'alice@example.com' };
+const opened = (over: Partial<RecordEnvelopeEventArgs> = {}) =>
+  record('recipient.opened', { ...alice, ipAddress: '203.0.113.9', userAgent: 'Mozilla/5.0', ...over });
+const advance = (ms: number) => vi.setSystemTime(Date.now() + ms);
+/** Make the chain `events` long without building it: one head row carrying that `seq`. */
+function seedChain(events: number) {
+  mocks.rows.push({
+    envelopeId: 'env1', seq: events, type: 'envelope.field_added', eventHash: 'seed', prevHash: 'x',
+    actorUserId: 'u0', actorRecipientId: null, data: null, createdAt: new Date(Date.now() - 365 * DAY),
+  });
+}
+/** The longest gap between consecutive recorded events of a type, and from the last to now. */
+function longestSilence(type: string): number {
+  const times = [...ofType(type).map((r) => r.createdAt.getTime()), Date.now()];
+  return Math.max(...times.slice(1).map((t, i) => t - times[i]!));
+}
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(START);
   mocks.rows.length = 0;
-  mocks.extra = { events: 0, bytes: 0 };
+  mocks.extraBytes = 0;
+  mocks.footprintQueries = 0;
+  mocks.recipients = 1;
+  mocks.sealed = false;
+  vi.unstubAllEnvs();
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('every event type has a decision', () => {
+  /** Changing a type's kind, or adding a type, is a decision: it has to be made here too. */
+  const KINDS: Record<EnvelopeEventType, 'always' | 'reserved' | 'change' | 'thinned'> = {
+    'envelope.created': 'always',
+    'envelope.field_added': 'always',
+    'envelope.field_removed': 'always',
+    'envelope.field_updated': 'always',
+    'envelope.recipient_added': 'always',
+    'envelope.recipient_removed': 'always',
+    'envelope.recipient_updated': 'always',
+    'envelope.sent': 'always',
+    'envelope.deleted': 'always',
+    'envelope.forwarded': 'always',
+    'template.public_form_changed': 'always',
+    'envelope.completed': 'reserved',
+    'envelope.sealed': 'reserved',
+    'envelope.voided_by_sender': 'reserved',
+    'envelope.expired': 'reserved',
+    'envelope.seal_failed': 'reserved',
+    'envelope.advanced': 'reserved',
+    'email.sent': 'reserved',
+    'email.failed': 'reserved',
+    'recipient.consent_given': 'reserved',
+    'recipient.field_filled': 'reserved',
+    'recipient.signed': 'reserved',
+    'recipient.declined': 'reserved',
+    'recipient.skipped_by_condition': 'reserved',
+    'envelope.corrected': 'change',
+    'comment.added': 'change',
+    'recipient.reassigned': 'change',
+    'recipient.attachment_uploaded': 'change',
+    'recipient.opened': 'thinned',
+    'recipient.access_code_unlocked': 'thinned',
+    'recipient.access_code_locked': 'thinned',
+    'envelope.viewed_by_sender': 'thinned',
+    'envelope.downloaded': 'thinned',
+    'envelope.verified': 'thinned',
+    'envelope.cloned': 'thinned',
+    'envelope.share_viewed': 'thinned',
+  };
+
+  it('has exactly one policy per type, each with its bound stated', () => {
+    expect(Object.keys(EVENT_POLICY).sort()).toEqual([...ENVELOPE_EVENT_TYPES].sort());
+    expect(new Set(ENVELOPE_EVENT_TYPES).size).toBe(ENVELOPE_EVENT_TYPES.length);
+    for (const type of ENVELOPE_EVENT_TYPES) expect(EVENT_POLICY[type].bound.length, type).toBeGreaterThan(10);
+  });
+
+  it('keeps each type the kind it was decided to be', () => {
+    const kinds = Object.fromEntries(ENVELOPE_EVENT_TYPES.map((type) => {
+      const p = EVENT_POLICY[type];
+      return [type, p.kind === 'always' && p.reserve ? 'reserved' : p.kind];
+    }));
+    expect(kinds).toEqual(KINDS);
+  });
+
+  it('never refuses a first event of a thinned type that a signer causes', () => {
+    for (const type of ENVELOPE_EVENT_TYPES) {
+      const p = EVENT_POLICY[type];
+      if (p.kind === 'thinned' && p.actor === 'recipient') expect(p.unrecordable, type).toBe('skip');
+    }
+  });
 });
 
 describe('what a request can put into one event', () => {
   it('cuts an oversized User-Agent to a fixed length before it is hashed and stored', async () => {
-    await recordEnvelopeEvent(opened({ userAgent: 'A'.repeat(16 * 1024) }));
+    await opened({ userAgent: 'A'.repeat(16 * 1024) });
     const [row] = mocks.rows;
-    expect(row!.userAgent).toBe('A'.repeat(USER_AGENT_MAX_LENGTH));
+    expect(row!.userAgent).toBe('A'.repeat(AUDIT_USER_AGENT_MAX_BYTES));
     // The hash covers the stored text, so the chain still verifies.
     const expected = await hashAuditEventBody({
       envelopeId: 'env1', seq: 1, type: 'recipient.opened', actorUserId: null, actorRecipientId: 'r1',
-      actorEmail: null, actorName: null, ipAddress: '203.0.113.9', userAgent: 'A'.repeat(USER_AGENT_MAX_LENGTH),
-      data: null, prevHash: GENESIS_PREV_HASH,
+      actorEmail: 'alice@example.com', actorName: null, ipAddress: '203.0.113.9',
+      userAgent: 'A'.repeat(AUDIT_USER_AGENT_MAX_BYTES), data: null, prevHash: GENESIS_PREV_HASH,
     });
     expect(row!.eventHash).toBe(expected);
   });
 
-  it('cuts the address and the actor text too, and repairs a surrogate pair cut in half', async () => {
-    await recordEnvelopeEvent(opened({
-      ipAddress: '9'.repeat(5000),
-      actorName: 'n'.repeat(5000),
-      actorEmail: 'e'.repeat(5000),
-      userAgent: 'A'.repeat(USER_AGENT_MAX_LENGTH - 1) + '😀',
-    }));
+  it('cuts by bytes, on a character boundary, whatever the characters', () => {
+    for (const text of ['é'.repeat(5000), '日本語'.repeat(3000), '😀'.repeat(2000), 'A'.repeat(511) + '😀', '\uD83D'.repeat(900)]) {
+      const cut = clampAuditText(text, 512);
+      expect(Buffer.byteLength(cut, 'utf8')).toBeLessThanOrEqual(512);
+      expect(Buffer.byteLength(cut, 'utf8')).toBeGreaterThan(512 - 4);
+      expect(text.startsWith(cut)).toBe(true);
+    }
+    expect(clampAuditText('short', 512)).toBe('short');
+    expect(clampAuditText(null, 512)).toBeNull();
+  });
+
+  it('cuts the address and the actor text too', async () => {
+    await opened({ ipAddress: '9'.repeat(5000), actorName: 'ñ'.repeat(5000), actorEmail: 'e'.repeat(5000) });
     const [row] = mocks.rows;
-    expect((row!.ipAddress as string).length).toBe(64);
-    expect((row!.actorName as string).length).toBe(320);
-    expect((row!.actorEmail as string).length).toBe(320);
-    expect(row!.userAgent).toBe('A'.repeat(USER_AGENT_MAX_LENGTH - 1) + '�');
+    expect(Buffer.byteLength(row!.ipAddress as string)).toBe(AUDIT_IP_MAX_BYTES);
+    expect(Buffer.byteLength(row!.actorName as string)).toBe(AUDIT_ACTOR_TEXT_MAX_BYTES);
+    expect(Buffer.byteLength(row!.actorEmail as string)).toBe(AUDIT_ACTOR_TEXT_MAX_BYTES);
   });
 
   it('leaves an ordinary User-Agent as sent', async () => {
     const ua = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15';
-    await recordEnvelopeEvent(opened({ userAgent: ua }));
+    await opened({ userAgent: ua });
     expect(mocks.rows[0]!.userAgent).toBe(ua);
   });
 });
 
-describe('events a link holder or reader can repeat', () => {
-  it('records a recipient\'s first views, and nothing more however often the page is reloaded', async () => {
-    for (let i = 0; i < 500; i++) await recordEnvelopeEvent(opened({ userAgent: 'B'.repeat(8192) }));
-    const max = REPEAT_BUDGETS['recipient.opened']!.max;
-    expect(ofType('recipient.opened')).toHaveLength(max);
-    const stored = mocks.rows.reduce((n, r) => n + (r.userAgent as string).length, 0);
-    expect(stored).toBe(max * USER_AGENT_MAX_LENGTH);
+describe('thinned events: the first is always recorded, a repeat when its window has passed', () => {
+  it('records one view for a reload loop, however long the header', async () => {
+    for (let i = 0; i < 500; i++) await opened({ userAgent: 'B'.repeat(8192) });
+    expect(ofType('recipient.opened')).toHaveLength(1);
+    expect(mocks.rows[0]!.userAgent).toBe('B'.repeat(AUDIT_USER_AGENT_MAX_BYTES));
   });
 
   it('keeps an unbroken chain when events are left out', async () => {
-    for (let i = 0; i < 15; i++) await recordEnvelopeEvent(opened());
-    await recordEnvelopeEvent({ envelopeId: 'env1', type: 'recipient.signed', actorRecipientId: 'r1' });
+    for (let i = 0; i < 15; i++) await opened();
+    await record('recipient.signed', alice);
     let prev = GENESIS_PREV_HASH;
     mocks.rows.forEach((r, i) => {
       expect(r.seq).toBe(i + 1);
       expect(r.prevHash).toBe(prev);
       prev = r.eventHash as string;
     });
-    expect(mocks.rows.at(-1)!.type).toBe('recipient.signed');
+    expect(mocks.rows.map((r) => r.type)).toEqual(['recipient.opened', 'recipient.signed']);
   });
 
-  it('gives each recipient a budget of their own', async () => {
-    for (let i = 0; i < 50; i++) await recordEnvelopeEvent(opened());
-    await recordEnvelopeEvent(opened({ actorRecipientId: 'r2' }));
-    expect(mocks.rows.filter((r) => r.actorRecipientId === 'r2')).toHaveLength(1);
+  it('records a signer\'s views on later days: a view an hour or more after the last recorded one', async () => {
+    await opened();
+    advance(20 * MINUTE);
+    await opened(); // the same sitting
+    advance(DAY);
+    await opened(); // the next day
+    advance(2 * DAY);
+    await opened(); // the day they sign
+    expect(ofType('recipient.opened')).toHaveLength(3);
   });
 
-  it('records the first view of the person a row is reassigned to, or replaced with', async () => {
-    for (let i = 0; i < 50; i++) await recordEnvelopeEvent(opened());
-    await recordEnvelopeEvent({ envelopeId: 'env1', type: 'recipient.reassigned', actorRecipientId: 'r1' });
-    await recordEnvelopeEvent(opened());
-    const max = REPEAT_BUDGETS['recipient.opened']!.max;
-    expect(ofType('recipient.opened')).toHaveLength(max + 1);
-    await recordEnvelopeEvent({
-      envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', actorRecipientId: 'r1',
-      data: { operation: 'replaceRecipient' },
-    });
-    await recordEnvelopeEvent(opened());
-    expect(ofType('recipient.opened')).toHaveLength(max + 2);
+  it('widens the window as a holder keeps coming, and never goes silent for longer than the longest window', async () => {
+    // A link holder loading the page every ten minutes for 90 days.
+    for (let i = 0; i < 90 * 24 * 6; i++) {
+      await opened();
+      advance(10 * MINUTE);
+    }
+    const recorded = ofType('recipient.opened').length;
+    // Hourly at first, then every 2, 4, ... hours, then weekly: far fewer than the 2160 hours.
+    expect(recorded).toBeLessThan(70);
+    expect(recorded).toBeGreaterThan(THIN_STEP * 6);
+    expect(longestSilence('recipient.opened')).toBeLessThanOrEqual(7 * DAY + 10 * MINUTE);
   });
 
-  it.each([
-    ['recipient.access_code_unlocked', { actorRecipientId: 'r1' }],
-    ['recipient.access_code_locked', { actorRecipientId: 'r1' }],
-    ['recipient.consent_given', { actorRecipientId: 'r1' }],
-    ['envelope.downloaded', { actorUserId: 'u1' }],
-    ['envelope.verified', { actorUserId: 'u1' }],
-    ['envelope.cloned', { actorUserId: 'u1' }],
-    ['envelope.share_viewed', {}],
-    ['envelope.seal_failed', {}],
-  ] as const)('stops recording %s at its budget, without failing the request', async (type, actor) => {
-    const max = REPEAT_BUDGETS[type]!.max;
-    for (let i = 0; i < max + 40; i++) await recordEnvelopeEvent({ envelopeId: 'env1', type, ...actor });
-    expect(ofType(type)).toHaveLength(max);
+  it('doubles the window every THIN_STEP recorded events, up to the longest', () => {
+    expect(thinWindowMs(0, HOUR, 7 * DAY)).toBe(HOUR);
+    expect(thinWindowMs(THIN_STEP - 1, HOUR, 7 * DAY)).toBe(HOUR);
+    expect(thinWindowMs(THIN_STEP, HOUR, 7 * DAY)).toBe(2 * HOUR);
+    expect(thinWindowMs(3 * THIN_STEP, HOUR, 7 * DAY)).toBe(8 * HOUR);
+    expect(thinWindowMs(1000 * THIN_STEP, HOUR, 7 * DAY)).toBe(7 * DAY);
   });
 
-  it('counts each dashboard user\'s downloads apart', async () => {
-    const max = REPEAT_BUDGETS['envelope.downloaded']!.max;
-    for (let i = 0; i < max + 5; i++) await recordEnvelopeEvent({ envelopeId: 'env1', type: 'envelope.downloaded', actorUserId: 'viewer' });
-    await recordEnvelopeEvent({ envelopeId: 'env1', type: 'envelope.downloaded', actorUserId: 'owner' });
-    expect(mocks.rows.filter((r) => r.actorUserId === 'owner')).toHaveLength(1);
+  it('gives each recipient, and each holder of a row, a record of their own', async () => {
+    for (let i = 0; i < 50; i++) await opened();
+    await opened({ actorRecipientId: 'r2', actorEmail: 'bob@example.com' });
+    // The row is reassigned: the same row id, another person.
+    await opened({ actorEmail: 'mallory@example.com' });
+    expect(ofType('recipient.opened').map((r) => r.actorEmail)).toEqual([
+      'alice@example.com', 'bob@example.com', 'mallory@example.com',
+    ]);
+  });
+
+  it('records every lockout of an ordinary run of wrong guesses', async () => {
+    // The lockout itself spaces them: 15 minutes, then 30, then an hour.
+    for (const wait of [0, 15 * MINUTE, 30 * MINUTE, HOUR, 2 * HOUR]) {
+      advance(wait);
+      await record('recipient.access_code_locked', { ...alice, data: { lockouts: 1 } });
+    }
+    expect(ofType('recipient.access_code_locked')).toHaveLength(5);
+  });
+
+  it.each(['recipient.access_code_unlocked', 'envelope.verified', 'envelope.cloned', 'envelope.viewed_by_sender'] as const)(
+    'thins %s per actor, without failing the request',
+    async (type) => {
+      const actor = type.startsWith('recipient.') ? alice : { actorUserId: 'u1' };
+      const other = type.startsWith('recipient.') ? { actorRecipientId: 'r2', actorEmail: 'bob@example.com' } : { actorUserId: 'u2' };
+      for (let i = 0; i < 40; i++) await record(type, actor);
+      await record(type, other);
+      expect(ofType(type)).toHaveLength(2);
+      advance(HOUR);
+      await record(type, actor);
+      expect(ofType(type)).toHaveLength(3);
+    },
+  );
+});
+
+describe('SECURITY: no actor can spend another actor\'s, or another artifact\'s, record', () => {
+  const download = (user: string, data?: Record<string, unknown>) =>
+    record('envelope.downloaded', { actorUserId: user, ...(data ? { data } : {}) });
+
+  it('records a member\'s download of the sealed PDF after any number of other downloads by the same member', async () => {
+    // Ten minutes of cheap downloads of the uploaded originals...
+    for (let i = 0; i < 100; i++) {
+      await download('viewer', { itemId: `item${i % 5}`, variant: 'original' });
+      advance(6_000);
+    }
+    expect(ofType('envelope.downloaded')).toHaveLength(5);
+    // ...then the sealed PDF, the certificate, and a canonical copy through the API.
+    await download('viewer');
+    await download('viewer', { artifact: 'completion_certificate' });
+    await download('viewer', { itemId: 'item0', variant: 'canonical' });
+    expect(ofType('envelope.downloaded')).toHaveLength(8);
+    // Another member's first download of any of them is recorded too.
+    await download('owner');
+    await download('owner', { itemId: 'item0', variant: 'original' });
+    expect(ofType('envelope.downloaded').filter((r) => r.actorUserId === 'owner')).toHaveLength(2);
+  });
+
+  it('never leaves a member\'s download of one file unrecorded for longer than a day', async () => {
+    // The sealed PDF, fetched every 20 minutes for a year.
+    for (let i = 0; i < 365 * 72; i++) {
+      await download('viewer');
+      advance(20 * MINUTE);
+    }
+    const recorded = ofType('envelope.downloaded').length;
+    expect(recorded).toBeGreaterThanOrEqual(360);
+    expect(recorded).toBeLessThan(420);
+    expect(longestSilence('envelope.downloaded')).toBeLessThanOrEqual(DAY + 20 * MINUTE);
+  });
+
+  it('records views of every share link, whatever one link\'s holder does', async () => {
+    const view = (shareId: string) => record('envelope.share_viewed', { data: { shareId, viewCount: 1 } });
+    // One link holder reloads hourly for 60 days (the page itself records at most one view an hour).
+    for (let i = 0; i < 60 * 24; i++) {
+      await view('share-a');
+      advance(HOUR);
+    }
+    const a = ofType('envelope.share_viewed').length;
+    expect(a).toBeLessThan(110);
+    expect(longestSilence('envelope.share_viewed')).toBeLessThanOrEqual(DAY + HOUR);
+    // Another link on the same envelope is recorded at once, and again the next hour.
+    await view('share-b');
+    advance(HOUR);
+    await view('share-b');
+    expect(ofType('envelope.share_viewed').length).toBe(a + 2);
+  });
+
+  it('counts a recipient\'s comments per holder, and never the sender\'s', async () => {
+    const comment = (actor: Partial<RecordEnvelopeEventArgs>) => record('comment.added', actor);
+    for (let i = 0; i < 50; i++) await comment(alice);
+    await expect(comment(alice)).rejects.toThrow(/comment limit/);
+    await comment({ actorRecipientId: 'r1', actorEmail: 'mallory@example.com' });
+    await comment({ actorRecipientId: 'r2', actorEmail: 'bob@example.com' });
+    for (let i = 0; i < 60; i++) await comment({ actorUserId: 'u1' });
+    expect(ofType('comment.added')).toHaveLength(112);
   });
 
   it('refuses a link holder\'s reassignments past the limit, until the sender replaces the recipient', async () => {
-    const reassign = () => recordEnvelopeEvent({ envelopeId: 'env1', type: 'recipient.reassigned', actorRecipientId: 'r1' });
-    const max = REPEAT_BUDGETS['recipient.reassigned']!.max;
-    for (let i = 0; i < max; i++) await reassign();
+    const reassign = () => record('recipient.reassigned', { actorRecipientId: 'r1' });
+    for (let i = 0; i < 5; i++) await reassign();
     await expect(reassign()).rejects.toBeInstanceOf(EnvelopeEventBudgetError);
-    expect(ofType('recipient.reassigned')).toHaveLength(max);
-    await recordEnvelopeEvent({
-      envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', actorRecipientId: 'r1',
-      data: { operation: 'replaceRecipient' },
-    });
+    expect(ofType('recipient.reassigned')).toHaveLength(5);
+    await record('envelope.corrected', { actorUserId: 'u1', actorRecipientId: 'r1', data: { operation: 'replaceRecipient' } });
     await reassign();
-    expect(ofType('recipient.reassigned')).toHaveLength(max + 1);
-  });
-
-  it('refuses a recipient\'s comments past the limit, and never limits the sender\'s by count', async () => {
-    const max = REPEAT_BUDGETS['comment.added']!.max;
-    const comment = (actor: Partial<RecordEnvelopeEventArgs>) => recordEnvelopeEvent({ envelopeId: 'env1', type: 'comment.added', ...actor });
-    for (let i = 0; i < max; i++) await comment({ actorRecipientId: 'r1' });
-    await expect(comment({ actorRecipientId: 'r1' })).rejects.toThrow(/comment limit/);
-    for (let i = 0; i < max + 10; i++) await comment({ actorUserId: 'u1' });
-    expect(ofType('comment.added')).toHaveLength(2 * max + 10);
-  });
-
-  it('never leaves out what a signing records', async () => {
-    for (let i = 0; i < 300; i++) {
-      await recordEnvelopeEvent({ envelopeId: 'env1', type: 'recipient.field_filled', actorRecipientId: 'r1', data: { fieldId: `f${i}` } });
-    }
-    await recordEnvelopeEvent({ envelopeId: 'env1', type: 'recipient.signed', actorRecipientId: 'r1' });
-    expect(ofType('recipient.field_filled')).toHaveLength(300);
-    expect(ofType('recipient.signed')).toHaveLength(1);
+    expect(ofType('recipient.reassigned')).toHaveLength(6);
   });
 });
 
-describe('a chain at the append ceiling', () => {
-  it.each(['envelope.corrected', 'comment.added', 'recipient.reassigned', 'recipient.attachment_uploaded'] as const)(
-    'refuses %s, writing nothing',
-    async (type) => {
-      mocks.extra.events = CHAIN_APPEND_MAX.events;
-      await expect(recordEnvelopeEvent({ envelopeId: 'env1', type, actorUserId: 'u1' })).rejects.toBeInstanceOf(EnvelopeChainFullError);
-      expect(mocks.rows).toHaveLength(0);
-    },
-  );
+describe('envelope.seal_failed: the last recorded failure is the current cause', () => {
+  const fail = (data: Record<string, unknown>) => record('envelope.seal_failed', { data });
+  const busy = { stage: 'build', reason: 'worker_busy' };
+  const pages = { stage: 'build', reason: 'too_complex', limit: 'pages', message: 'PDF has more than 2000 pages' };
 
-  it('refuses a capped change by bytes as well as by count', async () => {
-    mocks.extra.bytes = CHAIN_APPEND_MAX.bytes;
-    await expect(
-      recordEnvelopeEvent({ envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1' }),
-    ).rejects.toBeInstanceOf(EnvelopeChainFullError);
+  it('always records a failure whose cause differs from the last recorded one', async () => {
+    await fail(busy);
+    await fail(pages);
+    await fail(busy);
+    await fail({ reason: 'worker_busy', stage: 'build' }); // the same cause, keys in another order
+    expect(ofType('envelope.seal_failed').map((r) => (r.data as { reason: string }).reason)).toEqual([
+      'worker_busy', 'too_complex', 'worker_busy',
+    ]);
   });
 
-  it('still records signing, declining, voiding, completion failures and a first view', async () => {
-    mocks.extra = { events: CHAIN_SEAL_MAX.events * 5, bytes: CHAIN_SEAL_MAX.bytes * 5 };
+  it('thins the same cause repeated, and records it again once its window has passed', async () => {
+    for (let i = 0; i < 40; i++) await fail(pages);
+    expect(ofType('envelope.seal_failed')).toHaveLength(1);
+    advance(HOUR);
+    await fail(pages);
+    expect(ofType('envelope.seal_failed')).toHaveLength(2);
+  });
+
+  it('records it past the append ceiling and the signer floor, and at most SEAL_FAILED_MAX times in all', async () => {
+    seedChain(CHAIN_SIGNER_FLOOR + 10);
+    for (let i = 0; i < SEAL_FAILED_MAX + 50; i++) await fail(i % 2 ? busy : pages);
+    expect(ofType('envelope.seal_failed')).toHaveLength(SEAL_FAILED_MAX);
+  });
+});
+
+describe('an unsealed chain at the append ceiling', () => {
+  beforeEach(() => seedChain(CHAIN_APPEND_MAX.events));
+
+  it.each(['envelope.corrected', 'comment.added', 'recipient.reassigned'] as const)('refuses %s, writing nothing', async (type) => {
+    await expect(record(type, { actorUserId: 'u1' })).rejects.toBeInstanceOf(EnvelopeChainFullError);
+    expect(mocks.rows).toHaveLength(1);
+  });
+
+  it('SECURITY: still takes a signer\'s first upload to an ATTACHMENT field, and refuses a replacement', async () => {
+    const upload = (fieldId: string) => record('recipient.attachment_uploaded', { actorRecipientId: 'r1', data: { fieldId, filename: 'id.pdf' } });
+    await upload('f1');
+    await upload('f2');
+    await expect(upload('f1')).rejects.toBeInstanceOf(EnvelopeChainFullError);
+    expect(ofType('recipient.attachment_uploaded').map((r) => (r.data as { fieldId: string }).fieldId)).toEqual(['f1', 'f2']);
+  });
+
+  it('records firsts, and leaves out repeats whose window has passed', async () => {
+    await opened();
+    await record('envelope.downloaded', { actorUserId: 'u1' });
+    await record('envelope.share_viewed', { data: { shareId: 's1' } });
+    advance(2 * DAY);
+    await opened();
+    await record('envelope.downloaded', { actorUserId: 'u1' });
+    await record('envelope.share_viewed', { data: { shareId: 's1' } });
+    expect(mocks.rows.slice(1).map((r) => r.type)).toEqual(['recipient.opened', 'envelope.downloaded', 'envelope.share_viewed']);
+  });
+
+  it('refuses a reminder and a forward before they are mailed', async () => {
+    await expect(assertChainOpenForChange('env1')).rejects.toBeInstanceOf(EnvelopeChainFullError);
+    await expect(assertForwardAllowed('env1')).rejects.toBeInstanceOf(EnvelopeChainFullError);
+  });
+});
+
+describe('an unsealed chain at the signer floor', () => {
+  beforeEach(() => seedChain(CHAIN_SIGNER_FLOOR));
+
+  it('SECURITY: records everything a signer does to finish, and what ends the envelope', async () => {
     const types = [
-      'recipient.opened', 'recipient.consent_given', 'recipient.field_filled', 'recipient.signed',
-      'recipient.declined', 'envelope.voided_by_sender', 'envelope.expired', 'envelope.seal_failed', 'envelope.sealed',
+      'recipient.opened', 'recipient.access_code_unlocked', 'recipient.consent_given', 'recipient.attachment_uploaded',
+      'recipient.field_filled', 'recipient.signed', 'envelope.advanced', 'email.sent', 'envelope.seal_failed',
+      'envelope.completed', 'envelope.sealed',
     ] as const;
-    for (const type of types) await recordEnvelopeEvent({ envelopeId: 'env1', type, actorRecipientId: 'r1' });
-    expect(mocks.rows.map((r) => r.type)).toEqual([...types]);
+    for (const type of types) await record(type, { ...alice, data: { fieldId: 'f1' } });
+    expect(mocks.rows.slice(1).map((r) => r.type)).toEqual([...types]);
   });
 
-  it('takes ordinary changes on an ordinary chain', async () => {
-    for (const type of ['envelope.corrected', 'comment.added', 'recipient.attachment_uploaded'] as const) {
-      await recordEnvelopeEvent({ envelopeId: 'env1', type, actorUserId: 'u1' });
+  it('records a decline, a void and an expiry', async () => {
+    for (const type of ['recipient.declined', 'envelope.voided_by_sender', 'envelope.expired'] as const) await record(type, alice);
+    expect(mocks.rows).toHaveLength(4);
+  });
+
+  it('refuses a user\'s first download or export instead of serving it unrecorded', async () => {
+    await expect(record('envelope.downloaded', { actorUserId: 'u1', data: { itemId: 'i1', variant: 'original' } }))
+      .rejects.toThrow(/cannot be recorded and is not served/);
+    await expect(record('envelope.verified', { actorUserId: 'u1' })).rejects.toBeInstanceOf(EnvelopeChainFullError);
+    expect(mocks.rows).toHaveLength(1);
+  });
+
+  it('never refuses a clone, which is how a sender recovers such an envelope', async () => {
+    await expect(record('envelope.cloned', { actorUserId: 'u1', data: { newEnvelopeId: 'env2' } })).resolves.toBeUndefined();
+  });
+
+  it('holds a sealed envelope\'s thinned events to their windows alone', async () => {
+    mocks.sealed = true;
+    await record('envelope.downloaded', { actorUserId: 'u1' });
+    await record('envelope.share_viewed', { data: { shareId: 's1' } });
+    advance(DAY);
+    await record('envelope.downloaded', { actorUserId: 'u1' });
+    await record('envelope.share_viewed', { data: { shareId: 's1' } });
+    expect(mocks.rows).toHaveLength(5);
+    // A forward is held to its daily number only.
+    await expect(assertForwardAllowed('env1')).resolves.toBeUndefined();
+  });
+});
+
+describe('the append ceiling in bytes', () => {
+  it('does not measure a short chain: no event is large enough to matter', async () => {
+    seedChain(50);
+    await record('envelope.corrected', { actorUserId: 'u1' });
+    expect(mocks.footprintQueries).toBe(0);
+  });
+
+  it('measures a longer chain, and refuses a change that would pass the ceiling', async () => {
+    seedChain(1000);
+    await record('envelope.corrected', { actorUserId: 'u1' });
+    expect(mocks.footprintQueries).toBe(1);
+    mocks.extraBytes = CHAIN_APPEND_MAX.bytes;
+    await expect(record('envelope.corrected', { actorUserId: 'u1' })).rejects.toBeInstanceOf(EnvelopeChainFullError);
+  });
+});
+
+describe('SECURITY: the room kept for signers is enough, by the caps on fields and recipients', () => {
+  it('orders the thresholds, and keeps exactly the reserve at the caps under the default seal ceiling', () => {
+    const seal = getChainSealMax();
+    expect(CHAIN_SEND_MAX.events).toBeLessThan(CHAIN_APPEND_MAX.events);
+    expect(CHAIN_APPEND_MAX.events).toBeLessThan(CHAIN_SIGNER_FLOOR);
+    expect(CHAIN_SIGNER_FLOOR + signerReserveEvents(DEFAULT_ENVELOPE_MAX_FIELDS, ENVELOPE_MAX_RECIPIENTS)).toBe(seal.events);
+    expect(CHAIN_SEND_MAX.bytes).toBeLessThan(CHAIN_APPEND_MAX.bytes);
+    // Bytes follow from counts: changes are measured against the append
+    // ceiling, and no other event is larger than OTHER_EVENT_MAX_BYTES.
+    expect(CHAIN_APPEND_MAX.bytes + seal.events * OTHER_EVENT_MAX_BYTES).toBeLessThanOrEqual(seal.bytes);
+  });
+
+  it('holds the largest events a signing records to OTHER_EVENT_MAX_BYTES', () => {
+    const texts = {
+      userAgent: 'U'.repeat(AUDIT_USER_AGENT_MAX_BYTES), ipAddress: '9'.repeat(AUDIT_IP_MAX_BYTES),
+      actorEmail: 'e'.repeat(AUDIT_ACTOR_TEXT_MAX_BYTES), actorName: 'n'.repeat(AUDIT_ACTOR_TEXT_MAX_BYTES),
+    };
+    const cuid = 'c'.repeat(25);
+    const largest: Array<Record<string, unknown>> = [
+      { fieldId: cuid, type: 'ATTACHMENT' },
+      // A filename of 128 four-byte characters, the longest stored.
+      { fieldId: cuid, recipientId: cuid, filename: '😀'.repeat(128), sha256: 'f'.repeat(64), sizeBytes: 10_485_760, mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
+      { stage: 'persist', reason: 'copy_check', fault: 'x'.repeat(40), message: 'm'.repeat(300) },
+      { messageId: 'i'.repeat(200), refusedByAllowlist: false, reminder: true },
+      { failedAttempts: 5, lockouts: 12, lockedUntil: new Date().toISOString() },
+    ];
+    for (const data of largest) {
+      expect(eventTextBytes({ ...texts, data }) + EVENT_FIXED_BYTES).toBeLessThanOrEqual(OTHER_EVENT_MAX_BYTES);
     }
-    expect(mocks.rows).toHaveLength(3);
+  });
+
+  it('records a whole signing at the caps on a chain already at the signer floor, and stays under the seal ceiling', async () => {
+    // The worst envelope the caps allow: every field an ATTACHMENT field,
+    // every recipient behind an access code, every seal attempt failing
+    // with a new cause. Fields are spread over the recipients.
+    const fields = DEFAULT_ENVELOPE_MAX_FIELDS;
+    const recipients = ENVELOPE_MAX_RECIPIENTS;
+    seedChain(CHAIN_SIGNER_FLOOR);
+    const before = mocks.rows.length;
+    for (let r = 0; r < recipients; r++) {
+      const who = { actorRecipientId: `r${r}`, actorEmail: `signer${r}@example.com` };
+      await record('email.sent', who);
+      await record('recipient.access_code_locked', who);
+      await record('recipient.access_code_unlocked', who);
+      await record('recipient.opened', who);
+      await record('recipient.consent_given', who);
+      for (let f = r; f < fields; f += recipients) {
+        await record('recipient.attachment_uploaded', { ...who, data: { fieldId: `f${f}` } });
+        await record('recipient.field_filled', { ...who, data: { fieldId: `f${f}`, type: 'ATTACHMENT' } });
+      }
+      await record('recipient.signed', who);
+      await record('envelope.advanced', who);
+    }
+    for (let i = 0; i < SEAL_FAILED_MAX + 20; i++) await record('envelope.seal_failed', { data: { stage: 'build', reason: `cause-${i}` } });
+    await record('envelope.completed');
+    await record('envelope.sealed');
+
+    const appended = mocks.rows.length - before;
+    // Nothing a signer did was refused or left out.
+    expect(appended).toBe(2 * fields + 7 * recipients + SEAL_FAILED_MAX + 2);
+    expect(appended).toBeLessThanOrEqual(signerReserveEvents(fields, recipients));
+    expect(mocks.rows.at(-1)!.seq).toBeLessThanOrEqual(getChainSealMax().events);
+    await expect(assertChainSealable('env1')).resolves.toBeUndefined();
+  }, 60_000);
+
+  it('refuses, at send, an envelope with more recipients or fields than the room covers', () => {
+    expect(() => assertSignerReserve(DEFAULT_ENVELOPE_MAX_FIELDS, ENVELOPE_MAX_RECIPIENTS)).not.toThrow();
+    expect(() => assertSignerReserve(10, ENVELOPE_MAX_RECIPIENTS + 1)).toThrow(/at most 100 recipients/);
+    // An operator who raised ENVELOPE_MAX_FIELDS alone: refused until the seal ceiling is raised with it.
+    expect(() => assertSignerReserve(5000, 10)).toThrow(SignerReserveError);
+    vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_EVENTS', '20000');
+    expect(() => assertSignerReserve(5000, 10)).not.toThrow();
+  });
+
+  it('refuses a correction that adds a recipient past the cap, writing nothing', async () => {
+    const add = () => record('envelope.corrected', { actorUserId: 'u1', data: { operation: 'addRecipient' } });
+    mocks.recipients = ENVELOPE_MAX_RECIPIENTS;
+    await add();
+    mocks.recipients = ENVELOPE_MAX_RECIPIENTS + 1;
+    await expect(add()).rejects.toThrow(/at most 100 recipients/);
+    expect(ofType('envelope.corrected')).toHaveLength(1);
+  });
+});
+
+describe('forwards', () => {
+  it('allows FORWARDS_PER_DAY in any 24 hours, checked before the share is made', async () => {
+    mocks.sealed = true;
+    for (let i = 0; i < FORWARDS_PER_DAY; i++) {
+      await assertForwardAllowed('env1');
+      await record('envelope.forwarded', { actorUserId: 'u1' });
+    }
+    await expect(assertForwardAllowed('env1')).rejects.toThrow(/forwarded 20 times in the last 24 hours/);
+    advance(DAY + MINUTE);
+    await expect(assertForwardAllowed('env1')).resolves.toBeUndefined();
   });
 });
 
 describe('measuring a chain before sending or sealing it', () => {
   it('accepts an ordinary chain for both', async () => {
-    for (let i = 0; i < 20; i++) await recordEnvelopeEvent({ envelopeId: 'env1', type: 'envelope.field_added', actorUserId: 'u1' });
+    for (let i = 0; i < 20; i++) await record('envelope.field_added', { actorUserId: 'u1' });
     await expect(assertChainSendable('env1')).resolves.toBeUndefined();
     await expect(assertChainSealable('env1')).resolves.toBeUndefined();
   });
 
   it('refuses to send a draft whose chain is over the send ceiling', async () => {
-    mocks.extra.events = CHAIN_SEND_MAX.events + 1;
+    seedChain(CHAIN_SEND_MAX.events + 1);
     await expect(assertChainSendable('env1')).rejects.toBeInstanceOf(AuditChainTooLargeError);
-    // Still under the seal ceiling: an envelope sent before the ceilings existed seals.
     await expect(assertChainSealable('env1')).resolves.toBeUndefined();
   });
 
   it('refuses to seal a chain over the seal ceiling, by count or by bytes', async () => {
-    mocks.extra.events = CHAIN_SEAL_MAX.events + 1;
+    seedChain(getChainSealMax().events + 1);
     await expect(assertChainSealable('env1')).rejects.toMatchObject({ stage: 'seal', code: 'audit_chain_too_large' });
-    mocks.extra = { events: 10, bytes: CHAIN_SEAL_MAX.bytes };
+    mocks.rows.length = 0;
+    seedChain(10);
+    mocks.extraBytes = getChainSealMax().bytes;
     await expect(assertChainSealable('env1')).rejects.toBeInstanceOf(AuditChainTooLargeError);
   });
 
-  it('keeps the ceilings in order, with room above the append ceiling for a full signing', () => {
-    expect(CHAIN_SEND_MAX.events).toBeLessThan(CHAIN_APPEND_MAX.events);
-    expect(CHAIN_APPEND_MAX.events).toBeLessThan(CHAIN_SEAL_MAX.events);
-    expect(CHAIN_SEND_MAX.bytes).toBeLessThan(CHAIN_APPEND_MAX.bytes);
-    expect(CHAIN_APPEND_MAX.bytes).toBeLessThan(CHAIN_SEAL_MAX.bytes);
-    // One field_filled per field (ENVELOPE_MAX_FIELDS, 2000 by default) at the longest User-Agent.
-    const signing = 2000 * (512 + USER_AGENT_MAX_LENGTH + 64 + 64);
-    expect(CHAIN_SEAL_MAX.bytes - CHAIN_APPEND_MAX.bytes).toBeGreaterThan(signing);
-    expect(CHAIN_SEAL_MAX.events - CHAIN_APPEND_MAX.events).toBeGreaterThan(2000);
+  it('lets an operator raise the seal ceiling, never lower it', async () => {
+    const standard = getChainSealMax();
+    seedChain(standard.events + 500);
+    await expect(assertChainSealable('env1')).rejects.toBeInstanceOf(AuditChainTooLargeError);
+    vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_EVENTS', String(standard.events + 1000));
+    await expect(assertChainSealable('env1')).resolves.toBeUndefined();
+    vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_EVENTS', '10');
+    vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_BYTES', 'nonsense');
+    expect(getChainSealMax()).toEqual(standard);
   });
 });

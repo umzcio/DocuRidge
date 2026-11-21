@@ -13,7 +13,10 @@ import {
 } from '../audit/envelope';
 import {
   AuditChainTooLargeError,
-  CHAIN_SEAL_MAX,
+  SignerReserveError,
+  assertChainOpenForChange,
+  assertSignerReserve,
+  getChainSealMax,
   assertChainSealable,
   assertChainSendable,
   chainTooLargeMessage,
@@ -207,10 +210,14 @@ export async function sendEnvelope(args: {
   assertPatternFieldCap(env.fields.map((f) => ({ recipient: f.recipientId, pattern: fieldMetaPattern(f.meta) })));
   // The seal copies the whole audit chain into its manifest and refuses one
   // over its ceiling. A draft edited so often that its chain is already most
-  // of the way there is refused now, while nobody has signed anything.
+  // of the way there is refused now, while nobody has signed anything; so is
+  // one with more recipients, or more fields and recipients together, than
+  // the chain keeps room to record the signing of (audit/chain-budget.ts).
   try {
+    assertSignerReserve(env.fields.length, env.recipients.length);
     await assertChainSendable(env.id);
   } catch (err) {
+    if (err instanceof SignerReserveError) throw new EnvelopeNotSealableError(err.message);
     if (!(err instanceof AuditChainTooLargeError)) throw err;
     throw new EnvelopeNotSealableError(
       'This envelope has been edited too many times to be sent: its audit trail would be too large to seal. Clone it and send the copy.',
@@ -315,6 +322,12 @@ export async function sendReminderToNextSigner(args: {
   if (!nextSigner) {
     throw new Error('No pending signer to remind.');
   }
+
+  // The reminder's mail is recorded after it is sent (`email.sent`), so the
+  // chain's append ceiling is checked now: a reminder that could not be
+  // recorded is not mailed, and reminders cannot grow a sent envelope's
+  // chain into the room kept for its signers.
+  await assertChainOpenForChange(env.id);
 
   // 1-minute throttle.
   const last = nextSigner.lastReminderSentAt;
@@ -679,10 +692,11 @@ function heldBy(args: { envelopeId: string; recipientId: string; jti: string }) 
  * tokenJti: every mint site pins it, and the newest pin must win.
  *
  * The page calls this on every load, and loading it needs only the link, so
- * `recipient.opened` is one of the events the chain records a fixed number
- * of times per holder (`REPEAT_BUDGETS`, audit/chain-budget.ts): the first
- * views are in the chain, later ones only move the row's `openedAt`. This
- * still returns true for those.
+ * `recipient.opened` is one of the events the chain thins (`EVENT_POLICY`,
+ * audit/chain-budget.ts): a holder's first view is always in the chain, and
+ * a later one when their last recorded view is older than a window that
+ * starts at an hour; a reload in between only moves the row's `openedAt`.
+ * This still returns true for those.
  */
 export async function recordRecipientOpened(args: {
   envelopeId: string;
@@ -976,6 +990,8 @@ async function releaseSupersededAttachment(relativePath: string): Promise<void> 
 export async function recordAccessCodeUnlock(args: {
   envelopeId: string;
   recipientId: string;
+  /** The person the row is addressed to: who unlocked, and whose repeats the chain thins (chain-budget.ts). */
+  recipientEmail?: string;
   ipAddress: string;
   userAgent: string;
 }): Promise<void> {
@@ -983,6 +999,7 @@ export async function recordAccessCodeUnlock(args: {
     envelopeId: args.envelopeId,
     type: 'recipient.access_code_unlocked',
     actorRecipientId: args.recipientId,
+    actorEmail: args.recipientEmail,
     ipAddress: args.ipAddress,
     userAgent: args.userAgent,
   });
@@ -1800,7 +1817,14 @@ export const SEAL_FENCE_LEASE_MS =
  * build failure). Every seal goes through this; nothing else calls the build.
  */
 async function buildSealWithinChainBudget(args: Parameters<typeof buildSealedEnvelope>[0]): Promise<SealedBuild> {
-  await assertChainSealable(args.envelopeId);
+  try {
+    await assertChainSealable(args.envelopeId);
+  } catch (err) {
+    // Built with `completion`: the envelope still awaits completion, so its
+    // sender can void it. Without: it is COMPLETED, and cannot be voided.
+    if (err instanceof AuditChainTooLargeError) err.voidable = !!args.completion;
+    throw err;
+  }
   return buildSealedEnvelope(args);
 }
 
@@ -2024,7 +2048,7 @@ function sealFailureData(stage: 'build' | 'claim' | 'persist', err: unknown): Re
   // The chain itself is too large to copy into a manifest: fixed text, from
   // this process's own ceiling.
   if (err instanceof AuditChainTooLargeError) {
-    return { stage, reason: 'audit_chain', message: chainTooLargeMessage(CHAIN_SEAL_MAX) };
+    return { stage, reason: 'audit_chain', message: chainTooLargeMessage(err.max) };
   }
   return { stage, reason: 'error' };
 }
@@ -2060,8 +2084,34 @@ async function recordSealFailure(
   }
 }
 
-/** A message for the sender about why a seal attempt failed. */
-function sealFailureMessage(err: unknown): string {
+/** How to raise the seal ceiling on the audit chain, for an envelope whose signatures should not be collected again. */
+const RAISE_CHAIN_CEILING = 'ask your administrator to raise AUDIT_CHAIN_SEAL_MAX_EVENTS and AUDIT_CHAIN_SEAL_MAX_BYTES, then retry sealing';
+/**
+ * What the sender of a COMPLETED envelope without its sealed copy can do
+ * about a cause that retrying alone will not cure. It cannot be voided
+ * (`voidEnvelope` refuses a completed envelope), so the remedies that say
+ * "void" are for an envelope still awaiting completion only.
+ */
+const COMPLETED_REMEDY =
+  'This envelope is already complete, so it cannot be voided and every signature on it is kept. If the cause is a limit, your administrator can raise it and you can retry sealing; otherwise clone the envelope and collect the signatures again on the copy.';
+
+/**
+ * A message for the sender about why a seal attempt failed, and what to do.
+ * `completed`: the envelope is COMPLETED (storing its seal failed earlier),
+ * which changes the remedy.
+ */
+function sealFailureMessage(err: unknown, completed = false): string {
+  if (err instanceof AuditChainTooLargeError) {
+    // Permanent: the chain only ever grows. A clone starts a chain of its own.
+    const cause = `The final document could not be sealed: ${chainTooLargeMessage(err.max)}, which is more than a sealed document can carry.`;
+    return completed || !err.voidable
+      ? `${cause} This envelope is already complete, so it cannot be voided and every signature on it is kept: ${RAISE_CHAIN_CEILING}; or clone the envelope and collect the signatures again on the copy.`
+      : `${cause} Void the envelope, clone it and send the copy; or, to keep the signatures already collected, ${RAISE_CHAIN_CEILING}.`;
+  }
+  if (completed) {
+    const cause = sealFailureCause(err);
+    if (cause) return `The final document could not be sealed: ${cause}. ${COMPLETED_REMEDY}`;
+  }
   if (err instanceof CanonicalSealSourceError) {
     return `The final document could not be sealed: "${err.title}" could not be prepared for sealing. Void the envelope, replace the document, and send it again.`;
   }
@@ -2086,11 +2136,18 @@ function sealFailureMessage(err: unknown): string {
   if (err instanceof PdfComplexityError || err instanceof PdfDecodeLimitError) {
     return `The final document could not be sealed: ${sealLimitMessage(err)}. Ask your administrator about the PDF limits, or void the envelope and send it again with a re-saved or printed-to-PDF copy of the document.`;
   }
-  if (err instanceof AuditChainTooLargeError) {
-    // Permanent: the chain only ever grows. A clone starts a chain of its own.
-    return `The final document could not be sealed: ${chainTooLargeMessage(CHAIN_SEAL_MAX)}, which is more than a sealed document can carry. Void the envelope, clone it and send the copy.`;
-  }
   return 'The final document could not be sealed. Try again in a minute; if it keeps failing, contact your administrator.';
+}
+
+/** The cause of a seal failure that retrying will not cure, in fixed text; null for one that may pass (a busy worker, an unknown error). */
+function sealFailureCause(err: unknown): string | null {
+  if (err instanceof CanonicalSealSourceError) return `"${err.title}" could not be prepared for sealing`;
+  if (err instanceof CanonicalCopyFaultSealError) return err.message.replace(/\.$/, '');
+  if (err instanceof SealedContentStructureError) {
+    return isCopyFault(err.copyFault) ? copyFaultMessage(err.copyFault) : SEAL_STRUCTURE_MESSAGE;
+  }
+  if (err instanceof PdfComplexityError || err instanceof PdfDecodeLimitError) return sealLimitMessage(err);
+  return null;
 }
 
 /** Mail the sender (unless opted out) and every routing recipient the sealed copy's link. */
@@ -2261,10 +2318,10 @@ export async function retryEnvelopeSealing(args: {
         build = await buildSealWithinChainBudget({ envelopeId: env.id });
       } catch (err) {
         await recordSealFailure(env.id, 'build', err, events);
-        throw new Error(sealFailureMessage(err));
+        throw new Error(sealFailureMessage(err, true));
       }
       const persisted = await persistAndNotify(build, events);
-      if (persisted.outcome === 'failed') throw new Error(sealFailureMessage(persisted.error));
+      if (persisted.outcome === 'failed') throw new Error(sealFailureMessage(persisted.error, true));
       if (persisted.outcome === 'not_completed') throw new Error('This envelope is not waiting to be sealed.');
       return persisted.outcome;
     } finally {
@@ -2277,7 +2334,8 @@ export async function retryEnvelopeSealing(args: {
     throw new Error('This envelope is not waiting to be sealed.');
   }
   const { result, error } = await completeEnvelope(env.id, { actorUserId: args.ctx.userId });
-  if (result.sealFailed) throw new Error(sealFailureMessage(error));
+  // COMPLETED with `sealFailed`: the claim went through and storing the seal failed.
+  if (result.sealFailed) throw new Error(sealFailureMessage(error, result.envelopeStatus === 'COMPLETED'));
   if (result.envelopeStatus === 'COMPLETED') return 'sealed';
   // The claim lost: a concurrent retry or signature completed it first, or a
   // decline, void or expiry closed it.

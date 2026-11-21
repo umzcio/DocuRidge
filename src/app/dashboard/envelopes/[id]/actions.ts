@@ -34,6 +34,7 @@ import { prisma } from '@/lib/prisma';
 import { revalidatePath } from 'next/cache';
 import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { assertForwardAllowed, chainRefusalMessage } from '@/lib/audit/chain-budget';
 import { EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE, isEmailAddress } from '@/lib/email-address';
 
 export interface VoidActionState {
@@ -106,8 +107,9 @@ export async function sendReminderAction(
 /**
  * Seal an envelope whose signers are all done but which has no sealed
  * document (see `retryEnvelopeSealing`). Owner or ADMIN, like corrections.
- * Each attempt runs a full seal build and, when it fails, appends
- * `envelope.seal_failed`, so attempts are rate-limited per user and envelope.
+ * Each attempt runs a full seal build, so attempts are rate-limited per user
+ * and envelope, in a bucket of their own (`seal_retry`): the downloads and
+ * comments that share `envelope_event` cannot hold a retry back.
  */
 export async function retrySealingAction(
   _prev: ReminderActionState,
@@ -121,7 +123,7 @@ export async function retrySealingAction(
   const envelopeId = String(formData.get('envelopeId') ?? '').trim();
   if (!envelopeId) return { ok: false, error: 'Envelope ID is required.' };
 
-  const rl = await checkRateLimit(`${ctx.userId}:${envelopeId}`, 'envelope_event');
+  const rl = await checkRateLimit(`${ctx.userId}:${envelopeId}`, 'seal_retry');
   if (!rl.allowed) {
     return { ok: false, error: `Too many attempts. Try again in ${rl.retryAfterSeconds} seconds.` };
   }
@@ -442,6 +444,16 @@ export async function forwardCompletedAction(
     if (!mayMailRecipient(e)) {
       return { ok: false, error: `Email allowlist refused "${e}". Update MAIL_ALLOWLIST or pick a different recipient.` };
     }
+  }
+
+  // The forward is recorded after its mails went out, so what bounds
+  // `envelope.forwarded` is checked now, before the share exists.
+  try {
+    await assertForwardAllowed(env.id);
+  } catch (err) {
+    const refused = chainRefusalMessage(err);
+    if (refused) return { ok: false, error: refused };
+    throw err;
   }
 
   const token = cryptoNode.randomBytes(32).toString('base64url');

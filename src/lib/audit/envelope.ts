@@ -9,9 +9,9 @@ import {
 } from '../crypto/org-key';
 import { toStorableJson, toStorableText } from '../storable-text';
 import {
-  AUDIT_ACTOR_TEXT_MAX_LENGTH,
-  AUDIT_IP_MAX_LENGTH,
-  USER_AGENT_MAX_LENGTH,
+  AUDIT_ACTOR_TEXT_MAX_BYTES,
+  AUDIT_IP_MAX_BYTES,
+  AUDIT_USER_AGENT_MAX_BYTES,
   admitEnvelopeEvent,
   clampAuditText,
 } from './chain-budget';
@@ -38,48 +38,56 @@ export { canonicalJson } from './canonical';
  * any event breaks the hash chain.
  */
 
-export type EnvelopeEventType =
-  | 'envelope.created'
-  | 'envelope.field_added'
-  | 'envelope.field_removed'
-  | 'envelope.field_updated'
-  | 'envelope.recipient_added'
-  | 'envelope.recipient_removed'
-  | 'envelope.recipient_updated'
-  | 'envelope.sent'
-  | 'envelope.viewed_by_sender'
-  | 'email.sent'
-  | 'email.failed'
-  | 'recipient.opened'
-  | 'recipient.consent_given'
-  | 'recipient.access_code_unlocked'
-  | 'recipient.access_code_locked'
-  | 'recipient.field_filled'
+/**
+ * Every envelope event type. Each has an entry in `EVENT_POLICY`
+ * (chain-budget.ts) saying what bounds it; a type added here without one
+ * does not compile.
+ */
+export const ENVELOPE_EVENT_TYPES = [
+  'envelope.created',
+  'envelope.field_added',
+  'envelope.field_removed',
+  'envelope.field_updated',
+  'envelope.recipient_added',
+  'envelope.recipient_removed',
+  'envelope.recipient_updated',
+  'envelope.sent',
+  'envelope.viewed_by_sender',
+  'email.sent',
+  'email.failed',
+  'recipient.opened',
+  'recipient.consent_given',
+  'recipient.access_code_unlocked',
+  'recipient.access_code_locked',
+  'recipient.field_filled',
   /** A recipient uploaded (or replaced) the file for an ATTACHMENT field. */
-  | 'recipient.attachment_uploaded'
-  | 'recipient.signed'
-  | 'recipient.declined'
-  | 'recipient.skipped_by_condition'
-  | 'envelope.cloned'
-  | 'envelope.deleted'
-  | 'envelope.forwarded'
-  | 'envelope.share_viewed'
-  | 'recipient.reassigned'
-  | 'comment.added'
-  | 'envelope.advanced'
-  | 'envelope.corrected'
-  | 'envelope.completed'
-  | 'envelope.voided_by_sender'
-  | 'envelope.expired'
-  | 'envelope.sealed'
-  | 'envelope.seal_failed'
-  | 'envelope.downloaded'
-  | 'envelope.verified'
+  'recipient.attachment_uploaded',
+  'recipient.signed',
+  'recipient.declined',
+  'recipient.skipped_by_condition',
+  'envelope.cloned',
+  'envelope.deleted',
+  'envelope.forwarded',
+  'envelope.share_viewed',
+  'recipient.reassigned',
+  'comment.added',
+  'envelope.advanced',
+  'envelope.corrected',
+  'envelope.completed',
+  'envelope.voided_by_sender',
+  'envelope.expired',
+  'envelope.sealed',
+  'envelope.seal_failed',
+  'envelope.downloaded',
+  'envelope.verified',
   /**
    * A template's public form was published, rotated (re-published with a new
    * token) or withdrawn; recorded on the template row with the acting user.
    */
-  | 'template.public_form_changed';
+  'template.public_form_changed',
+] as const;
+
+export type EnvelopeEventType = (typeof ENVELOPE_EVENT_TYPES)[number];
 
 export interface RecordEnvelopeEventArgs {
   envelopeId: string;
@@ -116,13 +124,15 @@ export interface AppendedEnvelopeEvent {
  *    fence (`raiseSealFence`) refuses the append with `EnvelopeSealFencedError`;
  *    `commitWithEnvelopeEvents` then waits for the fence to lift, holding no
  *    connection, and runs the transaction again.
+ *  - Reads the chain head by `seq`, for prevHash and the chain's length.
  *  - Still under the lock, `admitEnvelopeEvent` (chain-budget.ts) decides
- *    whether the chain takes the event. One its actor has already caused as
- *    often as an envelope records (a link holder's repeated views, a
- *    reader's repeated downloads) is left out, and this returns null. A
- *    change that would grow a full chain, or that its actor has made too
- *    often, throws, failing the caller's transaction with nothing written.
- *  - Computes prevHash from the latest existing event by `seq`.
+ *    whether the chain takes the event, by its type's entry in
+ *    `EVENT_POLICY`. A repeat that adds no evidence (a link holder's view
+ *    within the window of their last recorded one, a reader's second
+ *    download of the same file within the hour) is left out, and this
+ *    returns null. A change that would grow a full chain, or that its actor
+ *    has made too often, throws, failing the caller's transaction with
+ *    nothing written.
  *  - eventHash is SHA-256 of canonical JSON of the event body + prevHash.
  *  - Every string is cut to its fixed length and made storable first (see
  *    `storableEventArgs`) so input text can never make the insert fail or
@@ -158,13 +168,14 @@ export async function appendEnvelopeEvent(
   const orgKey = signer.key;
 
   await lockChainForAppend(tx, args.envelopeId, ownSealFence);
-  if (!(await admitEnvelopeEvent(tx, args))) return null;
 
   const prior = await tx.auditEvent.findFirst({
     where: { envelopeId: args.envelopeId },
     orderBy: { seq: 'desc' },
     select: { seq: true, eventHash: true },
   });
+  // `seq` counts from 1 and nothing is ever deleted, so the head's is the chain's length.
+  if (!(await admitEnvelopeEvent(tx, args, prior?.seq ?? 0))) return null;
   const event = await chainedEvent(orgKey, prior, args);
 
   await tx.auditEvent.create({ data: eventRowData(event) });
@@ -422,7 +433,7 @@ export async function recordEnvelopeEvent(
 /**
  * The event as it is hashed, signed and stored. The request's own text (the
  * User-Agent and address headers, the actor's name and email) is cut to a
- * fixed length first, whichever route passed it: an event is kept for good
+ * fixed length in bytes first, whichever route passed it: an event is kept for good
  * and copied into the sealed manifest, so its size is not the requester's to
  * choose. Cut before being made storable, so a surrogate pair cut in half is
  * repaired, not stored.
@@ -434,10 +445,10 @@ function storableEventArgs(args: RecordEnvelopeEventArgs): RecordEnvelopeEventAr
   };
   return {
     ...args,
-    actorEmail: text(args.actorEmail, AUDIT_ACTOR_TEXT_MAX_LENGTH),
-    actorName: text(args.actorName, AUDIT_ACTOR_TEXT_MAX_LENGTH),
-    ipAddress: text(args.ipAddress, AUDIT_IP_MAX_LENGTH),
-    userAgent: text(args.userAgent, USER_AGENT_MAX_LENGTH),
+    actorEmail: text(args.actorEmail, AUDIT_ACTOR_TEXT_MAX_BYTES),
+    actorName: text(args.actorName, AUDIT_ACTOR_TEXT_MAX_BYTES),
+    ipAddress: text(args.ipAddress, AUDIT_IP_MAX_BYTES),
+    userAgent: text(args.userAgent, AUDIT_USER_AGENT_MAX_BYTES),
     data: args.data ? (toStorableJson(args.data) as Record<string, unknown>) : args.data,
   };
 }

@@ -29,6 +29,8 @@ vi.mock('../prisma', () => {
     },
     user: { findUnique: async () => ({ name: 'Sender' }) },
     organisation: { findUnique: async () => null },
+    // The chain's head, read before a reminder is mailed (chain-budget.ts): an empty chain.
+    auditEvent: { findFirst: async () => null },
   };
   return { prisma: client };
 });

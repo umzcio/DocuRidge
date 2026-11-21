@@ -7,6 +7,7 @@ import { recordEnvelopeEvent, verifyEnvelopeChain } from '@/lib/audit/envelope';
 import { childLogger } from '@/lib/logger';
 import { getClientIp } from '@/lib/util';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { chainRefusalMessage } from '@/lib/audit/chain-budget';
 
 /**
  * Download the per-envelope audit trail as JSON. Includes the chain head,
@@ -91,14 +92,21 @@ export async function GET(
     },
   };
 
-  await recordEnvelopeEvent({
-    envelopeId: env.id,
-    type: 'envelope.verified',
-    actorUserId: ctx.userId,
-    ipAddress: getClientIp(req.headers),
-    userAgent: req.headers.get('user-agent') ?? 'unknown',
-    data: { verification },
-  });
+  try {
+    await recordEnvelopeEvent({
+      envelopeId: env.id,
+      type: 'envelope.verified',
+      actorUserId: ctx.userId,
+      ipAddress: getClientIp(req.headers),
+      userAgent: req.headers.get('user-agent') ?? 'unknown',
+      data: { verification },
+    });
+  } catch (err) {
+    // A user's first export that the chain cannot record is not served.
+    const refused = chainRefusalMessage(err);
+    if (refused) return new NextResponse(refused, { status: 409 });
+    throw err;
+  }
   childLogger({ route: 'audit-json' }).info(
     { envelopeId: env.id, userId: ctx.userId, verifyOk: verification.ok },
     'audit JSON downloaded',
