@@ -55,13 +55,15 @@ export interface StoredPdfBody {
 }
 
 /** sha256 of exactly `size` bytes of the file, or null when it is shorter or longer than that. */
-async function digestOf(file: FileHandle, size: number): Promise<string | null> {
+async function digestOf(file: FileHandle, size: number, stopped: () => boolean): Promise<string | null> {
   const hash = createHash('sha256');
   const buffer = Buffer.allocUnsafe(Math.max(1, Math.min(VERIFY_CHUNK_BYTES, size)));
   let at = 0;
   while (at < size) {
     // An awaited read from the thread pool: other requests run between chunks.
     const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, size - at), at);
+    // The slot was given back (the request was aborted, or ran out of time): nothing more is hashed.
+    if (stopped()) throw new Error('The read was given up');
     if (bytesRead === 0) return null;
     hash.update(buffer.subarray(0, bytesRead));
     at += bytesRead;
@@ -91,7 +93,9 @@ export async function openStoredPdf(
     const stat = await file.stat();
     if (!stat.isFile()) throw new Error('Not a file');
     size = stat.size;
-    if (expect && (await withDocumentVerify(() => digestOf(file, size))) !== expect.sha256) {
+    const stopped = () => slot.released;
+    if (expect && (await withDocumentVerify(async () => (stopped() ? null : digestOf(file, size, stopped)))) !== expect.sha256) {
+      if (stopped()) throw new Error('The read was given up');
       throw new StoredPdfIntegrityError();
     }
     if (slot.released) throw new Error('The read ran out of time');

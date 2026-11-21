@@ -29,7 +29,13 @@ import {
   uploadedPdfPath,
 } from '../storage';
 import { CANONICAL_BUSY_MESSAGE, CANONICAL_UNAVAILABLE_MESSAGE } from './messages';
-import { DocumentReadBusyError, admitDocumentRead, withDocumentMake, type DocumentReadSlot } from './read-gate';
+import {
+  DocumentReadAbortedError,
+  DocumentReadBusyError,
+  admitDocumentRead,
+  withDocumentMake,
+  type DocumentReadSlot,
+} from './read-gate';
 import { StoredPdfIntegrityError, openStoredPdf, type StoredPdfBody } from './stored-pdf';
 
 export { CANONICAL_BUSY_MESSAGE, CANONICAL_UNAVAILABLE_MESSAGE };
@@ -48,9 +54,9 @@ export interface DocumentReader {
   key: string;
   limited?: boolean;
   /**
-   * The request's abort signal: when the client goes away, before or while
-   * the response is sent, the open file and its read slot are given back at
-   * once rather than when the stream gives up waiting to be read.
+   * The request's abort signal: when the client goes away, the read leaves
+   * the wait for a slot, stops hashing, or closes its file and gives its
+   * slot back, at once, wherever it has got to.
    */
   signal?: AbortSignal;
 }
@@ -99,30 +105,26 @@ async function admitted<T extends { body: StoredPdfBody }>(
     const limit = await checkRateLimit(`doc:${reader.key}`, 'document_read');
     if (!limit.allowed) return { ok: false, status: 429, retryAfterSeconds: limit.retryAfterSeconds };
   }
+  // Nobody is listening for the answer to an aborted request; it is given one all the same.
+  const aborted: DocumentRefusal = { ok: false, status: 503, retryAfterSeconds: CANONICAL_RETRY_AFTER_SECONDS };
   let slot: DocumentReadSlot;
   try {
-    slot = await admitDocumentRead(reader.key);
+    // With the signal: an aborted request leaves the wait list at once, and
+    // once it holds a slot the abort releases it (which ends the body, or
+    // stops the hashing that comes before there is one).
+    slot = await admitDocumentRead(reader.key, reader.signal);
   } catch (err) {
+    if (err instanceof DocumentReadAbortedError) return aborted;
     if (!(err instanceof DocumentReadBusyError)) throw err;
     return { ok: false, status: 503, retryAfterSeconds: CANONICAL_RETRY_AFTER_SECONDS };
   }
-  let opened: T;
   try {
-    opened = await open(slot);
+    return { ok: true, ...(await open(slot)) };
   } catch (err) {
     slot.release();
+    if (reader.signal?.aborted) return aborted;
     throw err;
   }
-  const signal = reader.signal;
-  if (signal) {
-    const gone = () => opened.body.discard();
-    if (signal.aborted) gone();
-    else {
-      signal.addEventListener('abort', gone, { once: true });
-      slot.onRelease(() => signal.removeEventListener('abort', gone));
-    }
-  }
-  return { ok: true, ...opened };
 }
 
 /**

@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PDFDocument } from 'pdf-lib';
@@ -143,6 +143,54 @@ describe('serveCanonicalDocument', () => {
   it('an unknown document answers 409 and keeps no slot', async () => {
     expect(await serveCanonicalDocument('nope', { key: 'user:u1' })).toEqual({ ok: false, status: 409 });
   });
+});
+
+describe('an aborted request', () => {
+  it('leaves the wait for a slot at once, opening nothing', async () => {
+    process.env.DOCUMENT_READ_CONCURRENCY = '1';
+    writeFileSync(join(sealedDir, 'e1.pdf'), randomBytes(1000));
+    const held = await serveStoredPdf('sealed', 'e1.pdf', { key: 'user:u1' });
+    const gone = new AbortController();
+    const waiting = serveStoredPdf('sealed', 'e1.pdf', { key: 'user:u2', signal: gone.signal });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(documentReadsInFlight()).toEqual({ active: 1, waiting: 1 });
+    const started = performance.now();
+    gone.abort();
+    expect(await waiting).toMatchObject({ ok: false });
+    expect(performance.now() - started).toBeLessThan(50);
+    expect(documentReadsInFlight()).toEqual({ active: 1, waiting: 0 });
+    if (held.ok) held.body.discard();
+  });
+
+  it('stops hashing a large canonical copy partway and gives its slot back', async () => {
+    const bytes = randomBytes(64 * 1024 * 1024);
+    const hash = sha256(bytes);
+    const row = seedLegacyDocument(state.rows, uploadsDir, 'big', await pdf('big'));
+    mkdirSync(join(uploadsDir, 'orgr', 'canonical'), { recursive: true });
+    writeFileSync(join(uploadsDir, 'orgr', 'canonical', `${hash}.pdf`), bytes);
+    Object.assign(row, {
+      canonicalStoragePath: `orgr/canonical/${hash}.pdf`,
+      canonicalSha256: hash,
+      canonicalVersion: 1,
+      canonicalPageCount: 1,
+      canonicalSealCost: { pages: 1, objects: 1, bytes: bytes.byteLength },
+    });
+    // How long the whole first pass takes, for comparison.
+    const whole = performance.now();
+    const served = await serveCanonicalDocument('big', { key: 'sign:r1' });
+    const wholeMs = performance.now() - whole;
+    if (served.ok) served.body.discard();
+
+    const gone = new AbortController();
+    const pending = serveCanonicalDocument('big', { key: 'sign:r1', signal: gone.signal });
+    await new Promise((resolve) => setTimeout(resolve, Math.max(1, wholeMs / 10)));
+    const started = performance.now();
+    gone.abort();
+    expect(await pending).toMatchObject({ ok: false });
+    // Within a chunk or two of the abort, not after the rest of the file.
+    expect(performance.now() - started).toBeLessThan(Math.max(20, wholeMs / 2));
+    expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 });
+  }, 20_000);
 });
 
 describe('responses', () => {

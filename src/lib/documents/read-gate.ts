@@ -12,17 +12,33 @@
  * keeps one signing link, user, share link or API token from taking every
  * slot; its other reads wait their turn.
  *
- * Who gets a slot:
- *   - a read whose caller is under its share is admitted at once whenever a
+ * Who gets a slot. Each caller has a figure for the slot time it has used
+ * lately: the time its reads have held slots, the ones still in flight
+ * included up to now, with what is older halving every
+ * DOCUMENT_READ_USE_HALF_LIFE_MS. It is remembered after the caller's reads
+ * end (for the DOCUMENT_READ_USE_REMEMBERED callers seen most recently), so
+ * finishing a read and asking again does not make a caller new.
+ *   - A read whose caller is under its share is admitted at once whenever a
  *     slot is free, whoever else is waiting: everything then waiting is
- *     waiting on its own caller's share, not on a slot;
- *   - when no slot is free it waits, and a freed slot goes to the waiting
- *     read whose caller holds the fewest; among equals, to the caller served
- *     longest ago (one not served yet first), then to the earliest read. A
- *     caller with many reads queued, or one that keeps finishing and asking
- *     again, does not stand ahead of one still waiting for its first;
- *   - a caller may have DOCUMENT_READ_MAX_WAITING_PER_KEY reads waiting, so
+ *     waiting on its own caller's share, not on a slot.
+ *   - When no slot is free it waits, and each slot that comes free goes to
+ *     the waiting read (of a caller under its share) whose caller has used
+ *     the least slot time lately; among callers that have used the same, to
+ *     the read that has waited longest.
+ *   - So the property is: a caller waiting for a slot is passed over only
+ *     for callers that have used less slot time than it has (or the same,
+ *     and asked earlier). How many reads other callers have queued, how
+ *     many they hold, and how often they finish and come back do not move
+ *     them ahead. A signer whose page asks for 25 short reads is served all
+ *     of them ahead of callers that keep slots busy, and a caller that
+ *     holds slots for long waits behind everyone who has not.
+ *   - A caller may have DOCUMENT_READ_MAX_WAITING_PER_KEY reads waiting, so
  *     no small set of callers fills the wait list for the rest.
+ * What this does not do: tell one person from many. Callers nobody has seen
+ * all count as having used nothing, and are served in the order they asked.
+ *
+ * A read whose request is aborted (`signal`) leaves the wait list, or gives
+ * its slot back, at once.
  *
  * Two smaller limits sit inside an admitted read: `verifying` bounds the
  * reads hashing a file before its first byte is sent, and `making` bounds
@@ -55,6 +71,10 @@ export const DOCUMENT_READ_MAX_WAITING_PER_KEY = 32;
 export const DOCUMENT_READ_MAX_WAITING = 4096;
 /** Longest a read keeps its slot, from admission to the last byte sent. */
 export const DOCUMENT_READ_MAX_MS = 2 * 60_000;
+/** How fast a caller's used slot time is forgotten: it halves in this long. */
+export const DOCUMENT_READ_USE_HALF_LIFE_MS = 30_000;
+/** Callers whose used slot time is remembered once they have nothing open (the most recently seen). */
+export const DOCUMENT_READ_USE_REMEMBERED = 10_000;
 /** Reads hashing a file at once (the rest of the admitted reads wait). */
 export const DOCUMENT_VERIFY_CONCURRENCY = 2;
 /** Reads making a missing canonical copy at once: the worker's default slots. */
@@ -70,6 +90,14 @@ function positiveInt(name: string, fallback: number): number {
 /** The configured ceiling (DOCUMENT_READ_CONCURRENCY). */
 export function documentReadConcurrency(): number {
   return positiveInt('DOCUMENT_READ_CONCURRENCY', DEFAULT_DOCUMENT_READ_CONCURRENCY);
+}
+
+/** The request was aborted while its read waited for a slot or held one. */
+export class DocumentReadAbortedError extends Error {
+  constructor() {
+    super('The request for the document was aborted');
+    this.name = 'DocumentReadAbortedError';
+  }
 }
 
 /** No slot for the read within its wait. */
@@ -94,14 +122,21 @@ interface Waiting {
   grant: () => void;
 }
 
+/** A caller's used slot time: `ms` as of `at`, halving with age; in-flight reads are added from `starts`. */
+interface Use {
+  ms: number;
+  at: number;
+}
+
 interface Gate {
   active: number;
   perKey: Map<string, number>;
   waiting: Waiting[];
   waitingPerKey: Map<string, number>;
-  /** When each caller with a read in flight or waiting last got a slot (a count of grants). */
-  served: Map<string, number>;
-  grants: number;
+  /** Slot time each caller has used in reads that have ended, most recently seen last. */
+  used: Map<string, Use>;
+  /** When each read in flight got its slot, by caller. */
+  starts: Map<string, number[]>;
   verifying: Semaphore;
   making: Semaphore;
 }
@@ -119,8 +154,8 @@ const gate: Gate = ((globalThis as Record<symbol, unknown>)[GATE] ??= {
   perKey: new Map(),
   waiting: [],
   waitingPerKey: new Map(),
-  served: new Map(),
-  grants: 0,
+  used: new Map(),
+  starts: new Map(),
   verifying: { active: 0, waiting: [] },
   making: { active: 0, waiting: [] },
 }) as Gate;
@@ -133,9 +168,33 @@ function countDown(counts: Map<string, number>, key: string): void {
   const left = (counts.get(key) ?? 1) - 1;
   if (left > 0) counts.set(key, left);
   else counts.delete(key);
-  // Nothing in flight or waiting: the caller is forgotten, so the maps hold
-  // only callers with a request open.
-  if (!gate.perKey.has(key) && !gate.waitingPerKey.has(key)) gate.served.delete(key);
+}
+
+const now = () => performance.now();
+
+/** The slot time `key` has used lately, as of `at`: ended reads, decayed, plus its reads in flight so far. */
+function usedBy(key: string, at: number): number {
+  const past = gate.used.get(key);
+  let ms = past ? past.ms * 0.5 ** ((at - past.at) / DOCUMENT_READ_USE_HALF_LIFE_MS) : 0;
+  const starts = gate.starts.get(key);
+  if (starts) for (const start of starts) ms += at - start;
+  return ms;
+}
+
+/** Add an ended read's slot time to its caller's, and keep the record of callers bounded. */
+function recordUse(key: string, heldMs: number): void {
+  const at = now();
+  const past = gate.used.get(key);
+  const ms = (past ? past.ms * 0.5 ** ((at - past.at) / DOCUMENT_READ_USE_HALF_LIFE_MS) : 0) + heldMs;
+  // Re-inserted, so the map's order is "seen most recently last".
+  gate.used.delete(key);
+  gate.used.set(key, { ms, at });
+  if (gate.used.size > DOCUMENT_READ_USE_REMEMBERED) {
+    for (const oldest of gate.used.keys()) {
+      gate.used.delete(oldest);
+      if (gate.used.size <= DOCUMENT_READ_USE_REMEMBERED) break;
+    }
+  }
 }
 
 function stopWaiting(entry: Waiting): boolean {
@@ -147,23 +206,27 @@ function stopWaiting(entry: Waiting): boolean {
 }
 
 /**
- * Give each free slot to the waiting read whose caller is under its share
- * and holds the fewest reads; among equals, the caller served longest ago,
- * then the earliest read.
+ * Give each free slot to the waiting read, of a caller under its share,
+ * whose caller has used the least slot time lately; among equals, the
+ * earliest read (the wait list is in the order reads arrived).
  */
 function admitWaiting(): void {
-  while (gate.active < documentReadConcurrency()) {
+  while (gate.active < documentReadConcurrency() && gate.waiting.length > 0) {
+    const at = now();
+    const useOf = new Map<string, number>();
     let next: Waiting | undefined;
-    let fewest = Infinity;
-    let longestAgo = Infinity;
+    let least = Infinity;
     for (const entry of gate.waiting) {
-      const held = gate.perKey.get(entry.key) ?? 0;
-      if (held >= DOCUMENT_READ_PER_KEY) continue;
-      const served = gate.served.get(entry.key) ?? 0;
-      if (held < fewest || (held === fewest && served < longestAgo)) {
+      if ((gate.perKey.get(entry.key) ?? 0) >= DOCUMENT_READ_PER_KEY) continue;
+      let use = useOf.get(entry.key);
+      if (use === undefined) {
+        use = usedBy(entry.key, at);
+        useOf.set(entry.key, use);
+      }
+      if (use < least) {
         next = entry;
-        fewest = held;
-        longestAgo = served;
+        least = use;
+        if (use === 0) break;
       }
     }
     if (!next) return;
@@ -175,7 +238,10 @@ function admitWaiting(): void {
 function slotFor(key: string): DocumentReadSlot {
   gate.active++;
   gate.perKey.set(key, (gate.perKey.get(key) ?? 0) + 1);
-  gate.served.set(key, ++gate.grants);
+  const start = now();
+  const starts = gate.starts.get(key);
+  if (starts) starts.push(start);
+  else gate.starts.set(key, [start]);
   let released = false;
   const callbacks: Array<() => void> = [];
   const slot: DocumentReadSlot = {
@@ -192,6 +258,13 @@ function slotFor(key: string): DocumentReadSlot {
       clearTimeout(deadline);
       gate.active--;
       countDown(gate.perKey, key);
+      const open = gate.starts.get(key);
+      if (open) {
+        const at = open.indexOf(start);
+        if (at >= 0) open.splice(at, 1);
+        if (open.length === 0) gate.starts.delete(key);
+      }
+      recordUse(key, now() - start);
       for (const fn of callbacks.splice(0)) {
         try {
           fn();
@@ -214,32 +287,53 @@ function slotFor(key: string): DocumentReadSlot {
  * DocumentReadBusyError when none comes in time, or at once when the caller
  * already has DOCUMENT_READ_MAX_WAITING_PER_KEY reads waiting (or
  * DOCUMENT_READ_MAX_WAITING are waiting in all).
+ *
+ * `signal`: the request's. Aborted before or while the read waits, it
+ * rejects with DocumentReadAbortedError and leaves the wait list at once;
+ * aborted once the read holds its slot, the slot is released (and whatever
+ * registered with `onRelease` runs).
  */
-export function admitDocumentRead(key: string): Promise<DocumentReadSlot> {
+export function admitDocumentRead(key: string, signal?: AbortSignal): Promise<DocumentReadSlot> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new DocumentReadAbortedError());
+    const granted = (): void => {
+      const slot = slotFor(key);
+      if (signal) {
+        const gone = () => slot.release();
+        signal.addEventListener('abort', gone, { once: true });
+        slot.onRelease(() => signal.removeEventListener('abort', gone));
+      }
+      resolve(slot);
+    };
     // Whatever is waiting while a slot is free waits on its own caller's
     // share (admitWaiting runs whenever a slot or a share frees), so this
     // read jumps no one by taking the slot.
-    if (hasRoom(key)) return resolve(slotFor(key));
+    if (hasRoom(key)) return granted();
     if (
       (gate.waitingPerKey.get(key) ?? 0) >= DOCUMENT_READ_MAX_WAITING_PER_KEY ||
       gate.waiting.length >= DOCUMENT_READ_MAX_WAITING
     ) {
       return reject(new DocumentReadBusyError());
     }
+    const leave = (err: Error) => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', aborted);
+      if (stopWaiting(entry)) reject(err);
+    };
+    const aborted = () => leave(new DocumentReadAbortedError());
     const entry: Waiting = {
       key,
       grant: () => {
         clearTimeout(timer);
-        resolve(slotFor(key));
+        signal?.removeEventListener('abort', aborted);
+        granted();
       },
     };
     const timer = setTimeout(
-      () => {
-        if (stopWaiting(entry)) reject(new DocumentReadBusyError());
-      },
+      () => leave(new DocumentReadBusyError()),
       positiveInt('DOCUMENT_READ_QUEUE_MS', DEFAULT_DOCUMENT_READ_QUEUE_MS),
     );
+    signal?.addEventListener('abort', aborted, { once: true });
     gate.waiting.push(entry);
     gate.waitingPerKey.set(key, (gate.waitingPerKey.get(key) ?? 0) + 1);
   });
@@ -274,6 +368,16 @@ export function withDocumentVerify<T>(work: () => Promise<T>): Promise<T> {
  */
 export function withDocumentMake<T>(work: () => Promise<T>): Promise<T> {
   return withSemaphore(gate.making, DOCUMENT_MAKE_CONCURRENCY, work);
+}
+
+/** The slot time `key` has used lately, in milliseconds (tests and diagnostics). */
+export function documentReadUse(key: string): number {
+  return usedBy(key, now());
+}
+
+/** Forget every caller's used slot time (tests). */
+export function forgetDocumentReadUse(): void {
+  gate.used.clear();
 }
 
 /** Reads in flight and waiting right now, process-wide (tests and diagnostics). */

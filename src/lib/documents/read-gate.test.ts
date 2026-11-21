@@ -6,9 +6,13 @@ import {
   DOCUMENT_READ_MAX_WAITING_PER_KEY,
   DOCUMENT_READ_PER_KEY,
   DOCUMENT_VERIFY_CONCURRENCY,
+  DOCUMENT_READ_USE_HALF_LIFE_MS,
+  DocumentReadAbortedError,
   DocumentReadBusyError,
   admitDocumentRead,
+  documentReadUse,
   documentReadsInFlight,
+  forgetDocumentReadUse,
   withDocumentMake,
   withDocumentVerify,
   type DocumentReadSlot,
@@ -37,6 +41,8 @@ afterEach(() => {
   delete process.env.DOCUMENT_READ_CONCURRENCY;
   delete process.env.DOCUMENT_READ_QUEUE_MS;
   expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 });
+  // Each case starts with callers nobody has seen.
+  forgetDocumentReadUse();
 });
 
 describe('admitDocumentRead', () => {
@@ -121,6 +127,115 @@ describe('admitDocumentRead', () => {
     const again = admitDocumentRead('greedy').catch((err: unknown) => err);
     expect(documentReadsInFlight().waiting).toBe(1);
     await again;
+  });
+
+  it('remembers the slot time a caller used after its reads end, halving with age', async () => {
+    const slot = await admit('user:u1');
+    await tick(40);
+    // In flight, it counts up to now.
+    expect(documentReadUse('user:u1')).toBeGreaterThanOrEqual(35);
+    slot.release();
+    held.length = 0;
+    const used = documentReadUse('user:u1');
+    expect(used).toBeGreaterThanOrEqual(35);
+    expect(documentReadUse('user:nobody')).toBe(0);
+    vi.useFakeTimers({ toFake: ['performance'] });
+    vi.advanceTimersByTime(DOCUMENT_READ_USE_HALF_LIFE_MS);
+    expect(documentReadUse('user:u1')).toBeGreaterThan(used * 0.45);
+    expect(documentReadUse('user:u1')).toBeLessThan(used * 0.55);
+    vi.advanceTimersByTime(20 * DOCUMENT_READ_USE_HALF_LIFE_MS);
+    expect(documentReadUse('user:u1')).toBeLessThan(0.001);
+  });
+
+  it('a caller that finishes a read and asks again is not new: it waits behind one that has used less', async () => {
+    process.env.DOCUMENT_READ_CONCURRENCY = '1';
+    // `back` holds the only slot for a while, ends, and comes straight back; `fresh` has had nothing.
+    const first = await admit('share:back');
+    await tick(30);
+    const blocker = admit('share:blocker');
+    first.release();
+    await blocker;
+    const order: string[] = [];
+    const again = admit('share:back').then(() => order.push('back'));
+    const fresh = admit('sign:fresh').then(() => order.push('fresh'));
+    await tick();
+    held[held.length - 1]!.release();
+    await fresh;
+    expect(order).toEqual(['fresh']);
+    await drain();
+    await again;
+  });
+
+  it('serves a signer asking for 25 documents ahead of forty callers that each keep one read cycling', async () => {
+    // Forty callers with one request open each: read, finish, ask again at once (15 a minute each
+    // in real time, under any limit). Between them they hold every slot all the time. The gate that
+    // ranked by reads held, and forgot a caller the moment it held none, gave the signer 1 of 25.
+    process.env.DOCUMENT_READ_QUEUE_MS = '1500';
+    const cycling = new Map<string, DocumentReadSlot>();
+    let stop = false;
+    const ask = (key: string) =>
+      admitDocumentRead(key).then(
+        (slot) => {
+          if (stop) slot.release();
+          else cycling.set(key, slot);
+        },
+        () => undefined,
+      );
+    for (let i = 0; i < 31; i++) await ask(`share:a${i}`);
+    const late = Array.from({ length: 9 }, (_, i) => ask(`share:a${31 + i}`));
+    let granted = 0;
+    let refused = 0;
+    const page = Array.from({ length: 25 }, () =>
+      admitDocumentRead('sign:signer').then(
+        (slot) => {
+          granted++;
+          setTimeout(() => slot.release(), 5);
+        },
+        () => void refused++,
+      ),
+    );
+    const started = performance.now();
+    while (performance.now() - started < 1600 && granted + refused < 25) {
+      // The caller that has held its slot longest ends its read and asks again at once.
+      const [key, slot] = cycling.entries().next().value!;
+      cycling.delete(key);
+      slot.release();
+      void ask(key);
+      await tick(10);
+    }
+    await Promise.all(page);
+    expect({ granted, refused }).toEqual({ granted: 25, refused: 0 });
+    stop = true;
+    for (const slot of cycling.values()) slot.release();
+    await Promise.all(late);
+    for (let i = 0; i < 200 && documentReadsInFlight().active + documentReadsInFlight().waiting > 0; i++) {
+      for (const slot of cycling.values()) slot.release();
+      await tick(10);
+    }
+  }, 15_000);
+
+  it('an aborted request leaves the wait list at once, and gives a slot it holds back at once', async () => {
+    process.env.DOCUMENT_READ_CONCURRENCY = '1';
+    const gone = new AbortController();
+    const holder = await admitDocumentRead('a', gone.signal);
+    const waiting = new AbortController();
+    const second = admitDocumentRead('b', waiting.signal).catch((err: unknown) => err);
+    const third = admit('c');
+    await tick();
+    expect(documentReadsInFlight()).toEqual({ active: 1, waiting: 2 });
+    // Aborted while it waits: out of the list, rejected, and not in anyone's way.
+    waiting.abort();
+    expect(await second).toBeInstanceOf(DocumentReadAbortedError);
+    expect(documentReadsInFlight()).toEqual({ active: 1, waiting: 1 });
+    // Aborted while it holds a slot: the slot goes to the next read.
+    const ended = vi.fn();
+    holder.onRelease(ended);
+    gone.abort();
+    expect(holder.released).toBe(true);
+    expect(ended).toHaveBeenCalledTimes(1);
+    await third;
+    // Aborted before it asked: refused without a place in the list.
+    await expect(admitDocumentRead('d', gone.signal)).rejects.toBeInstanceOf(DocumentReadAbortedError);
   });
 
   it('gives a freed slot to the caller holding the fewest, not to the longest queue', async () => {
