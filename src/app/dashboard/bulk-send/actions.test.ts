@@ -154,3 +154,94 @@ describe('startBulkSendAction — an over-long email cell', () => {
     expectNothingWrittenOrSent();
   });
 });
+
+describe('startBulkSendAction — who may start one, and how often', () => {
+  it('refuses a VIEWER before the upload is read, counted or parsed', async () => {
+    mocks.session!.role = 'VIEWER';
+    const readText = vi.spyOn(File.prototype, 'text');
+    try {
+      const result = await start(upload('name,email\nAda,ada@example.com'));
+      expect(result).toEqual({ ok: false, error: 'You do not have permission to start a bulk send.' });
+      expect(readText).not.toHaveBeenCalled();
+    } finally {
+      readText.mockRestore();
+    }
+    expect(mocks.checkRateLimit).not.toHaveBeenCalled();
+    expect(mocks.envelopeFindFirst).not.toHaveBeenCalled();
+    expectNothingWrittenOrSent();
+  });
+
+  it.each(['SENDER', 'ADMIN'] as const)('counts a %s against their own bulk-send limit', async (role) => {
+    mocks.session!.role = role;
+    const result = await start(upload('name,email\nAda,ada@example.com'));
+    expect(result.redirect).toBe('/dashboard/bulk-send/job_1');
+    expect(mocks.checkRateLimit).toHaveBeenCalledTimes(1);
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith('bulk:org_1:u_sender', 'bulk_send_create');
+    await settle();
+  });
+
+  it('refuses a throttled caller before the upload is read or parsed, with nothing written', async () => {
+    mocks.checkRateLimit.mockResolvedValue({ allowed: false, count: 6, limit: 5, retryAfterSeconds: 30 });
+    const readText = vi.spyOn(File.prototype, 'text');
+    try {
+      const result = await start(upload('name,email\nAda,ada@example.com'));
+      expect(result).toEqual({
+        ok: false,
+        error: 'Too many bulk sends started in a short time. Wait a minute, then try again.',
+      });
+      expect(readText).not.toHaveBeenCalled();
+    } finally {
+      readText.mockRestore();
+    }
+    expect(mocks.envelopeFindFirst).not.toHaveBeenCalled();
+    expectNothingWrittenOrSent();
+  });
+});
+
+describe('startBulkSendAction — the size of the upload', () => {
+  it('refuses a file over the size limit without reading it', async () => {
+    const readText = vi.spyOn(File.prototype, 'text');
+    try {
+      const result = await start(upload(`name,email\n${'Ada,ada@example.com\n'.repeat(60_000)}`));
+      expect(result).toEqual({ ok: false, error: 'CSV file is too large: the limit is 1 MB.' });
+      expect(readText).not.toHaveBeenCalled();
+    } finally {
+      readText.mockRestore();
+    }
+    expect(mocks.envelopeFindFirst).not.toHaveBeenCalled();
+    expectNothingWrittenOrSent();
+  });
+
+  it('refuses a huge header at once, whatever the number of rows under it', async () => {
+    // 8,000 distinct columns over 8,000 one-character rows is 53 KB. The old
+    // parser gave every row a property per column: 5 s and 3 GB of heap.
+    const header = Array.from({ length: 8_000 }, (_, i) => `c${i.toString(36)}`).join(',');
+    const started = performance.now();
+    const result = await start(upload(`${header}\n${'x\n'.repeat(8_000)}`));
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(result).toEqual({ ok: false, error: 'CSV has too many columns: the limit is 50.' });
+    expect(mocks.envelopeFindFirst).not.toHaveBeenCalled();
+    expectNothingWrittenOrSent();
+  });
+
+  it('refuses more rows than the cap, saying how many it found', async () => {
+    const started = performance.now();
+    const result = await start(upload(`name,email\n${'Ada,ada@example.com\n'.repeat(50_000)}`));
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(result).toEqual({ ok: false, error: 'Bulk send is capped at 200 rows; got 50000.' });
+    expect(mocks.envelopeFindFirst).not.toHaveBeenCalled();
+    expectNothingWrittenOrSent();
+  });
+
+  it('accepts a full file: 200 rows under a header of 50 columns', async () => {
+    const extra = Array.from({ length: 48 }, (_, i) => `extra${i}`);
+    const header = ['email', ...extra, 'name'].join(',');
+    const row = (i: number) => [`signer${i}@example.com`, ...extra.map(() => 'x'), `Signer ${i}`].join(',');
+    const result = await start(upload(`${header}\n${Array.from({ length: 200 }, (_, i) => row(i)).join('\n')}`));
+    expect(result.redirect).toBe('/dashboard/bulk-send/job_1');
+    const stored = mocks.rowCreateMany.mock.calls[0]![0].data;
+    expect(stored).toHaveLength(200);
+    expect(stored[199]).toEqual({ jobId: 'job_1', rowNumber: 201, recipientMap: { name: 'Signer 199', email: 'signer199@example.com' } });
+    await settle();
+  });
+});

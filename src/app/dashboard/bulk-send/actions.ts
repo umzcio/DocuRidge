@@ -5,6 +5,9 @@ import { revalidatePath } from 'next/cache';
 import { redirect } from 'next/navigation';
 import { createHash } from 'node:crypto';
 import { getSession } from '@/lib/auth/session';
+import { can } from '@/lib/authz/can';
+import { checkRateLimit } from '@/lib/ratelimit';
+import { BULK_CSV_MAX_BYTES, BULK_CSV_TOO_LARGE_MESSAGE, parseBulkCsv } from '@/lib/bulk-send/csv';
 import { prisma } from '@/lib/prisma';
 import { instantiateTemplate } from '@/lib/templates/service';
 import { sendEnvelope } from '@/lib/envelopes/lifecycle';
@@ -27,30 +30,6 @@ const StartSchema = z.object({
 });
 
 /**
- * Parse a CSV body. Strict, no library: trims whitespace, requires a header
- * row, splits on commas (no quoting in v1 — UM templates won't need it).
- * Returns the header array + one record per data row keyed by lowercase
- * header name. Empty rows are skipped.
- */
-function parseCsv(body: string): { headers: string[]; rows: Record<string, string>[] } {
-  const lines = body.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  if (lines.length < 2) {
-    throw new Error('CSV must have a header row plus at least one data row.');
-  }
-  const headers = lines[0]!.split(',').map((h) => h.trim().toLowerCase());
-  const rows: Record<string, string>[] = [];
-  for (let i = 1; i < lines.length; i++) {
-    const cells = lines[i]!.split(',').map((c) => c.trim());
-    const rec: Record<string, string> = {};
-    for (let j = 0; j < headers.length; j++) {
-      rec[headers[j]!] = cells[j] ?? '';
-    }
-    rows.push(rec);
-  }
-  return { headers, rows };
-}
-
-/**
  * Kick off a bulk-send job. Parses the CSV, creates the job + per-row
  * records, then synchronously instantiates an envelope per row and sends
  * it. Synchronous keeps v1 simple — for ≤50-row jobs this finishes in
@@ -67,45 +46,43 @@ export async function startBulkSendAction(
   const session = await getSession();
   if (!session) return { ok: false, error: 'Sign in required.' };
   const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
+  // Permission and throttle come before the upload is read: parsing it is
+  // work on the event loop every tenant shares, and a VIEWER may look at
+  // bulk sends but not start one.
+  if (!can(ctx, 'bulksend:create')) {
+    log.warn({ userId: ctx.userId, role: ctx.role }, 'bulk send refused: no permission');
+    return { ok: false, error: 'You do not have permission to start a bulk send.' };
+  }
+  const limit = await checkRateLimit(`bulk:${ctx.orgId}:${ctx.userId}`, 'bulk_send_create');
+  if (!limit.allowed) {
+    log.warn({ userId: ctx.userId, count: limit.count }, 'bulk send refused: rate limited');
+    return { ok: false, error: 'Too many bulk sends started in a short time. Wait a minute, then try again.' };
+  }
 
   const file = formData.get('csv');
-  let csvBody: string;
-  let filename = String(formData.get('filename') ?? 'bulk.csv');
-  if (file instanceof File && file.size > 0) {
-    csvBody = await file.text();
-    filename = file.name;
-  } else {
+  if (!(file instanceof File) || file.size === 0) {
     return { ok: false, error: 'Upload a CSV file.' };
   }
+  // By its byte size, before the text is decoded.
+  if (file.size > BULK_CSV_MAX_BYTES) {
+    return { ok: false, error: BULK_CSV_TOO_LARGE_MESSAGE };
+  }
+  const filename = file.name;
 
   const parsed = StartSchema.safeParse({
     templateId: formData.get('templateId'),
-    csv: csvBody,
+    csv: await file.text(),
     filename,
   });
   if (!parsed.success) {
     return { ok: false, error: parsed.error.errors[0]?.message ?? 'Invalid input.' };
   }
 
-  // Parse CSV before touching the DB so a malformed file fails fast.
-  let rows: Record<string, string>[];
-  let headers: string[];
-  try {
-    const out = parseCsv(parsed.data.csv);
-    headers = out.headers;
-    rows = out.rows;
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'CSV parse failed.' };
-  }
-  if (!headers.includes('name') || !headers.includes('email')) {
-    return { ok: false, error: 'CSV must include columns named "name" and "email".' };
-  }
-  if (rows.length === 0) {
-    return { ok: false, error: 'CSV has no data rows.' };
-  }
-  if (rows.length > 200) {
-    return { ok: false, error: `Bulk send is capped at 200 rows; got ${rows.length}.` };
-  }
+  // Parse CSV before touching the DB so a malformed file fails fast. The
+  // parser bounds the columns and the rows before it builds any row.
+  const csv = parseBulkCsv(parsed.data.csv);
+  if (!csv.ok) return { ok: false, error: csv.error };
+  const rows = csv.rows;
 
   // Validate template + read its recipient set so we know which role to map.
   const tpl = await prisma.envelope.findFirst({
@@ -127,8 +104,7 @@ export async function startBulkSendAction(
   // Quick row-level validation pass — fail the whole job rather than half-sending.
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i]!;
-    const name = (r.name ?? '').trim();
-    const email = (r.email ?? '').trim();
+    const { name, email } = r;
     if (!name) return { ok: false, error: `Row ${i + 2}: missing name.` };
     if (!email) return { ok: false, error: `Row ${i + 2}: missing email.` };
     // Length before anything reads the cell, and an over-long one is not echoed back.
@@ -156,10 +132,10 @@ export async function startBulkSendAction(
       },
     });
     await tx.bulkSendRow.createMany({
-      data: rows.map((r, i) => ({
+      data: rows.map((r) => ({
         jobId: j.id,
-        rowNumber: i + 2, // 1-indexed with header offset; matches CSV line numbers
-        recipientMap: { name: r.name ?? '', email: (r.email ?? '').toLowerCase() } as Prisma.InputJsonValue,
+        rowNumber: r.rowNumber, // 1-indexed with header offset; matches CSV line numbers
+        recipientMap: { name: r.name, email: r.email.toLowerCase() } as Prisma.InputJsonValue,
       })),
     });
     return j;
