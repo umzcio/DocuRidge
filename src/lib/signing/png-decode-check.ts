@@ -1,141 +1,228 @@
 /**
- * The whole rule for an image the seal may embed: it is a valid file of its
- * format within the size limits (`signature-image.ts`, `png-scanlines.ts`),
- * and the seal's own decoder takes it and makes of it what the checker read.
+ * The whole rule for an image the seal may draw, and the making of the form
+ * it is stored and drawn in.
  *
- * For a PNG that is: the strict reading's unfiltered scanlines, compared
- * byte for byte with what pdf-lib's decoder (UPNG) produced for the same
- * file, then (unless the caller embeds it itself right after) pdf-lib's
- * `embedPng` on a scratch document, checked for the declared size. A JPEG is
- * not decoded by pdf-lib (it is embedded as it is and the viewer decodes
- * it), so its check is the header inspection and `embedJpg`.
+ * An image is accepted only if what the sealed PDF will draw is, pixel for
+ * pixel, what the checker read. For a PNG:
  *
- * Run where an image is accepted (the `inspectImages` job, for a signing
- * submission's images and a builder's stamps) and again before a seal embeds
- * anything, on every image the envelope stored: rows written before these
- * checks existed were accepted by a looser one.
+ *   1. it is a whole valid file within the size limits (`signature-image.ts`,
+ *      `png-scanlines.ts`);
+ *   2. its pixels are worked out as 8-bit RGBA by the specification's rules
+ *      (`png-pixels.ts`);
+ *   3. the image to store is made from those pixels: a plain RGBA PNG (the
+ *      "normal form"), unless the file already is exactly that;
+ *   4. pdf-lib embeds that image into a document, and the pixel data and
+ *      soft mask it built for the PDF are compared byte for byte with the
+ *      pixels of step 2. Any difference refuses the image, whatever its
+ *      cause, known or not.
  *
- * Worker-side only: it loads pdf-lib and its decoder, decompresses and
- * decodes, and a decoder that does not return can only be stopped by ending
- * the process, which is what the job's time limit does.
+ * So the comparison is on what is drawn, not on intermediate decoder state:
+ * pdf-lib's decoder gets valid layouts wrong after its scanlines are right
+ * (a grey image's transparent key of 0 is ignored, 16-bit grey keys read
+ * past their samples), and those are layouts the stored image no longer
+ * has. The signing page shows the stored image, so the browser too is
+ * handed the one layout with nothing in it to interpret.
+ *
+ * Run where an image is accepted (the `inspectImages` job, which hands back
+ * the image to store) and again before a seal embeds anything, on every
+ * image the envelope stored: rows from before these checks were accepted by
+ * looser ones and are not in normal form. The seal draws what this makes of
+ * them, never the stored bytes unexamined.
+ *
+ * Worker-side only: it loads pdf-lib, decompresses and decodes, and a
+ * decoder that does not return can only be stopped by ending the process,
+ * which is what the job's time limit does.
  */
 
 import { createHash } from 'node:crypto';
-import UPNG from '@pdf-lib/upng';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, PngEmbedder, type PDFImage } from 'pdf-lib';
 import { PdfComplexityError } from '../pdf/seal-limits';
+import { encodeRgbaPng, pngToRgba } from './png-pixels';
 import { readPngScanlines } from './png-scanlines';
-import { readImageValue } from './stored-image';
 import {
   inspectEmbeddableImageHeader,
+  maxImageBytes,
   type EmbeddableImageFormat,
   type ImageDimensionLimits,
 } from './signature-image';
+import { readImageValue } from './stored-image';
 
 export type EmbeddingInspection =
-  | { ok: true; format: EmbeddableImageFormat; width: number; height: number }
-  | { ok: false; detail: string };
+  | {
+      ok: true;
+      /** What the file that arrived was. */
+      format: EmbeddableImageFormat;
+      width: number;
+      height: number;
+      /** The image to store and to embed: the normal form for a PNG. */
+      bytes: Uint8Array;
+      /** What `bytes` is. */
+      stored: EmbeddableImageFormat;
+      /** pdf-lib's embedding of `bytes` into `options.document`. */
+      image: PDFImage;
+    }
+  | { ok: false; detail: string; tooLarge?: true };
 
 export interface EmbeddingInspectionOptions {
   limits?: ImageDimensionLimits;
-  /**
-   * A document to run pdf-lib's own embedding on, as the last step. Leave it
-   * out when the caller embeds the image itself straight after (the seal).
-   */
-  scratch?: PDFDocument;
+  /** The document pdf-lib embeds the image into: the seal's own, or a scratch one where an image is only being accepted. */
+  document: PDFDocument;
+}
+
+interface DecodedPng {
+  width: number;
+  height: number;
+  rgbChannel: Uint8Array;
+  alphaChannel?: Uint8Array;
+  bitsPerComponent: number;
+}
+
+/**
+ * What pdf-lib has decoded for an embedded PNG and will write into the PDF:
+ * its RGB pixel data and its soft mask (absent when every pixel is opaque).
+ * It keeps them on the image's embedder until the document is saved.
+ */
+async function embeddedPixels(image: PDFImage, bytes: Uint8Array): Promise<DecodedPng | null> {
+  const held = (image as unknown as { embedder?: { image?: DecodedPng } }).embedder?.image;
+  const decoded = held ?? ((await PngEmbedder.for(bytes)) as unknown as { image?: DecodedPng }).image;
+  return decoded && decoded.rgbChannel instanceof Uint8Array ? decoded : null;
+}
+
+/** Whether pdf-lib's pixel data and soft mask are exactly `rgba`. */
+function drawsAs(decoded: DecodedPng, width: number, height: number, rgba: Uint8Array): boolean {
+  const pixels = width * height;
+  const { rgbChannel, alphaChannel } = decoded;
+  if (decoded.width !== width || decoded.height !== height || decoded.bitsPerComponent !== 8) return false;
+  if (rgbChannel.length !== pixels * 3 || (alphaChannel && alphaChannel.length !== pixels)) return false;
+  for (let i = 0; i < pixels; i++) {
+    if (
+      rgbChannel[i * 3] !== rgba[i * 4] ||
+      rgbChannel[i * 3 + 1] !== rgba[i * 4 + 1] ||
+      rgbChannel[i * 3 + 2] !== rgba[i * 4 + 2] ||
+      (alphaChannel ? alphaChannel[i] : 255) !== rgba[i * 4 + 3]
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export async function inspectImageForEmbedding(
   bytes: Uint8Array,
-  options: EmbeddingInspectionOptions = {},
+  options: EmbeddingInspectionOptions,
 ): Promise<EmbeddingInspection> {
   const header = inspectEmbeddableImageHeader(bytes, options.limits);
   if (!header.ok) return { ok: false, detail: header.detail };
   const { format, width, height } = header;
 
-  if (format === 'png') {
-    const read = readPngScanlines(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
-    if (!read.ok) return read;
-    if (read.width !== width || read.height !== height) return { ok: false, detail: 'png header was read two ways' };
-    // The seal's decoder, on a copy of its own (it writes into what it is given).
-    let decoded: ReturnType<typeof UPNG.decode>;
+  if (format === 'jpeg') {
+    // Not decoded by pdf-lib: embedded as it is, for the viewer to decode.
     try {
-      // (`new Uint8Array`, not `slice`: a Buffer's slice is a view of a shared pool.)
-      decoded = UPNG.decode(new Uint8Array(bytes).buffer);
+      // A copy that is the whole of its buffer: pdf-lib's JPEG embedder
+      // reads `bytes.buffer` from its start, and a small Buffer is a view
+      // into a pool shared with other Buffers.
+      const own = new Uint8Array(bytes);
+      const image = await options.document.embedJpg(own);
+      if (image.width !== width || image.height !== height) return { ok: false, detail: 'jpeg embeds at another size than it declares' };
+      return { ok: true, format, width, height, bytes: own, stored: 'jpeg', image };
     } catch {
-      return { ok: false, detail: "png is refused by the seal's decoder" };
-    }
-    const plain = read.data;
-    const theirs = new Uint8Array(decoded.data);
-    if (
-      decoded.width !== width ||
-      decoded.height !== height ||
-      decoded.depth !== read.bitDepth ||
-      decoded.ctype !== read.colorType ||
-      theirs.length < plain.length ||
-      Buffer.compare(
-        Buffer.from(theirs.buffer, theirs.byteOffset, plain.length),
-        Buffer.from(plain.buffer, plain.byteOffset, plain.length),
-      ) !== 0
-    ) {
-      return { ok: false, detail: "png decodes differently in the seal's decoder" };
+      return { ok: false, detail: "jpeg is refused by the seal's embedder" };
     }
   }
 
-  if (options.scratch) {
-    try {
-      // A copy that is the whole of its buffer, as `embedStoredImage` hands the seal.
-      const own = new Uint8Array(bytes);
-      const image = format === 'jpeg' ? await options.scratch.embedJpg(own) : await options.scratch.embedPng(own);
-      if (image.width !== width || image.height !== height) {
-        return { ok: false, detail: `${format} embeds at another size than it declares` };
-      }
-    } catch {
-      return { ok: false, detail: `${format} is refused by the seal's embedder` };
-    }
+  const read = readPngScanlines(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+  if (!read.ok) return read;
+  if (read.width !== width || read.height !== height) return { ok: false, detail: 'png header was read two ways' };
+  const rgba = pngToRgba(read);
+  // Already in normal form (a plain 8-bit RGBA file): kept as it is. Anything
+  // else is made again from its pixels.
+  const normal =
+    read.plain && read.colorType === 6 && read.bitDepth === 8 && !read.interlaced
+      ? new Uint8Array(bytes)
+      : new Uint8Array(encodeRgbaPng(width, height, rgba));
+  if (normal.byteLength > maxImageBytes()) {
+    return { ok: false, detail: 'png is over the size limit once stored as plain RGBA', tooLarge: true };
   }
-  return { ok: true, format, width, height };
+  let image: PDFImage;
+  let decoded: DecodedPng | null;
+  try {
+    image = await options.document.embedPng(normal);
+    decoded = await embeddedPixels(image, normal);
+  } catch {
+    return { ok: false, detail: "png is refused by the seal's embedder" };
+  }
+  if (!decoded || !drawsAs(decoded, width, height, rgba)) {
+    return { ok: false, detail: 'png would be drawn differently in the sealed document' };
+  }
+  return { ok: true, format, width, height, bytes: normal, stored: 'png', image };
 }
 
-/** `inspectImageForEmbedding` for each image, pdf-lib's embedding included, on one scratch document. */
-export async function inspectImagesForEmbedding(
-  images: ReadonlyArray<Uint8Array>,
-): Promise<Array<{ ok: true; width: number; height: number } | { ok: false }>> {
-  const scratch = await PDFDocument.create();
-  const results: Array<{ ok: true; width: number; height: number } | { ok: false }> = [];
+export type ImageJobResult =
+  | { ok: true; width: number; height: number; format: EmbeddableImageFormat; bytes: Uint8Array }
+  | { ok: false; tooLarge?: true };
+
+/** `inspectImageForEmbedding` for each image on one scratch document: the `inspectImages` job. */
+export async function inspectImagesForEmbedding(images: ReadonlyArray<Uint8Array>): Promise<ImageJobResult[]> {
+  const document = await PDFDocument.create();
+  const results: ImageJobResult[] = [];
   for (const bytes of images) {
-    const inspection = bytes instanceof Uint8Array ? await inspectImageForEmbedding(bytes, { scratch }) : { ok: false as const };
-    results.push(inspection.ok ? { ok: true, width: inspection.width, height: inspection.height } : { ok: false });
+    const inspection =
+      bytes instanceof Uint8Array ? await inspectImageForEmbedding(bytes, { document }) : { ok: false as const, detail: '' };
+    results.push(
+      inspection.ok
+        ? { ok: true, width: inspection.width, height: inspection.height, format: inspection.stored, bytes: inspection.bytes }
+        : inspection.tooLarge
+          ? { ok: false, tooLarge: true }
+          : { ok: false },
+    );
   }
   return results;
 }
 
+/** The images of one seal, embedded in its document, by `sealImageKey`. */
+export type SealImages = Map<string, PDFImage>;
+
+/** How a seal names one use of a stored image value: the formats the use may draw, and the value. */
+export function sealImageKey(value: string, formats: readonly EmbeddableImageFormat[]): string {
+  return `${formats.join(',')}:${createHash('sha256').update(value).digest('hex')}`;
+}
+
 /**
- * Before a seal embeds anything: every image the envelope stored must pass
- * the rule above, in a format its use can draw. One that does not fails the
- * seal, as PdfComplexityError `seal_image_unreadable`, rather than being
- * handed to a decoder that may never return (the job would die at its time
- * limit on every retry) or being left out of a document that then seals
- * with an empty box. The failure is permanent and recorded as such: the
- * image never changes. Each distinct image is inspected once per use; the
- * seal embeds it itself afterwards.
+ * Before a seal draws anything: every image the envelope stored is held to
+ * the rule above, in a format its use can draw, and embedded into the seal's
+ * document once per distinct image (fields that draw the same image share
+ * it). The drawing code then takes its images from the result and never
+ * reads a stored value itself.
+ *
+ * One that fails the rule fails the seal, as PdfComplexityError
+ * `seal_image_unreadable`, rather than being handed to a decoder that may
+ * never return (the job would die at its time limit on every retry), being
+ * left out of a document that then seals with an empty box, or being drawn
+ * as something the signers did not see. The failure is permanent and
+ * recorded as such: the stored image never changes.
  */
+export async function embedSealImages(
+  document: PDFDocument,
+  uses: Iterable<{ base64: string; formats: readonly EmbeddableImageFormat[] }>,
+): Promise<SealImages> {
+  const images: SealImages = new Map();
+  for (const { base64: value, formats } of uses) {
+    if (!value) continue;
+    const key = sealImageKey(value, formats);
+    if (images.has(key)) continue;
+    const read = readImageValue(value);
+    const inspection = read.ok ? await inspectImageForEmbedding(read.bytes, { document }) : null;
+    if (!inspection || !inspection.ok || !formats.includes(inspection.format)) {
+      throw new PdfComplexityError('seal_image_unreadable', 'An image stored on the envelope is not one the seal can embed');
+    }
+    images.set(key, inspection.image);
+  }
+  return images;
+}
+
+/** `embedSealImages` on a scratch document: whether these stored images could be sealed (tests and checks). */
 export async function assertSealImagesEmbeddable(
   uses: Iterable<{ base64: string; formats: readonly EmbeddableImageFormat[] }>,
 ): Promise<void> {
-  const seen = new Set<string>();
-  for (const { base64, formats } of uses) {
-    if (!base64) continue;
-    const key = `${formats.join(',')}:${createHash('sha256').update(base64).digest('hex')}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const read = readImageValue(base64);
-    const inspection = read.ok ? await inspectImageForEmbedding(read.bytes) : null;
-    if (!inspection || !inspection.ok || !formats.includes(inspection.format)) {
-      throw new PdfComplexityError(
-        'seal_image_unreadable',
-        'An image stored on the envelope is not one the seal can embed',
-      );
-    }
-  }
+  await embedSealImages(await PDFDocument.create(), uses);
 }

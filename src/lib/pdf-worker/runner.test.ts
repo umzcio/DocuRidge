@@ -659,10 +659,15 @@ describe('the bundled worker under the permission model', () => {
     }, 1);
     const out = await runPdfJob('inspectImages', { images });
     clearInterval(ticking);
-    expect(out.results).toEqual([
-      ...Array.from({ length: 8 }, () => ({ ok: true, width: 4096, height: 2048 })),
+    expect(out.results).toMatchObject([
+      ...Array.from({ length: 8 }, () => ({ ok: true, width: 4096, height: 2048, format: 'png' })),
       { ok: false },
     ]);
+    // Each comes back as the image to store: a plain 8-bit RGBA PNG.
+    for (const result of out.results.slice(0, 8)) {
+      expect(result.ok && Buffer.from(result.bytes.subarray(0, 8)).toString('latin1')).toBe('\x89PNG\r\n\x1a\n');
+      expect(result.ok && [result.bytes[24], result.bytes[25]]).toEqual([8, 6]);
+    }
     // Half a second of inflating, none of it here: run in this process it would be one gap of that length.
     expect(turns).toBeGreaterThan(20);
     expect(longest).toBeLessThan(200);
@@ -685,7 +690,7 @@ describe('the bundled worker under the permission model', () => {
     const started = Date.now();
     const out = await runPdfJob('inspectImages', { images }, { timeoutMs: 5000 });
     expect(Date.now() - started).toBeLessThan(4000);
-    expect(out.results).toEqual([{ ok: false }, { ok: false }, { ok: false }, { ok: false }, { ok: true, width: 40, height: 20 }]);
+    expect(out.results).toMatchObject([{ ok: false }, { ok: false }, { ok: false }, { ok: false }, { ok: true, width: 40, height: 20 }]);
   }, 20_000);
 
   it('runs pdf.js\'s evaluator over a canonical copy in the sandbox, without reading files', async () => {

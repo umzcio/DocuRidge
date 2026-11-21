@@ -20,7 +20,6 @@
  */
 
 import { createHash } from 'node:crypto';
-import type { PDFDocument, PDFImage } from 'pdf-lib';
 import { PdfComplexityError } from '../pdf/seal-limits';
 import { readPngScanlines } from './png-scanlines';
 import { imageFormatOf, readImageValue } from './stored-image';
@@ -70,6 +69,11 @@ function positiveIntFromEnv(name: string, fallback: number): number {
   if (!raw) return fallback;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/** The largest file one image may be (MAX_SIGNATURE_IMAGE_BYTES). */
+export function maxImageBytes(): number {
+  return getMaxBytes();
 }
 
 function getMaxBytes(): number {
@@ -585,27 +589,4 @@ export function* sealImageUses(
   for (const f of fields) {
     for (const base64 of sealImageSet([], [f])) yield { base64, formats: f.type === 'STAMP' ? ['png', 'jpeg'] : ['png'] };
   }
-}
-
-/** Embedded images of one seal, keyed by format set and content hash. */
-export type ImageEmbedCache = Map<string, Promise<PDFImage>>;
-
-/**
- * `embedStoredImage` once per distinct image: fields that draw the same
- * image share one decode and one image XObject. A refused image is cached
- * too, so it fails the same way for every field that uses it.
- */
-export function embedCachedImage(
-  doc: PDFDocument,
-  base64: string,
-  formats: EmbeddableImageFormat[],
-  cache: ImageEmbedCache,
-): Promise<PDFImage> {
-  const key = `${formats.join(',')}:${createHash('sha256').update(base64).digest('hex')}`;
-  let pending = cache.get(key);
-  if (!pending) {
-    pending = embedStoredImage(doc, base64, formats);
-    cache.set(key, pending);
-  }
-  return pending;
 }

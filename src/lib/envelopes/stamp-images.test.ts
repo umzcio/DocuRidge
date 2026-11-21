@@ -263,23 +263,69 @@ describe('checkStampImages', () => {
   });
 
   it('takes nothing the worker says on trust', async () => {
-    const fields = [png(makePng({ width: 10, height: 10 })), png(makePng({ width: 10, height: 10, tag: 'b' }))];
+    const first = makePng({ width: 10, height: 10 });
+    const second = makePng({ width: 10, height: 10, tag: 'b' });
+    const fields = [png(first), png(second)];
+    const good = (bytes: Buffer, over: object = {}) => ({ ok: true, width: 10, height: 10, format: 'png', bytes: new Uint8Array(bytes), ...over });
     const answers: unknown[] = [
       null,
       'ok',
       {},
       { results: 'ok' },
-      { results: [{ ok: true }] },
-      { results: [{ ok: true }, { ok: true }, { ok: true }] },
-      { results: [{ ok: true }, null] },
-      { results: [{ ok: true }, { ok: 'true' }] },
+      { results: [good(first)] },
+      { results: [good(first), good(first), good(first)] },
+      { results: [good(first), null] },
+      { results: [good(first), { ...good(first), ok: 'true' }] },
+      // An image to store that is missing, not bytes, empty, not an image, another size, or over the size limit.
+      { results: [good(first), { ok: true }] },
+      { results: [good(first), good(first, { bytes: 'iVBOR' })] },
+      { results: [good(first), good(Buffer.alloc(0))] },
+      { results: [good(first), good(Buffer.from('not an image at all'))] },
+      { results: [good(first), good(makePng({ width: 11, height: 10 }))] },
+      { results: [good(first), good(Buffer.concat([first, Buffer.alloc(3 * 1024 * 1024)]))] },
     ];
     for (const answer of answers) {
       vi.mocked(runPdfJob).mockResolvedValueOnce(answer as never);
-      expect((await checkStampImages(fields)).ok, JSON.stringify(answer)).toBe(false);
+      expect((await checkStampImages(fields)).ok, JSON.stringify(answer).slice(0, 80)).toBe(false);
     }
-    vi.mocked(runPdfJob).mockResolvedValueOnce({ results: [{ ok: true }, { ok: false }] } as never);
+    vi.mocked(runPdfJob).mockResolvedValueOnce({ results: [good(first), { ok: false }] } as never);
     expect(await checkStampImages(fields)).toEqual(unreadableAt(1));
+    vi.mocked(runPdfJob).mockResolvedValueOnce({ results: [good(first), { ok: false, tooLarge: true }] } as never);
+    expect(await checkStampImages(fields)).toEqual(tooLarge);
+    // What is stored is what the worker handed back, not what arrived.
+    vi.mocked(runPdfJob).mockResolvedValueOnce({ results: [good(second), good(first)] } as never);
+    expect(await checkStampImages(fields)).toEqual({
+      ok: true,
+      stamps: [
+        { stampImageBase64: second.toString('base64'), stampMimeType: 'image/png' },
+        { stampImageBase64: first.toString('base64'), stampMimeType: 'image/png' },
+      ],
+    });
+  });
+
+  it('stores a stamp as a plain RGBA PNG of the pixels that were checked', async () => {
+    const { readPngScanlines } = await import('../signing/png-scanlines');
+    const { pngToRgba } = await import('../signing/png-pixels');
+    const { encodePng } = await import('../signing/__fixtures__/png-matrix');
+    // A grey image whose transparent key is 0, interlaced: pdf-lib draws the file itself with
+    // those pixels black, where a browser shows them clear.
+    const original = encodePng({
+      width: 13, height: 11, bitDepth: 8, colorType: 0, interlace: 1, trns: Buffer.from([0, 0]), force: [[0, [0]], [1, [255]]],
+    });
+    const result = await checkStampImages([png(original)]);
+    if (!result.ok) throw new Error('refused');
+    const stored = Buffer.from(result.stamps[0]!.stampImageBase64, 'base64');
+    track.inJob = true;
+    try {
+      const a = readPngScanlines(original);
+      const b = readPngScanlines(stored);
+      if (!a.ok || !b.ok) throw new Error('unreadable');
+      expect(b).toMatchObject({ plain: true, colorType: 6, bitDepth: 8, interlaced: false });
+      expect(Buffer.from(pngToRgba(b)).equals(Buffer.from(pngToRgba(a)))).toBe(true);
+      expect([...pngToRgba(b).subarray(0, 8)]).toEqual([0, 0, 0, 0, 255, 255, 255, 255]);
+    } finally {
+      track.inJob = false;
+    }
   });
 });
 

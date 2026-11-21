@@ -48,6 +48,8 @@ import { createHash } from 'node:crypto';
 import { PdfWorkerError, runPdfJob } from '../pdf-worker/runner';
 import {
   IMAGE_UNREADABLE_CHECK,
+  inspectEmbeddableImageHeader,
+  maxImageBytes,
   maxImageBase64Length,
   SIGNING_IMAGES_TOO_LARGE_MESSAGE,
   checkEmbeddableImageHeader,
@@ -62,9 +64,11 @@ export { SIGNING_IMAGES_TOO_LARGE_MESSAGE };
 
 export type ImageSetCheck =
   /**
-   * `formats[i]` is what image `i` is, and `stored[i]` the value to store
-   * for it: the base64 of exactly the bytes that were checked, in normal
-   * form (stored-image.ts). Both undefined for an empty one.
+   * `stored[i]` is the value to store for image `i`: the base64, in normal
+   * form (stored-image.ts), of the image the worker made from the pixels it
+   * read (a plain RGBA PNG: png-decode-check.ts), which is what a seal will
+   * draw. `formats[i]` is what that stored image is. Both undefined for an
+   * empty one.
    */
   | { ok: true; formats: Array<EmbeddableImageFormat | undefined>; stored: Array<string | undefined> }
   /**
@@ -166,7 +170,7 @@ export async function checkImageSet(
   let pixels = 0;
   const formatOf = new Map<string, EmbeddableImageFormat>();
   const storedOf = new Map<string, string>();
-  const distinct: Array<{ index: number; bytes: Uint8Array }> = [];
+  const distinct: Array<{ index: number; digest: string; bytes: Uint8Array; width: number; height: number }> = [];
   sinceYield = 0;
   for (const [digest, index] of firstOf) {
     const base64 = images[index]!;
@@ -182,18 +186,8 @@ export async function checkImageSet(
     }
     pixels += check.width * check.height;
     if (pixels > pixelLimit) return { ok: false, reason: 'too_large' };
-    formatOf.set(digest, check.format);
-    storedOf.set(digest, check.base64);
-    distinct.push({ index, bytes: check.bytes });
+    distinct.push({ index, digest, bytes: check.bytes, width: check.width, height: check.height });
   }
-  for (let i = 0; i < images.length; i++) {
-    const digest = digestOf[i];
-    if (digest) {
-      formats[i] = formatOf.get(digest);
-      normal[i] = storedOf.get(digest);
-    }
-  }
-  if (distinct.length === 0) return { ok: true, formats, stored: normal };
 
   // The image data itself, decompressed in the worker. The child parses
   // untrusted files, so its answer is checked, not taken on trust.
@@ -221,11 +215,35 @@ export async function checkImageSet(
     return unreadable(null);
   }
   if (!Array.isArray(results) || results.length !== distinct.length) return unreadable(null);
+  // Each verdict carries the image to store in place of the one that arrived:
+  // a PNG made from the pixels the worker read. It is held to the limits
+  // again here, by its header, like anything else the child sends.
+  const maxBytes = maxImageBytes();
   for (let i = 0; i < distinct.length; i++) {
-    const verdict: unknown = results[i];
-    if (typeof verdict !== 'object' || verdict === null || (verdict as { ok?: unknown }).ok !== true) {
-      return unreadable(distinct[i]!.index);
+    const sent = distinct[i]!;
+    const verdict = results[i] as { ok?: unknown; tooLarge?: unknown; bytes?: unknown } | null;
+    if (typeof verdict !== 'object' || verdict === null || verdict.ok !== true) {
+      if (typeof verdict === 'object' && verdict !== null && verdict.tooLarge === true) return { ok: false, reason: 'too_large' };
+      return unreadable(sent.index);
     }
+    const bytes = verdict.bytes;
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > maxBytes) return unreadable(sent.index);
+    const header = inspectEmbeddableImageHeader(bytes);
+    if (!header.ok || !allowed.includes(header.format) || header.width !== sent.width || header.height !== sent.height) {
+      return unreadable(sent.index);
+    }
+    formatOf.set(sent.digest, header.format);
+    storedOf.set(sent.digest, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'));
+  }
+  // What will be stored, every copy counted, is held to the byte budget too.
+  let toStore = 0;
+  for (let i = 0; i < images.length; i++) {
+    const digest = digestOf[i];
+    if (!digest) continue;
+    formats[i] = formatOf.get(digest);
+    normal[i] = storedOf.get(digest);
+    toStore += normal[i]?.length ?? 0;
+    if (toStore > byteLimit) return { ok: false, reason: 'too_large' };
   }
   return { ok: true, formats, stored: normal };
 }

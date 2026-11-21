@@ -144,25 +144,46 @@ describe('submitSigningAction and the images of a submission', () => {
     expect(mocks.completeRecipientSigning).toHaveBeenCalledOnce();
   });
 
-  it('signs with an ordinary signature, initials and drawing, passing them on as they came', async () => {
+  it('signs with an ordinary signature, initials and drawing, passing on each as a plain RGBA PNG of the same pixels', async () => {
     sessionWithDrawings(1);
+    // A plain 8-bit RGBA file is kept as it is; one with other chunks is made again from its pixels.
     const signature = makePng({ width: 600, height: 200 });
     const initials = makePng({ width: 200, height: 200, tag: 'initials' });
-    const drawing = dataUrl(makePng({ width: 400, height: 300, tag: 'drawing' }));
+    const drawing = makePng({ width: 400, height: 300, tag: 'drawing' });
     const result = await submit(
-      { text: 'hello', d0: drawing },
+      { text: 'hello', d0: dataUrl(drawing) },
       { signatureImagePngBase64: dataUrl(signature), initialsImagePngBase64: initials.toString('base64') },
     );
     expect(result).toMatchObject({ ok: true });
     expect(runPdfJob).toHaveBeenCalledTimes(1);
-    expect(track.inflates).toEqual([true, true, true]);
-    expect(mocks.completeRecipientSigning).toHaveBeenCalledWith(
-      expect.objectContaining({
-        fieldValues: { text: 'hello', d0: drawing },
-        signatureImagePngBase64: signature.toString('base64'),
-        initialsImagePngBase64: initials.toString('base64'),
-      }),
-    );
+    expect(track.inflates.every((inJob) => inJob)).toBe(true);
+    const stored = mocks.completeRecipientSigning.mock.calls[0]![0];
+    expect(stored.signatureImagePngBase64).toBe(signature.toString('base64'));
+    expect(stored.fieldValues.text).toBe('hello');
+
+    const { readPngScanlines } = await import('@/lib/signing/png-scanlines');
+    const { pngToRgba } = await import('@/lib/signing/png-pixels');
+    const { readImageValue } = await import('@/lib/signing/stored-image');
+    track.inJob = true;
+    try {
+      const pixels = (file: Buffer) => {
+        const read = readPngScanlines(file);
+        if (!read.ok) throw new Error(read.detail);
+        return { plain: read.plain, rgba: Buffer.from(pngToRgba(read)) };
+      };
+      for (const [value, original] of [
+        [stored.initialsImagePngBase64 as string, initials],
+        [stored.fieldValues.d0 as string, drawing],
+      ] as const) {
+        const read = readImageValue(value);
+        if (!read.ok) throw new Error('not an image value');
+        expect(read.bytes.equals(original)).toBe(false);
+        expect(pixels(read.bytes)).toEqual({ plain: true, rgba: pixels(original).rgba });
+      }
+      expect(stored.fieldValues.d0).toMatch(/^data:image\/png;base64,/);
+    } finally {
+      track.inJob = false;
+    }
   });
 
   it('a submission without images runs no job', async () => {

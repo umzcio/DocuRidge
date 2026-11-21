@@ -18,17 +18,10 @@
  */
 
 import {
-  PDFArray, PDFDict, PDFDocument, PDFName, PDFStream, StandardFonts, endPath, rgb, type PDFFont, type PDFPage,
-} from 'pdf-lib';
+  PDFArray, PDFDict, PDFDocument, PDFName, PDFStream, StandardFonts, endPath, rgb, type PDFFont, type PDFPage, type PDFImage } from 'pdf-lib';
 import type { PdfJobContext } from '../pdf-worker/protocol';
-import {
-  assertSealImagePixels,
-  embedCachedImage,
-  sealImageSet,
-  sealImageUses,
-  type ImageEmbedCache,
-} from '../signing/signature-image';
-import { assertSealImagesEmbeddable } from '../signing/png-decode-check';
+import { assertSealImagePixels, sealImageSet, sealImageUses } from '../signing/signature-image';
+import { embedSealImages, sealImageKey, type SealImages } from '../signing/png-decode-check';
 import { checkPdfStructure } from '../verify/pdf-structure';
 import {
   CURRENT_SEALED_CONTENT_DIGEST_VERSION,
@@ -210,8 +203,10 @@ export async function renderSealedEnvelope(
   // any is embedded: rows from before that rule may hold a file pdf-lib's
   // decoder never returns from, and this job would then die at its time
   // limit on every retry.
-  await assertSealImagesEmbeddable(sealImageUses(input.recipients, input.items.flatMap((item) => item.fields)));
-  const imageCache: ImageEmbedCache = new Map();
+  // What the drawing code below places is what that check embedded: each
+  // distinct image once, made from the pixels the check read. It never reads
+  // a stored image value itself.
+  const sealImages = await embedSealImages(out, sealImageUses(input.recipients, input.items.flatMap((item) => item.fields)));
   const itemCosts: PdfSealCost[] = [];
   // The image bytes the copies checked below may decode, across the
   // envelope, so that a seal of many older copies fails at once rather
@@ -283,7 +278,7 @@ export async function renderSealedEnvelope(
           recipients: input.recipients,
           fieldsById: input.fieldsById,
           font: helv,
-          imageCache,
+          sealImages,
           onWarning,
         });
       }
@@ -482,6 +477,17 @@ export async function runSealJob(
   return { bytes, warnings };
 }
 
+/**
+ * The embedded image for a stored value, as one of `formats`. Every image a
+ * seal draws was embedded by `embedSealImages`; one that is missing here is
+ * a value that function was not shown, and is not read now.
+ */
+function sealImage(images: SealImages, value: string, formats: readonly ('png' | 'jpeg')[]): PDFImage {
+  const image = images.get(sealImageKey(value, formats));
+  if (!image) throw new Error('The image was not among the ones checked for this seal');
+  return image;
+}
+
 async function stampField(args: {
   doc: PDFDocument;
   page: PDFPage;
@@ -495,12 +501,12 @@ async function stampField(args: {
    */
   fieldsById: Record<string, { type: string }>;
   font: PDFFont;
-  /** Images embedded so far in this seal, so each distinct image is decoded once. */
-  imageCache: ImageEmbedCache;
+  /** The envelope's images, checked and embedded before anything is drawn (signing/png-decode-check.ts). */
+  sealImages: SealImages;
   /** Reports a mark that could not be drawn (the parent logs it). */
   onWarning: (warning: SealRenderWarning) => void;
 }): Promise<void> {
-  const { doc, page, field, recipients, fieldsById, font, imageCache, onWarning } = args;
+  const { doc, page, field, recipients, fieldsById, font, sealImages, onWarning } = args;
   const recipient = recipients.find((r) => r.id === field.recipientId);
   // Pick the Signature row whose anchor field matches THIS field's type.
   // Falls back to the first row when there's no type match (legacy data
@@ -523,7 +529,7 @@ async function stampField(args: {
     case 'INITIALS': {
       if (signature?.imagePngBase64) {
         try {
-          const img = await embedCachedImage(doc, signature.imagePngBase64, ['png'], imageCache);
+          const img = sealImage(sealImages, signature.imagePngBase64, ['png']);
           const scaled = img.scaleToFit(box.width, box.height);
           page.drawImage(img, {
             x: box.x + (box.width - scaled.width) / 2,
@@ -640,7 +646,7 @@ async function stampField(args: {
       const v = field.value ?? '';
       if (!v) return;
       try {
-        const img = await embedCachedImage(doc, v, ['png'], imageCache);
+        const img = sealImage(sealImages, v, ['png']);
         const scaled = img.scaleToFit(box.width, box.height);
         page.drawImage(img, {
           x: box.x + (box.width - scaled.width) / 2,
@@ -664,7 +670,7 @@ async function stampField(args: {
         : {});
       if (!meta.stampImageBase64) return;
       try {
-        const img = await embedCachedImage(doc, meta.stampImageBase64, ['png', 'jpeg'], imageCache);
+        const img = sealImage(sealImages, meta.stampImageBase64, ['png', 'jpeg']);
         const scaled = img.scaleToFit(box.width, box.height);
         page.drawImage(img, {
           x: box.x + (box.width - scaled.width) / 2,

@@ -20,6 +20,8 @@ export interface PngSpec {
   paletteEntries?: number;
   /** A tRNS chunk's data. */
   trns?: Buffer;
+  /** Pixels (by index, row by row) forced to a sample value, so that a transparent key is sure to occur. */
+  force?: Array<[pixel: number, samples: number[]]>;
 }
 
 const SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -64,6 +66,26 @@ export function plainRows(spec: PngSpec): Uint8Array {
         const at = y * rowBytes + (bit >> 3);
         rows[at] = rows[at]! | (value << (8 - bits - (bit & 7)));
       }
+    }
+  }
+  for (const [pixel, samples] of spec.force ?? []) {
+    const x = pixel % spec.width;
+    const y = Math.floor(pixel / spec.width);
+    if (y >= spec.height) continue;
+    if (bits >= 8) {
+      const bytesPerSample = spec.bitDepth / 8;
+      samples.forEach((sample, k) => {
+        const at = y * rowBytes + x * (bits / 8) + k * bytesPerSample;
+        if (bytesPerSample === 2) {
+          rows[at] = sample >> 8;
+          rows[at + 1] = sample & 0xff;
+        } else rows[at] = sample;
+      });
+    } else {
+      const bit = x * bits;
+      const at = y * rowBytes + (bit >> 3);
+      const shift = 8 - bits - (bit & 7);
+      rows[at] = (rows[at]! & ~(((1 << bits) - 1) << shift)) | (samples[0]! << shift);
     }
   }
   return rows;
@@ -184,13 +206,61 @@ export function validPngs(): Array<{ name: string; spec: PngSpec }> {
       }
     }
   }
-  // Transparency chunks, where the format has them.
-  out.push({ name: 'grey 8 with tRNS', spec: { width: 13, height: 11, bitDepth: 8, colorType: 0, trns: Buffer.from([0, 7]) } });
-  out.push({ name: 'grey 16 with tRNS', spec: { width: 13, height: 11, bitDepth: 16, colorType: 0, trns: Buffer.from([1, 7]) } });
-  out.push({ name: 'rgb 8 with tRNS', spec: { width: 13, height: 11, bitDepth: 8, colorType: 2, trns: Buffer.from([0, 1, 0, 2, 0, 3]) } });
-  out.push({ name: 'rgb 16 with tRNS', spec: { width: 13, height: 11, bitDepth: 16, colorType: 2, trns: Buffer.from([0, 1, 0, 2, 0, 3]) } });
-  out.push({ name: 'palette 8 with tRNS', spec: { width: 13, height: 11, bitDepth: 8, colorType: 3, paletteEntries: 5, trns: Buffer.from([0, 128, 255]) } });
-  out.push({ name: 'palette 2 with tRNS, interlaced', spec: { width: 13, height: 11, bitDepth: 2, colorType: 3, interlace: 1, trns: Buffer.from([9]) } });
+  // Transparency: every colour type and depth that can carry a tRNS, with keys of 0, the
+  // largest value, and one from the middle, each made to occur in the image (and not to
+  // occur everywhere), plain and interlaced.
+  const key16 = (value: number) => [value >> 8, value & 0xff];
+  for (const interlace of [0, 1] as const) {
+    for (const bitDepth of [1, 2, 4, 8, 16]) {
+      const max = (1 << bitDepth) - 1;
+      for (const key of [...new Set([0, max, max >> 1])]) {
+        out.push({
+          name: `grey ${bitDepth} with tRNS key ${key}${interlace ? ' interlaced' : ''}`,
+          spec: {
+            width: 13, height: 11, bitDepth, colorType: 0, interlace, filter: 'mixed', trns: Buffer.from(key16(key)),
+            force: [[0, [key]], [1, [key === 0 ? max : 0]], [70, [key]], [142, [key]]],
+          },
+        });
+      }
+    }
+    for (const bitDepth of [8, 16]) {
+      const max = (1 << bitDepth) - 1;
+      for (const key of [[0, 0, 0], [max, max, max], [max, 0, max >> 1]]) {
+        out.push({
+          name: `rgb ${bitDepth} with tRNS key ${key.join('/')}${interlace ? ' interlaced' : ''}`,
+          spec: {
+            width: 13, height: 11, bitDepth, colorType: 2, interlace, filter: 'mixed', trns: Buffer.from(key.flatMap(key16)),
+            // The key itself, and pixels that match it in two channels only.
+            force: [[0, key], [1, [key[0]!, key[1]!, key[2]! ^ 1]], [2, [key[0]! ^ 1, key[1]!, key[2]!]], [100, key]],
+          },
+        });
+      }
+    }
+    for (const bitDepth of [1, 2, 4, 8]) {
+      const entries = Math.min(1 << bitDepth, 7);
+      for (const alphas of [[0], Array.from({ length: entries }, (_, i) => (i * 97) & 0xff)]) {
+        out.push({
+          name: `palette ${bitDepth} with ${alphas.length} tRNS entr${alphas.length === 1 ? 'y' : 'ies'}${interlace ? ' interlaced' : ''}`,
+          spec: { width: 13, height: 11, bitDepth, colorType: 3, interlace, paletteEntries: entries, trns: Buffer.from(alphas) },
+        });
+      }
+    }
+    // Grey with alpha and RGBA, where every alpha value occurs; and with a tRNS chunk, which
+    // means nothing on these and is ignored.
+    for (const [colorType, bitDepth] of [[4, 8], [4, 16], [6, 8], [6, 16]] as const) {
+      const max = (1 << bitDepth) - 1;
+      const opaque = colorType === 4 ? [max >> 2, max] : [max, 0, max >> 3, max];
+      const clear = colorType === 4 ? [max, 0] : [0, max, 0, 0];
+      out.push({
+        name: `type ${colorType} depth ${bitDepth} with opaque and clear pixels${interlace ? ' interlaced' : ''}`,
+        spec: { width: 13, height: 11, bitDepth, colorType, interlace, filter: 'mixed', force: [[0, opaque], [1, clear], [142, clear]] },
+      });
+      out.push({
+        name: `type ${colorType} depth ${bitDepth} with a tRNS chunk it has no use for${interlace ? ' interlaced' : ''}`,
+        spec: { width: 13, height: 11, bitDepth, colorType, interlace, trns: Buffer.alloc(6) },
+      });
+    }
+  }
   out.push({ name: 'palette 8 with a short palette', spec: { width: 13, height: 11, bitDepth: 8, colorType: 3, paletteEntries: 3 } });
   return out;
 }
@@ -304,6 +374,13 @@ export function damagedPngs(): Array<{ name: string; bytes: Buffer }> {
   add('tRNS: one byte on a grey image', pngOf([ihdrChunk(grey), pngChunk('tRNS', Buffer.alloc(1)), pngChunk('IDAT', deflateSync(rawScanlines(grey)))]));
   const rgb: PngSpec = { width: 21, height: 13, bitDepth: 8, colorType: 2 };
   add('tRNS: two bytes on an RGB image', pngOf([ihdrChunk(rgb), pngChunk('tRNS', Buffer.alloc(2)), pngChunk('IDAT', deflateSync(rawScanlines(rgb)))]));
+
+  // A transparent key with bits its depth has no room for: readers disagree on what it matches.
+  for (const [bitDepth, key] of [[1, 2], [2, 4], [4, 0x10], [8, 0x100]] as const) {
+    const spec: PngSpec = { width: 21, height: 13, bitDepth, colorType: 0 };
+    add(`tRNS: grey ${bitDepth} key ${key} out of range`, pngOf([ihdrChunk(spec), pngChunk('tRNS', Buffer.from([key >> 8, key & 0xff])), pngChunk('IDAT', deflateSync(rawScanlines(spec)))]));
+  }
+  add('tRNS: rgb 8 key out of range', pngOf([ihdrChunk(rgb), pngChunk('tRNS', Buffer.from([0, 1, 1, 0, 0, 1])), pngChunk('IDAT', deflateSync(rawScanlines(rgb)))]));
 
   // Header faults.
   const rgba: PngSpec = { width: 8, height: 8, bitDepth: 8, colorType: 6 };

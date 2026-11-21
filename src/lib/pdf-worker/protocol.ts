@@ -81,8 +81,16 @@ export interface PdfJobOutputMap {
   /** With the version of the checks this worker was built with, as `canonicalize` reports its own. */
   checkCopy: CopyCheckResult & { version: number };
   seal: SealJobOutput;
-  /** One verdict per image, in order: the size it decodes to, or that it cannot be embedded. */
-  inspectImages: { results: Array<{ ok: true; width: number; height: number } | { ok: false }> };
+  /**
+   * One verdict per image, in order: that it cannot be drawn, or its size and the
+   * image to store in its place (a PNG in normal form: signing/png-decode-check.ts).
+   */
+  inspectImages: {
+    results: Array<
+      | { ok: true; width: number; height: number; format: 'png' | 'jpeg'; bytes: Uint8Array }
+      | { ok: false; tooLarge?: true }
+    >;
+  };
   ping: typeof PING_REPLY;
   diagnostic: DiagnosticOutput;
 }

@@ -49,6 +49,14 @@ export type PngScanlines =
       bytesPerRow: number;
       /** `height` rows of `bytesPerRow` unfiltered sample bytes, top to bottom, with no filter bytes. */
       data: Uint8Array;
+      /** PLTE's data (colour type 3: always there). */
+      palette?: Uint8Array;
+      /** tRNS's data, where the file has one that means something (types 0, 2 and 3). */
+      transparency?: Uint8Array;
+      /** The file holds nothing but IHDR, IDAT and IEND. */
+      plain: boolean;
+      /** Adam7. */
+      interlaced: boolean;
     }
   | { ok: false; detail: string };
 
@@ -74,7 +82,7 @@ const PASS_COL_STEP = [8, 8, 4, 4, 2, 2, 1];
 
 let crcTable: Uint32Array | undefined;
 /** CRC-32 as PNG uses it, over `buf[start, end)`. (zlib.crc32 needs a newer Node than the app requires.) */
-function crc32(buf: Uint8Array, start: number, end: number): number {
+export function crc32(buf: Uint8Array, start: number, end: number): number {
   if (!crcTable) {
     crcTable = new Uint32Array(256);
     for (let n = 0; n < 256; n++) {
@@ -161,6 +169,7 @@ export function readPngScanlines(buf: Buffer): PngScanlines {
   let transparency: Buffer | undefined;
   let ended = false;
   let previous = '';
+  let plain = true;
   for (let offset = 8; offset + 8 <= buf.length; ) {
     const length = buf.readUInt32BE(offset);
     const type = buf.toString('latin1', offset + 4, offset + 8);
@@ -171,6 +180,7 @@ export function readPngScanlines(buf: Buffer): PngScanlines {
       return bad(`png chunk ${type} has a wrong CRC`);
     }
     const data = buf.subarray(offset + 8, dataEnd);
+    if (type !== 'IHDR' && type !== 'IDAT' && type !== 'IEND') plain = false;
     if (type === 'IHDR') {
       if (offset !== 8) return bad('png has more than one IHDR chunk');
     } else if (type === 'PLTE') {
@@ -203,6 +213,16 @@ export function readPngScanlines(buf: Buffer): PngScanlines {
     if (colorType === 3 && transparency.length > palette!.length / 3) return bad('png tRNS is longer than the palette');
     if (colorType === 0 && transparency.length !== 2) return bad('png tRNS has an invalid length');
     if (colorType === 2 && transparency.length !== 6) return bad('png tRNS has an invalid length');
+    // A key with bits the depth has no room for: some readers mask them off
+    // and some compare them, so the same file is transparent in different
+    // places in different viewers.
+    if (colorType === 0 || colorType === 2) {
+      for (let at = 0; at < transparency.length; at += 2) {
+        if (((transparency[at]! << 8) | transparency[at + 1]!) >= 1 << bitDepth) {
+          return bad('png tRNS names a value its bit depth cannot hold');
+        }
+      }
+    }
   }
 
   // The image data: one whole zlib stream of exactly the declared size.
@@ -275,5 +295,18 @@ export function readPngScanlines(buf: Buffer): PngScanlines {
       }
     }
   }
-  return { ok: true, width, height, bitDepth, colorType, bytesPerRow, data };
+  return {
+    ok: true,
+    width,
+    height,
+    bitDepth,
+    colorType,
+    bytesPerRow,
+    data,
+    palette,
+    // On grey with alpha and RGBA a tRNS means nothing and is not applied.
+    transparency: colorType === 4 || colorType === 6 ? undefined : transparency,
+    plain,
+    interlaced: interlace === 1,
+  };
 }
