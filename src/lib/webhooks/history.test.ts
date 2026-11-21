@@ -25,6 +25,14 @@ describe('describeWebhookCall', () => {
       'Not delivered: 3 events skipped, the receiver answers more slowly than events arrive.',
     ],
     [{ error: 'not delivered: name resolution busy' }, 'Not delivered: name resolution busy.'],
+    [
+      { error: 'not delivered: 5 events dropped, the webhook was paused or deleted' },
+      'Not delivered: 5 events dropped, the webhook was paused or deleted.',
+    ],
+    [
+      { error: 'not delivered: 1 event dropped, the settings of the webhook could not be read' },
+      'Not delivered: 1 event dropped, the settings of the webhook could not be read.',
+    ],
   ])('shows what the dispatcher recorded for %j', (payload, text) => {
     expect(describeWebhookCall(payload, null)).toEqual({ ok: false, text });
   });

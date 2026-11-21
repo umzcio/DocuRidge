@@ -12,6 +12,7 @@ import { checkRateLimit } from '@/lib/ratelimit';
 import { webhookMaxSubscriptionsPerOrg } from '@/lib/webhooks/limits';
 import { createSubscriptionWithinLimit, toggleSubscriptionWithinLimit } from '@/lib/webhooks/subscriptions';
 import { saveTimeResolver } from '@/lib/webhooks/dns-gate';
+import { purgeWebhookSubscription } from '@/lib/webhooks/dispatch';
 
 export interface WebhookActionState {
   ok: boolean;
@@ -106,6 +107,9 @@ export async function toggleWebhookAction(formData: FormData): Promise<void> {
   if (result === 'limit') {
     throw new Error(`At most ${webhookMaxSubscriptionsPerOrg()} webhooks can be active. Pause or delete one first.`);
   }
+  // Paused means now: deliveries already queued for it are dropped at once
+  // (and the dispatcher re-reads the row before every send in any case).
+  purgeWebhookSubscription(session.orgId, id);
   revalidatePath('/dashboard/admin');
 }
 
@@ -124,5 +128,6 @@ export async function deleteWebhookAction(formData: FormData): Promise<void> {
   });
   if (!sub) throw new Error('Webhook not found.');
   await prisma.webhookSubscription.delete({ where: { id } });
+  purgeWebhookSubscription(session.orgId, id);
   revalidatePath('/dashboard/admin');
 }

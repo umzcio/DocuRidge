@@ -121,8 +121,13 @@ export const WEBHOOK_TAG_LEAD_MAX_S = 5;
  * history), so its quick subscriptions are never held up by its slow ones.
  */
 export const WEBHOOK_ORG_SLOW_BACKLOG = 20;
-/** Orgs whose scheduling record (lane time used, overruns) is remembered; least recently used forgotten first. */
-export const WEBHOOK_TRACKED_ORGS = 10_000;
+/**
+ * Orgs whose record (lane time used, overruns, last successful delivery) is
+ * remembered after their queue has emptied; least recently used forgotten
+ * first. Several times `WEBHOOK_QUEUE_ORGS`, so that filling the table does
+ * not by itself wipe the records that decide who keeps a place in it.
+ */
+export const WEBHOOK_TRACKED_ORGS = 65_536;
 
 /** Events one org may hold, in any form: waiting, queued as deliveries, or being delivered. */
 export const WEBHOOK_ORG_QUEUE_EVENTS = 200;
@@ -140,6 +145,29 @@ export const WEBHOOK_EVENT_MAX_BYTES = 64 * 1024;
 export const WEBHOOK_GLOBAL_QUEUE_EVENTS = 8000;
 /** Serialized bytes held across all orgs. */
 export const WEBHOOK_GLOBAL_QUEUE_BYTES = 16 * 1024 * 1024;
+/**
+ * THE FLOOR. Each org may always hold this much, outside the totals above
+ * and never dropped to make room for another org: so however full the
+ * shared totals are, and whoever filled them, an org can queue a burst
+ * behind an event of its own that is still being delivered. Small events
+ * only: an event that does not fit what is left of the floor's bytes goes
+ * to the shared totals.
+ */
+export const WEBHOOK_ORG_FLOOR_EVENTS = 16;
+export const WEBHOOK_ORG_FLOOR_BYTES = 8 * 1024;
+/**
+ * Orgs that may hold queue state at once. This is what keeps the floors
+ * bounded: THE HARD BOUND on event bodies held is
+ *
+ *   WEBHOOK_GLOBAL_QUEUE_BYTES + WEBHOOK_QUEUE_ORGS x WEBHOOK_ORG_FLOOR_BYTES
+ *   = 16 MiB + 16384 x 8 KiB = 144 MiB,
+ *
+ * in at most 8000 + 16384 x 16 = 270144 events. When the table is full, an
+ * arriving org takes the place of an org with nothing in flight whose last
+ * successful delivery is older than its own (never, before any); an
+ * arriving org with no successful delivery on record is refused.
+ */
+export const WEBHOOK_QUEUE_ORGS = 16_384;
 /**
  * Counted notes (events dropped or skipped) are written to the history when
  * the org's queue goes quiet, and at least this often while it does not.

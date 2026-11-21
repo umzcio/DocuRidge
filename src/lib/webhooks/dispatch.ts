@@ -27,7 +27,13 @@
  *   - QUEUE. An event is charged to its org from arrival until its last
  *     delivery has ended, whatever form it is in meanwhile. An org's charge
  *     is bounded, and so is the total; when an arrival would pass the total,
- *     room is made out of the org charged the most (`makeRoom`).
+ *     room is made out of the org charged the most (`makeRoom`). Apart from
+ *     that, every org has a small floor of its own that no other org can
+ *     use up or take, and the number of orgs holding queue state is bounded
+ *     (`admitOrg`), which bounds the floors.
+ *   - A delivery is sent to the subscription as it is when it is sent, not
+ *     as it was when the event was queued: paused or deleted since, it is
+ *     not sent; with a new URL or secret, those are used (`currentSubscription`).
  *   - LANES. Slots are split into a quick lane and a slow lane. Every
  *     subscription starts in the quick lane, where a delivery may hold a
  *     slot for a short, fixed time and no longer: one still running then
@@ -79,6 +85,8 @@ import {
   WEBHOOK_HISTORY_PRUNE_EVERY,
   WEBHOOK_LOAD_TIMEOUT_MS,
   WEBHOOK_NOTE_INTERVAL_MS,
+  WEBHOOK_ORG_FLOOR_BYTES,
+  WEBHOOK_ORG_FLOOR_EVENTS,
   WEBHOOK_ORG_OVERRUNS_MAX,
   WEBHOOK_ORG_OVERRUN_DECAY_MS,
   WEBHOOK_ORG_QUEUE_BYTES,
@@ -87,6 +95,7 @@ import {
   WEBHOOK_ORG_SLOW_BACKLOG,
   WEBHOOK_ORG_SLOW_CONCURRENCY,
   WEBHOOK_OVERRUN_QUICK_SLOTS,
+  WEBHOOK_QUEUE_ORGS,
   WEBHOOK_QUICK_CONCURRENCY,
   WEBHOOK_QUICK_DNS_MS,
   WEBHOOK_QUICK_MS,
@@ -143,6 +152,8 @@ interface QueuedEvent {
   /** The JSON every subscription receives, serialized once. */
   body: string;
   bytes: number;
+  /** Charged to its org's floor, not to the shared totals: never dropped to make room. */
+  floor: boolean;
   /** Deliveries of this event queued or running. */
   remaining: number;
   finished: boolean;
@@ -191,6 +202,8 @@ interface OrgStanding {
   overruns: DecayingCount;
   /** Sequence number of its last start. Breaks ties: least recently served first. */
   lastServed: number;
+  /** When one of its deliveries last got a 2xx; 0 before any. Decides who keeps a place in a full table. */
+  deliveredAt: number;
 }
 
 interface OrgQueue {
@@ -198,11 +211,15 @@ interface OrgQueue {
   /** Events not yet turned into deliveries. */
   events: QueuedEvent[];
   /**
-   * THE CHARGE: events and bytes this org holds, in any form. An event is
-   * counted from arrival until its last delivery has ended.
+   * THE CHARGE: events and bytes this org holds against the shared totals,
+   * in any form. An event is counted from arrival until its last delivery
+   * has ended.
    */
   held: number;
   heldBytes: number;
+  /** The same for the events it holds in its floor. */
+  floorHeld: number;
+  floorBytes: number;
   /** `units()` as last filed in `state.byUnits`. */
   units: number;
   /** Deliveries not yet started. Quick: at most the subscription limit. Slow: at most the backlog. */
@@ -213,14 +230,20 @@ interface OrgQueue {
   hasQuickSubs: boolean;
   /** Whole events dropped (refused on arrival or evicted while waiting) not yet noted in the history. */
   dropped: number;
-  /** Per subscription: deliveries dropped for room, and skipped behind a slow receiver, not yet noted. */
-  notes: Map<string, { full: number; slow: number }>;
+  /** Per subscription: deliveries not made, by reason, not yet noted in its history. */
+  notes: Map<string, Record<NoteKind, number>>;
   /** When the oldest unwritten note was made; 0 with none. */
   notesSince: number;
   /** Its current entry in each lane's heap of waiting orgs, if it has one (see `reconsider`). */
   waiting: Record<Lane, { filed: boolean; overruns: number; version: number }>;
   standing: OrgStanding;
 }
+
+/**
+ * Why a delivery was not made: dropped for room, skipped behind a slow
+ * receiver, the webhook paused or deleted since, its row unreadable.
+ */
+type NoteKind = 'full' | 'slow' | 'stopped' | 'unread';
 
 interface SubscriptionHealth {
   failures: number;
@@ -319,6 +342,11 @@ interface DispatchState {
   waiting: { good: WaitingHeap; overrun: WaitingHeap; slow: WaitingHeap };
   held: number;
   heldBytes: number;
+  floorHeld: number;
+  floorBytes: number;
+  /** Arrivals refused because the table of orgs was full, since last logged. */
+  refusedOrgs: number;
+  refusedLoggedAt: number;
   /** Orgs by `units()`, for finding the one charged the most without a scan. Index 0 is unused. */
   byUnits: Array<Set<OrgQueue> | undefined>;
   /** No org is filed above this index. */
@@ -335,7 +363,7 @@ interface DispatchState {
 // Shared through globalThis for the reason given in `pdf-worker/runner.ts`:
 // a production build can hold several instances of this module, and these
 // are limits for the process.
-const STATE = Symbol.for('docuridge.webhooks.dispatch.v3');
+const STATE = Symbol.for('docuridge.webhooks.dispatch.v4');
 const state: DispatchState = ((globalThis as Record<symbol, unknown>)[STATE] ??= {
   orgs: new Map(),
   lanes: { quick: { active: 0, vtime: 0 }, slow: { active: 0, vtime: 0 } },
@@ -343,6 +371,10 @@ const state: DispatchState = ((globalThis as Record<symbol, unknown>)[STATE] ??=
   waiting: { good: new WaitingHeap(), overrun: new WaitingHeap(), slow: new WaitingHeap() },
   held: 0,
   heldBytes: 0,
+  floorHeld: 0,
+  floorBytes: 0,
+  refusedOrgs: 0,
+  refusedLoggedAt: 0,
   byUnits: [],
   topUnits: 0,
   seq: 0,
@@ -377,14 +409,48 @@ function healthOf(subscriptionId: string): SubscriptionHealth {
   }));
 }
 
-function orgQueue(orgId: string): OrgQueue {
+/**
+ * The org's queue state, made if it has none. The number of orgs with queue
+ * state is bounded, because each has a floor (`WEBHOOK_QUEUE_ORGS` in
+ * `limits.ts` gives the resulting bound). With the table full, the arriving
+ * org takes the place of the org whose last successful delivery is oldest,
+ * if that is older than its own and the org has nothing running; all that
+ * org holds is dropped. Otherwise the arrival is refused (null), which is
+ * always the case for an org with no successful delivery on record: an org
+ * that has never delivered cannot displace one that is waiting to.
+ */
+function admitOrg(orgId: string): OrgQueue | null {
   let org = state.orgs.get(orgId);
   if (!org) {
+    if (state.orgs.size >= WEBHOOK_QUEUE_ORGS) {
+      // Not `remembered`: a refused org must not push anyone's record out of the map.
+      const deliveredAt = state.standing.get(orgId)?.deliveredAt ?? 0;
+      let place: OrgQueue | null = null;
+      if (deliveredAt > 0) {
+        for (const other of state.orgs.values()) {
+          if (other.loading || other.active.quick > 0 || other.active.slow > 0) continue;
+          if (other.standing.deliveredAt >= deliveredAt) continue;
+          if (!place || other.standing.deliveredAt < place.standing.deliveredAt) place = other;
+        }
+      }
+      if (!place) {
+        state.refusedOrgs++;
+        if (Date.now() - state.refusedLoggedAt >= WEBHOOK_NOTE_INTERVAL_MS) {
+          log.warn({ refused: state.refusedOrgs }, 'webhook events dropped: too many orgs hold queue state');
+          state.refusedOrgs = 0;
+          state.refusedLoggedAt = Date.now();
+        }
+        return null;
+      }
+      displaceOrg(place);
+    }
     org = {
       id: orgId,
       events: [],
       held: 0,
       heldBytes: 0,
+      floorHeld: 0,
+      floorBytes: 0,
       units: 0,
       jobs: { quick: [], slow: [] },
       active: { quick: 0, slow: 0 },
@@ -403,11 +469,27 @@ function orgQueue(orgId: string): OrgQueue {
         tag: { quick: 0, slow: 0 },
         overruns: { count: 0, at: 0 },
         lastServed: ++state.seq,
+        deliveredAt: 0,
       })),
     };
     state.orgs.set(orgId, org);
   }
   return org;
+}
+
+/** Drop everything an org with nothing running holds, and its queue state with it. */
+function displaceOrg(org: OrgQueue): void {
+  log.warn({ orgId: org.id, lostEvents: org.held + org.floorHeld }, 'webhook queue state dropped to admit another org');
+  for (const event of org.events.splice(0)) finishEvent(event);
+  for (const lane of LANES) {
+    for (const job of org.jobs[lane].splice(0)) endJob(job);
+    org.waiting[lane].filed = false;
+    org.waiting[lane].version++;
+  }
+  org.dropped = 0;
+  org.notes.clear();
+  org.notesSince = 0;
+  state.orgs.delete(org.id);
 }
 
 /** 0: good standing. 1 to `WEBHOOK_STRUCK_AT - 1`: has overrun lately. From `WEBHOOK_STRUCK_AT`: struck. */
@@ -436,27 +518,46 @@ function refile(org: OrgQueue): void {
 }
 
 function charge(event: QueuedEvent): void {
-  event.org.held++;
-  event.org.heldBytes += event.bytes;
+  const org = event.org;
+  if (event.floor) {
+    org.floorHeld++;
+    org.floorBytes += event.bytes;
+    state.floorHeld++;
+    state.floorBytes += event.bytes;
+    return;
+  }
+  org.held++;
+  org.heldBytes += event.bytes;
   state.held++;
   state.heldBytes += event.bytes;
-  refile(event.org);
+  refile(org);
 }
 
 /** Give back what an event was charged and tell whoever waits for it. Once per event. */
 function finishEvent(event: QueuedEvent): void {
   if (event.finished) return;
   event.finished = true;
-  event.org.held--;
-  event.org.heldBytes -= event.bytes;
-  state.held--;
-  state.heldBytes -= event.bytes;
-  refile(event.org);
+  const org = event.org;
+  if (event.floor) {
+    org.floorHeld--;
+    org.floorBytes -= event.bytes;
+    state.floorHeld--;
+    state.floorBytes -= event.bytes;
+  } else {
+    org.held--;
+    org.heldBytes -= event.bytes;
+    state.held--;
+    state.heldBytes -= event.bytes;
+    refile(org);
+  }
   event.done?.();
 }
 
+/** Whether the org holds work that is charged to the shared totals and has not started. */
 function hasQueuedWork(org: OrgQueue): boolean {
-  return org.events.length > 0 || org.jobs.quick.length > 0 || org.jobs.slow.length > 0;
+  if (org.held === 0) return false;
+  if (org.events.some((event) => !event.floor)) return true;
+  return LANES.some((lane) => org.jobs[lane].some((job) => !job.event.floor));
 }
 
 /**
@@ -479,21 +580,25 @@ function fullestAbove(arriving: OrgQueue): OrgQueue | null {
 }
 
 /**
- * Drop the org's newest work that has not started: its newest waiting
- * event, or with none waiting, every queued delivery of the newest event it
- * has deliveries queued for. Either way the loss is counted for its history.
+ * Drop the org's newest work that has not started and is charged to the
+ * shared totals (never its floor): its newest such waiting event, or with
+ * none waiting, every queued delivery of the newest such event it has
+ * deliveries queued for. Either way the loss is counted for its history.
  */
 function evictNewest(org: OrgQueue): void {
-  const waiting = org.events.pop();
-  if (waiting) {
+  for (let i = org.events.length - 1; i >= 0; i--) {
+    if (org.events[i]!.floor) continue;
+    const [waiting] = org.events.splice(i, 1);
     countDropped(org);
-    finishEvent(waiting);
+    finishEvent(waiting!);
     reconsider(org);
     return;
   }
   let newest: QueuedEvent | null = null;
   for (const lane of LANES) {
-    for (const job of org.jobs[lane]) if (!newest || job.event.seq > newest.seq) newest = job.event;
+    for (const job of org.jobs[lane]) {
+      if (!job.event.floor && (!newest || job.event.seq > newest.seq)) newest = job.event;
+    }
   }
   if (!newest) return;
   for (const lane of LANES) {
@@ -534,6 +639,13 @@ function evictNewest(org: OrgQueue): void {
  * holding work is at least about total/n, and never less than one event.
  * Refused or evicted, no org loses work to an org charged more than itself.
  *
+ * THE FLOOR. All of the above is about the shared totals. Before they are
+ * consulted at all, an org may hold `WEBHOOK_ORG_FLOOR_EVENTS` events (in
+ * `WEBHOOK_ORG_FLOOR_BYTES`) of its own, which are not charged to the
+ * totals, are never dropped here, and do not count when charges are
+ * compared (`enqueue`). So "less than the fullest" is what an org can count
+ * on beyond its floor, and the floor is what it can count on always.
+ *
  * COST. Finding the fullest org is a walk down `byUnits` from the top,
  * passing over only empty levels and orgs with everything in flight. Each
  * drop frees an event unless one of its deliveries is running (bounded by
@@ -557,9 +669,9 @@ function countDropped(org: OrgQueue): void {
   schedulePump();
 }
 
-function addNote(org: OrgQueue, subscriptionId: string, kind: 'full' | 'slow'): void {
+function addNote(org: OrgQueue, subscriptionId: string, kind: NoteKind): void {
   let note = org.notes.get(subscriptionId);
-  if (!note) org.notes.set(subscriptionId, (note = { full: 0, slow: 0 }));
+  if (!note) org.notes.set(subscriptionId, (note = { full: 0, slow: 0, stopped: 0, unread: 0 }));
   note[kind]++;
   if (org.notesSince === 0) org.notesSince = Date.now();
   schedulePump();
@@ -601,17 +713,25 @@ function enqueue(event: WebhookEvent, done?: () => void): void {
     data: event.data ?? {},
   });
   const bytes = Buffer.byteLength(body);
-  const org = orgQueue(event.orgId);
-
-  const fitsOrg =
-    bytes <= WEBHOOK_EVENT_MAX_BYTES &&
-    org.held < WEBHOOK_ORG_QUEUE_EVENTS &&
-    org.heldBytes + bytes <= WEBHOOK_ORG_QUEUE_BYTES;
-  if (!fitsOrg || !makeRoom(org, bytes)) {
-    countDropped(org);
-    reconsider(org);
+  const org = admitOrg(event.orgId);
+  if (!org) {
     done?.();
     return;
+  }
+
+  // Its floor first: room no other org can have used up. Then the shared totals.
+  const floor = org.floorHeld < WEBHOOK_ORG_FLOOR_EVENTS && org.floorBytes + bytes <= WEBHOOK_ORG_FLOOR_BYTES;
+  if (!floor) {
+    const fitsOrg =
+      bytes <= WEBHOOK_EVENT_MAX_BYTES &&
+      org.held + org.floorHeld < WEBHOOK_ORG_QUEUE_EVENTS &&
+      org.heldBytes + org.floorBytes + bytes <= WEBHOOK_ORG_QUEUE_BYTES;
+    if (!fitsOrg || !makeRoom(org, bytes)) {
+      countDropped(org);
+      reconsider(org);
+      done?.();
+      return;
+    }
   }
 
   const queued: QueuedEvent = {
@@ -621,6 +741,7 @@ function enqueue(event: WebhookEvent, done?: () => void): void {
     envelopeId: event.envelopeId,
     body,
     bytes,
+    floor,
     remaining: 0,
     finished: false,
     done,
@@ -711,7 +832,7 @@ function taskFor(org: OrgQueue, lane: Lane): Task {
 
 function isIdle(org: OrgQueue): boolean {
   return (
-    org.held === 0 && !hasNotes(org) && !org.loading &&
+    org.held === 0 && org.floorHeld === 0 && !hasNotes(org) && !org.loading &&
     org.active.quick === 0 && org.active.slow === 0
   );
 }
@@ -890,7 +1011,7 @@ async function loadNextEvent(org: OrgQueue): Promise<void> {
   const writeNotes =
     hasNotes(org) && (org.events.length === 0 || Date.now() - org.notesSince >= WEBHOOK_NOTE_INTERVAL_MS);
   const dropped = writeNotes ? org.dropped : 0;
-  const notes = writeNotes ? org.notes : new Map<string, { full: number; slow: number }>();
+  const notes = writeNotes ? org.notes : new Map<string, Record<NoteKind, number>>();
   if (writeNotes) {
     org.dropped = 0;
     org.notes = new Map();
@@ -943,22 +1064,83 @@ async function flushNotes(
   org: OrgQueue,
   subs: Subscription[],
   dropped: number,
-  notes: Map<string, { full: number; slow: number }>,
+  notes: Map<string, Record<NoteKind, number>>,
 ): Promise<void> {
   const events = (n: number) => `${n} ${n === 1 ? 'event' : 'events'}`;
+  const text: Record<NoteKind, (n: number) => string> = {
+    full: (n) => `not delivered: ${events(n)} dropped, delivery queue full`,
+    slow: (n) => `not delivered: ${events(n)} skipped, the receiver answers more slowly than events arrive`,
+    stopped: (n) => `not delivered: ${events(n)} dropped, the webhook was paused or deleted`,
+    unread: (n) => `not delivered: ${events(n)} dropped, the settings of the webhook could not be read`,
+  };
   if (dropped > 0) log.warn({ orgId: org.id, dropped }, 'webhook events dropped (queue full)');
+  // A whole event dropped is a loss for every subscription that would have had it.
   for (const sub of subs) {
-    const note = notes.get(sub.id);
-    const full = dropped + (note?.full ?? 0);
-    if (full > 0) {
-      await recordCall(sub.id, { error: `not delivered: ${events(full)} dropped, delivery queue full` }, null);
-    }
-    if (note && note.slow > 0) {
-      await recordCall(sub.id, {
-        error: `not delivered: ${events(note.slow)} skipped, the receiver answers more slowly than events arrive`,
-      }, null);
+    if (dropped === 0) break;
+    const note = notes.get(sub.id) ?? { full: 0, slow: 0, stopped: 0, unread: 0 };
+    note.full += dropped;
+    notes.set(sub.id, note);
+  }
+  // Per subscription, including ones no longer enabled: a paused webhook's history says what it missed.
+  // (For a deleted one there is no row to hang it on; `recordCall` lets that pass.)
+  for (const [subscriptionId, note] of notes) {
+    for (const kind of ['full', 'slow', 'stopped', 'unread'] as const) {
+      if (note[kind] > 0) await recordCall(subscriptionId, { error: text[kind](note[kind]) }, null);
     }
   }
+}
+
+/**
+ * The subscription as it is now. A delivery is made from a job queued when
+ * its event was loaded, and can wait a long time after that (the slow
+ * lane's queue, a re-send), so the row is read again, by primary key, just
+ * before every send: an admin who pauses or deletes a webhook, or changes
+ * where it points or its secret, must not see the old one used afterwards.
+ * If the row cannot be read, nothing is sent.
+ */
+async function currentSubscription(job: Job): Promise<Subscription | 'stopped' | 'unread'> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const row = await Promise.race([
+      prisma.webhookSubscription.findUnique({
+        where: { id: job.sub.id },
+        select: { id: true, orgId: true, url: true, secret: true, enabled: true, events: true },
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new LoadTimeoutError('reading the subscription timed out')), WEBHOOK_LOAD_TIMEOUT_MS);
+      }),
+    ]);
+    if (!row || !row.enabled || row.orgId !== job.event.org.id) return 'stopped';
+    if (row.events.length > 0 && !row.events.includes(job.event.type)) return 'stopped';
+    return { id: row.id, url: row.url, secret: row.secret };
+  } catch {
+    return 'unread';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Drop the deliveries queued in this process for one subscription, at once.
+ * For the actions that pause or delete it: `currentSubscription` would stop
+ * each of them when its turn came, this gives back the room they hold now.
+ * Returns how many were dropped. Never throws.
+ */
+export function purgeWebhookSubscription(orgId: string, subscriptionId: string): number {
+  const org = state.orgs.get(orgId);
+  if (!org) return 0;
+  let purged = 0;
+  for (const lane of LANES) {
+    org.jobs[lane] = org.jobs[lane].filter((job) => {
+      if (job.sub.id !== subscriptionId) return true;
+      purged++;
+      addNote(org, subscriptionId, 'stopped');
+      endJob(job);
+      return false;
+    });
+  }
+  if (purged > 0) reconsider(org);
+  return purged;
 }
 
 /** What `fetch` and the lookups are; replaced in tests so that time and the network are the test's. */
@@ -1020,9 +1202,9 @@ function needsLookup(url: string): boolean {
 
 /** Deliver one event to one subscription. True if it was cut off and queued to be sent again. */
 async function deliver(job: Job, slot: Slot): Promise<boolean> {
-  const { sub, event } = job;
+  const { event } = job;
   const org = event.org;
-  const health = healthOf(sub.id);
+  const health = healthOf(job.sub.id);
   const suspended = health.failures >= WEBHOOK_SUSPEND_AFTER_FAILURES;
   // Suspended: skipped and counted, without a history row each, or a dead receiver would still cost a write per event.
   // Once the suspension has run out, exactly one delivery is let through to find out.
@@ -1030,6 +1212,15 @@ async function deliver(job: Job, slot: Slot): Promise<boolean> {
     health.skippedSuspended++;
     return false;
   }
+  const current = await currentSubscription(job);
+  if (current === 'stopped' || current === 'unread') {
+    addNote(org, job.sub.id, current);
+    // What else is queued for a webhook that is no more goes with it, in one counted note.
+    if (current === 'stopped') purgeWebhookSubscription(org.id, job.sub.id);
+    return false;
+  }
+  job.sub = current;
+  const sub = current;
   if (suspended) health.probing = true;
   await noteSuspendedSkips(sub.id, health);
 
@@ -1130,6 +1321,7 @@ async function deliver(job: Job, slot: Slot): Promise<boolean> {
   }
 
   if (failure === null) {
+    org.standing.deliveredAt = Date.now();
     health.failures = 0;
     health.suspendedUntil = 0;
     await recordCall(sub.id, { event: event.type, envelopeId: event.envelopeId }, health, status);
@@ -1199,8 +1391,14 @@ export function _webhookQueueStats(): {
   active: number;
   activeQuick: number;
   activeSlow: number;
+  /** Everything held: `sharedEvents + floorEvents`. */
   queuedEvents: number;
   queuedBytes: number;
+  /** Charged to the shared totals, and to the orgs' floors. */
+  sharedEvents: number;
+  sharedBytes: number;
+  floorEvents: number;
+  floorBytes: number;
   waitingEvents: number;
   orgs: number;
 } {
@@ -1210,8 +1408,12 @@ export function _webhookQueueStats(): {
     active: state.lanes.quick.active + state.lanes.slow.active,
     activeQuick: state.lanes.quick.active,
     activeSlow: state.lanes.slow.active,
-    queuedEvents: state.held,
-    queuedBytes: state.heldBytes,
+    queuedEvents: state.held + state.floorHeld,
+    queuedBytes: state.heldBytes + state.floorBytes,
+    sharedEvents: state.held,
+    sharedBytes: state.heldBytes,
+    floorEvents: state.floorHeld,
+    floorBytes: state.floorBytes,
     waitingEvents,
     orgs: state.orgs.size,
   };
@@ -1256,8 +1458,8 @@ export function _webhookOrgState(orgId: string): { overruns: number; held: numbe
   const org = state.orgs.get(orgId);
   return {
     overruns: standing ? standsAt(standing.overruns, WEBHOOK_ORG_OVERRUN_DECAY_MS) : 0,
-    held: org?.held ?? 0,
-    heldBytes: org?.heldBytes ?? 0,
+    held: org ? org.held + org.floorHeld : 0,
+    heldBytes: org ? org.heldBytes + org.floorBytes : 0,
   };
 }
 

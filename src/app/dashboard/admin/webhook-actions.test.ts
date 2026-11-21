@@ -62,6 +62,7 @@ const mocks = vi.hoisted(() => {
     subUpdate,
     dnsLookup: vi.fn(),
     checkRateLimit: vi.fn(),
+    purge: vi.fn(),
     role: 'ADMIN' as string,
   };
 });
@@ -100,6 +101,7 @@ vi.mock('@/lib/auth/session', () => ({
 }));
 vi.mock('@/lib/prisma', () => ({ prisma: mocks.prisma }));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: mocks.checkRateLimit }));
+vi.mock('@/lib/webhooks/dispatch', () => ({ purgeWebhookSubscription: mocks.purge }));
 vi.mock('@/lib/logger', () => ({ childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) }));
 
 import { createWebhookAction, toggleWebhookAction } from './webhook-actions';
@@ -116,6 +118,7 @@ beforeEach(() => {
   mocks.role = 'ADMIN';
   mocks.subCreate.mockClear();
   mocks.subUpdate.mockClear();
+  mocks.purge.mockReset();
   mocks.db.rows = [];
   mocks.db.lockStatements = [];
   mocks.checkRateLimit.mockReset().mockResolvedValue({ allowed: true, count: 1, limit: 10, retryAfterSeconds: 30 });
@@ -327,6 +330,15 @@ describe('toggleWebhookAction — re-enabling respects the limit', () => {
     hold('org_2', 1);
     await expect(toggleWebhookAction(idForm('org_2_0'))).rejects.toThrow('Webhook not found.');
     expect(mocks.subUpdate).not.toHaveBeenCalled();
+    expect(mocks.purge).not.toHaveBeenCalled();
+  });
+
+  it('SECURITY: pausing drops the deliveries already queued for the webhook, in the caller\'s org only', async () => {
+    hold('org_1', 2);
+    await toggleWebhookAction(idForm('org_1_1'));
+    expect(mocks.db.rows.find((r) => r.id === 'org_1_1')!.enabled).toBe(false);
+    expect(mocks.purge).toHaveBeenCalledTimes(1);
+    expect(mocks.purge).toHaveBeenCalledWith('org_1', 'org_1_1');
   });
 });
 

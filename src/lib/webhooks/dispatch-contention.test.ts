@@ -11,11 +11,35 @@
  * the injected lookup. (The gated system resolver has its own tests below.)
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createHmac } from 'node:crypto';
 
-const mocks = vi.hoisted(() => ({ findMany: vi.fn(), callCreate: vi.fn() }));
+interface Row {
+  id: string;
+  orgId: string;
+  url: string;
+  secret: string;
+  events: string[];
+  enabled: boolean;
+}
+const mocks = vi.hoisted(() => ({
+  findMany: vi.fn(),
+  findUnique: vi.fn(),
+  callCreate: vi.fn(),
+  /** The subscription rows the dispatcher has been shown, as the database would hold them. */
+  rows: new Map<string, Row>(),
+  /** What a test has done to a row since: a changed row, or null for deleted. */
+  changed: new Map<string, Row | null>(),
+}));
 vi.mock('../prisma', () => ({
   prisma: {
-    webhookSubscription: { findMany: mocks.findMany },
+    webhookSubscription: {
+      findMany: async (args: { where: { orgId: string } }) => {
+        const found = (await mocks.findMany(args)) as Array<Omit<Row, 'orgId' | 'enabled'>>;
+        for (const row of found) mocks.rows.set(row.id, { ...row, orgId: args.where.orgId, enabled: true });
+        return found;
+      },
+      findUnique: mocks.findUnique,
+    },
     webhookCall: { create: mocks.callCreate, findMany: async () => [], deleteMany: async () => ({ count: 0 }) },
   },
 }));
@@ -24,6 +48,7 @@ vi.mock('../logger', () => ({ childLogger: () => ({ warn: vi.fn(), error: vi.fn(
 import {
   deliverWebhookEvent,
   dispatchWebhooks,
+  purgeWebhookSubscription,
   _dropWebhookQueues,
   _resetWebhookHealth,
   _setWebhookTransport,
@@ -41,10 +66,13 @@ import {
   WEBHOOK_GLOBAL_QUEUE_BYTES,
   WEBHOOK_GLOBAL_QUEUE_EVENTS,
   WEBHOOK_NOTE_INTERVAL_MS,
+  WEBHOOK_ORG_FLOOR_BYTES,
+  WEBHOOK_ORG_FLOOR_EVENTS,
   WEBHOOK_ORG_OVERRUN_DECAY_MS,
   WEBHOOK_ORG_QUEUE_EVENTS,
   WEBHOOK_ORG_SLOW_BACKLOG,
   WEBHOOK_ORG_SLOW_CONCURRENCY,
+  WEBHOOK_QUEUE_ORGS,
   WEBHOOK_QUICK_CONCURRENCY,
   WEBHOOK_QUICK_DNS_MS,
   WEBHOOK_QUICK_MS,
@@ -68,7 +96,16 @@ interface Behaviour {
 
 /** Receivers are named `<n>.<org>.example.com`; behaviour is chosen by org and subscription number. */
 let behaviour: (org: string, sub: number) => Behaviour;
-const requests: Array<{ org: string; sub: number; at: number; deliveryId: string }> = [];
+const requests: Array<{
+  org: string;
+  sub: number;
+  at: number;
+  deliveryId: string;
+  url: string;
+  signature: string;
+  body: string;
+  envelopeId: string;
+}> = [];
 const lookups: string[] = [];
 let slowLaneSeen = 0;
 
@@ -118,7 +155,17 @@ const fakeFetch: Parameters<typeof _setWebhookTransport>[0] extends infer T
   ]);
   const { org, sub } = partsOf(hostname);
   const headers = init.headers as Record<string, string>;
-  requests.push({ org, sub, at: Date.now(), deliveryId: headers['x-docuridge-delivery']! });
+  const body = String(init.body);
+  requests.push({
+    org,
+    sub,
+    at: Date.now(),
+    deliveryId: headers['x-docuridge-delivery']!,
+    url: raw,
+    signature: headers['x-docuridge-signature']!,
+    body,
+    envelopeId: (JSON.parse(body) as { envelopeId: string }).envelopeId,
+  });
   const how = behaviour(org, sub);
   await after(how.answer, signal);
   return new Response(null, { status: how.status ?? 200 });
@@ -181,6 +228,11 @@ beforeEach(() => {
   slowLaneSeen = 0;
   behaviour = () => ({ answer: 30 });
   mocks.findMany.mockReset();
+  mocks.rows.clear();
+  mocks.changed.clear();
+  mocks.findUnique.mockReset().mockImplementation(async (args: { where: { id: string } }) =>
+    mocks.changed.has(args.where.id) ? mocks.changed.get(args.where.id) : (mocks.rows.get(args.where.id) ?? null),
+  );
   mocks.callCreate.mockReset().mockResolvedValue({});
   delete process.env.WEBHOOK_ALLOWED_INTERNAL_HOSTS;
   delete process.env.WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG;
@@ -204,6 +256,9 @@ const VICTIM_ALONE_MS = 150;
 
 // ─── 1. The queue: room for an org that holds little, whatever form the rest is in ──
 
+/** What an org holds beyond its floor when it holds as much as it may: 200 - 16. */
+const ORG_SHARED_MAX = WEBHOOK_ORG_QUEUE_EVENTS - WEBHOOK_ORG_FLOOR_EVENTS;
+
 describe('SECURITY: the total is charged to the orgs that hold the work, in any form', () => {
   /**
    * `count` orgs, each with one subscription whose receiver answers 200 after
@@ -217,9 +272,9 @@ describe('SECURITY: the total is charged to the orgs that hold the work, in any 
       for (let o = 0; o < count; o++) dispatchWebhooks(eventFor(`${prefix}${o}`, round));
     }
     // Until those have all been delivered (4 slow slots, 4.9 s each).
-    for (let waited = 0; _webhookQueueStats().queuedEvents > 0; waited += 10_000) {
-      if (waited > 2 * 60 * 60_000) throw new Error('setup never drained');
-      await advance(10_000);
+    for (let waited = 0; _webhookQueueStats().queuedEvents > 0; waited += 30_000) {
+      if (waited > 6 * 60 * 60_000) throw new Error('setup never drained');
+      await advance(30_000);
     }
     for (let o = 0; o < count; o++) expect(_webhookSubscriptionState(`${prefix}${o}_sub_0`).lane).toBe('slow');
     // Then exactly a backlog's worth each.
@@ -229,72 +284,94 @@ describe('SECURITY: the total is charged to the orgs that hold the work, in any 
     await advance(10);
   }
 
-  it('420 orgs whose events all sit in slow-lane backlogs: an arriving org is let in and delivered to (the second review\'s reproduction)', async () => {
+  /** `count` orgs, one subscription answering 200 after 4.9 s, each with as many waiting events as an org may hold. */
+  function hostileOrgsWithFullQueues(prefix: string, count: number) {
+    for (let o = 0; o < count; o++) {
+      for (let i = 0; i < WEBHOOK_ORG_QUEUE_EVENTS; i++) dispatchWebhooks(eventFor(`${prefix}${o}`, i));
+    }
+  }
+
+  it('2000 orgs whose work all sits in slow-lane backlogs fill the shared total: arriving orgs are let in, at the backlogs\' expense (the second review\'s reproduction)', async () => {
     orgsHold(1, { victim: VICTIM_SUBS });
     behaviour = (org) => (org.startsWith('evil') ? { answer: 4900 } : { answer: 30 });
-    await hostileOrgsWithFullBacklogs('evil', 420);
+    await hostileOrgsWithFullBacklogs('evil', 2000);
 
-    // 420 x 20 would be 8400: the total holds, and almost nothing is "waiting" in the old sense.
+    // 20 each: 16 in each org's floor, 4 against the shared total, which is exactly used up.
+    // And nothing is "waiting": it is all queued deliveries.
     const full = _webhookQueueStats();
-    expect(full.queuedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
-    expect(full.waitingEvents).toBeLessThan(WEBHOOK_GLOBAL_QUEUE_EVENTS / 100);
+    expect(full.sharedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    expect(full.floorEvents).toBe(2000 * WEBHOOK_ORG_FLOOR_EVENTS);
+    expect(full.waitingEvents).toBe(0);
 
     // Was: returned in 0.08 ms as dropped, no request, no history row.
-    const took = await timeToDeliver(eventFor('victim', 0));
-    expect(took).toBe(VICTIM_ALONE_MS);
-    expect(requests.filter((r) => r.org === 'victim')).toHaveLength(VICTIM_SUBS);
-    expect(historyOf('victim_')).toEqual(Array.from({ length: VICTIM_SUBS }, () => 200));
-    expect(_webhookQueueStats().queuedEvents).toBeLessThanOrEqual(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    for (let n = 0; n < 20; n++) expect(await timeToDeliver(eventFor('victim', n))).toBe(VICTIM_ALONE_MS);
+    expect(historyOf('victim_')).toEqual(Array.from({ length: 20 * VICTIM_SUBS }, () => 200));
 
-    // And it keeps getting in: 50 more, one after another, each at the speed of an org alone.
-    for (let n = 1; n <= 50; n++) expect(await timeToDeliver(eventFor('victim', n))).toBe(VICTIM_ALONE_MS);
-    expect(historyOf('victim_')).toEqual(Array.from({ length: 51 * VICTIM_SUBS }, () => 200));
+    // A burst beyond its floor needs shared room, and gets it out of the backlogs: the
+    // hostile orgs hold 4 each against the total, so an org holding fewer is let in.
+    mocks.callCreate.mockClear();
+    for (let n = 0; n < WEBHOOK_ORG_FLOOR_EVENTS + 4; n++) dispatchWebhooks(eventFor('solo', n));
+    expect(_webhookOrgState('solo').held).toBe(WEBHOOK_ORG_FLOOR_EVENTS + 4);
+    expect(_webhookQueueStats().sharedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    // The 21st would make it hold as much as the fullest: that one is its own loss.
+    dispatchWebhooks(eventFor('solo', 99));
+    expect(_webhookOrgState('solo').held).toBe(WEBHOOK_ORG_FLOOR_EVENTS + 4);
+
+    await advance(WEBHOOK_NOTE_INTERVAL_MS + 2 * WEBHOOK_DELIVERY_TIMEOUT_MS);
+    expect(requests.filter((r) => r.org === 'solo').map((r) => r.envelopeId)).toEqual(
+      Array.from({ length: WEBHOOK_ORG_FLOOR_EVENTS + 4 }, (_, n) => `env_${n}`),
+    );
+    // The four backlogs that paid for it have it in their history, counted.
+    const paid = historyOf('evil').filter((what) => typeof what === 'string' && what.includes('dropped'));
+    expect(paid).toEqual(Array.from({ length: 4 }, () => 'not delivered: 1 event dropped, delivery queue full'));
+    expect(historyOf('solo_').filter((what) => typeof what === 'string')).toEqual([
+      'not delivered: 1 event dropped, delivery queue full',
+    ]);
   });
 
   it('420 orgs with full queues of waiting events: the same', async () => {
     orgsHold(1, { victim: VICTIM_SUBS });
     behaviour = (org) => (org.startsWith('evil') ? { answer: 4900 } : { answer: 30 });
-    for (let o = 0; o < 420; o++) {
-      for (let i = 0; i < WEBHOOK_ORG_QUEUE_EVENTS; i++) dispatchWebhooks(eventFor(`evil${o}`, i));
-    }
-    expect(_webhookQueueStats().queuedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    hostileOrgsWithFullQueues('evil', 420);
+    expect(_webhookQueueStats().sharedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
     // Let every hostile org use up its standing first, so what is measured is the queue, not the order.
     await advance(10 * 60_000 - 1);
 
     for (let n = 0; n < 20; n++) expect(await timeToDeliver(eventFor('victim', n))).toBe(VICTIM_ALONE_MS);
     expect(historyOf('victim_')).toEqual(Array.from({ length: 20 * VICTIM_SUBS }, () => 200));
-    expect(_webhookQueueStats().queuedEvents).toBeLessThanOrEqual(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    expect(_webhookQueueStats().sharedEvents).toBeLessThanOrEqual(WEBHOOK_GLOBAL_QUEUE_EVENTS);
   });
 
-  it('mixed: 210 orgs with backlogs and 210 with waiting events', async () => {
+  it('mixed: 600 orgs with backlogs and 210 with waiting events', async () => {
     orgsHold(1, { victim: VICTIM_SUBS });
     behaviour = (org) => (org.startsWith('evil') || org.startsWith('flood') ? { answer: 4900 } : { answer: 30 });
-    await hostileOrgsWithFullBacklogs('evil', 210);
-    for (let o = 0; o < 210; o++) {
-      for (let i = 0; i < WEBHOOK_ORG_QUEUE_EVENTS; i++) dispatchWebhooks(eventFor(`flood${o}`, i));
-    }
-    expect(_webhookQueueStats().queuedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    await hostileOrgsWithFullBacklogs('evil', 600);
+    hostileOrgsWithFullQueues('flood', 210);
+    expect(_webhookQueueStats().sharedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
     await advance(10 * 60_000 - 1);
 
     for (let n = 0; n < 20; n++) expect(await timeToDeliver(eventFor('victim', n))).toBe(VICTIM_ALONE_MS);
     expect(historyOf('victim_')).toEqual(Array.from({ length: 20 * VICTIM_SUBS }, () => 200));
   });
 
-  it('room is taken from the orgs charged the most: the ones with backlogs of 20, not an org holding 3', async () => {
+  it('room is taken from the orgs charged the most, not from an org holding a little beyond its floor', async () => {
     orgsHold(1);
     behaviour = (org) => (org.startsWith('evil') ? { answer: 4900 } : org === 'small' ? { answer: 600 } : { answer: 30 });
-    await hostileOrgsWithFullBacklogs('evil', 420);
-    // An org holding a few events of its own (its receiver takes its time, within the quick lane's second).
-    for (let n = 0; n < 3; n++) dispatchWebhooks(eventFor('small', n));
-    expect(_webhookOrgState('small').held).toBe(3);
+    hostileOrgsWithFullQueues('evil', 50);
+    expect(_webhookQueueStats().sharedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    // An org with a receiver that takes its time (within the quick lane's second) and 3 events beyond its floor.
+    for (let n = 0; n < WEBHOOK_ORG_FLOOR_EVENTS + 3; n++) dispatchWebhooks(eventFor('small', n));
+    expect(_webhookOrgState('small').held).toBe(WEBHOOK_ORG_FLOOR_EVENTS + 3);
 
-    // 200 arrivals from other orgs, each needing room.
-    for (let o = 0; o < 200; o++) dispatchWebhooks(eventFor(`late${o}`));
-    expect(_webhookOrgState('small').held).toBe(3);
-    expect(_webhookQueueStats().queuedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
-    await advance(10_000);
-    expect(historyOf('small_')).toEqual([200, 200, 200]);
-    expect(historyOf('late').filter((what) => what === 200)).toHaveLength(200);
+    // 20 more orgs each need shared room for one event beyond their floors.
+    for (let o = 0; o < 20; o++) {
+      for (let n = 0; n <= WEBHOOK_ORG_FLOOR_EVENTS; n++) dispatchWebhooks(eventFor(`late${o}`, n));
+    }
+    expect(_webhookOrgState('small').held).toBe(WEBHOOK_ORG_FLOOR_EVENTS + 3);
+    expect(_webhookQueueStats().sharedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    await advance(20_000);
+    expect(historyOf('small_')).toEqual(Array.from({ length: WEBHOOK_ORG_FLOOR_EVENTS + 3 }, () => 200));
+    expect(historyOf('late').filter((what) => what === 200)).toHaveLength(20 * (WEBHOOK_ORG_FLOOR_EVENTS + 1));
   });
 
   it('SECURITY: large events from 80 orgs fill the byte total; small and large arrivals are still let in', async () => {
@@ -303,80 +380,72 @@ describe('SECURITY: the total is charged to the orgs that hold the work, in any 
     // 20 events of 30 KB each per org in slow backlogs: 80 x 600 KB is nearly three times the byte total.
     await hostileOrgsWithFullBacklogs('evil', 80, 30_000);
     const full = _webhookQueueStats();
-    expect(full.queuedBytes).toBeGreaterThan(WEBHOOK_GLOBAL_QUEUE_BYTES - 31_000);
-    expect(full.queuedBytes).toBeLessThanOrEqual(WEBHOOK_GLOBAL_QUEUE_BYTES);
-    expect(full.queuedEvents).toBeLessThan(WEBHOOK_GLOBAL_QUEUE_EVENTS / 10);
+    expect(full.sharedBytes).toBeGreaterThan(WEBHOOK_GLOBAL_QUEUE_BYTES - 31_000);
+    expect(full.sharedBytes).toBeLessThanOrEqual(WEBHOOK_GLOBAL_QUEUE_BYTES);
+    expect(full.sharedEvents).toBeLessThan(WEBHOOK_GLOBAL_QUEUE_EVENTS / 10);
 
     expect(await timeToDeliver(eventFor('victim', 0))).toBe(VICTIM_ALONE_MS);
     expect(await timeToDeliver(eventFor('victim', 1, 1400))).toBe(VICTIM_ALONE_MS);
+    // Too large for its floor: this one needs shared room, and is given it.
     expect(await timeToDeliver(eventFor('victim', 2, WEBHOOK_EVENT_MAX_BYTES - 500))).toBe(VICTIM_ALONE_MS);
     expect(historyOf('victim_')).toEqual(Array.from({ length: 3 * VICTIM_SUBS }, () => 200));
-    expect(_webhookQueueStats().queuedBytes).toBeLessThanOrEqual(WEBHOOK_GLOBAL_QUEUE_BYTES);
+    expect(_webhookQueueStats().sharedBytes).toBeLessThanOrEqual(WEBHOOK_GLOBAL_QUEUE_BYTES);
   });
 
   it('SECURITY: an arrival that needs many small events dropped gets them dropped (was: refused after 9)', async () => {
     orgsHold(1, { victim: VICTIM_SUBS });
     behaviour = (org) => (org.startsWith('evil') ? { answer: 'never' } : { answer: 30 });
-    // 4 KB events: 200 an org is 800 KB, so 22 orgs pass the byte total with the event total half used.
+    // 4 KB events: an org's queue is about 800 KB, so 22 orgs pass the byte total with the event total half used.
     for (let o = 0; o < 22; o++) {
       for (let i = 0; i < WEBHOOK_ORG_QUEUE_EVENTS; i++) dispatchWebhooks(eventFor(`evil${o}`, i, 3900));
     }
     const before = _webhookQueueStats();
-    expect(before.queuedBytes).toBeGreaterThan(WEBHOOK_GLOBAL_QUEUE_BYTES - 4100);
-    expect(before.queuedEvents).toBeLessThan(WEBHOOK_GLOBAL_QUEUE_EVENTS * 0.6);
+    expect(before.sharedBytes).toBeGreaterThan(WEBHOOK_GLOBAL_QUEUE_BYTES - 4100);
+    expect(before.sharedEvents).toBeLessThan(WEBHOOK_GLOBAL_QUEUE_EVENTS * 0.6);
 
     // 60 KB needs 15 of them gone.
     dispatchWebhooks(eventFor('victim', 0, 60_000));
     const after = _webhookQueueStats();
     expect(_webhookOrgState('victim').held).toBe(1);
-    expect(after.queuedBytes).toBeLessThanOrEqual(WEBHOOK_GLOBAL_QUEUE_BYTES);
-    expect(before.queuedEvents + 1 - after.queuedEvents).toBeGreaterThanOrEqual(14);
-    expect(before.queuedEvents + 1 - after.queuedEvents).toBeLessThanOrEqual(16);
-  });
-
-  it('what an org cannot count on: with 8000 orgs holding one event each, its room is one event', async () => {
-    orgsHold(1);
-    for (let o = 0; o < WEBHOOK_GLOBAL_QUEUE_EVENTS; o++) dispatchWebhooks(eventFor(`evil${o}`));
-    expect(_webhookQueueStats().queuedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
-
-    // Holding nothing, it is let in: some org holds more than nothing.
-    dispatchWebhooks(eventFor('victim', 0));
-    expect(_webhookOrgState('victim').held).toBe(1);
-    // Holding one, like everybody else, it is not charged less than anyone: its second event is its own loss.
-    dispatchWebhooks(eventFor('victim', 1));
-    expect(_webhookOrgState('victim').held).toBe(1);
-    expect(_webhookQueueStats().queuedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
-
-    await advance(60_000);
-    // The loss is noted when its queue is next worked, which is when the event it does hold goes out.
-    expect(historyOf('victim_')).toEqual(['not delivered: 1 event dropped, delivery queue full', 200]);
+    expect(after.sharedBytes).toBeLessThanOrEqual(WEBHOOK_GLOBAL_QUEUE_BYTES);
+    expect(before.sharedEvents + 1 - after.sharedEvents).toBeGreaterThanOrEqual(14);
+    expect(before.sharedEvents + 1 - after.sharedEvents).toBeLessThanOrEqual(16);
   });
 
   it('an org that itself holds the most has its own arrival refused, and nobody else pays for it', async () => {
     orgsHold(1);
     behaviour = () => ({ answer: 'never' });
-    for (let o = 0; o < 40; o++) {
-      for (let i = 0; i < WEBHOOK_ORG_QUEUE_EVENTS; i++) dispatchWebhooks(eventFor(`evil${o}`, i));
-    }
-    expect(_webhookQueueStats().queuedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
-    // Every org holds the most (200): none is charged less than another, so each further arrival is its sender's loss.
-    for (let o = 0; o < 40; o++) dispatchWebhooks(eventFor(`evil${o}`, 999));
-    expect(_webhookQueueStats().queuedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
-    for (let o = 0; o < 40; o++) expect(_webhookOrgState(`evil${o}`).held).toBe(WEBHOOK_ORG_QUEUE_EVENTS);
+    hostileOrgsWithFullQueues('evil', 50);
+    // 50 x 184 would be 9200: each holds its floor and 160 of the 8000.
+    expect(_webhookQueueStats().sharedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    const held = WEBHOOK_ORG_FLOOR_EVENTS + WEBHOOK_GLOBAL_QUEUE_EVENTS / 50;
+    expect(held).toBeLessThan(WEBHOOK_ORG_FLOOR_EVENTS + ORG_SHARED_MAX);
+    for (let o = 0; o < 50; o++) expect(_webhookOrgState(`evil${o}`).held).toBe(held);
+    // None is charged less than another, so each further arrival is its sender's loss.
+    for (let o = 0; o < 50; o++) dispatchWebhooks(eventFor(`evil${o}`, 999));
+    expect(_webhookQueueStats().sharedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    for (let o = 0; o < 50; o++) expect(_webhookOrgState(`evil${o}`).held).toBe(held);
   });
 
   it('SECURITY: dropped events always reach the history of the org that lost them, counted', async () => {
     orgsHold(1);
     behaviour = (org) => (org.startsWith('evil') ? { answer: 4900 } : { answer: 30 });
-    await hostileOrgsWithFullBacklogs('evil', 420);
-    mocks.callCreate.mockClear();
-    // 5 arrivals take room from five of the fullest orgs; which five is the dispatcher's choice.
-    for (let o = 0; o < 5; o++) dispatchWebhooks(eventFor(`late${o}`));
-    // Their queues are far from quiet, so the note comes with the next interval at the latest.
-    await advance(WEBHOOK_NOTE_INTERVAL_MS + 2 * WEBHOOK_DELIVERY_TIMEOUT_MS);
+    // The shared total exactly used up, with nothing dropped yet: 43 full queues and one of 88 beyond its floor.
+    hostileOrgsWithFullQueues('evil', 43);
+    for (let i = 0; i < WEBHOOK_ORG_FLOOR_EVENTS + WEBHOOK_GLOBAL_QUEUE_EVENTS - 43 * ORG_SHARED_MAX; i++) {
+      dispatchWebhooks(eventFor('evil_last', i));
+    }
+    expect(_webhookQueueStats().sharedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    // 5 orgs each need shared room for one event; it comes from the fullest, which of them is the dispatcher's choice.
+    for (let o = 0; o < 5; o++) {
+      for (let n = 0; n <= WEBHOOK_ORG_FLOOR_EVENTS; n++) dispatchWebhooks(eventFor(`late${o}`, n));
+    }
+    // Their queues are far from quiet, so the note comes the first time each is worked after the interval.
+    await advance(WEBHOOK_NOTE_INTERVAL_MS + 5 * 60_000);
     const notes = historyOf('evil').filter((what) => typeof what === 'string' && what.includes('dropped'));
-    expect(notes.length).toBeGreaterThanOrEqual(5);
-    expect(new Set(notes)).toEqual(new Set(['not delivered: 1 event dropped, delivery queue full']));
+    expect(notes.length).toBeGreaterThanOrEqual(1);
+    const counted = notes.reduce<number>((sum, what) => sum + Number(/(\d+) events?/.exec(String(what))![1]), 0);
+    expect(counted).toBe(5);
   });
 
   it('an org over its own bound has the count written as soon as its queue goes quiet', async () => {
@@ -386,6 +455,193 @@ describe('SECURITY: the total is charged to the orgs that hold the work, in any 
     expect(historyOf('greedy_').filter((what) => typeof what === 'string')).toEqual([
       'not delivered: 7 events dropped, delivery queue full',
     ]);
+  });
+});
+
+describe('SECURITY: every org has a floor that no other org can use up', () => {
+  it('8000 single-event orgs: a victim bursts 10 events while its first is in flight, and all 10 are queued and delivered in order', async () => {
+    orgsHold(1);
+    behaviour = (org) => (org.startsWith('evil') ? { answer: 4900 } : { answer: 400 });
+    for (let o = 0; o < 8000; o++) dispatchWebhooks(eventFor(`evil${o}`));
+    // Past the one-off turn each of them may take ahead of an org arriving later (see section 2):
+    // from here on they hold their one event each, in the slow lane's queue, for hours.
+    await advance(30 * 60_000);
+    expect(_webhookQueueStats().orgs).toBeGreaterThan(6000);
+
+    dispatchWebhooks(eventFor('victim', 0));
+    await advance(100);
+    expect(requests.filter((r) => r.org === 'victim')).toHaveLength(1); // the first is in flight
+    for (let n = 1; n < 10; n++) dispatchWebhooks(eventFor('victim', n));
+    // Was: with in-flight work counted and thousands of orgs holding one event each, all but one were refused.
+    expect(_webhookOrgState('victim').held).toBe(10);
+
+    await advance(10 * 400 + 100);
+    expect(requests.filter((r) => r.org === 'victim').map((r) => r.envelopeId)).toEqual(
+      Array.from({ length: 10 }, (_, n) => `env_${n}`),
+    );
+    expect(historyOf('victim_')).toEqual(Array.from({ length: 10 }, () => 200));
+  });
+
+  it('the same with the shared total full as well: the floor is not part of it', async () => {
+    orgsHold(1);
+    behaviour = (org) => (org.startsWith('evil') ? { answer: 'never' } : { answer: 400 });
+    for (let o = 0; o < 50; o++) {
+      for (let i = 0; i < WEBHOOK_ORG_QUEUE_EVENTS; i++) dispatchWebhooks(eventFor(`evil${o}`, i));
+    }
+    expect(_webhookQueueStats().sharedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+
+    for (let n = 0; n < WEBHOOK_ORG_FLOOR_EVENTS; n++) dispatchWebhooks(eventFor('victim', n));
+    expect(_webhookOrgState('victim').held).toBe(WEBHOOK_ORG_FLOOR_EVENTS);
+    // Not one hostile event was dropped for them, and the shared total is untouched.
+    expect(_webhookQueueStats().sharedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    for (let o = 0; o < 50; o++) expect(_webhookOrgState(`evil${o}`).held).toBe(WEBHOOK_ORG_FLOOR_EVENTS + 160);
+
+    await advance(60_000);
+    expect(requests.filter((r) => r.org === 'victim').map((r) => r.envelopeId)).toEqual(
+      Array.from({ length: WEBHOOK_ORG_FLOOR_EVENTS }, (_, n) => `env_${n}`),
+    );
+  });
+
+  it('is small and bounded: 16 events in 8 KiB an org, never dropped to make room for anyone', async () => {
+    orgsHold(1);
+    behaviour = () => ({ answer: 'never' });
+    for (let n = 0; n < 30; n++) dispatchWebhooks(eventFor('org_a', n));
+    expect(_webhookQueueStats()).toMatchObject({ floorEvents: WEBHOOK_ORG_FLOOR_EVENTS, sharedEvents: 14 });
+    // An event that does not fit what is left of the floor's bytes goes to the shared total.
+    dispatchWebhooks(eventFor('org_b', 0, 3000));
+    dispatchWebhooks(eventFor('org_b', 1, 3000));
+    dispatchWebhooks(eventFor('org_b', 2, 3000));
+    const stats = _webhookQueueStats();
+    expect(stats.floorEvents).toBe(WEBHOOK_ORG_FLOOR_EVENTS + 2);
+    expect(stats.sharedEvents).toBe(15);
+    expect(stats.floorBytes).toBeLessThanOrEqual(2 * WEBHOOK_ORG_FLOOR_BYTES);
+
+    // Fill the shared total past its bound from elsewhere: the floors are not what gives.
+    for (let o = 0; o < 50; o++) {
+      for (let i = 0; i < WEBHOOK_ORG_QUEUE_EVENTS; i++) dispatchWebhooks(eventFor(`evil${o}`, i));
+    }
+    expect(_webhookQueueStats().sharedEvents).toBe(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    expect(_webhookOrgState('org_a').held).toBeGreaterThanOrEqual(WEBHOOK_ORG_FLOOR_EVENTS);
+    expect(_webhookOrgState('org_b').held).toBeGreaterThanOrEqual(2);
+    expect(_webhookQueueStats().floorEvents).toBe((50 + 1) * WEBHOOK_ORG_FLOOR_EVENTS + 2);
+  });
+
+  it('SECURITY: the number of orgs holding queue state is bounded, which bounds the floors; an org with deliveries on record keeps its place', async () => {
+    orgsHold(1);
+    // An org that has delivered before, and has gone quiet.
+    expect(await timeToDeliver(eventFor('known'))).toBe(30);
+    expect(_webhookQueueStats().orgs).toBe(0);
+
+    for (let o = 0; o < WEBHOOK_QUEUE_ORGS; o++) dispatchWebhooks(eventFor(`evil${o}`));
+    expect(_webhookQueueStats()).toMatchObject({ orgs: WEBHOOK_QUEUE_ORGS, floorEvents: WEBHOOK_QUEUE_ORGS });
+
+    // The table is full. An org that has never delivered is refused: it cannot displace one that is waiting to.
+    dispatchWebhooks(eventFor('fresh'));
+    expect(_webhookOrgState('fresh').held).toBe(0);
+    expect(_webhookQueueStats().orgs).toBe(WEBHOOK_QUEUE_ORGS);
+
+    // The org with a delivery on record takes the place of one that has none.
+    dispatchWebhooks(eventFor('known', 1));
+    expect(_webhookOrgState('known').held).toBe(1);
+    expect(_webhookQueueStats()).toMatchObject({ orgs: WEBHOOK_QUEUE_ORGS, floorEvents: WEBHOOK_QUEUE_ORGS });
+
+    // The bound on what is held, whatever anyone sends.
+    const stats = _webhookQueueStats();
+    expect(stats.queuedBytes).toBeLessThanOrEqual(WEBHOOK_GLOBAL_QUEUE_BYTES + WEBHOOK_QUEUE_ORGS * WEBHOOK_ORG_FLOOR_BYTES);
+    await advance(5 * 60_000);
+    expect(historyOf('known_')).toEqual([200, 200]);
+  });
+});
+
+// ─── 1b. A delivery is sent to the webhook as it is now ─────────────────
+
+describe('SECURITY: a queued delivery follows its webhook\'s current settings', () => {
+  /** An org whose one subscription is in the slow lane with `queued` deliveries waiting behind one in flight. */
+  async function slowOrgWithBacklog(queued: number) {
+    orgsHold(1);
+    behaviour = () => ({ answer: 3000 });
+    await timeToDeliver(eventFor('org', 0));
+    await timeToDeliver(eventFor('org', 1));
+    expect(_webhookSubscriptionState('org_sub_0').lane).toBe('slow');
+    requests.length = 0;
+    mocks.callCreate.mockClear();
+    for (let n = 0; n <= queued; n++) dispatchWebhooks(eventFor('org', 10 + n));
+    await advance(100);
+    expect(requests).toHaveLength(1);
+    expect(_webhookOrgState('org').held).toBe(queued + 1);
+  }
+
+  it('paused: nothing more is sent, and the history says how many events it missed', async () => {
+    await slowOrgWithBacklog(5);
+    mocks.changed.set('org_sub_0', { ...mocks.rows.get('org_sub_0')!, enabled: false });
+    await advance(60_000);
+    // Was: all five went out, minutes later under contention.
+    expect(requests).toHaveLength(1);
+    expect(historyOf('org_')).toEqual([200, 'not delivered: 5 events dropped, the webhook was paused or deleted']);
+  });
+
+  it('deleted: nothing more is sent', async () => {
+    await slowOrgWithBacklog(5);
+    mocks.changed.set('org_sub_0', null);
+    await advance(60_000);
+    expect(requests).toHaveLength(1);
+  });
+
+  it('given a new URL and secret: what is still queued goes to the new URL, signed with the new secret', async () => {
+    await slowOrgWithBacklog(3);
+    mocks.changed.set('org_sub_0', { ...mocks.rows.get('org_sub_0')!, url: 'https://7.org.example.com/new', secret: 'rotated' });
+    await advance(60_000);
+    expect(requests.map((r) => r.url)).toEqual([
+      'https://0.org.example.com/hook',
+      'https://7.org.example.com/new',
+      'https://7.org.example.com/new',
+      'https://7.org.example.com/new',
+    ]);
+    const signed = (secret: string, body: string) => `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
+    expect(requests[0]!.signature).toBe(signed('shh', requests[0]!.body));
+    for (const sent of requests.slice(1)) expect(sent.signature).toBe(signed('rotated', sent.body));
+    // The new name is resolved (and checked, in the real transport) like any receiver's.
+    expect(lookups).toContain('7.org.example.com');
+  });
+
+  it('a delivery cut off and waiting to be sent again is not sent again once its webhook is paused', async () => {
+    orgsHold(1);
+    behaviour = (org) => (org.startsWith('stuck') ? { answer: 'never' } : { answer: 2000 });
+    for (let o = 0; o < WEBHOOK_SLOW_CONCURRENCY; o++) dispatchWebhooks(eventFor(`stuck${o}`));
+    await advance(WEBHOOK_QUICK_MS + 10);
+    dispatchWebhooks(eventFor('victim'));
+    await advance(WEBHOOK_QUICK_MS + 10);
+    expect(requests.filter((r) => r.org === 'victim')).toHaveLength(1); // cut off, queued for the slow lane
+    mocks.changed.set('victim_sub_0', { ...mocks.rows.get('victim_sub_0')!, enabled: false });
+    await advance(60_000);
+    expect(requests.filter((r) => r.org === 'victim')).toHaveLength(1);
+    expect(historyOf('victim_')).toEqual(['not delivered: 1 event dropped, the webhook was paused or deleted']);
+  });
+
+  it('a quick-lane delivery is checked too, and one read failing means nothing is sent', async () => {
+    orgsHold(1);
+    mocks.findUnique.mockRejectedValueOnce(new Error('db down'));
+    await timeToDeliver(eventFor('org', 0));
+    expect(requests).toHaveLength(0);
+    await timeToDeliver(eventFor('org', 1));
+    expect(requests).toHaveLength(1);
+    await advance(100);
+    expect(historyOf('org_')).toEqual(['not delivered: 1 event dropped, the settings of the webhook could not be read', 200]);
+    // One read by primary key per send, nothing wider.
+    expect(mocks.findUnique).toHaveBeenCalledTimes(2);
+    expect(mocks.findUnique).toHaveBeenLastCalledWith(expect.objectContaining({ where: { id: 'org_sub_0' } }));
+  });
+
+  it('purgeWebhookSubscription drops what is queued for one webhook at once, and gives back the room', async () => {
+    await slowOrgWithBacklog(5);
+    expect(purgeWebhookSubscription('org', 'org_sub_0')).toBe(5);
+    expect(_webhookOrgState('org').held).toBe(1); // the one in flight
+    expect(purgeWebhookSubscription('org', 'org_sub_0')).toBe(0);
+    expect(purgeWebhookSubscription('nobody', 'org_sub_0')).toBe(0);
+    await advance(60_000);
+    expect(requests).toHaveLength(1);
+    // Noted at once (the queue is quiet); the delivery in flight then ends as it would have.
+    expect(historyOf('org_')).toEqual(['not delivered: 5 events dropped, the webhook was paused or deleted', 200]);
   });
 });
 
@@ -404,7 +660,11 @@ describe.each([
     for (let o = 0; o < hostile; o++) {
       for (let i = 0; i < WEBHOOK_ORG_QUEUE_EVENTS; i++) dispatchWebhooks(eventFor(`evil${o}`, i));
     }
-    expect(_webhookQueueStats().queuedEvents).toBe(Math.min(hostile * WEBHOOK_ORG_QUEUE_EVENTS, WEBHOOK_GLOBAL_QUEUE_EVENTS));
+    // Each holds its floor of 16 and, of the other 184, what the shared total leaves it.
+    expect(_webhookQueueStats().sharedEvents).toBe(
+      Math.min(hostile * (WEBHOOK_ORG_QUEUE_EVENTS - WEBHOOK_ORG_FLOOR_EVENTS), WEBHOOK_GLOBAL_QUEUE_EVENTS),
+    );
+    expect(_webhookQueueStats().floorEvents).toBe(hostile * WEBHOOK_ORG_FLOOR_EVENTS);
 
     // The worst place to start from: it arrives last and has no record, so every
     // hostile org is level with it and none has overrun yet. Each may hold one
@@ -427,7 +687,7 @@ describe.each([
     expect(_webhookOrgState('victim').overruns).toBe(0);
     // The hostile orgs are still being served, in the slow lane, and the events dropped are theirs.
     expect(_webhookQueueStats().activeSlow).toBe(WEBHOOK_SLOW_CONCURRENCY);
-    expect(_webhookQueueStats().queuedEvents).toBeLessThanOrEqual(WEBHOOK_GLOBAL_QUEUE_EVENTS);
+    expect(_webhookQueueStats().sharedEvents).toBeLessThanOrEqual(WEBHOOK_GLOBAL_QUEUE_EVENTS);
   });
 });
 

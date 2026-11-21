@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   callFindMany: vi.fn(),
   callDeleteMany: vi.fn(),
   dnsLookup: vi.fn(),
+  rows: new Map<string, Record<string, unknown>>(),
 }));
 vi.mock('node:dns/promises', () => {
   // Names off the allowlist are resolved with a c-ares `Resolver`; this one
@@ -32,7 +33,15 @@ vi.mock('node:dns/promises', () => {
 });
 vi.mock('../prisma', () => ({
   prisma: {
-    webhookSubscription: { findMany: mocks.findMany },
+    webhookSubscription: {
+      findMany: async (args: { where: { orgId: string } }) => {
+        const found = (await mocks.findMany(args)) as Array<{ id: string }>;
+        for (const row of found ?? []) mocks.rows.set(row.id, { events: [], ...row, orgId: args.where.orgId, enabled: true });
+        return found;
+      },
+      // The read made just before each send: the row as the load returned it.
+      findUnique: async (args: { where: { id: string } }) => mocks.rows.get(args.where.id) ?? null,
+    },
     webhookCall: { create: mocks.callCreate, findMany: mocks.callFindMany, deleteMany: mocks.callDeleteMany },
   },
 }));
@@ -96,6 +105,7 @@ beforeEach(() => {
   hits.length = 0;
   respond = (res) => res.end('ok');
   mocks.findMany.mockReset();
+  mocks.rows.clear();
   mocks.callCreate.mockReset().mockResolvedValue({});
   mocks.callFindMany.mockReset().mockResolvedValue([]);
   mocks.callDeleteMany.mockReset().mockResolvedValue({ count: 0 });
