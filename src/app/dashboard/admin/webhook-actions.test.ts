@@ -65,7 +65,35 @@ const mocks = vi.hoisted(() => {
     role: 'ADMIN' as string,
   };
 });
-vi.mock('node:dns/promises', () => ({ lookup: mocks.dnsLookup, default: { lookup: mocks.dnsLookup } }));
+vi.mock('node:dns/promises', () => {
+  // Names off the allowlist are resolved with a c-ares `Resolver`; this one
+  // answers from the same mock as `lookup`, one call per lookup, and a
+  // cancelled one rejects like the real thing.
+  class Resolver {
+    private answer?: Promise<Array<{ address: string; family: number }>>;
+    cancel: () => void = () => undefined;
+    private cancelled = new Promise<never>((_, reject) => {
+      this.cancel = () => reject(Object.assign(new Error('cancelled'), { code: 'ECANCELLED' }));
+    });
+    private ask(hostname: string) {
+      this.cancelled.catch(() => undefined);
+      this.answer ??= Promise.resolve().then(() => mocks.dnsLookup(hostname));
+      return Promise.race([this.answer, this.cancelled]);
+    }
+    async resolve4(hostname: string) {
+      return (await this.ask(hostname)).filter((a) => a.family === 4).map((a) => a.address);
+    }
+    async resolve6(hostname: string) {
+      return (await this.ask(hostname)).filter((a) => a.family === 6).map((a) => a.address);
+    }
+  }
+  return { lookup: mocks.dnsLookup, Resolver, default: { lookup: mocks.dnsLookup, Resolver } };
+});
+vi.mock('@/lib/webhooks/limits', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/webhooks/limits')>()),
+  // The save-time lookup's deadline, shortened so a test can wait it out.
+  WEBHOOK_SAVE_VET_TIMEOUT_MS: 150,
+}));
 vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }));
 vi.mock('@/lib/auth/session', () => ({
   getSession: async () => ({ user: { id: 'user_1' }, orgId: 'org_1', role: mocks.role }),
@@ -297,5 +325,35 @@ describe('toggleWebhookAction — re-enabling respects the limit', () => {
     hold('org_2', 1);
     await expect(toggleWebhookAction(idForm('org_2_0'))).rejects.toThrow('Webhook not found.');
     expect(mocks.subUpdate).not.toHaveBeenCalled();
+  });
+});
+
+describe('createWebhookAction — the save-time lookup is bounded', () => {
+  it('SECURITY: an org at its limit is refused before any name lookup', async () => {
+    mocks.dnsLookup.mockResolvedValue([{ address: '93.184.215.14', family: 4 }]);
+    hold('org_1', 10);
+    for (let i = 0; i < 5; i++) {
+      const result = await createWebhookAction({ ok: false }, form(`https://slow-dns-${i}.example.com/hook`));
+      expect(result.error).toMatch(/at most 10 webhooks/);
+    }
+    // Was: one lookup per attempt, on the libuv thread pool, with no deadline.
+    expect(mocks.dnsLookup).not.toHaveBeenCalled();
+  });
+
+  it('SECURITY: a name whose DNS does not answer is refused at the deadline, like one that does not resolve', async () => {
+    mocks.dnsLookup.mockImplementation(() => new Promise(() => undefined));
+    const started = Date.now();
+    const result = await createWebhookAction({ ok: false }, form('https://tarpit.example.com/hook'));
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(result).toEqual({ ok: false, error: WEBHOOK_TARGET_REFUSED_MESSAGE });
+    expect(mocks.subCreate).not.toHaveBeenCalled();
+  });
+
+  it('still resolves an allowlisted internal host with the system resolver (it may only be in /etc/hosts)', async () => {
+    process.env.WEBHOOK_ALLOWED_INTERNAL_HOSTS = 'receiver.internal.example.com';
+    mocks.dnsLookup.mockResolvedValue([{ address: '10.0.0.7', family: 4 }]);
+    const result = await createWebhookAction({ ok: false }, form('http://receiver.internal.example.com/hook'));
+    expect(result.ok).toBe(true);
+    expect(mocks.dnsLookup).toHaveBeenCalledWith('receiver.internal.example.com', { all: true, verbatim: true });
   });
 });

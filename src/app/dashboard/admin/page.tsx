@@ -121,10 +121,20 @@ export default async function AdminPage({
 }
 
 async function WebhooksPanel({ orgId }: { orgId: string }) {
+  // Webhooks are best effort, so each row shows its newest history entries:
+  // that is where failures, suspensions and dropped or skipped events appear.
+  const { describeWebhookCall, WEBHOOK_HISTORY_SHOWN } = await import('@/lib/webhooks/history');
   const subs = await prisma.webhookSubscription.findMany({
     where: { orgId },
     orderBy: { createdAt: 'asc' },
-    select: { id: true, url: true, enabled: true, events: true, createdAt: true, _count: { select: { calls: true } } },
+    select: {
+      id: true, url: true, enabled: true, events: true, createdAt: true, _count: { select: { calls: true } },
+      calls: {
+        orderBy: { createdAt: 'desc' },
+        take: WEBHOOK_HISTORY_SHOWN,
+        select: { id: true, payload: true, responseStatus: true, createdAt: true },
+      },
+    },
   });
   // The dispatcher delivers to the oldest enabled subscriptions up to the
   // limit (WEBHOOK_DELIVERY_ORDER); an org holding more, from before the
@@ -144,6 +154,9 @@ async function WebhooksPanel({ orgId }: { orgId: string }) {
     id: s.id, url: s.url, enabled: s.enabled, eventCount: s.events.length,
     callCount: s._count.calls, createdAt: s.createdAt.toISOString(),
     overLimit: s.enabled && !delivering.has(s.id),
+    recent: s.calls.map((c) => ({
+      id: c.id, at: c.createdAt.toISOString(), ...describeWebhookCall(c.payload, c.responseStatus),
+    })),
   }))} />;
 }
 

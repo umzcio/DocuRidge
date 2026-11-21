@@ -20,6 +20,8 @@ interface SubRow {
   createdAt: string;
   /** Enabled, but beyond the org's limit: the dispatcher skips it. */
   overLimit: boolean;
+  /** Newest delivery-history entries, already worded for display. */
+  recent: { id: string; at: string; ok: boolean; text: string }[];
 }
 
 /**
@@ -44,8 +46,10 @@ export function WebhooksClient({ subs, limit }: { subs: SubRow[]; limit: number 
           DocuRidge POSTs every audit event to the URLs below. Each delivery is signed with HMAC-SHA256 over the JSON body
           using the subscription&apos;s secret — verify with <code className="font-mono text-[12px]">X-DocuRidge-Signature: sha256=&lt;hex&gt;</code>.
           Receivers should respond <code className="font-mono">200</code> within 5 seconds and be idempotent.
-          An organisation can have up to {limit} webhooks. Delivery is best effort: a webhook that keeps failing is
-          suspended for a while, and events are not retried.
+          An organisation can have up to {limit} webhooks. Delivery is best effort: events are sent once and never
+          retried, a webhook that keeps failing is suspended for a while, and events can be dropped when deliveries
+          back up. Each webhook&apos;s recent deliveries below show what was not delivered; use the API to check for
+          anything you missed.
         </p>
       </div>
 
@@ -121,6 +125,22 @@ export function WebhooksClient({ subs, limit }: { subs: SubRow[]; limit: number 
                   <p className="block text-[11.5px] text-destructive mt-0.5">
                     Not receiving events: over the limit of {limit} active webhooks. Pause or delete older ones.
                   </p>
+                )}
+                {s.recent.length > 0 && (
+                  <details className="mt-1" open={!s.recent[0]!.ok}>
+                    <summary className="text-[11.5px] text-muted-foreground cursor-pointer">
+                      Last delivery: {s.recent[0]!.ok ? 'delivered' : 'not delivered'}
+                    </summary>
+                    <ul className="mt-1 space-y-0.5">
+                      {s.recent.map((c) => (
+                        <li key={c.id} className={`text-[11.5px] ${c.ok ? 'text-faint' : 'text-destructive'}`}>
+                          {new Date(c.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                          {' · '}
+                          {c.text}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
                 )}
               </div>
               <form action={toggleWebhookAction} className="contents">

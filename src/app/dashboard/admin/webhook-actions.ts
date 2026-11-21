@@ -11,6 +11,7 @@ import { checkWebhookUrl, vetWebhookUrl, WEBHOOK_TARGET_REFUSED_MESSAGE } from '
 import { checkRateLimit } from '@/lib/ratelimit';
 import { webhookMaxSubscriptionsPerOrg } from '@/lib/webhooks/limits';
 import { createSubscriptionWithinLimit, toggleSubscriptionWithinLimit } from '@/lib/webhooks/subscriptions';
+import { saveTimeResolver } from '@/lib/webhooks/dns-gate';
 
 export interface WebhookActionState {
   ok: boolean;
@@ -62,11 +63,21 @@ export async function createWebhookAction(
   if (!rl.allowed) {
     return { ok: false, error: `Too many webhooks added. Try again in ${rl.retryAfterSeconds} seconds.` };
   }
+  // Also before the lookup: an org already at its limit must not be able to
+  // spend lookups on attempts that cannot succeed. The count that decides is
+  // the one `createSubscriptionWithinLimit` makes under the org's lock.
+  const limit = webhookMaxSubscriptionsPerOrg();
+  const limitMessage = `An organisation can have at most ${limit} webhooks. Delete one to add another.`;
+  if ((await prisma.webhookSubscription.count({ where: { orgId: session.orgId } })) >= limit) {
+    return { ok: false, error: limitMessage };
+  }
   // The schema only checks the URL's text; resolve the host too so names that
   // point inside the network are refused now, not just at delivery time.
   // Every refusal gets the same client text (no DNS oracle); the specific
-  // reason is logged server-side only.
-  const target = await vetWebhookUrl(parsed.data.url);
+  // reason is logged server-side only. Resolved the way deliveries resolve
+  // (`dns-gate.ts`), with a deadline: a name that answers slowly is refused
+  // like one that does not resolve, and holds no thread meanwhile.
+  const target = await vetWebhookUrl(parsed.data.url, { resolve: saveTimeResolver(session.orgId) });
   if (!target.ok) {
     log.warn({ orgId: session.orgId, reason: target.reason }, 'webhook target refused');
     return { ok: false, error: WEBHOOK_TARGET_REFUSED_MESSAGE };
@@ -74,10 +85,7 @@ export async function createWebhookAction(
 
   const secret = randomBytes(32).toString('hex');
   const sub = await createSubscriptionWithinLimit(session.orgId, { url: parsed.data.url, secret });
-  if (!sub) {
-    const limit = webhookMaxSubscriptionsPerOrg();
-    return { ok: false, error: `An organisation can have at most ${limit} webhooks. Delete one to add another.` };
-  }
+  if (!sub) return { ok: false, error: limitMessage };
   log.info({ id: sub.id, url: sub.url }, 'webhook created');
   revalidatePath('/dashboard/admin');
   return { ok: true, success: 'Webhook created.', revealedSecret: secret };

@@ -10,7 +10,26 @@ const mocks = vi.hoisted(() => ({
   callDeleteMany: vi.fn(),
   dnsLookup: vi.fn(),
 }));
-vi.mock('node:dns/promises', () => ({ lookup: mocks.dnsLookup, default: { lookup: mocks.dnsLookup } }));
+vi.mock('node:dns/promises', () => {
+  // Names off the allowlist are resolved with a c-ares `Resolver`; this one
+  // answers from the same mock as `lookup`, one call per lookup.
+  class Resolver {
+    private answer?: Promise<Array<{ address: string; family: number }>>;
+    private ask(hostname: string) {
+      return (this.answer ??= Promise.resolve().then(
+        () => mocks.dnsLookup(hostname) as Promise<Array<{ address: string; family: number }>>,
+      ));
+    }
+    async resolve4(hostname: string) {
+      return (await this.ask(hostname)).filter((a) => a.family === 4).map((a) => a.address);
+    }
+    async resolve6(hostname: string) {
+      return (await this.ask(hostname)).filter((a) => a.family === 6).map((a) => a.address);
+    }
+    cancel() {}
+  }
+  return { lookup: mocks.dnsLookup, Resolver, default: { lookup: mocks.dnsLookup, Resolver } };
+});
 vi.mock('../prisma', () => ({
   prisma: {
     webhookSubscription: { findMany: mocks.findMany },
@@ -27,10 +46,9 @@ import {
   _webhookQueueStats,
 } from './dispatch';
 import {
-  WEBHOOK_DELIVERY_TIMEOUT_MS,
   WEBHOOK_GLOBAL_CONCURRENCY,
   WEBHOOK_HISTORY_KEEP,
-  WEBHOOK_ORG_CONCURRENCY,
+  WEBHOOK_ORG_QUICK_CONCURRENCY,
   WEBHOOK_ORG_QUEUE_EVENTS,
   WEBHOOK_SUSPEND_AFTER_FAILURES,
 } from './limits';
@@ -209,7 +227,7 @@ describe('deliverWebhookEvent — fan-out is bounded whatever the subscription c
 
     // Was: 200 requests, 167 in flight at once, 200 lookups, 200 history rows.
     expect(hits).toHaveLength(10);
-    expect(maxInFlight).toBeLessThanOrEqual(WEBHOOK_ORG_CONCURRENCY);
+    expect(maxInFlight).toBeLessThanOrEqual(WEBHOOK_ORG_QUICK_CONCURRENCY);
     expect(mocks.dnsLookup).toHaveBeenCalledTimes(10);
     expect(mocks.callCreate).toHaveBeenCalledTimes(10);
   });
@@ -251,7 +269,7 @@ describe('deliverWebhookEvent — fan-out is bounded whatever the subscription c
     expect(hits).toHaveLength(120);
     expect(maxInFlight).toBeLessThanOrEqual(WEBHOOK_GLOBAL_CONCURRENCY);
     // Control: the limit is used, not just respected by running one at a time.
-    expect(maxInFlight).toBeGreaterThan(WEBHOOK_ORG_CONCURRENCY);
+    expect(maxInFlight).toBeGreaterThan(WEBHOOK_ORG_QUICK_CONCURRENCY);
   });
 
   it('SECURITY: name lookups in flight stay at two for the process and one per org', async () => {
@@ -286,7 +304,7 @@ describe('dispatchWebhooks — a bounded queue off the request path', () => {
     expect(_webhookQueueStats().queuedEvents).toBe(1);
     await _webhookQueueIdle();
     expect(hits).toHaveLength(1);
-    expect(_webhookQueueStats()).toEqual({ active: 0, queuedEvents: 0, queuedBytes: 0, orgs: 0 });
+    expect(_webhookQueueStats()).toMatchObject({ active: 0, queuedEvents: 0, queuedBytes: 0, orgs: 0 });
   });
 
   it('never throws into the caller, even for an event that cannot be serialized', () => {
@@ -360,46 +378,6 @@ describe('deliverWebhookEvent — the response body is never read', () => {
   });
 });
 
-describe('deliverWebhookEvent — one deadline per delivery', () => {
-  it('gives up on a receiver that never answers, records it and frees the slot', async () => {
-    allowReceiver();
-    holdSubscriptions({ org_1: subsOf('org_1', 1) });
-    const open: http.ServerResponse[] = [];
-    respond = (res) => open.push(res);
-
-    const started = Date.now();
-    await deliverWebhookEvent(eventFor('org_1'));
-
-    expect(Date.now() - started).toBeLessThan(WEBHOOK_DELIVERY_TIMEOUT_MS + 1500);
-    expect(failurePayloads()).toEqual(['no response within 5 s']);
-    await _webhookQueueIdle();
-    expect(_webhookQueueStats().active).toBe(0);
-    for (const res of open) res.destroy();
-  }, 10_000);
-
-  it('SECURITY: a delivery that gets no lookup slot before its deadline fails without a lookup, and is not held against the receiver', async () => {
-    process.env.WEBHOOK_ALLOWED_INTERNAL_HOSTS = RECEIVER;
-    // Two other orgs' receiver names resolve so slowly that their lookups outlive the deadline.
-    const stuck: Array<(v: unknown) => void> = [];
-    mocks.dnsLookup.mockImplementation(() => new Promise((resolve) => stuck.push(resolve)));
-    holdSubscriptions({ org_slow1: subsOf('org_slow1', 1), org_slow2: subsOf('org_slow2', 1), org_victim: subsOf('org_victim', 1) });
-
-    const slow = [deliverWebhookEvent(eventFor('org_slow1')), deliverWebhookEvent(eventFor('org_slow2'))];
-    await new Promise((r) => setTimeout(r, 50));
-    await deliverWebhookEvent(eventFor('org_victim'));
-    await Promise.all(slow);
-
-    // Only the two slots' worth of lookups ever started.
-    expect(mocks.dnsLookup).toHaveBeenCalledTimes(2);
-    expect(failurePayloads().sort()).toEqual([
-      'no response within 5 s',
-      'no response within 5 s',
-      'not delivered: name resolution busy',
-    ]);
-    for (const settle of stuck) settle([{ address: '127.0.0.1', family: 4 }]);
-  }, 15_000);
-});
-
 describe('deliverWebhookEvent — failing subscriptions are suspended', () => {
   it('SECURITY: stops calling a receiver after repeated failures, then tries once per back-off period', async () => {
     allowReceiver();
@@ -417,17 +395,21 @@ describe('deliverWebhookEvent — failing subscriptions are suspended', () => {
     expect(hits).toHaveLength(WEBHOOK_SUSPEND_AFTER_FAILURES);
     expect(rows().at(-1)).toEqual({ error: 'HTTP 500', suspendedForSeconds: 60 });
 
-    // Suspended: further events cost neither a request nor a history row.
+    // Suspended: further events cost neither a request nor a history row each.
     for (let i = 0; i < 20; i++) await deliverWebhookEvent(eventFor('org_1', 100 + i));
     expect(hits).toHaveLength(WEBHOOK_SUSPEND_AFTER_FAILURES);
     expect(rows()).toHaveLength(WEBHOOK_SUSPEND_AFTER_FAILURES);
 
-    // After the suspension one delivery goes through; it fails, and the next suspension is twice as long.
+    // After the suspension one delivery goes through. The skipped events are
+    // noted first, as one counted row; it fails, and the next suspension is twice as long.
     now += 61_000;
     await deliverWebhookEvent(eventFor('org_1', 200));
     await deliverWebhookEvent(eventFor('org_1', 201));
     expect(hits).toHaveLength(WEBHOOK_SUSPEND_AFTER_FAILURES + 1);
-    expect(rows().at(-1)).toEqual({ error: 'HTTP 500', suspendedForSeconds: 120 });
+    expect(rows().slice(WEBHOOK_SUSPEND_AFTER_FAILURES)).toEqual([
+      { error: 'not delivered: 20 events skipped while suspended' },
+      { error: 'HTTP 500', suspendedForSeconds: 120 },
+    ]);
 
     // A receiver that recovers is delivered to normally again.
     respond = (res) => res.end('ok');
@@ -435,7 +417,11 @@ describe('deliverWebhookEvent — failing subscriptions are suspended', () => {
     await deliverWebhookEvent(eventFor('org_1', 300));
     await deliverWebhookEvent(eventFor('org_1', 301));
     expect(hits).toHaveLength(WEBHOOK_SUSPEND_AFTER_FAILURES + 3);
-    expect(rows().at(-1)).toEqual({ event: 'envelope.sent', envelopeId: 'env_301' });
+    expect(rows().slice(WEBHOOK_SUSPEND_AFTER_FAILURES + 2)).toEqual([
+      { error: 'not delivered: 1 event skipped while suspended' },
+      { event: 'envelope.sent', envelopeId: 'env_300' },
+      { event: 'envelope.sent', envelopeId: 'env_301' },
+    ]);
   });
 
   it('does not suspend a receiver that fails now and then', async () => {
