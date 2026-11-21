@@ -58,6 +58,7 @@ export function ForwardButton({ envelopeId }: { envelopeId: string }) {
                 name="emails"
                 rows={3}
                 required
+                maxLength={10000}
                 placeholder="finance@example.com, hr@example.com"
                 className="w-full px-3 py-2 rounded-md border border-border bg-card text-[13.5px] text-foreground outline-none focus:border-primary focus:ring-3 focus:ring-primary/12 resize-none"
               />

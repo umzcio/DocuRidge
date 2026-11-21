@@ -354,13 +354,80 @@ describe('forwardCompletedAction — recipient list', () => {
   });
 
   it('refuses an over-long address by its length, before any pattern reads it and without echoing it back', async () => {
-    // 'a@' + n dots + ' x' made the old pattern backtrack n² steps: 0.3 s here, 5 s at 80 KB.
-    const evil = `a@${'.'.repeat(20_000)} x`;
-    const started = performance.now();
+    // 'a@' + n dots + ' x' made the old pattern backtrack n² steps (5 s at
+    // 80 KB). This one fits under the size limit of the whole list.
+    const evil = `a@${'.'.repeat(9_000)} x`;
     const result = await forwardCompletedAction({ ok: false }, forwardForm(`finance@example.com, ${evil}`));
-    expect(performance.now() - started).toBeLessThan(200);
     expect(result).toEqual({ ok: false, error: 'An email address can be at most 320 characters.' });
     expectNothingSharedOrMailed();
+  });
+});
+
+describe('forwardCompletedAction — size of the recipient list', () => {
+  function forwardForm(emails: string): FormData {
+    const data = new FormData();
+    data.set('envelopeId', 'env_1');
+    data.set('emails', emails);
+    return data;
+  }
+  const distinct = (n: number) => Array.from({ length: n }, (_, i) => `${i.toString(36)}@a.b`);
+
+  function expectNothingSharedOrMailed() {
+    expect(mocks.shareCreate).not.toHaveBeenCalled();
+    expect(mocks.sendMail).not.toHaveBeenCalled();
+    expect(mocks.recordEnvelopeEvent).not.toHaveBeenCalled();
+  }
+
+  beforeEach(() => {
+    mocks.envelopeFindFirst.mockImplementation(async () => ({ ...inFlightEnvelope(), status: 'COMPLETED' }));
+    mocks.mayMailRecipient.mockReturnValue(true);
+  });
+
+  it('refuses a list longer than the size limit at once, before the envelope is loaded', async () => {
+    // 40,000 distinct addresses (311 KB): the old valid.includes() scan took
+    // 1.4 s to reach its 25-recipient error, 17 s at four times the size.
+    const started = performance.now();
+    const result = await forwardCompletedAction({ ok: false }, forwardForm(distinct(40_000).join(',')));
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(result).toEqual({
+      ok: false,
+      error: 'The recipient list is too long. Forward to at most 25 recipients per share.',
+    });
+    expect(mocks.envelopeFindFirst).not.toHaveBeenCalled();
+    expectNothingSharedOrMailed();
+  });
+
+  it('counts the addresses before it checks any of them', async () => {
+    // As many distinct entries as fit under the size limit, none of them an address.
+    const entries = Array.from({ length: 2_000 }, (_, i) => i.toString(36).padStart(3, '0'));
+    const list = entries.join(',');
+    expect(list.length).toBeLessThanOrEqual(10_000);
+    const result = await forwardCompletedAction({ ok: false }, forwardForm(list));
+    expect(result).toEqual({ ok: false, error: 'Forward to at most 25 recipients per share.' });
+    expectNothingSharedOrMailed();
+  });
+
+  it('refuses 26 distinct addresses and accepts 25, repeats not counted', async () => {
+    const tooMany = await forwardCompletedAction({ ok: false }, forwardForm(distinct(26).join(', ')));
+    expect(tooMany).toEqual({ ok: false, error: 'Forward to at most 25 recipients per share.' });
+    expectNothingSharedOrMailed();
+
+    const twentyFive = distinct(25);
+    const result = await forwardCompletedAction(
+      { ok: false },
+      forwardForm([...twentyFive, ...twentyFive.map((e) => e.toUpperCase())].join('\n')),
+    );
+    expect(result).toEqual({ ok: true, success: 'Forwarded to 25 recipients.' });
+    expect(mocks.sendMail).toHaveBeenCalledTimes(25);
+  });
+
+  it('accepts 25 addresses of the greatest length', async () => {
+    const longest = (i: number) => `${String(i).padStart(2, '0')}${'a'.repeat(306)}@example.com`;
+    const list = Array.from({ length: 25 }, (_, i) => longest(i)).join(',\n');
+    expect(longest(0).length).toBe(320);
+    expect(list.length).toBeLessThanOrEqual(10_000);
+    const result = await forwardCompletedAction({ ok: false }, forwardForm(list));
+    expect(result).toEqual({ ok: true, success: 'Forwarded to 25 recipients.' });
   });
 });
 

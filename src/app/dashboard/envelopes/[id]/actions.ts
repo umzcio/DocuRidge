@@ -352,9 +352,24 @@ export interface ForwardActionState {
   success?: string;
 }
 
+/** Most addresses one share is forwarded to. */
+const FORWARD_MAX_RECIPIENTS = 25;
+/**
+ * Longest `emails` text read: room for FORWARD_MAX_RECIPIENTS addresses of
+ * the greatest length (320) with their separators, and little more. Nothing
+ * else bounds the field below the request body limit, and megabytes of
+ * addresses are megabytes of work before the recipient cap can refuse them.
+ */
+const FORWARD_EMAILS_MAX_LENGTH = 10_000;
+const FORWARD_TOO_MANY_MESSAGE = `Forward to at most ${FORWARD_MAX_RECIPIENTS} recipients per share.`;
+
 const ForwardSchema = z.object({
   envelopeId: z.string().min(1),
-  emails: z.string().trim().min(3, 'Add at least one email address'),
+  emails: z
+    .string()
+    .max(FORWARD_EMAILS_MAX_LENGTH, `The recipient list is too long. ${FORWARD_TOO_MANY_MESSAGE}`)
+    .trim()
+    .min(3, 'Add at least one email address'),
   note: z.string().trim().max(1000).optional(),
   expiresInDays: z.coerce.number().int().min(1).max(365).optional().default(30),
 });
@@ -394,21 +409,25 @@ export async function forwardCompletedAction(
 
   // Email parsing — accept comma, semicolon, or newline-separated input.
   // Keep validation strict so a typo doesn't quietly drop a recipient.
-  const emails = parsed.data.emails
-    .split(/[,;\n]+/)
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  const valid: string[] = [];
-  for (const e of emails) {
+  // Repeats are dropped through a Set (one pass; the valid.includes() scan
+  // this replaced was quadratic in the list), and the recipient cap is
+  // checked on the count before any single address is.
+  const distinct = new Set(
+    parsed.data.emails
+      .split(/[,;\n]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  if (distinct.size === 0) return { ok: false, error: 'Add at least one email address.' };
+  if (distinct.size > FORWARD_MAX_RECIPIENTS) return { ok: false, error: FORWARD_TOO_MANY_MESSAGE };
+  const valid = [...distinct];
+  for (const e of valid) {
     // Length before anything reads the address, and an over-long one is not echoed back.
     if (e.length > EMAIL_ADDRESS_MAX) return { ok: false, error: EMAIL_ADDRESS_TOO_LONG_MESSAGE };
     if (!isEmailAddress(e)) {
       return { ok: false, error: `"${e}" is not a valid email address.` };
     }
-    if (!valid.includes(e)) valid.push(e);
   }
-  if (valid.length === 0) return { ok: false, error: 'Add at least one email address.' };
-  if (valid.length > 25) return { ok: false, error: 'Forward to at most 25 recipients per share.' };
 
   const { sendMail, mayMailRecipient } = await import('@/lib/mail');
   const { envelopeForwardTemplate } = await import('@/lib/email/templates');
