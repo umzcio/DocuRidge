@@ -126,10 +126,24 @@ async function WebhooksPanel({ orgId }: { orgId: string }) {
     orderBy: { createdAt: 'asc' },
     select: { id: true, url: true, enabled: true, events: true, createdAt: true, _count: { select: { calls: true } } },
   });
+  // The dispatcher delivers to the oldest enabled subscriptions up to the
+  // limit (WEBHOOK_DELIVERY_ORDER); an org holding more, from before the
+  // limit, is shown which of its rows are not being delivered to.
+  const { webhookMaxSubscriptionsPerOrg, WEBHOOK_DELIVERY_ORDER } = await import('@/lib/webhooks/limits');
+  const limit = webhookMaxSubscriptionsPerOrg();
+  const delivering = new Set(
+    (await prisma.webhookSubscription.findMany({
+      where: { orgId, enabled: true },
+      orderBy: WEBHOOK_DELIVERY_ORDER,
+      take: limit,
+      select: { id: true },
+    })).map((s) => s.id),
+  );
   const { WebhooksClient } = await import('./webhooks-client');
-  return <WebhooksClient subs={subs.map((s) => ({
+  return <WebhooksClient limit={limit} subs={subs.map((s) => ({
     id: s.id, url: s.url, enabled: s.enabled, eventCount: s.events.length,
     callCount: s._count.calls, createdAt: s.createdAt.toISOString(),
+    overLimit: s.enabled && !delivering.has(s.id),
   }))} />;
 }
 

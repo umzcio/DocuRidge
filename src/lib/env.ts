@@ -61,6 +61,13 @@ const Schema = z.object({
    * on your own network.
    */
   WEBHOOK_ALLOWED_INTERNAL_HOSTS: z.string().default(''),
+  /**
+   * Webhook subscriptions one org may hold, and the most one audit event is
+   * delivered to (values above 100 count as 100). Lowering it deletes nothing: an org
+   * holding more keeps its rows, and its oldest enabled ones up to the limit
+   * keep receiving events. Read by `src/lib/webhooks/limits.ts`.
+   */
+  WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG: z.coerce.number().int().positive().default(10),
 
   /**
    * Operator-set SSO bindings: comma-separated `<org-slug>=<issuer-url>`

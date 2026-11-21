@@ -237,4 +237,32 @@ describe('guardedFetch — connects only to the vetted address', () => {
       ),
     ).rejects.toThrow(/too large/i);
   });
+
+  it('with discardResponseBody, answers with the status and reads no body, however large or slow', async () => {
+    const open: http.ServerResponse[] = [];
+    respond = (res) => {
+      res.writeHead(202, { 'x-receiver': 'yes' });
+      res.write('x'.repeat(4096));
+      open.push(res); // never ended
+    };
+    const resolve = resolverFor({ 'pinned.invalid': ['127.0.0.1'] });
+    const res = await guardedFetch(
+      `http://pinned.invalid:${port}/stream`,
+      { method: 'POST', body: '{}' },
+      { resolve, allowedInternalHosts: new Set(['pinned.invalid']), maxResponseBytes: 1024, discardResponseBody: true },
+    );
+    expect(res.status).toBe(202);
+    expect(res.headers.get('x-receiver')).toBe('yes');
+    expect(res.body).toBeNull();
+    // The connection is closed from our side, not left to the peer.
+    await new Promise<void>((done) => (open[0]!.destroyed ? done() : open[0]!.on('close', () => done())));
+  });
+
+  it('with discardResponseBody, still refuses an internal target', async () => {
+    const resolve = resolverFor({ 'evil.example.com': ['127.0.0.1'] });
+    await expect(
+      guardedFetch(`http://evil.example.com:${port}/x`, {}, { resolve, discardResponseBody: true }),
+    ).rejects.toMatchObject({ reason: 'loopback' });
+    expect(hits).toHaveLength(0);
+  });
 });

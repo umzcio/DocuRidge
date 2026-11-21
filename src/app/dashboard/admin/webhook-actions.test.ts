@@ -1,19 +1,80 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-const mocks = vi.hoisted(() => ({
-  subCreate: vi.fn(),
-  dnsLookup: vi.fn(),
-  role: 'ADMIN' as string,
-}));
+interface Row {
+  id: string;
+  orgId: string;
+  url: string;
+  enabled: boolean;
+}
+
+const mocks = vi.hoisted(() => {
+  // A stand-in for the table and for Postgres' transaction-scoped advisory
+  // lock: `$executeRaw` (the only raw statement these actions run) waits for
+  // the lock, and the lock is released when the transaction callback ends.
+  const db = { rows: [] as Row[], lockTail: Promise.resolve() as Promise<unknown>, lockStatements: [] as string[] };
+  const tick = () => new Promise((r) => setTimeout(r, 1));
+  const matches = (row: Row, where: Partial<Row>) =>
+    Object.entries(where).every(([k, v]) => row[k as keyof Row] === v);
+  const subCreate = vi.fn(async ({ data }: { data: Omit<Row, 'id'> }) => {
+    await tick();
+    const row = { id: `sub_${db.rows.length + 1}`, ...data };
+    db.rows.push(row);
+    return row;
+  });
+  const subUpdate = vi.fn(async ({ where, data }: { where: { id: string }; data: Partial<Row> }) => {
+    const row = db.rows.find((r) => r.id === where.id)!;
+    Object.assign(row, data);
+    return row;
+  });
+  const table = {
+    create: subCreate,
+    update: subUpdate,
+    count: async ({ where }: { where: Partial<Row> }) => {
+      await tick();
+      return db.rows.filter((r) => matches(r, where)).length;
+    },
+    findFirst: async ({ where }: { where: Partial<Row> }) => db.rows.find((r) => matches(r, where)) ?? null,
+  };
+  const prisma = {
+    webhookSubscription: table,
+    $transaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
+      let release: () => void = () => undefined;
+      const tx = {
+        webhookSubscription: table,
+        $executeRaw: async (strings: TemplateStringsArray) => {
+          db.lockStatements.push(strings.join('?'));
+          const held = db.lockTail;
+          db.lockTail = new Promise<void>((r) => (release = r));
+          await held;
+        },
+      };
+      try {
+        return await fn(tx);
+      } finally {
+        release();
+      }
+    },
+  };
+  return {
+    db,
+    prisma,
+    subCreate,
+    subUpdate,
+    dnsLookup: vi.fn(),
+    checkRateLimit: vi.fn(),
+    role: 'ADMIN' as string,
+  };
+});
 vi.mock('node:dns/promises', () => ({ lookup: mocks.dnsLookup, default: { lookup: mocks.dnsLookup } }));
 vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }));
 vi.mock('@/lib/auth/session', () => ({
   getSession: async () => ({ user: { id: 'user_1' }, orgId: 'org_1', role: mocks.role }),
 }));
-vi.mock('@/lib/prisma', () => ({ prisma: { webhookSubscription: { create: mocks.subCreate } } }));
+vi.mock('@/lib/prisma', () => ({ prisma: mocks.prisma }));
+vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: mocks.checkRateLimit }));
 vi.mock('@/lib/logger', () => ({ childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) }));
 
-import { createWebhookAction } from './webhook-actions';
+import { createWebhookAction, toggleWebhookAction } from './webhook-actions';
 import { WEBHOOK_TARGET_REFUSED_MESSAGE } from '@/lib/webhooks/url-guard';
 
 function form(url: string) {
@@ -24,13 +85,28 @@ function form(url: string) {
 
 beforeEach(() => {
   mocks.role = 'ADMIN';
-  mocks.subCreate.mockReset().mockImplementation(async ({ data }: { data: { url: string } }) => ({
-    id: 'sub_1',
-    url: data.url,
-  }));
+  mocks.subCreate.mockClear();
+  mocks.subUpdate.mockClear();
+  mocks.db.rows = [];
+  mocks.db.lockStatements = [];
+  mocks.checkRateLimit.mockReset().mockResolvedValue({ allowed: true, count: 1, limit: 10, retryAfterSeconds: 30 });
   mocks.dnsLookup.mockReset();
   delete process.env.WEBHOOK_ALLOWED_INTERNAL_HOSTS;
+  delete process.env.WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG;
 });
+
+/** Give `orgId` this many stored subscriptions, the first `enabled` of them enabled. */
+function hold(orgId: string, count: number, enabled = count) {
+  for (let i = 0; i < count; i++) {
+    mocks.db.rows.push({ id: `${orgId}_${i}`, orgId, url: `https://hooks.example.com/${i}`, enabled: i < enabled });
+  }
+}
+
+function idForm(id: string) {
+  const data = new FormData();
+  data.set('id', id);
+  return data;
+}
 
 describe('createWebhookAction — SSRF targets are refused at save time', () => {
   it.each([
@@ -111,5 +187,115 @@ describe('createWebhookAction — refusals are not a DNS oracle', () => {
       const result = await createWebhookAction({ ok: false }, form(url));
       expect(result).toEqual({ ok: false, error: WEBHOOK_TARGET_REFUSED_MESSAGE });
     }
+  });
+});
+
+describe('createWebhookAction — an org holds a bounded number of subscriptions', () => {
+  const PUBLIC = [{ address: '93.184.215.14', family: 4 }];
+
+  it('SECURITY: refuses to create a subscription beyond the limit', async () => {
+    mocks.dnsLookup.mockResolvedValue(PUBLIC);
+    hold('org_1', 10);
+    const result = await createWebhookAction({ ok: false }, form('https://hooks.example.com/one-more'));
+    expect(result).toEqual({
+      ok: false,
+      error: 'An organisation can have at most 10 webhooks. Delete one to add another.',
+    });
+    expect(mocks.subCreate).not.toHaveBeenCalled();
+  });
+
+  it('counts paused subscriptions and only the caller\'s org', async () => {
+    mocks.dnsLookup.mockResolvedValue(PUBLIC);
+    hold('org_1', 10, 2);
+    hold('org_2', 3);
+    expect((await createWebhookAction({ ok: false }, form('https://hooks.example.com/x'))).ok).toBe(false);
+
+    mocks.db.rows = [];
+    hold('org_2', 50);
+    hold('org_1', 9);
+    const result = await createWebhookAction({ ok: false }, form('https://hooks.example.com/tenth'));
+    expect(result.ok).toBe(true);
+    expect(mocks.db.rows.filter((r) => r.orgId === 'org_1')).toHaveLength(10);
+  });
+
+  it('SECURITY: concurrent creations cannot exceed the limit', async () => {
+    mocks.dnsLookup.mockResolvedValue(PUBLIC);
+    hold('org_1', 7);
+    const results = await Promise.all(
+      Array.from({ length: 12 }, (_, i) => createWebhookAction({ ok: false }, form(`https://hooks.example.com/r${i}`))),
+    );
+    expect(results.filter((r) => r.ok)).toHaveLength(3);
+    expect(mocks.db.rows).toHaveLength(10);
+    // Each attempt counted and wrote under the org's advisory lock.
+    expect(mocks.db.lockStatements).toHaveLength(12);
+    expect(mocks.db.lockStatements[0]).toMatch(/pg_advisory_xact_lock/);
+  });
+
+  it('honours WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG', async () => {
+    process.env.WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG = '2';
+    mocks.dnsLookup.mockResolvedValue(PUBLIC);
+    hold('org_1', 2);
+    const result = await createWebhookAction({ ok: false }, form('https://hooks.example.com/x'));
+    expect(result.error).toMatch(/at most 2 webhooks/);
+  });
+
+  it('SECURITY: creation is rate limited per org, before any name lookup', async () => {
+    mocks.checkRateLimit.mockResolvedValue({ allowed: false, count: 11, limit: 10, retryAfterSeconds: 42 });
+    const result = await createWebhookAction({ ok: false }, form('https://hooks.example.com/hook'));
+    expect(result).toEqual({ ok: false, error: 'Too many webhooks added. Try again in 42 seconds.' });
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith('org:org_1', 'webhook_create');
+    expect(mocks.dnsLookup).not.toHaveBeenCalled();
+    expect(mocks.subCreate).not.toHaveBeenCalled();
+  });
+
+  it('an admin can fill an empty org up to the limit', async () => {
+    mocks.dnsLookup.mockResolvedValue(PUBLIC);
+    for (let i = 0; i < 10; i++) {
+      const result = await createWebhookAction({ ok: false }, form(`https://hooks.example.com/h${i}`));
+      expect(result.ok).toBe(true);
+    }
+    expect(mocks.db.rows).toHaveLength(10);
+    expect(mocks.db.rows.every((r) => r.enabled && r.orgId === 'org_1')).toBe(true);
+  });
+});
+
+describe('toggleWebhookAction — re-enabling respects the limit', () => {
+  it('pauses and resumes a subscription in an org within the limit', async () => {
+    hold('org_1', 10);
+    await toggleWebhookAction(idForm('org_1_3'));
+    expect(mocks.db.rows.find((r) => r.id === 'org_1_3')!.enabled).toBe(false);
+    await toggleWebhookAction(idForm('org_1_3'));
+    expect(mocks.db.rows.find((r) => r.id === 'org_1_3')!.enabled).toBe(true);
+  });
+
+  it('SECURITY: an org already over the limit cannot enable more, but can pause and delete its way back', async () => {
+    // 14 rows from before the limit existed: 12 enabled, 2 paused.
+    hold('org_1', 14, 12);
+    await expect(toggleWebhookAction(idForm('org_1_13'))).rejects.toThrow(
+      'At most 10 webhooks can be active. Pause or delete one first.',
+    );
+    expect(mocks.db.rows.find((r) => r.id === 'org_1_13')!.enabled).toBe(false);
+
+    // Pausing is never refused.
+    for (const id of ['org_1_0', 'org_1_1', 'org_1_2']) await toggleWebhookAction(idForm(id));
+    expect(mocks.db.rows.filter((r) => r.enabled)).toHaveLength(9);
+    // Now there is room for one.
+    await toggleWebhookAction(idForm('org_1_13'));
+    await expect(toggleWebhookAction(idForm('org_1_12'))).rejects.toThrow(/At most 10/);
+  });
+
+  it('SECURITY: concurrent resumes cannot exceed the limit', async () => {
+    hold('org_1', 14, 8);
+    const results = await Promise.allSettled(
+      ['org_1_8', 'org_1_9', 'org_1_10', 'org_1_11', 'org_1_12'].map((id) => toggleWebhookAction(idForm(id))),
+    );
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(2);
+    expect(mocks.db.rows.filter((r) => r.enabled)).toHaveLength(10);
+  });
+
+  it("refuses another org's subscription", async () => {
+    hold('org_2', 1);
+    await expect(toggleWebhookAction(idForm('org_2_0'))).rejects.toThrow('Webhook not found.');
+    expect(mocks.subUpdate).not.toHaveBeenCalled();
   });
 });

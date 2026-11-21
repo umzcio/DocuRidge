@@ -62,7 +62,8 @@ export class OutboundRefusedError extends Error {
 
 const NON_PUBLIC_SUFFIXES = ['.local', '.localdomain', '.internal', '.lan', '.home.arpa', '.intranet'];
 
-const systemResolver: Resolver = async (hostname) => {
+/** The system resolver (`getaddrinfo` on the libuv thread pool; a lookup in flight cannot be cancelled). */
+export const systemResolver: Resolver = async (hostname) => {
   const answers = await dnsLookup(hostname, { all: true, verbatim: true });
   return answers.map((a) => ({ address: a.address, family: a.family === 6 ? 6 : 4 }));
 };
@@ -193,6 +194,12 @@ export interface GuardedFetchOptions extends OutboundPolicy {
   timeoutMs?: number;
   /** Response bodies above this are refused. Default 1 MiB. */
   maxResponseBytes?: number;
+  /**
+   * Resolve with the status and headers as soon as they arrive, read none of
+   * the body and close the connection. For callers that only need the status
+   * (webhook deliveries), so the peer cannot make this process buffer anything.
+   */
+  discardResponseBody?: boolean;
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -260,6 +267,26 @@ export async function guardedFetch(
         signal,
       },
       (res) => {
+        const responseHeaders = () => {
+          const out = new Headers();
+          for (const [key, value] of Object.entries(res.headers)) {
+            if (value === undefined) continue;
+            for (const v of Array.isArray(value) ? value : [value]) out.append(key, v);
+          }
+          return out;
+        };
+        if (options.discardResponseBody) {
+          try {
+            resolve(new Response(null, { status: res.statusCode ?? 0, statusText: res.statusMessage, headers: responseHeaders() }));
+          } catch (err) {
+            reject(err);
+          }
+          // After the caller has its answer: tearing the socket down mid-body
+          // surfaces as an abort on `req`, which must not win over the status.
+          res.on('error', () => undefined);
+          res.destroy();
+          return;
+        }
         const chunks: Buffer[] = [];
         let size = 0;
         res.on('data', (chunk: Buffer) => {
@@ -274,14 +301,9 @@ export async function guardedFetch(
         res.on('error', reject);
         res.on('end', () => {
           try {
-            const responseHeaders = new Headers();
-            for (const [key, value] of Object.entries(res.headers)) {
-              if (value === undefined) continue;
-              for (const v of Array.isArray(value) ? value : [value]) responseHeaders.append(key, v);
-            }
             const status = res.statusCode ?? 0;
             const body = NULL_BODY_STATUSES.has(status) ? null : Buffer.concat(chunks);
-            resolve(new Response(body, { status, statusText: res.statusMessage, headers: responseHeaders }));
+            resolve(new Response(body, { status, statusText: res.statusMessage, headers: responseHeaders() }));
           } catch (err) {
             reject(err);
           }

@@ -18,6 +18,8 @@ interface SubRow {
   eventCount: number;
   callCount: number;
   createdAt: string;
+  /** Enabled, but beyond the org's limit: the dispatcher skips it. */
+  overLimit: boolean;
 }
 
 /**
@@ -26,7 +28,7 @@ interface SubRow {
  * secret is shown EXACTLY ONCE in a copy-friendly callout — admins must
  * copy it before navigating away.
  */
-export function WebhooksClient({ subs }: { subs: SubRow[] }) {
+export function WebhooksClient({ subs, limit }: { subs: SubRow[]; limit: number }) {
   const [state, action] = useActionState(createWebhookAction, initial);
   const [revealed, setRevealed] = useState<string | null>(null);
 
@@ -42,6 +44,8 @@ export function WebhooksClient({ subs }: { subs: SubRow[] }) {
           DocuRidge POSTs every audit event to the URLs below. Each delivery is signed with HMAC-SHA256 over the JSON body
           using the subscription&apos;s secret — verify with <code className="font-mono text-[12px]">X-DocuRidge-Signature: sha256=&lt;hex&gt;</code>.
           Receivers should respond <code className="font-mono">200</code> within 5 seconds and be idempotent.
+          An organisation can have up to {limit} webhooks. Delivery is best effort: a webhook that keeps failing is
+          suspended for a while, and events are not retried.
         </p>
       </div>
 
@@ -109,10 +113,15 @@ export function WebhooksClient({ subs }: { subs: SubRow[] }) {
                 <p className="block text-[11.5px] text-faint mt-0.5">
                   {s.eventCount === 0 ? 'All events' : `${s.eventCount} events`}
                   {' · '}
-                  {s.callCount} {s.callCount === 1 ? 'delivery' : 'deliveries'}
+                  {s.callCount} recent {s.callCount === 1 ? 'delivery' : 'deliveries'}
                   {' · '}
                   Created {new Date(s.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
                 </p>
+                {s.overLimit && (
+                  <p className="block text-[11.5px] text-destructive mt-0.5">
+                    Not receiving events: over the limit of {limit} active webhooks. Pause or delete older ones.
+                  </p>
+                )}
               </div>
               <form action={toggleWebhookAction} className="contents">
                 <input type="hidden" name="id" value={s.id} />

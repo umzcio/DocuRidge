@@ -21,7 +21,9 @@ export type Action =
   | 'envelope_create'
   | 'share_view'
   /** Dashboard requests that append to an envelope's audit chain (audit JSON, comments), per user and envelope. */
-  | 'envelope_event';
+  | 'envelope_event'
+  /** Adding a webhook subscription (one name lookup each), per org. */
+  | 'webhook_create';
 
 const LIMITS_PER_MIN: Record<Action, () => number> = {
   login: () => getEnv().RL_LOGIN_PER_MIN,
@@ -39,6 +41,8 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   envelope_create: () => 20,
   share_view: () => getEnv().RL_SHARE_VIEW_PER_MIN,
   envelope_event: () => 10,
+  // The per-org subscription limit by default (WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG), so an admin can set an org up in one go.
+  webhook_create: () => 10,
 };
 
 export interface RateLimitResult {
