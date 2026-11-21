@@ -318,12 +318,19 @@ replacement.
 ## 6. Upgrading an instance whose secrets may be refused (2026-11)
 
 From this release the container does not start unless `SESSION_SECRET`,
-`JWS_SIGNING_TOKEN_SECRET` and `JWS_RESET_TOKEN_SECRET` each look like the
-output of a random generator (SECURITY.md §3.9). `BOOTSTRAP_TOKEN` is held to
-the same test, but stops the start only while `/setup` has not been
-completed. An instance set up from the old `.env.example` with those lines
-left as shipped, or one whose secrets someone typed, will be refused. Find
-out before the deploy, not from a container that will not start.
+`JWS_SIGNING_TOKEN_SECRET` and `JWS_RESET_TOKEN_SECRET` are each the output
+of a random generator, in a form one writes: hex, base64 or base64url,
+base32, letters and digits, or a UUID (SECURITY.md §3.9). `BOOTSTRAP_TOKEN`
+is held to the same test, but stops the start only while `/setup` has not
+been completed. These will be refused:
+
+- an instance set up from the old `.env.example` with those lines left as shipped;
+- secrets someone typed, including passphrases of words;
+- a random secret that has punctuation or spaces in it, such as a password
+  manager makes with symbols switched on. It is not weak, but it is not in an
+  accepted form, and it will have to be replaced like the others.
+
+Find out before the deploy, not from a container that will not start.
 
 ### 6.1 Check the running instance first
 
@@ -352,7 +359,7 @@ Each of the four lines reads one of:
 | Line | Meaning |
 |---|---|
 | `ok (in use: the value set in the environment)` | Your `.env` value passes. Nothing to do. |
-| `not set, and nothing is stored …` | The line is empty in `.env`. The old release made up a new value at every start; the new one generates it once and keeps it in `/data/secrets`. Nothing to do. |
+| `not set, and nothing is stored …` | The line is empty in `.env`. Nothing to edit, but know what it has meant: the old release made up a new value at every start and kept it only in memory, so with an empty `JWS_SIGNING_TOKEN_SECRET` every restart has been killing the signing links sent before it. The upgrade is one more such restart: links sent since the last one die with it, and their signers need new ones (6.4). From then on the value is generated once, kept in `/data/secrets`, and survives restarts. An empty `JWS_RESET_TOKEN_SECRET` does the same to pending reset and verification links. |
 | `REFUSED. …` | The new release will not start with this value. The line says why. Rotate it (6.3). |
 | `NOT USABLE. …` (bootstrap token only) | Stops the start only if `/setup` was never completed. If it was, nothing to do; emptying the line tidies it up. |
 
@@ -381,7 +388,10 @@ chain and the org signing key are not affected by any of the four.
 
 ### 6.3 Order of steps
 
-1. Run the check in 6.1. If nothing is refused, deploy as usual and go to step 7.
+1. Run the check in 6.1. If nothing is refused and `JWS_SIGNING_TOKEN_SECRET`
+   is not reported as "not set", deploy as usual and go to step 7. If it is
+   "not set", nothing needs editing, but do steps 2, 3 and 6 to 8: this
+   restart kills the links sent since the last one.
 2. If `JWS_SIGNING_TOKEN_SECRET` is refused, pick a quiet time and warn the
    admins of every organisation on the instance: the signers of each envelope
    that is out for signature (the envelope list, filtered to In progress)
@@ -398,8 +408,8 @@ chain and the org signing key are not affected by any of the four.
 4. Edit `.env`. For each refused secret, either leave the line empty
    (`NAME=`, nothing after the `=`, no comment on the line) to have a value
    generated and kept on the data volume, or set it to the output of
-   `openssl rand -base64 32`. Do not compose a value by hand, and do not use
-   one containing `$` (SECURITY.md §3.9).
+   `openssl rand -base64 32`. Nothing else is accepted: not a value composed
+   by hand, not a passphrase, not one with punctuation (SECURITY.md §3.9).
 5. Check the edited file before anything is restarted. The checker from 6.1
    reads the file from standard input, judges the four lines as Compose will
    deliver them, and prints no value:

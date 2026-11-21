@@ -55,10 +55,17 @@ function sleep(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-/** How long a boot waits for another boot that is putting a secret in place. */
-const LOCK_WAIT_MS = 10_000;
-/** A lock older than this was left by a boot that died holding it. */
-const LOCK_STALE_MS = 30_000;
+/**
+ * A lock is held for one rename, microseconds. One older than this was left
+ * by a boot that died holding it, and is taken over. Judged by age: the
+ * holder may be in another container, so its process id says nothing here.
+ */
+const LOCK_STALE_MS = 10_000;
+/**
+ * How long a boot waits for the lock. Longer than LOCK_STALE_MS, so a lock
+ * left by a crash is always outlived and never fails a boot.
+ */
+const LOCK_WAIT_MS = 30_000;
 /** A temporary file older than this was left by a boot that died before linking it. */
 const TEMPORARY_STALE_MS = 60 * 60 * 1000;
 
@@ -70,9 +77,15 @@ const TEMPORARY_STALE_MS = 60 * 60 * 1000;
  * for it to go and then finds the file in place. No reader ever sees a
  * partial file, and an existing file is never replaced.
  */
-function renameUnderLock(temporary: string, file: string): void {
+class LockHeldError extends Error {
+  constructor(readonly lock: string) {
+    super(`the lock ${lock} is held and could not be taken`);
+  }
+}
+
+function renameUnderLock(temporary: string, file: string, waitMs: number): void {
   const lock = `${file}.lock`;
-  const deadline = Date.now() + LOCK_WAIT_MS;
+  const deadline = Date.now() + waitMs;
   for (;;) {
     try {
       mkdirSync(lock);
@@ -85,15 +98,17 @@ function renameUnderLock(temporary: string, file: string): void {
       } catch {
         continue; // Released between the two calls.
       }
+      // Before anything else, so a lock that can be neither waited out nor
+      // removed ends in a message and not in a loop.
+      if (Date.now() > deadline) throw new LockHeldError(lock);
       if (age > LOCK_STALE_MS) {
         try {
           rmdirSync(lock);
+          continue;
         } catch {
-          // Another boot removed it first.
+          // Another boot removed it first, or it cannot be removed: look again shortly.
         }
-        continue;
       }
-      if (Date.now() > deadline) throw new Error('timed out waiting for another boot to store this secret');
       sleep(50);
     }
   }
@@ -112,7 +127,7 @@ function renameUnderLock(temporary: string, file: string): void {
  * here; one link wins, the other finds the name taken, and both go on to read
  * the same file. A crash at any point leaves either no file or a whole one.
  */
-function storeNewSecret(spec: SecretSpec, file: string, hardLinks: boolean): void {
+function storeNewSecret(spec: SecretSpec, file: string, hardLinks: boolean, lockWaitMs: number): void {
   const dir = path.dirname(file);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const temporary = path.join(dir, `.${spec.name}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
@@ -131,7 +146,7 @@ function storeNewSecret(spec: SecretSpec, file: string, hardLinks: boolean): voi
       const code = (e as NodeJS.ErrnoException).code;
       if (code === 'EEXIST') return;
       if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'ENOSYS') throw e;
-      renameUnderLock(temporary, file);
+      renameUnderLock(temporary, file, lockWaitMs);
     }
     // Make the new name itself durable. Best effort: not every volume lets a
     // directory be opened and flushed.
@@ -180,6 +195,8 @@ export interface ResolveOptions {
   generate: boolean;
   /** False exercises the path used on volumes that cannot hard-link. */
   hardLinks?: boolean;
+  /** How long to wait for another boot's lock on that path (LOCK_WAIT_MS unless a test shortens it). */
+  lockWaitMs?: number;
 }
 
 /** A problem with this secret stops the boot here. BOOTSTRAP_TOKEN's is judged later (see the header). */
@@ -188,21 +205,27 @@ const stopsBoot = (secret: EffectiveSecret) => secret.problem !== null && secret
 export function resolveSecrets(opts: ResolveOptions): BootSecret[] {
   const inspect = (spec: SecretSpec): BootSecret => ({ ...effectiveSecret(spec, opts.env), generated: false });
   const secrets = SECRET_SPECS.map(inspect);
-  // Generate only when every configured value is usable: a refused boot
-  // changes nothing on the volume.
+  // Generate only when every configured value is usable: a boot refused for
+  // a value it was given changes nothing on the volume. (A boot that fails
+  // while storing one generated value keeps those it had already stored:
+  // each is whole and usable, and the next boot finds and reuses them.)
   if (!opts.generate || secrets.some(stopsBoot)) return secrets;
   removeStaleTemporaries(secretsDir(opts.env));
   return secrets.map((secret, i) => {
     if (secret.source !== 'missing') return secret;
     const spec = SECRET_SPECS[i]!;
     try {
-      storeNewSecret(spec, secret.file, opts.hardLinks ?? true);
-    } catch {
+      storeNewSecret(spec, secret.file, opts.hardLinks ?? true, opts.lockWaitMs ?? LOCK_WAIT_MS);
+    } catch (e) {
       // Running on with a value that dies with the process would void every
       // signing link at the next restart, so this is a failure, not a warning.
+      const why =
+        e instanceof LockHeldError
+          ? ` (the lock directory ${e.lock} is in the way and could not be removed: delete it and start again)`
+          : '';
       return {
         ...secret,
-        problem: `is empty and a generated value could not be stored in ${path.dirname(secret.file)}`,
+        problem: `is empty and a generated value could not be stored in ${path.dirname(secret.file)}${why}`,
       };
     }
     // Read back what is in place: ours, or the one a racing boot linked first.
@@ -231,20 +254,36 @@ function shadowWarning(secret: BootSecret): string {
  * removed; after an unquoted value, a space and "#" start a comment; and a
  * "#" right after the "=" (nothing but spaces between) is NOT a comment but
  * the value, which is how a note on an empty line once became a secret.
- * `dollar` says the value has a "$" Compose would treat as a variable.
+ * `dollar` says the value has a "$" Compose would treat as a variable, and
+ * `escaped` that it has a backslash inside double quotes, which Compose
+ * would turn into another character (\n into a line break): in both cases
+ * the container would not get the text that is in the file.
  */
-export function envFileValue(text: string, name: string): { value: string; dollar: boolean } | null {
-  let found: { value: string; dollar: boolean } | null = null;
+export interface EnvFileValue {
+  value: string;
+  /** Compose would read part of the value as a variable reference. */
+  dollar: boolean;
+  /** Compose would read a backslash in the value as the start of an escape. */
+  escaped: boolean;
+}
+
+export function envFileValue(text: string, name: string): EnvFileValue | null {
+  let found: EnvFileValue | null = null;
   for (const line of text.split(/\r?\n/)) {
     const m = new RegExp(`^\\s*(?:export\\s+)?${name}\\s*=(.*)$`).exec(line);
     if (!m) continue;
     const raw = m[1]!.trim();
     const quoted = /^(["'])(.*)\1(\s+#.*)?$/.exec(raw);
     if (quoted) {
-      found = { value: quoted[2]!, dollar: quoted[1] === '"' && quoted[2]!.includes('$') };
+      found = {
+        value: quoted[2]!,
+        dollar: quoted[1] === '"' && quoted[2]!.includes('$'),
+        // Compose turns \n, \t and the like into the character inside double quotes.
+        escaped: quoted[1] === '"' && quoted[2]!.includes('\\'),
+      };
     } else {
       const value = raw.startsWith('#') ? raw : raw.replace(/\s+#.*$/, '');
-      found = { value, dollar: value.includes('$') };
+      found = { value, dollar: value.includes('$'), escaped: false };
     }
   }
   return found;
@@ -265,7 +304,9 @@ function checkEnvFile(text: string, out: (line: string) => void): number {
     }
     const problem = entry.dollar
       ? 'contains "$", which Compose reads as a variable: the container would get a shortened value'
-      : secretProblem(spec, entry.value);
+      : entry.escaped
+        ? 'contains a backslash inside double quotes, which Compose reads as an escape: the container would get a different value'
+        : secretProblem(spec, entry.value);
     if (!problem) {
       out(`${spec.name}: ok (set in the file)`);
     } else if (spec.name === BOOTSTRAP_TOKEN) {

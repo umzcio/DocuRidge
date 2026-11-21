@@ -76,9 +76,13 @@ describe('secret env validation', () => {
     expect(env.BOOTSTRAP_TOKEN).toBe('');
   });
 
-  it('accepts a random value that happens to start with "#"', async () => {
-    const value = `#${randomBytes(32).toString('base64url')}`;
-    expect((await loadEnv({ SESSION_SECRET: value }))().SESSION_SECRET).toBe(value);
+  it('refuses a value that is not in a generator format, naming the formats and the command', async () => {
+    // Random, but with punctuation: not what `openssl rand` writes. Not
+    // called a template comment either, which it is not.
+    const text = message(await loadEnv({ SESSION_SECRET: `#${randomBytes(32).toString('base64url')}` }));
+    expect(text).toMatch(/SESSION_SECRET \(set in the environment\) is not in a format a secret generator writes\./);
+    expect(text).toContain('openssl rand -base64 32');
+    expect(text).not.toMatch(/comment from the env template/);
   });
 
   it('refuses words someone typed, whatever the words', async () => {

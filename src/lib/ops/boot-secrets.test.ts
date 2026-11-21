@@ -278,17 +278,28 @@ describe('boot-secrets', () => {
       expect(r.code).toBe(1);
       expect(r.out.join('\n')).toMatch(/JWS_SIGNING_TOKEN_SECRET: REFUSED\. .*reads as words someone typed/);
       expect(r.out.join('\n')).toMatch(/JWS_RESET_TOKEN_SECRET: REFUSED\. .*contains "\$"/);
-      // Single quotes keep a "$" literal.
-      expect(r.out).toContain('SESSION_SECRET: ok (set in the file)');
+      // Single quotes keep a "$" literal, and a "$" is in no accepted format.
+      expect(r.out.join('\n')).toMatch(/SESSION_SECRET: REFUSED\. .*is not in a format a secret generator writes/);
       expect(r.text).not.toContain(typed);
       expect(r.text).not.toContain(dollar);
     });
 
+    // Inside double quotes Compose reads \n as a line break: the container
+    // would get a different value from the one in the file.
+    it('refuses a backslash inside double quotes, which Compose would turn into another character', () => {
+      const half = randomBytes(12).toString('hex');
+      const r = check(`SESSION_SECRET="${half}\\n${half}"\n`);
+      expect(r.code).toBe(1);
+      expect(r.out.join('\n')).toMatch(/SESSION_SECRET: REFUSED\. .*backslash inside double quotes/);
+      expect(envFileValue(`A="${half}\\n${half}"`, 'A')).toMatchObject({ escaped: true });
+      expect(envFileValue(`A='${half}\\n${half}'`, 'A')).toMatchObject({ escaped: false });
+    });
+
     it('takes the last assignment of a name, as Compose does', () => {
-      expect(envFileValue('A=one\nA=two\n', 'A')).toEqual({ value: 'two', dollar: false });
+      expect(envFileValue('A=one\nA=two\n', 'A')).toMatchObject({ value: 'two', dollar: false });
       expect(envFileValue('AB=one\n', 'A')).toBeNull();
-      expect(envFileValue('A=   # note', 'A')).toEqual({ value: '# note', dollar: false });
-      expect(envFileValue('A=value # note', 'A')).toEqual({ value: 'value', dollar: false });
+      expect(envFileValue('A=   # note', 'A')).toMatchObject({ value: '# note', dollar: false });
+      expect(envFileValue('A=value # note', 'A')).toMatchObject({ value: 'value', dollar: false });
     });
 
     it('says so when the file cannot be read', () => {
@@ -309,6 +320,32 @@ describe('boot-secrets', () => {
       expect(readdirSync(dir).sort()).toEqual([...NAMES].sort());
       expect(stored('SESSION_SECRET')).toBe(kept);
       for (const name of NAMES) expect(stored(name)).toMatch(/^[A-Za-z0-9_-]{32,}$/);
+    });
+
+    // A boot that crashed a moment ago leaves a fresh lock. The wait is
+    // longer than the age at which a lock counts as abandoned, so the next
+    // boot outlives it instead of failing (and restarting, and failing).
+    it('waits out a lock a boot left a moment ago, then takes it over', () => {
+      mkdirSync(path.join(dir, 'SESSION_SECRET.lock'), { recursive: true });
+      const almostStale = new Date(Date.now() - 9_000);
+      utimesSync(path.join(dir, 'SESSION_SECRET.lock'), almostStale, almostStale);
+      const started = Date.now();
+      expect(run({}, ['--no-hard-links']).code).toBe(0);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(900);
+      expect(readdirSync(dir).sort()).toEqual([...NAMES].sort());
+    }, 20_000);
+
+    it('names the lock and what to do when it can be neither waited out nor removed', () => {
+      const lock = path.join(dir, 'SESSION_SECRET.lock');
+      mkdirSync(lock, { recursive: true });
+      // Not empty, so it cannot be removed as a stale lock.
+      writeFileSync(path.join(lock, 'left-behind'), '');
+      const secrets = resolveSecrets({ env: { SECRETS_DIR: dir }, generate: true, hardLinks: false, lockWaitMs: 300 });
+      expect(secrets[0]!.problem).toBe(
+        `is empty and a generated value could not be stored in ${dir} (the lock directory ${lock} is in the way and could not be removed: delete it and start again)`,
+      );
+      // Nothing misleading about another boot, and no temporary file left.
+      expect(readdirSync(dir).filter((n) => n.endsWith('.tmp'))).toEqual([]);
     });
 
     it('takes over a lock a dead boot left behind', () => {
