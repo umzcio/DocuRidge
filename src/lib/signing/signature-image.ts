@@ -118,6 +118,9 @@ const FORMAT_NOT_ALLOWED_MESSAGE =
 
 const UNREADABLE_MESSAGE = 'That image could not be read. Try drawing or uploading it again.';
 
+/** The verdict on an image whose data does not decode, when something other than `checkEmbeddableImage` found that out. */
+export const IMAGE_UNREADABLE_CHECK: SignatureImageCheck = { ok: false, reason: 'unreadable', message: UNREADABLE_MESSAGE };
+
 export type EmbeddableImageFormat = 'png' | 'jpeg';
 
 /** Detect the embeddable format from decoded bytes, if any. */
@@ -336,6 +339,16 @@ export function checkEmbeddableImageHeader(
   return checkImage(base64, allowed, inspectEmbeddableImageHeader);
 }
 
+function tooLarge(maxBytes: number, byteLength: number): SignatureImageCheck {
+  const maxMb = (maxBytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, '');
+  return {
+    ok: false,
+    reason: 'too_large',
+    message: `That signature image is too large (limit ${maxMb} MB). Try drawing it again.`,
+    byteLength,
+  };
+}
+
 function checkImage(
   base64: string,
   allowed: readonly EmbeddableImageFormat[],
@@ -345,6 +358,13 @@ function checkImage(
 
   if (cleaned.length === 0) {
     return EMPTY_RESULT;
+  }
+
+  // Longer than any file under the size cap encodes to: refused by its
+  // length, before the shape check and the decode walk a string of any size.
+  const maxBytes = getMaxBytes();
+  if (cleaned.length > Math.ceil(maxBytes / 3) * 4) {
+    return tooLarge(maxBytes, Math.floor((cleaned.length / 4) * 3));
   }
 
   if (!BASE64_SHAPE.test(cleaned) || cleaned.length % 4 !== 0) {
@@ -363,16 +383,7 @@ function checkImage(
     return EMPTY_RESULT;
   }
 
-  const maxBytes = getMaxBytes();
-  if (decoded.length > maxBytes) {
-    const maxMb = (maxBytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, '');
-    return {
-      ok: false,
-      reason: 'too_large',
-      message: `That signature image is too large (limit ${maxMb} MB). Try drawing it again.`,
-      byteLength: decoded.length,
-    };
-  }
+  if (decoded.length > maxBytes) return tooLarge(maxBytes, decoded.length);
 
   const format = detectEmbeddableFormat(decoded);
   if (!format || !allowed.includes(format)) {

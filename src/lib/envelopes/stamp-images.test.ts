@@ -101,6 +101,39 @@ describe('checkStampImages', () => {
     expect(track.inflates).toEqual([]);
   });
 
+  it('tells images apart by digest: thousands of long same-length strings cost no more than short ones', async () => {
+    // V8 does not hash the content of strings over 16,383 characters, so as Map
+    // keys these 2,000 all collided and each lookup compared them in full: about
+    // three seconds of the event loop for 33 MB that need not even be images.
+    const base = 'A'.repeat(16_400 - 8);
+    const fields = Array.from({ length: 2000 }, (_, i) => ({
+      stampImageBase64: base + String(i).padStart(8, '0'),
+      stampMimeType: 'image/png' as const,
+    }));
+    let longest = 0;
+    let last = performance.now();
+    const ticking = setInterval(() => {
+      const now = performance.now();
+      longest = Math.max(longest, now - last);
+      last = now;
+    }, 1);
+    const started = performance.now();
+    const result = await checkStampImages(fields);
+    clearInterval(ticking);
+    expect(result).toEqual(unreadableAt(0));
+    expect(performance.now() - started).toBeLessThan(1000);
+    // It gives way while it digests: no single stretch of the event loop comes near the whole.
+    expect(longest).toBeLessThan(150);
+    expect(runPdfJob).not.toHaveBeenCalled();
+  });
+
+  it('a string that is not an image never passes as a copy of one that is', async () => {
+    const good = png(makePng({ width: 10, height: 10 }));
+    // The same characters with one outside ASCII: another string, whatever a narrower digest would make of it.
+    const lookalike = { ...good, stampImageBase64: `\u0141${good.stampImageBase64.slice(1)}` };
+    expect(await checkStampImages([good, lookalike])).toEqual(unreadableAt(1));
+  });
+
   it('holds the set to the budgets sending holds the envelope to', async () => {
     const a = png(makePng({ width: 100, height: 100 }));
     const b = png(makePng({ width: 100, height: 100, tag: 'b' }));

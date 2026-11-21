@@ -39,10 +39,18 @@ export interface CreateEnvelopeState {
   fieldErrors?: Record<string, string>;
 }
 
+/**
+ * A client-made id (the builder sends UUIDs). Held short because these are
+ * used as Map keys, alone or joined: V8 does not hash the content of a string
+ * longer than 16,383 characters, so long same-length ids would all collide
+ * and every lookup would compare them in full.
+ */
+const clientIdSchema = z.string().max(128);
+
 const FieldItemSchema = z.object({
-  id: z.string(),
-  documentClientId: z.string(),
-  recipientClientId: z.string(),
+  id: clientIdSchema,
+  documentClientId: clientIdSchema,
+  recipientClientId: clientIdSchema,
   type: z.enum([
     'SIGNATURE', 'INITIALS', 'DATE', 'TEXT', 'NUMBER', 'CHECKBOX',
     'NAME', 'EMAIL', 'JOB_TITLE', 'PHONE', 'ADDRESS', 'COMPANY',
@@ -80,7 +88,7 @@ const FieldItemSchema = z.object({
   // rendering a blank stamp at seal time.
   stampMimeType:    z.enum(['image/png', 'image/jpeg']).optional(),
   condition:       z.object({
-    whenFieldId:   z.string().min(1),
+    whenFieldId:   clientIdSchema.min(1),
     equals:        z.string().max(2000),
   }).optional(),
 });
@@ -92,7 +100,7 @@ const REVIEW_AGAIN = 'Remove this document and add it again, so you can review i
 const DocumentsSchema = z
   .array(
     z.object({
-      clientId: z.string(),
+      clientId: clientIdSchema,
       filename: z.string().min(1),
       // The client's pageCount is ignored (dropped here): fields are checked
       // against the count of the stored canonical file, after upload.
@@ -105,7 +113,7 @@ const DocumentsSchema = z
   .min(1, 'Add at least one PDF');
 
 const RecipientItemSchema = z.object({
-  clientId: z.string(),
+  clientId: clientIdSchema,
   name: nameSchema,
   email: emailSchema,
   signingOrder: z.coerce.number().int().min(1).max(50),
@@ -115,7 +123,7 @@ const RecipientItemSchema = z.object({
   // in the database.
   accessCode: z.string().trim().regex(ACCESS_CODE_PATTERN, 'Access code must be 4–12 letters or numbers').optional(),
   condition: z.object({
-    whenFieldId: z.string().min(1),
+    whenFieldId: clientIdSchema.min(1),
     equals: z.string().max(2000),
   }).optional(),
 });

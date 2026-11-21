@@ -690,4 +690,15 @@ describe('Save/Send: who may ask, how often, and what its stamp images may cost'
     });
     expect(mocks.sendEnvelope).toHaveBeenCalledOnce();
   });
+
+  it('refuses client ids too long to be used as lookup keys', async () => {
+    // 2,000 fields naming 2,000 distinct 20,000-character documents: as Map keys these took seconds to tell apart.
+    const long = 'd'.repeat(20_000);
+    const fields = Array.from({ length: 2000 }, (_, i) => ({ ...field, id: `f${i}`, documentClientId: `${long}${i}`.slice(-20_000) }));
+    const started = performance.now();
+    const result = await createAndSendEnvelopeAction({ ok: false }, submission({ fields }));
+    expect(performance.now() - started).toBeLessThan(1500);
+    expect(result.error).toMatch(/^Fields 1 · documentClientId: /);
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
 });
