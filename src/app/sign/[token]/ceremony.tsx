@@ -23,7 +23,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { SIGNATURE_FONTS, DEFAULT_SIGNATURE_FONT, fontByKey, type SignatureFontKey } from '@/lib/signature-fonts';
-import { isSafeFieldPattern, MAX_FIELD_VALUE_LENGTH } from '@/lib/fields/pattern';
+import { isSafeFieldPattern, MAX_PATTERNED_VALUE_LENGTH, patternedValueTooLongMessage } from '@/lib/fields/pattern';
 import { checkPatternOffThread, type ClientPatternResult } from '@/lib/fields/pattern-client';
 
 interface FieldDef {
@@ -1690,7 +1690,7 @@ function ValueModal({
   // the server, which checks every value again at submission.
   const pattern = field.pattern;
   const patternChecked =
-    !!pattern && !!v.trim() && isSafeFieldPattern(pattern) && v.length <= MAX_FIELD_VALUE_LENGTH;
+    !!pattern && !!v.trim() && isSafeFieldPattern(pattern) && v.length <= MAX_PATTERNED_VALUE_LENGTH;
   const [patternAnswer, setPatternAnswer] = useState<{ value: string; result: ClientPatternResult } | null>(null);
   useEffect(() => {
     if (!pattern || !patternChecked) return;
@@ -1709,6 +1709,9 @@ function ValueModal({
       if (field.min !== undefined && n < field.min) return `Must be at least ${field.min}.`;
       if (field.max !== undefined && n > field.max) return `Must be at most ${field.max}.`;
     }
+    // A value over the length that is matched fails the format rule on the
+    // server without being matched; say so here.
+    if (pattern && v.length > MAX_PATTERNED_VALUE_LENGTH) return patternedValueTooLongMessage('This field');
     if (patternResult === 'mismatch') {
       return field.patternMessage || 'Value does not match the required format.';
     }

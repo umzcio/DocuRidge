@@ -62,7 +62,7 @@ import {
   fieldMetaPattern,
   submittedKeysAreOwnFields,
 } from './field-caps';
-import { MAX_FIELD_VALUE_LENGTH } from '../fields/pattern';
+import { MAX_FIELD_VALUE_LENGTH, MAX_PATTERNED_VALUE_LENGTH, patternedValueTooLongMessage } from '../fields/pattern';
 import { evaluateFieldPatterns, type FieldPatternJob } from '../fields/pattern-server';
 import { UNSUPPORTED_TEXT_MESSAGE, isSingleLineText, toDrawableText } from '../storable-text';
 import { VOID_REASON_MAX, VOID_REASON_TOO_LONG_MESSAGE } from './void-reason';
@@ -1418,6 +1418,12 @@ export async function completeRecipientSigning(args: {
     }
     const pattern = fieldMetaPattern(f.meta);
     if (pattern && f.type !== 'DRAWING') {
+      // A value is matched only up to a length a typed field needs: what a
+      // pattern costs grows with a power of the value's length, and the
+      // signer picks the value. A longer one fails the format rule here.
+      if (v.length > MAX_PATTERNED_VALUE_LENGTH) {
+        throw new Error(patternedValueTooLongMessage(`Field "${f.type}" on page ${f.page}`));
+      }
       patternJobs.push({
         pattern,
         value: v,
@@ -1439,12 +1445,14 @@ export async function completeRecipientSigning(args: {
   // field; the log line names the envelope and field for the operator.
   //
   // The check is counted against the sender (the envelope's organisation),
-  // whose patterns these are, and against this recipient: one sender's
-  // patterns hold one worker at a time, and a recipient whose submission ran
-  // out of time waits a few seconds before the next is run.
+  // whose patterns these are: one sender's patterns hold one worker at a
+  // time. A submission that runs out of time is counted against whoever
+  // sent the values, this recipient and this client address, who wait before
+  // their next is run; it counts against the sender only once several
+  // different clients have met it.
   const patterns = await evaluateFieldPatterns(
     patternJobs.map(({ pattern, value }) => ({ pattern, value })),
-    { sender: recipient.envelope.orgId ?? args.envelopeId, recipient: recipient.id },
+    { sender: recipient.envelope.orgId ?? args.envelopeId, recipient: recipient.id, client: args.ipAddress || undefined },
   );
   if (patterns.status === 'mismatch') {
     const job = patternJobs[patterns.index]!;
@@ -1468,14 +1476,24 @@ export async function completeRecipientSigning(args: {
   }
   if (patterns.status === 'cooldown') {
     throw new Error(
-      "Your last submission could not be checked against the sender's format rules in the time allowed. Nothing was recorded. Wait a few seconds before trying again.",
+      "A recent submission could not be checked against the sender's format rules in the time allowed. Nothing was recorded. Wait a little before trying again.",
     );
   }
-  if (patterns.status === 'busy') {
+  // `starved`: the host was too busy to run the check in the time allowed.
+  // That is the server's condition, not the sender's patterns or the
+  // signer's values, and it is reported as such.
+  if (patterns.status === 'busy' || patterns.status === 'starved') {
+    if (patterns.status === 'starved') {
+      log.warn({ envelopeId: args.envelopeId, recipientId: recipient.id }, 'field pattern worker was starved of CPU');
+    }
     throw new Error('The server is busy checking other submissions. Nothing was recorded. Try again shortly.');
   }
   if (patterns.status === 'unavailable') {
     log.error({ envelopeId: args.envelopeId, recipientId: recipient.id }, 'field pattern worker failed');
+    throw new Error("Your entries could not be checked against the sender's format rules. Nothing was recorded. Try again shortly.");
+  }
+  // Nothing but `ok` lets a submission past its patterns.
+  if (patterns.status !== 'ok') {
     throw new Error("Your entries could not be checked against the sender's format rules. Nothing was recorded. Try again shortly.");
   }
   if (propertyError) throw propertyError;

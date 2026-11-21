@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   findRecipient: vi.fn(),
   transaction: vi.fn(),
+  // When set, answers in place of the real pattern worker.
+  evaluatePatterns: null as null | ((jobs: unknown, opts: unknown) => Promise<unknown>),
 }));
 
 vi.mock('../prisma', () => ({
@@ -18,11 +20,19 @@ vi.mock('../audit/envelope', () => ({
     mocks.transaction(fn),
 }));
 vi.mock('../mail', () => ({ sendMail: vi.fn() }));
+vi.mock('../fields/pattern-server', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../fields/pattern-server')>();
+  return {
+    ...real,
+    evaluateFieldPatterns: (jobs: never, opts: never) =>
+      mocks.evaluatePatterns ? mocks.evaluatePatterns(jobs, opts) : real.evaluateFieldPatterns(jobs, opts),
+  };
+});
 vi.mock('../env', () => ({ getEnv: () => ({ PUBLIC_URL: 'https://docs.example.edu' }) }));
 vi.mock('../pdf/seal', () => ({ buildSealedEnvelope: vi.fn(), persistSealedEnvelope: vi.fn() }));
 
 import { completeRecipientSigning } from './lifecycle';
-import { MAX_FIELD_VALUE_LENGTH } from '../fields/pattern';
+import { MAX_FIELD_VALUE_LENGTH, MAX_PATTERNED_VALUE_LENGTH } from '../fields/pattern';
 import { FIELD_PATTERN_BUDGET_MS, FIELD_PATTERN_WALL_MS, _resetFieldPatternLimits } from '../fields/pattern-server';
 
 function textField(meta: Record<string, unknown>) {
@@ -47,6 +57,7 @@ beforeEach(() => {
   mocks.transaction.mockRejectedValue(new Error('reached persistence'));
   // Every case here signs as the same recipient of the same sender.
   _resetFieldPatternLimits();
+  mocks.evaluatePatterns = null;
 });
 
 describe('completeRecipientSigning field validation', () => {
@@ -115,7 +126,9 @@ describe('completeRecipientSigning field validation', () => {
     const cpuBefore = cpuMs();
     const started = performance.now();
     await expect(completeRecipientSigning({ ...base, fieldValues }))
-      .rejects.toThrow(/^Your entries could not be checked against the sender's format rules in the time allowed/);
+      // Out of its CPU budget; or, on a host too busy to give the worker
+      // that much CPU inside the wall-clock limit, refused as busy.
+      .rejects.toThrow(/^(Your entries could not be checked against the sender's format rules in the time allowed|The server is busy checking other submissions)/);
     const elapsed = performance.now() - started;
     const cpuAfter = cpuMs();
     clearInterval(timer);
@@ -128,12 +141,57 @@ describe('completeRecipientSigning field validation', () => {
     expect(mocks.transaction).not.toHaveBeenCalled();
   }, 300_000);
 
+  it('fails a value longer than is matched against a pattern, without matching it', async () => {
+    // A three-word-name rule: 20 s on a 10,000-character value, if it were run.
+    withFields([{ ...textField({ pattern: '^[A-Za-z ]+ [A-Za-z ]+ [A-Za-z ]+$' }), page: 2 }]);
+    const started = performance.now();
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: `${'a '.repeat(4999)}1` } }))
+      .rejects.toThrow(`Field "TEXT" on page 2 must be ${MAX_PATTERNED_VALUE_LENGTH} characters or fewer to be checked against its required format.`);
+    expect(performance.now() - started).toBeLessThan(1000);
+    // It is the signer's value that failed: nobody waits for it afterwards.
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: 'Ann Marie Lee' } })).rejects.toThrow('reached persistence');
+    // The longest value that is matched is matched.
+    const atCap = `${'a '.repeat(MAX_PATTERNED_VALUE_LENGTH).slice(0, MAX_PATTERNED_VALUE_LENGTH - 4)} b c`;
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: atCap } })).rejects.toThrow('reached persistence');
+    // A field with no pattern keeps the general limit.
+    withFields([textField({})]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: 'a'.repeat(MAX_FIELD_VALUE_LENGTH) } }))
+      .rejects.toThrow('reached persistence');
+  });
+
+  it('counts the check against the sender, the recipient and the client address', async () => {
+    mocks.evaluatePatterns = vi.fn(async () => ({ status: 'ok', spentMs: 0 }));
+    mocks.findRecipient.mockResolvedValue({
+      id: 'r1', envelopeId: 'env1', email: 'signer@example.com', name: 'Signer', recipientRole: 'SIGNER',
+      envelope: { orgId: 'org9', recipients: [], fields: [textField({ pattern: '^\\d{5}$' })], items: [] },
+    });
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: '59812' } })).rejects.toThrow('reached persistence');
+    expect(mocks.evaluatePatterns).toHaveBeenCalledWith(
+      [{ pattern: '^\\d{5}$', value: '59812' }],
+      { sender: 'org9', recipient: 'r1', client: '203.0.113.9' },
+    );
+  });
+
+  it.each([
+    ['starved', /^The server is busy checking other submissions\. Nothing was recorded\. Try again shortly\.$/],
+    ['busy', /^The server is busy checking other submissions\. Nothing was recorded\. Try again shortly\.$/],
+    ['unavailable', /Try again shortly\.$/],
+    ['something-new', /Try again shortly\.$/],
+  ])('refuses a submission whose patterns were not checked (%s) as the server\'s condition, never the sender\'s', async (status, message) => {
+    mocks.evaluatePatterns = async () => ({ status });
+    withFields([textField({ pattern: '^\\d{5}$' })]);
+    const err = await completeRecipientSigning({ ...base, fieldValues: { f1: '59812' } }).catch((e: Error) => e);
+    expect((err as Error).message).toMatch(message);
+    expect((err as Error).message).not.toMatch(/sender to|simplify/);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
   it('makes a recipient whose submission ran out of time wait before the next is checked', async () => {
     withFields([textField({ pattern: '^(a+)+$' })]);
     await expect(completeRecipientSigning({ ...base, fieldValues: { f1: `${'a'.repeat(40)}!` } }))
       .rejects.toThrow(/could not be checked against its required format/);
     await expect(completeRecipientSigning({ ...base, fieldValues: { f1: 'aaa' } }))
-      .rejects.toThrow(/^Your last submission could not be checked .* Wait a few seconds before trying again\.$/);
+      .rejects.toThrow(/^A recent submission could not be checked .* Wait a little before trying again\.$/);
     expect(mocks.transaction).not.toHaveBeenCalled();
     // A submission that names no patterned field is not held up by it.
     withFields([textField({})]);

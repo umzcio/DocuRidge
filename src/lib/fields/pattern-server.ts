@@ -3,9 +3,12 @@
  * off the request thread and inside one time budget for the whole submission.
  *
  * A pattern is whatever a sender stored: the save-time screen (pattern.ts)
- * lets polynomial patterns through, and rows written before the screen or the
- * per-recipient cap existed are never re-checked. So nothing here trusts the
- * patterns or their number:
+ * is an estimate, and rows written before the screen or the per-recipient
+ * cap existed are never re-checked. So nothing here trusts the patterns or
+ * their number. A value, though, is whatever the signer sent, and how long a
+ * pattern takes is decided by the value as much as by the pattern; so what
+ * follows a slow check falls on whoever sent the value, and on the sender
+ * only when several of them agree:
  *
  *   - Every pattern of a submission runs in one disposable `worker_threads`
  *     worker. The request thread compiles and runs none of them, so it keeps
@@ -23,24 +26,36 @@
  *     the worker writes the index of the pattern it is on to shared memory,
  *     and the parent, every few milliseconds, ends a worker that has spent
  *     the per-pattern limit on one index and names that pattern.
+ *   - A value longer than `MAX_PATTERNED_VALUE_LENGTH` is not matched at
+ *     all: it fails its format rule (the caller says so before it gets here).
  *   - Two wall-clock bounds hold whatever the host or the parent is doing:
- *     the parent ends the worker `FIELD_PATTERN_WALL_MS` after starting it
- *     (`terminate()` interrupts a running match), and the worker runs its
- *     whole loop under one vm watchdog of the same length, in case the
- *     parent's event loop is not turning.
+ *     the worker runs its whole loop under one vm watchdog of
+ *     `FIELD_PATTERN_WALL_MS`, and the parent ends a worker that has not
+ *     answered a little after that (`terminate()` interrupts a running
+ *     match). A worker stopped by the clock with its CPU limits unspent was
+ *     starved by the host: that is `starved`, the server's condition, and
+ *     nobody is cooled down or reclassified for it.
  *   - At most `FIELD_PATTERN_CONCURRENCY` workers run at once, and at most
  *     one of them for any one sender: however many envelopes, recipients or
  *     addresses submit a sender's patterns, they hold one slot and the rest
- *     wait behind it, not in front of other senders. A submission waits up
- *     to `FIELD_PATTERN_QUEUE_MS` for a slot.
- *   - A sender whose patterns ran out of time is held, for
- *     `FIELD_PATTERN_SLOW_SENDER_MS` after the last time, to the
- *     `FIELD_PATTERN_SLOW_SENDER_CONCURRENCY` slots such senders share. So
- *     however many accounts submit slow patterns, the other slots only ever
- *     run patterns of senders with no such record, which take milliseconds.
- *   - A recipient whose submission ran out of time (`timeout` or `budget`)
- *     is refused without a worker for `FIELD_PATTERN_COOLDOWN_MS`. It is
- *     held per recipient, so one signer cannot shut out another.
+ *     wait behind it, not in front of other senders. A free slot goes to
+ *     the waiting sender whose patterns have lately held slots for the least
+ *     time, not to whoever queued first or most: a sender whose checks take
+ *     milliseconds goes ahead of ones whose checks take the whole budget,
+ *     however many submissions those keep waiting. A submission waits up to
+ *     `FIELD_PATTERN_QUEUE_MS` for a slot.
+ *   - A submission that ran out of time (`timeout` or `budget`) cools down
+ *     the recipient and the client address it came from, and nobody else:
+ *     they are refused without a worker for `FIELD_PATTERN_COOLDOWN_MS`,
+ *     doubling with each repeat up to `FIELD_PATTERN_COOLDOWN_MAX_MS`. One
+ *     signer cannot shut out another.
+ *   - A sender is counted as slow only when submissions from
+ *     `FIELD_PATTERN_SLOW_SENDER_CLIENTS` different clients ran out of time
+ *     on its patterns within `FIELD_PATTERN_SLOW_SENDER_MS`; one signer with
+ *     a slow value is not evidence about the sender. A slow sender is held,
+ *     until that long after the evidence stops, to the
+ *     `FIELD_PATTERN_SLOW_SENDER_CONCURRENCY` slots such senders share, so
+ *     the other slots only ever run senders with no such record.
  *
  * A thread and not the PDF worker's child process: that pool's two slots are
  * held for up to a minute by seals, and a signer's format check should not
@@ -49,6 +64,7 @@
  */
 
 import { Worker } from 'node:worker_threads';
+import { MAX_PATTERNED_VALUE_LENGTH } from './pattern';
 
 /** Longest one pattern may run against one value (CPU time where reported). */
 export const FIELD_PATTERN_TIMEOUT_MS = 50;
@@ -62,12 +78,20 @@ export const FIELD_PATTERN_CONCURRENCY = 4;
 export const FIELD_PATTERN_SENDER_CONCURRENCY = 1;
 /** Workers running at once for all senders whose patterns lately ran out of time. */
 export const FIELD_PATTERN_SLOW_SENDER_CONCURRENCY = 2;
-/** How long after a `timeout` or `budget` a sender counts as one of those. */
+/** Different clients whose submissions must run out of time on a sender's patterns before it counts as one of those. */
+export const FIELD_PATTERN_SLOW_SENDER_CLIENTS = 3;
+/** The window those submissions fall in, and how long the sender then counts as slow. */
 export const FIELD_PATTERN_SLOW_SENDER_MS = 60_000;
 /** Longest wait for a free worker slot. */
 export const FIELD_PATTERN_QUEUE_MS = 5000;
-/** How long a recipient whose submission ran out of time is refused unchecked. */
+/** How long a recipient and client whose submission ran out of time are refused unchecked, the first time. */
 export const FIELD_PATTERN_COOLDOWN_MS = 3000;
+/** The most that doubles to. */
+export const FIELD_PATTERN_COOLDOWN_MAX_MS = 60_000;
+/** How long after its last cool-down a recipient or client starts from the first again. */
+export const FIELD_PATTERN_STRIKE_MEMORY_MS = 10 * 60_000;
+/** How long past the worker's own wall-clock watchdog the parent waits for its answer. */
+const WALL_GRACE_MS = 250;
 
 /** V8 old-space cap for the worker; it holds one submission's values. */
 const WORKER_HEAP_MB = 128;
@@ -75,6 +99,10 @@ const WORKER_HEAP_MB = 128;
 const SUPERVISE_EVERY_MS = 5;
 /** Cool-down or slow-sender entries kept before expired ones are swept. */
 const SWEEP_AT = 1000;
+/** A sender's slot time counts half as much for every this long that passes. */
+const USE_HALF_LIFE_MS = 10_000;
+/** Clients remembered per sender as evidence; more than the threshold needs. */
+const EVIDENCE_KEPT = 16;
 
 export interface FieldPatternJob {
   pattern: string;
@@ -91,9 +119,11 @@ export interface FieldPatternJob {
  *                its value without an answer
  *   budget       the submission's total ran out before every pattern was
  *                checked; no one pattern is to blame
- *   cooldown     this recipient's last submission ran out of time less than
- *                the cool-down ago; nothing was run
+ *   cooldown     this recipient's or client's last submission ran out of
+ *                time less than its cool-down ago; nothing was run
  *   busy         no worker slot within the queue wait
+ *   starved      the wall-clock limit ended the worker with its CPU limits
+ *                unspent: the host was too busy, and nobody is to blame
  *   unavailable  the worker could not start, or died without an answer
  */
 export type FieldPatternOutcome =
@@ -103,6 +133,7 @@ export type FieldPatternOutcome =
   | { status: 'budget' }
   | { status: 'cooldown' }
   | { status: 'busy' }
+  | { status: 'starved' }
   | { status: 'unavailable' };
 
 export interface EvaluateFieldPatternsOptions {
@@ -112,8 +143,14 @@ export interface EvaluateFieldPatternsOptions {
    * one, only the process-wide limit applies.
    */
   sender?: string;
-  /** Who is submitting; the cool-down after a `timeout` or `budget` is theirs alone. */
+  /** Who is submitting; the cool-down after a `timeout` or `budget` is theirs. */
   recipient?: string;
+  /**
+   * Where the submission came from (the client address). Cooled down with
+   * the recipient, since a public form gives every submission a new
+   * recipient; and what a sender's slowness is counted over.
+   */
+  client?: string;
   timeoutMs?: number;
   budgetMs?: number;
   wallMs?: number;
@@ -129,17 +166,24 @@ const WORKER_SOURCE = `
 const { parentPort, workerData } = require('node:worker_threads');
 const { Script, createContext } = require('node:vm');
 
-const { jobs, budgetMs, wallMs } = workerData;
+const { jobs, timeoutMs, budgetMs, wallMs, maxValueLength } = workerData;
 const progress = new Int32Array(workerData.progress);
 const clock = typeof process.threadCpuUsage === 'function'
   ? () => { const used = process.threadCpuUsage(); return (used.user + used.system) / 1000; }
   : () => performance.now();
 
+let started = 0;
+let current = -1;
+let currentStarted = 0;
+
 function run() {
-  const started = clock();
+  started = clock();
   for (let index = 0; index < jobs.length; index++) {
     Atomics.store(progress, 0, index);
-    if (clock() - started > budgetMs) return { status: 'budget' };
+    current = index;
+    currentStarted = clock();
+    if (currentStarted - started > budgetMs) return { status: 'budget' };
+    if (jobs[index].value.length > maxValueLength) return { status: 'mismatch', index };
     let compiled;
     try {
       compiled = new RegExp(jobs[index].pattern);
@@ -157,7 +201,12 @@ try {
   outcome = new Script('run()').runInContext(createContext({ run }), { timeout: wallMs });
 } catch (err) {
   if (!err || err.code !== 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw err;
-  outcome = { status: 'budget' };
+  // Stopped by the clock. Whose time was it? The pattern's, the
+  // submission's, or (neither limit spent) the host's.
+  const now = clock();
+  if (current >= 0 && now - currentStarted >= timeoutMs) outcome = { status: 'timeout', index: current };
+  else if (current >= 0 && now - started >= budgetMs) outcome = { status: 'budget' };
+  else outcome = { status: 'starved' };
 }
 parentPort.postMessage(outcome);
 `;
@@ -174,61 +223,135 @@ interface SlotPool {
   /** Running workers per sender. */
   bySender: Map<string, number>;
   waiting: Waiter[];
-  /** Recipient → when its cool-down ends (ms since the epoch). */
-  cooling: Map<string, number>;
+  /** Recipient or client → its cool-down (times in ms since the epoch). */
+  cooling: Map<string, { until: number; strikes: number }>;
+  /** Sender → the clients whose submissions lately ran out of time on its patterns, and when. */
+  evidence: Map<string, Map<string, number>>;
   /** Sender → until when it counts as slow (ms since the epoch). */
   slow: Map<string, number>;
   /** Running workers that were started for a slow sender. */
   slowActive: number;
+  /** Sender → the time its patterns have held slots, as of `at` (it decays). */
+  used: Map<string, { ms: number; at: number }>;
 }
 
 // Shared through globalThis, as the PDF worker's slots are: Next can hold
 // several instances of this module, and the limits are process-wide.
-const SLOTS = Symbol.for('docuridge.fieldPattern.slots.v2');
+const SLOTS = Symbol.for('docuridge.fieldPattern.slots.v3');
 const slots: SlotPool = ((globalThis as Record<symbol, unknown>)[SLOTS] ??= {
   active: 0,
   bySender: new Map(),
   waiting: [],
   cooling: new Map(),
+  evidence: new Map(),
   slow: new Map(),
   slowActive: 0,
+  used: new Map(),
 }) as SlotPool;
 
-/** Whether `key`'s entry in a map of expiry times is still running; drops one that is not. */
-function unexpired(until: Map<string, number>, key: string | undefined): boolean {
+const recipientKey = (recipient: string | undefined) => (recipient === undefined ? undefined : `r:${recipient}`);
+const clientKey = (client: string | undefined) => (client === undefined ? undefined : `c:${client}`);
+
+function isCooling(key: string | undefined): boolean {
   if (key === undefined) return false;
-  const at = until.get(key);
-  if (at === undefined) return false;
-  if (at > Date.now()) return true;
-  until.delete(key);
+  const entry = slots.cooling.get(key);
+  return entry !== undefined && entry.until > Date.now();
+}
+
+/** Start `key`'s next cool-down: the first length, or double its last if that was recent. */
+function coolDown(key: string | undefined): void {
+  if (key === undefined) return;
+  const now = Date.now();
+  if (slots.cooling.size >= SWEEP_AT) {
+    for (const [k, entry] of slots.cooling) {
+      if (entry.until + FIELD_PATTERN_STRIKE_MEMORY_MS <= now) slots.cooling.delete(k);
+    }
+  }
+  const last = slots.cooling.get(key);
+  const strikes = last && last.until + FIELD_PATTERN_STRIKE_MEMORY_MS > now ? last.strikes + 1 : 1;
+  const length = Math.min(FIELD_PATTERN_COOLDOWN_MAX_MS, FIELD_PATTERN_COOLDOWN_MS * 2 ** (strikes - 1));
+  slots.cooling.set(key, { until: now + length, strikes });
+}
+
+function isSlow(sender: string | undefined): boolean {
+  if (sender === undefined) return false;
+  const until = slots.slow.get(sender);
+  if (until === undefined) return false;
+  if (until > Date.now()) return true;
+  slots.slow.delete(sender);
   return false;
 }
 
-function setExpiry(until: Map<string, number>, key: string | undefined, ms: number): void {
-  if (key === undefined) return;
+/**
+ * Note that a submission from `client` ran out of time on `sender`'s
+ * patterns, and count the sender as slow once enough different clients have.
+ */
+function noteRanOutOfTime(sender: string | undefined, client: string | undefined): void {
+  if (sender === undefined || client === undefined) return;
   const now = Date.now();
-  if (until.size >= SWEEP_AT) {
-    for (const [k, at] of until) if (at <= now) until.delete(k);
+  if (slots.evidence.size >= SWEEP_AT) {
+    for (const [k, clients] of slots.evidence) {
+      let live = false;
+      for (const at of clients.values()) if (at + FIELD_PATTERN_SLOW_SENDER_MS > now) live = true;
+      if (!live) slots.evidence.delete(k);
+    }
   }
-  until.set(key, now + ms);
+  let clients = slots.evidence.get(sender);
+  if (!clients) slots.evidence.set(sender, (clients = new Map()));
+  for (const [k, at] of clients) if (at + FIELD_PATTERN_SLOW_SENDER_MS <= now) clients.delete(k);
+  clients.delete(client);
+  clients.set(client, now);
+  while (clients.size > EVIDENCE_KEPT) clients.delete(clients.keys().next().value as string);
+  if (clients.size >= FIELD_PATTERN_SLOW_SENDER_CLIENTS) {
+    if (slots.slow.size >= SWEEP_AT) {
+      for (const [k, until] of slots.slow) if (until <= now) slots.slow.delete(k);
+    }
+    slots.slow.set(sender, now + FIELD_PATTERN_SLOW_SENDER_MS);
+  }
 }
 
 function senderHasRoom(sender: string | undefined): boolean {
   if (sender === undefined) return true;
   if ((slots.bySender.get(sender) ?? 0) >= FIELD_PATTERN_SENDER_CONCURRENCY) return false;
-  return !unexpired(slots.slow, sender) || slots.slowActive < FIELD_PATTERN_SLOW_SENDER_CONCURRENCY;
+  return !isSlow(sender) || slots.slowActive < FIELD_PATTERN_SLOW_SENDER_CONCURRENCY;
 }
 
-/** Admit waiters in arrival order, passing over those whose sender already holds its share. */
+/** The time `sender`'s patterns have lately held slots, older time counting for less. */
+function recentUse(sender: string | undefined, now: number): number {
+  const entry = sender === undefined ? undefined : slots.used.get(sender);
+  return entry ? entry.ms * 0.5 ** ((now - entry.at) / USE_HALF_LIFE_MS) : 0;
+}
+
+function addUse(sender: string | undefined, ms: number): void {
+  if (sender === undefined) return;
+  const now = Date.now();
+  if (slots.used.size >= SWEEP_AT) {
+    for (const key of slots.used.keys()) if (recentUse(key, now) < 1) slots.used.delete(key);
+  }
+  slots.used.set(sender, { ms: recentUse(sender, now) + ms, at: now });
+}
+
+/**
+ * Give free slots to waiters whose sender has room: first the sender whose
+ * patterns have lately held slots for the least time, and among one sender's
+ * waiters the first to arrive.
+ */
 function admitWaiting(): void {
-  for (let i = 0; i < slots.waiting.length && slots.active < FIELD_PATTERN_CONCURRENCY; ) {
-    const waiter = slots.waiting[i]!;
-    if (!senderHasRoom(waiter.sender)) {
-      i++;
-      continue;
+  while (slots.active < FIELD_PATTERN_CONCURRENCY) {
+    const now = Date.now();
+    let pick = -1;
+    let pickUse = Infinity;
+    for (let i = 0; i < slots.waiting.length; i++) {
+      const { sender } = slots.waiting[i]!;
+      if (!senderHasRoom(sender)) continue;
+      const use = recentUse(sender, now);
+      if (use < pickUse) {
+        pick = i;
+        pickUse = use;
+      }
     }
-    slots.waiting.splice(i, 1);
-    waiter.grant();
+    if (pick < 0) return;
+    slots.waiting.splice(pick, 1)[0]!.grant();
   }
 }
 
@@ -241,12 +364,14 @@ function acquireSlot(sender: string | undefined, queueMs: number): Promise<(() =
         clearTimeout(timer);
         slots.active++;
         if (sender !== undefined) slots.bySender.set(sender, (slots.bySender.get(sender) ?? 0) + 1);
-        const asSlow = unexpired(slots.slow, sender);
+        const asSlow = isSlow(sender);
         if (asSlow) slots.slowActive++;
+        const granted = performance.now();
         let released = false;
         resolve(() => {
           if (released) return;
           released = true;
+          addUse(sender, performance.now() - granted);
           slots.active--;
           if (asSlow) slots.slowActive--;
           if (sender !== undefined) {
@@ -271,7 +396,9 @@ function acquireSlot(sender: string | undefined, queueMs: number): Promise<(() =
 /** Forget every cool-down and slow-sender record. Tests only. */
 export function _resetFieldPatternLimits(): void {
   slots.cooling.clear();
+  slots.evidence.clear();
   slots.slow.clear();
+  slots.used.clear();
 }
 
 // ─── Worker ─────────────────────────────────────────────────────────────
@@ -281,12 +408,12 @@ function parseOutcome(message: unknown, jobCount: number): FieldPatternOutcome {
   if (m && m.status === 'ok') {
     return { status: 'ok', spentMs: typeof m.spentMs === 'number' && Number.isFinite(m.spentMs) ? m.spentMs : 0 };
   }
-  if (m && m.status === 'budget') return { status: 'budget' };
+  if (m && (m.status === 'budget' || m.status === 'starved')) return { status: m.status };
   if (
-    m && m.status === 'mismatch' &&
+    m && (m.status === 'mismatch' || m.status === 'timeout') &&
     typeof m.index === 'number' && Number.isInteger(m.index) && m.index >= 0 && m.index < jobCount
   ) {
-    return { status: 'mismatch', index: m.index };
+    return { status: m.status, index: m.index };
   }
   return { status: 'unavailable' };
 }
@@ -314,8 +441,10 @@ async function runInWorker(
       env: {},
       workerData: {
         jobs: jobs.map((j) => ({ pattern: j.pattern, value: j.value })),
+        timeoutMs: limits.timeoutMs,
         budgetMs: limits.budgetMs,
         wallMs: limits.wallMs,
+        maxValueLength: MAX_PATTERNED_VALUE_LENGTH,
         progress: shared,
       },
       resourceLimits: { maxOldGenerationSizeMb: WORKER_HEAP_MB },
@@ -333,9 +462,10 @@ async function runInWorker(
         clearTimeout(wall);
         resolve(outcome);
       };
-      // The worker's own watchdog fires at the same time; this is for one
-      // that cannot answer (slow to start on a loaded host, or out of memory).
-      const wall = setTimeout(() => settle({ status: 'budget' }), limits.wallMs);
+      // The worker's own watchdog fires first and says whose time ran out.
+      // This is for a worker that cannot answer even then: one the host has
+      // not let start, which is the host's condition too.
+      const wall = setTimeout(() => settle({ status: 'starved' }), limits.wallMs + WALL_GRACE_MS);
 
       // One pattern's time: from when the parent first saw the worker on an
       // index to now, on the worker's clock. A look is skipped while the
@@ -377,28 +507,32 @@ async function runInWorker(
 /**
  * Check each job's value against its pattern, in order, stopping at the first
  * that does not pass. Never throws and never runs a pattern on the calling
- * thread; resolves within `queueMs + wallMs` whatever the patterns are.
+ * thread; resolves within `queueMs + wallMs` and a moment, whatever the patterns are.
  */
 export async function evaluateFieldPatterns(
   jobs: ReadonlyArray<FieldPatternJob>,
   opts: EvaluateFieldPatternsOptions = {},
 ): Promise<FieldPatternOutcome> {
   if (jobs.length === 0) return { status: 'ok', spentMs: 0 };
-  if (unexpired(slots.cooling, opts.recipient)) return { status: 'cooldown' };
+  const cooled = [recipientKey(opts.recipient), clientKey(opts.client)];
+  if (cooled.some(isCooling)) return { status: 'cooldown' };
   const release = await acquireSlot(opts.sender, opts.queueMs ?? FIELD_PATTERN_QUEUE_MS);
   if (!release) return { status: 'busy' };
   try {
-    // Again: another submission of this recipient may have run out of time
-    // while this one waited.
-    if (unexpired(slots.cooling, opts.recipient)) return { status: 'cooldown' };
+    // Again: another submission of theirs may have run out of time while
+    // this one waited.
+    if (cooled.some(isCooling)) return { status: 'cooldown' };
     const outcome = await runInWorker(jobs, {
       timeoutMs: opts.timeoutMs ?? FIELD_PATTERN_TIMEOUT_MS,
       budgetMs: opts.budgetMs ?? FIELD_PATTERN_BUDGET_MS,
       wallMs: opts.wallMs ?? FIELD_PATTERN_WALL_MS,
     });
+    // Out of the patterns' own time, on this value: the cost falls on who
+    // sent the value. It says something about the sender's patterns only
+    // once several different clients have met it.
     if (outcome.status === 'timeout' || outcome.status === 'budget') {
-      setExpiry(slots.cooling, opts.recipient, FIELD_PATTERN_COOLDOWN_MS);
-      setExpiry(slots.slow, opts.sender, FIELD_PATTERN_SLOW_SENDER_MS);
+      for (const key of cooled) coolDown(key);
+      noteRanOutOfTime(opts.sender, opts.client ?? opts.recipient);
     }
     return outcome;
   } finally {
