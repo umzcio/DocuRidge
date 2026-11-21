@@ -1,26 +1,21 @@
 import { z } from 'zod';
 import { parseSsoIssuerBindings } from './auth/sso-bindings';
-import { secretProblem, secretSpec } from './secret-check';
-
-/**
- * One of the four secrets. Length is not enough: a comment or placeholder
- * copied from an env template is long, and public. Same rules as the
- * entrypoint (see ./secret-check).
- */
-function secret(name: string) {
-  const spec = secretSpec(name);
-  return z.string().superRefine((value, ctx) => {
-    const problem = secretProblem(spec, value);
-    if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
-  });
-}
+import { SECRET_SPECS } from './secret-check';
+import { describeProblem, effectiveSecret } from './secret-store';
 
 /**
  * Environment validation. Failures here halt boot — better than a 500 mid-flow.
- * Secrets that the entrypoint script generates if blank (SESSION_SECRET,
- * JWS_*_SECRET, BOOTSTRAP_TOKEN) are required to be present by the time the
- * app process starts; the entrypoint enforces that, and refuses a value that
- * is not plausibly random before this module ever sees it.
+ *
+ * An empty value means "not set", for every setting: `NAME=` in an env file
+ * is how a template leaves something to its default, and Compose passes it on
+ * as an empty string (which would otherwise fail a URL check or coerce to the
+ * number 0).
+ *
+ * The four secrets (SESSION_SECRET, JWS_*_SECRET, BOOTSTRAP_TOKEN) are not
+ * taken from `process.env` alone: one left empty there is read from the data
+ * volume, where the entrypoint generated it, by the reader every process
+ * shares (./secret-store). Each must look like generator output
+ * (./secret-check); the entrypoint has already refused to boot otherwise.
  */
 const Schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('production'),
@@ -87,11 +82,11 @@ const Schema = z.object({
       }
     }),
 
-  SESSION_SECRET: secret('SESSION_SECRET'),
-  JWS_SIGNING_TOKEN_SECRET: secret('JWS_SIGNING_TOKEN_SECRET'),
-  JWS_RESET_TOKEN_SECRET: secret('JWS_RESET_TOKEN_SECRET'),
+  SESSION_SECRET: z.string(),
+  JWS_SIGNING_TOKEN_SECRET: z.string(),
+  JWS_RESET_TOKEN_SECRET: z.string(),
 
-  BOOTSTRAP_TOKEN: secret('BOOTSTRAP_TOKEN'),
+  BOOTSTRAP_TOKEN: z.string(),
   BOOTSTRAP_ADMIN_EMAIL: z.string().email().default('admin@example.com'),
   BOOTSTRAP_ADMIN_NAME: z.string().default('DocuRidge Admin'),
   BOOTSTRAP_ORG_NAME: z.string().default('Acme Org'),
@@ -274,13 +269,29 @@ export type Env = z.infer<typeof Schema>;
 
 let cached: Env | null = null;
 
+/** Every setting getEnv() knows, for tests that walk them. */
+export const ENV_NAMES: readonly string[] = Object.keys(Schema.shape);
+
 export function getEnv(): Env {
   if (cached) return cached;
-  const parsed = Schema.safeParse(process.env);
-  if (!parsed.success) {
-    const issues = parsed.error.errors
-      .map((e) => `  - ${e.path.join('.')}: ${e.message}`)
-      .join('\n');
+  const input: Record<string, string | undefined> = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== '') input[name] = value;
+  }
+  const secretIssues: string[] = [];
+  for (const spec of SECRET_SPECS) {
+    const secret = effectiveSecret(spec, process.env);
+    const problem = describeProblem(secret);
+    if (problem) secretIssues.push(`  - ${problem}`);
+    // Keeps zod from adding its own "Required" beside the line above.
+    input[spec.name] = secret.value ?? '';
+  }
+  const parsed = Schema.safeParse(input);
+  if (!parsed.success || secretIssues.length > 0) {
+    const issues = [
+      ...(parsed.success ? [] : parsed.error.errors.map((e) => `  - ${e.path.join('.')}: ${e.message}`)),
+      ...secretIssues,
+    ].join('\n');
     throw new Error(`Invalid environment configuration:\n${issues}`);
   }
   cached = parsed.data;

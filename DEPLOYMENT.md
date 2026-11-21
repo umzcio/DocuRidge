@@ -314,3 +314,96 @@ next run, send, sign or seal tries the document again. Run the backfill again
 when the host is quieter; a document that times out every time needs a
 larger `PDF_JOB_TIMEOUT_UPLOAD_MS` (the canonicalize job's limit) or a
 replacement.
+
+## 6. Upgrading an instance whose secrets may be refused (2026-11)
+
+From this release the container does not start unless `SESSION_SECRET`,
+`JWS_SIGNING_TOKEN_SECRET`, `JWS_RESET_TOKEN_SECRET` and `BOOTSTRAP_TOKEN`
+each look like the output of a random generator (SECURITY.md §3.9). An
+instance set up from the old `.env.example` with those lines left as shipped,
+or one whose secrets someone typed, will be refused. Find out before the
+deploy, not from a container that will not start.
+
+### 6.1 Check the running instance first
+
+The check ships in the new image, but it is one self-contained file and runs
+in the old container, against the environment that container really has.
+Nothing here restarts or changes the running app, and no secret is printed.
+
+```sh
+# 1. Build the new image under a tag of its own. The running container keeps its image.
+git pull
+docker build -t docuridge_app:next .
+
+# 2. Take the checker out of the new image (the container is created, never started).
+docker create --name docuridge_next docuridge_app:next
+docker cp docuridge_next:/app/boot-secrets.cjs ./boot-secrets.cjs
+docker rm docuridge_next
+
+# 3. Run it inside the running (old) container.
+docker cp ./boot-secrets.cjs docuridge_app:/tmp/boot-secrets.cjs
+docker exec docuridge_app node /tmp/boot-secrets.cjs --check
+```
+
+Each of the four lines reads one of:
+
+| Line | Meaning |
+|---|---|
+| `ok (in use: the value set in the environment)` | Your `.env` value passes. Nothing to do. |
+| `not set, and nothing is stored …` | The line is empty in `.env`. The old release made up a new value at every start; the new one generates it once and keeps it in `/data/secrets`. Nothing to do. |
+| `REFUSED. …` | The new release will not start with this value. The line says why. Rotate it (6.3). |
+
+If you cannot build yet, this catches the template-comment case only (not
+typed secrets), on any release:
+
+```sh
+docker exec docuridge_app sh -c 'for n in SESSION_SECRET JWS_SIGNING_TOKEN_SECRET \
+  JWS_RESET_TOKEN_SECRET BOOTSTRAP_TOKEN; do
+  printenv "$n" | grep -q "[#[:space:]]" && echo "$n: TEMPLATE TEXT"; done; true'
+```
+
+### 6.2 What rotating each secret breaks
+
+Rotate only what was refused. A secret that passes stays as it is.
+
+| Secret | What stops working when it changes | What to do afterwards |
+|---|---|---|
+| `JWS_SIGNING_TOKEN_SECRET` | Every signing link already sent, and every access-code unlock in progress. | Send each in-flight envelope's invitation again (Send reminder on the envelope page mints a new link). Recipients enter their access code again. |
+| `JWS_RESET_TOKEN_SECRET` | Password-reset and email-verification links not yet used. | Users request a new link. |
+| `BOOTSTRAP_TOKEN` | Nothing once `/setup` has been completed. Before that, the old token. | If setup is pending, read the new token (README, Quick Start). |
+| `SESSION_SECRET` | Nothing. Sessions are random IDs kept in the database. | Nothing. |
+
+Signed-in users stay signed in. Completed envelopes, sealed PDFs, the audit
+chain and the org signing key are not affected by any of the four.
+
+### 6.3 Order of steps
+
+1. Run the check in 6.1. If nothing is refused, deploy as usual and skip to step 6.
+2. If `JWS_SIGNING_TOKEN_SECRET` is refused, pick a quiet time and note which
+   envelopes are out for signature: their links will need sending again.
+3. Back up the database and the data volume as you do before any deploy.
+4. Edit `.env`. For each refused secret, either leave the line empty
+   (`NAME=`, nothing after the `=`, no comment on the line) to have a value
+   generated and kept on the data volume, or set it to the output of
+   `openssl rand -base64 32`. Do not compose a value by hand, and do not use
+   one containing `$` (SECURITY.md §3.9).
+5. Deploy: `docker compose -p docuridge up -d --build`. Watch
+   `docker compose -p docuridge logs -f app`. `secrets checked` means the
+   step passed. `refusing to start` names the secret, the reason and the
+   remedy; fix `.env` and run `up -d` again (the container restarts itself
+   in the meantime and logs the same lines).
+6. Confirm from inside the new container:
+   `docker compose -p docuridge exec app node boot-secrets.cjs --check`.
+   Four `ok` lines and no `WARNING`.
+7. Send the invitations again for the envelopes noted in step 2, and tell
+   anyone waiting on a password-reset link to request a new one.
+8. If a refused value was text from the old template (the check said
+   `starts with "#"` or `is example text`), the instance ran with public
+   secrets: read SECURITY.md §3.9.2 for what to review, in particular who
+   completed `/setup`.
+
+Later, a stored secret can be rotated by deleting its file in `/data/secrets`
+and restarting (a new one is generated), or by setting a value in `.env`. A
+value in `.env` wins over a stored one; `--check` warns while both exist and
+differ, because emptying the `.env` line again would bring the stored value
+back.

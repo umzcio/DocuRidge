@@ -24,20 +24,17 @@ log() {
 }
 
 # ─── Step 1: secrets ─────────────────────────────────────────────────────
-# boot-secrets.cjs refuses any of the four secrets that is not plausibly
-# random (a comment or placeholder copied from an env template) and stops the
-# boot here, before migrations, the bootstrap row or the app can use it. For
-# each one left empty it generates a value and keeps it in SECRETS_DIR on the
-# data volume, so it is the same on the next boot. See SECURITY.md §3.9.
-SECRETS_DIR="${SECRETS_DIR:-/data/secrets}"
-export SECRETS_DIR
+# boot-secrets.cjs refuses any of the four secrets that does not look like
+# generator output (a comment or placeholder copied from an env template,
+# words someone typed) and stops the boot here, before migrations, the
+# bootstrap row or the app can use it. For each one left empty it generates a
+# value and keeps it in SECRETS_DIR (default /data/secrets) on the data
+# volume, so it is the same on the next boot. See SECURITY.md §3.9.
+#
+# Nothing is exported from here. The app, the bootstrap step below and every
+# script run later with `docker exec` read the secrets through the same
+# reader (src/lib/secret-store.ts): environment first, then the stored file.
 node /app/boot-secrets.cjs
-
-for name in SESSION_SECRET JWS_SIGNING_TOKEN_SECRET JWS_RESET_TOKEN_SECRET BOOTSTRAP_TOKEN; do
-  if [ -z "$(printenv "$name" || true)" ]; then
-    export "$name"="$(cat "$SECRETS_DIR/$name")"
-  fi
-done
 
 # ─── Step 2: data dirs ───────────────────────────────────────────────────
 mkdir -p "${UPLOADS_DIR:-/data/uploads}" "${SEALED_DIR:-/data/sealed}" "${KEYS_DIR:-/data/keys}"
@@ -54,6 +51,8 @@ node - <<'NODE_BOOTSTRAP'
 const crypto = require('node:crypto');
 const path = require('node:path');
 const { PrismaClient } = require('@prisma/client');
+// The shared secret reader: the token is in the environment or in SECRETS_DIR.
+const { requireSecret } = require('/app/boot-secrets.cjs');
 
 (async () => {
   const prisma = new PrismaClient();
@@ -61,10 +60,7 @@ const { PrismaClient } = require('@prisma/client');
     const existing = await prisma.bootstrapState.findUnique({ where: { id: 1 } }).catch(() => null);
     if (existing) {
       if (!existing.completedAt) {
-        const currentToken = process.env.BOOTSTRAP_TOKEN;
-        if (!currentToken) {
-          throw new Error('BOOTSTRAP_TOKEN not set');
-        }
+        const currentToken = requireSecret('BOOTSTRAP_TOKEN');
         const currentHash = crypto.createHash('sha256').update(currentToken, 'utf8').digest('hex');
         if (currentHash !== existing.tokenHash) {
           await prisma.bootstrapState.update({ where: { id: 1 }, data: { tokenHash: currentHash } });
@@ -78,10 +74,7 @@ const { PrismaClient } = require('@prisma/client');
     const adminName = process.env.BOOTSTRAP_ADMIN_NAME || 'DocuRidge Admin';
     const orgName = process.env.BOOTSTRAP_ORG_NAME || 'Acme Org';
     const orgSlug = process.env.BOOTSTRAP_ORG_SLUG || 'acme';
-    const bootstrapToken = process.env.BOOTSTRAP_TOKEN;
-    if (!bootstrapToken) {
-      throw new Error('BOOTSTRAP_TOKEN not set');
-    }
+    const bootstrapToken = requireSecret('BOOTSTRAP_TOKEN');
     const tokenHash = crypto.createHash('sha256').update(bootstrapToken, 'utf8').digest('hex');
 
     await prisma.$transaction(async (tx) => {

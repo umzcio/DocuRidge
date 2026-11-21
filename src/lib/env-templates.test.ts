@@ -1,6 +1,7 @@
+import { randomBytes } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * Lint for the env templates the repository ships (`.env.example`,
@@ -56,6 +57,34 @@ describe('shipped env templates', () => {
     const active = assignments(file).filter((a) => a.active);
     for (const name of SECRET_NAMES) {
       expect(active.filter((a) => a.name === name).map((a) => a.value), `${file} ${name}`).toEqual(['']);
+    }
+  });
+});
+
+// `NAME=` is how a template leaves a setting to its default, and Compose
+// passes it on as an empty string. A template that is copied unchanged, or
+// with any commented-out example switched on, must still boot.
+describe('shipped env templates load', () => {
+  const secrets = Object.fromEntries(SECRET_NAMES.map((name) => [name, randomBytes(32).toString('base64url')]));
+  const unquote = (value: string) => value.replace(/^(["'])(.*)\1$/, '$2');
+
+  async function load(env: Record<string, string>) {
+    vi.unstubAllEnvs();
+    // Compose supplies DATABASE_URL itself; the e2e template leaves it out.
+    const full = { DATABASE_URL: 'postgresql://u:p@db.example.com:5432/d', ...env, ...secrets };
+    for (const [name, value] of Object.entries(full)) vi.stubEnv(name, value);
+    vi.resetModules();
+    return (await import('./env')).getEnv();
+  }
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each(templates)('%s: as shipped, and with each commented-out setting switched on', async (file) => {
+    const all = assignments(file);
+    const shipped = Object.fromEntries(all.filter((a) => a.active).map((a) => [a.name, unquote(a.value)]));
+    await expect(load(shipped)).resolves.toBeTruthy();
+    for (const example of all.filter((a) => !a.active)) {
+      const switchedOn = { ...shipped, [example.name]: unquote(example.value) };
+      await expect(load(switchedOn), `${file}:${example.line} ${example.name}`).resolves.toBeTruthy();
     }
   });
 });

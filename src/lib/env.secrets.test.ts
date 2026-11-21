@@ -1,4 +1,7 @@
 import { randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const NAMES = ['SESSION_SECRET', 'JWS_SIGNING_TOKEN_SECRET', 'JWS_RESET_TOKEN_SECRET', 'BOOTSTRAP_TOKEN'] as const;
@@ -11,14 +14,16 @@ const OLD_TEMPLATE_VALUES: Record<(typeof NAMES)[number], string> = {
   BOOTSTRAP_TOKEN: '# auto-generated on first boot if blank',
 };
 
+const fresh = (name: string) => randomBytes(name === 'BOOTSTRAP_TOKEN' ? 24 : 32).toString('base64url');
+
+let dir: string;
+
 function goodEnv(): Record<string, string> {
   return {
     PUBLIC_URL: 'https://docuridge.example.com/DocuRidge',
     DATABASE_URL: 'postgresql://user:pass@db.example.com:5432/docuridge',
-    SESSION_SECRET: randomBytes(32).toString('base64url'),
-    JWS_SIGNING_TOKEN_SECRET: randomBytes(32).toString('base64url'),
-    JWS_RESET_TOKEN_SECRET: randomBytes(32).toString('base64url'),
-    BOOTSTRAP_TOKEN: randomBytes(24).toString('base64url'),
+    SECRETS_DIR: dir,
+    ...Object.fromEntries(NAMES.map((name) => [name, fresh(name)])),
   };
 }
 
@@ -29,26 +34,48 @@ async function loadEnv(overrides: Record<string, string>) {
   return getEnv;
 }
 
-beforeEach(() => vi.unstubAllEnvs());
-afterEach(() => vi.unstubAllEnvs());
+function message(getEnv: () => unknown): string {
+  try {
+    getEnv();
+  } catch (e) {
+    return (e as Error).message;
+  }
+  return '';
+}
+
+function store(name: string, content: string): string {
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, name);
+  writeFileSync(file, content);
+  return file;
+}
+
+beforeEach(() => {
+  vi.unstubAllEnvs();
+  dir = path.join(mkdtempSync(path.join(tmpdir(), 'env-secrets-')), 'secrets');
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(path.dirname(dir), { recursive: true, force: true });
+});
 
 describe('secret env validation', () => {
   it.each(NAMES)('refuses to boot when %s is the old template comment text', async (name) => {
     const getEnv = await loadEnv({ [name]: OLD_TEMPLATE_VALUES[name] });
-    expect(() => getEnv()).toThrow(new RegExp(`${name}: .*"#"`));
+    expect(() => getEnv()).toThrow(new RegExp(`${name} \\(set in the environment\\) starts with "#"`));
+  });
+
+  it('refuses words someone typed, whatever the words', async () => {
+    const getEnv = await loadEnv({ JWS_SIGNING_TOKEN_SECRET: 'signing_token_secret_for_our_docuridge' });
+    expect(message(getEnv)).toMatch(/JWS_SIGNING_TOKEN_SECRET \(set in the environment\) reads as words someone typed/);
   });
 
   it('never repeats the refused value in the error', async () => {
     const getEnv = await loadEnv({ SESSION_SECRET: `leaked value ${'q'.repeat(40)}` });
-    let message = '';
-    try {
-      getEnv();
-    } catch (e) {
-      message = (e as Error).message;
-    }
-    expect(message).toMatch(/SESSION_SECRET: /);
-    expect(message).not.toContain('leaked');
-    expect(message).not.toContain('qqqq');
+    const text = message(getEnv);
+    expect(text).toMatch(/SESSION_SECRET /);
+    expect(text).not.toContain('leaked');
+    expect(text).not.toContain('qqqq');
   });
 
   it.each([
@@ -56,12 +83,75 @@ describe('secret env validation', () => {
     ['base64url (the entrypoint)', () => randomBytes(32).toString('base64url')],
     ['hex (openssl rand -hex 32)', () => randomBytes(32).toString('hex')],
   ])('boots with random %s secrets', async (_label, make) => {
-    const getEnv = await loadEnv({
-      SESSION_SECRET: make(),
-      JWS_SIGNING_TOKEN_SECRET: make(),
-      JWS_RESET_TOKEN_SECRET: make(),
-      BOOTSTRAP_TOKEN: make(),
-    });
+    const getEnv = await loadEnv(Object.fromEntries(NAMES.map((name) => [name, make()])));
     expect(getEnv().SESSION_SECRET.length).toBeGreaterThanOrEqual(32);
+  });
+});
+
+// A process started with `docker exec` (the backfill, a check) has the
+// container's configured environment, where a generated secret is empty. It
+// must still see the value the app runs with.
+describe('secrets left empty in the environment', () => {
+  const blank = Object.fromEntries(NAMES.map((name) => [name, '']));
+
+  it('are read from the secrets directory', async () => {
+    const values = Object.fromEntries(NAMES.map((name) => [name, fresh(name)]));
+    for (const name of NAMES) store(name, `${values[name]}\n`);
+    const env = (await loadEnv(blank))();
+    for (const name of NAMES) expect(env[name]).toBe(values[name]);
+  });
+
+  it('prefer a value that is set, one secret at a time', async () => {
+    const mine = fresh('SESSION_SECRET');
+    const values = Object.fromEntries(NAMES.map((name) => [name, fresh(name)]));
+    for (const name of NAMES) store(name, `${values[name]}\n`);
+    const env = (await loadEnv({ ...blank, SESSION_SECRET: mine }))();
+    expect(env.SESSION_SECRET).toBe(mine);
+    expect(env.JWS_SIGNING_TOKEN_SECRET).toBe(values.JWS_SIGNING_TOKEN_SECRET);
+  });
+
+  it('take a file saved with a Windows line ending as the same value', async () => {
+    const values = Object.fromEntries(NAMES.map((name) => [name, fresh(name)]));
+    for (const name of NAMES) store(name, `${values[name]}\r\n`);
+    const env = (await loadEnv(blank))();
+    for (const name of NAMES) expect(env[name]).toBe(values[name]);
+  });
+
+  it('say which file is missing when nothing is stored', async () => {
+    const text = message(await loadEnv(blank));
+    for (const name of NAMES) {
+      expect(text).toContain(`${name} is not set, and no generated value is stored in ${path.join(dir, name)}`);
+    }
+    expect(text).not.toMatch(/Required|must be at least/);
+  });
+
+  it('refuse a stored file that is not a whole secret, naming the file and the way out', async () => {
+    for (const name of NAMES) store(name, `${fresh(name)}\n`);
+    const file = store('JWS_SIGNING_TOKEN_SECRET', '');
+    const text = message(await loadEnv(blank));
+    expect(text).toContain(`JWS_SIGNING_TOKEN_SECRET (stored in ${file}) is empty`);
+    expect(text).toContain(`The file ${file} was not written whole, or was changed by hand`);
+    expect(text).toMatch(/delete it and restart to have a new one generated/);
+  });
+});
+
+describe('a setting written empty', () => {
+  it('means the default, for every setting that has one', async () => {
+    vi.resetModules();
+    const { ENV_NAMES } = await import('./env');
+    const required = new Set<string>(['PUBLIC_URL', 'DATABASE_URL', ...NAMES]);
+    const baseline = { ...(await loadEnv({}))() } as Record<string, unknown>;
+    expect(ENV_NAMES.length).toBeGreaterThan(40);
+    for (const name of ENV_NAMES) {
+      if (required.has(name) || name === 'NODE_ENV') continue;
+      vi.unstubAllEnvs();
+      const getEnv = await loadEnv({ [name]: '' });
+      const env = getEnv() as unknown as Record<string, unknown>;
+      expect(env[name], name).toEqual(baseline[name]);
+    }
+  });
+
+  it('is reported as missing when the setting is required', async () => {
+    expect(message(await loadEnv({ PUBLIC_URL: '' }))).toMatch(/PUBLIC_URL: Required/);
   });
 });
