@@ -32,9 +32,13 @@ export const WORK = {
   number: 0.1,
   /** Looking an entry of a dictionary up by its key (geometry-check.ts, `numbersOf` and its like). */
   entry: 0.8,
-  /** Decoding a stream for a rule (pdf-values.ts, `decodedAsPdfjs`): the call, and each byte a filter gives. */
+  /**
+   * Decoding a stream for a rule (pdf-values.ts, `decodedAsPdfjs`): the
+   * call, and for each filter of the stream each byte it may take or give
+   * (`FILTER_WORK`); and a byte copied or looked at once.
+   */
   decode: 5,
-  decodedByte: 0.005,
+  byte: 0.005,
   /** A calculator program followed once (ps-function.ts, `followed`): the call, each byte split into tokens, each token run, and each value a `roll` or `copy` moves. */
   program: 3,
   programByte: 0.008,
@@ -55,6 +59,27 @@ export const WORK = {
   /** One of the steps `matrixShaperFault` reports (icc-profile.ts, SHAPER_WALK_STEPS), each 0.6 µs. */
   shaperStep: 1.7,
 } as const;
+
+/**
+ * What a filter is charged for each byte it takes or gives, whichever is
+ * more, from the dearest shape of its data found for pdf-lib's decoder:
+ * Flate 2.1 ns a byte (a long run), LZW 7.7 (data that does not compress),
+ * ASCIIHex 1.9, ASCII85 17, and RunLength 25, where every block of the
+ * data, be it one byte long, is a call of its own (blocks of 128 take
+ * 0.7 ns a byte).
+ */
+export const FILTER_WORK: Readonly<Record<string, number>> = {
+  FlateDecode: 0.006, LZWDecode: 0.022, ASCIIHexDecode: 0.006, ASCII85Decode: 0.04, RunLengthDecode: 0.07,
+};
+/** For a filter with no entry above, should pdf-lib come to decode one: the dearest. */
+export const FILTER_WORK_UNKNOWN = 0.07;
+/**
+ * How much smaller than what it takes a filter's result can be: a chain of
+ * filters is charged as if every one before the last gave this many bytes
+ * for each the next gives (RunLength gives one for two at the least,
+ * ASCIIHex one for two, ASCII85 four for five).
+ */
+export const FILTER_SHRINKS = 3;
 
 let open: { left: number; exceeded: () => Error } | undefined;
 

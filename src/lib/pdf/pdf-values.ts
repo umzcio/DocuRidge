@@ -11,12 +11,12 @@
  */
 
 import {
-  PDFArray, PDFContentStream, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFStream, decodePDFRawStream,
+  PDFArray, PDFContentStream, PDFDict, PDFName, PDFNumber, PDFRawStream, PDFRef, PDFStream, decodePDFRawStream,
   type PDFDocument, type PDFObject,
 } from 'pdf-lib';
 import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
-import { WORK, spendWork } from './work-budget';
+import { FILTER_SHRINKS, FILTER_WORK, FILTER_WORK_UNKNOWN, WORK, spendWork } from './work-budget';
 
 /** A resource pdf.js would draw otherwise than other viewers (the caller refuses the copy as unreadable). */
 export class ResourceDrawError extends Error {
@@ -132,16 +132,29 @@ export function* everyDictionary(doc: PDFDocument): Generator<{ dict: PDFDict; s
  * (`usesPredictor`). A stream pdf-lib made itself is given as it holds it.
  * Decodes: run it under a decode budget, whose `PdfDecodeLimitError` it
  * lets through, as it does the error of a work budget (work-budget.ts),
- * against which the bytes read and given count.
+ * against which the decoding counts, by its filters. It decodes anew at
+ * every call: a caller that may be asked for one stream many times keeps
+ * what it was given.
  */
 export function decodedAsPdfjs(doc: PDFDocument, stream: PDFStream): Uint8Array | undefined {
   try {
     if (stream instanceof PDFContentStream) return stream.getUnencodedContents();
     if (!(stream instanceof PDFRawStream) || usesPredictor(doc, stream)) return undefined;
     spendWork(WORK.decode);
+    // Unfiltered data is handed over as it lies; a filter's is made anew at
+    // every call, at a cost that is the filter's own. What the filters take
+    // is counted before they run, and what they give after.
+    const raw = stream.dict.get(PDFName.of('Filter'));
+    const filter = raw instanceof PDFRef ? doc.context.lookup(raw) : raw;
+    const names = filter instanceof PDFArray ? filter.asArray() : filter === undefined ? [] : [filter];
+    let each = 0;
+    for (const name of names) {
+      const named = name instanceof PDFRef ? doc.context.lookup(name) : name;
+      each += (named instanceof PDFName ? FILTER_WORK[named.decodeText()] : undefined) ?? FILTER_WORK_UNKNOWN;
+    }
+    spendWork(each * stream.contents.length);
     const data = decodePDFRawStream(stream).decode();
-    // Unfiltered data is handed over as it lies; a filter's is made anew at every call.
-    if (stream.dict.has(PDFName.of('Filter'))) spendWork(WORK.decodedByte * (stream.contents.length + data.length));
+    if (names.length > 0) spendWork(each * Math.max(0, data.length * FILTER_SHRINKS ** (names.length - 1) - stream.contents.length));
     return data;
   } catch (err) {
     if (err instanceof PdfDecodeLimitError || err instanceof PdfComplexityError) throw err;

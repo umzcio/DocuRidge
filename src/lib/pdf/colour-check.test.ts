@@ -6,6 +6,7 @@
  * before these rules is refused at the seal. The controls are what real
  * producers write, and must stay accepted.
  */
+import { deflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
@@ -13,6 +14,7 @@ import {
   assertColourResourcesDrawAlike, assertMeshFunctionsDrawAlike, colourSpaceShape, removeTransferFunctions, rewriteIccBasedColourSpaces,
 } from './colour-check';
 import { colourOperandFault, colourProgram, type OperandSpace } from './content-lexer';
+import { assertCopyResourcesDrawAlike } from './copy-checks';
 import { assertColourOperandsAgree, assertShadingBackgroundsAgree, assertShadingCoordsInReach } from './page-content';
 import { SealedContentStructureError } from './page-tree';
 import { PDFJS_COLOUR_SPACE_REPLACED, PDFJS_EXT_GSTATE_DROPPED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
@@ -1694,6 +1696,62 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
       expect(() => assertResourcesDrawAlike(doc)).toThrow(PdfComplexityError);
       expect(performance.now() - started).toBeLessThan(4000);
       expect(await upload(build)).toEqual({ ok: false, key: 'pdf_too_complex' });
+    });
+
+    // A stream is decoded once for a copy, however many spaces name it,
+    // and at what its filters cost: pdf-lib's RunLength decoder takes 25 ns
+    // a byte when every block of the data is a byte or two long, ten times
+    // Flate, and one 4 MiB lookup table written so, under 40 /Indexed
+    // spaces over /Lab, was decoded 40 times: 8 s a copy, for less than the
+    // bound, and five such copies 39 s of one seal.
+    /** RunLength with every byte a literal block of its own: two bytes in for each out. */
+    const blockAByte = (data: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(2 * data.length + 1);
+      for (let i = 0; i < data.length; i++) out[2 * i + 1] = data[i]!;
+      out[2 * data.length] = 128;
+      return out;
+    };
+    const lookupOf = (bytes: number, salt = 0) => Uint8Array.from({ length: bytes }, (_unused, k) => (k % 3 === 0 ? 60 + salt : 128));
+    /** `count` /Indexed spaces over /Lab for each of the lookup streams `streams` gives. */
+    const lookups = (count: number, streams: (doc: PDFDocument) => unknown[]): ColourCase => (doc) => {
+      const all = streams(doc);
+      return {
+        content: `/CS0 cs 0 sc ${FILL_SQUARE}`,
+        resources: { ColorSpace: Object.fromEntries(all.flatMap((lookup, n) => Array.from({ length: count }, (_unused, i) => [n === 0 ? `CS${i}` : `CS${n}x${i}`, ['Indexed', LAB_D50, 255, lookup]]))) },
+      };
+    };
+    const MIB = 1024 * 1024;
+
+    it('decodes a lookup table once for all the /Indexed spaces that share it', async () => {
+      const build = lookups(40, (doc) => [stream(doc, blockAByte(lookupOf(4 * MIB)), { Filter: 'RunLengthDecode' })]);
+      const doc = await colourDocument(build);
+      // As the seal runs the rules, under a decode budget.
+      const started = performance.now();
+      await assertCopyResourcesDrawAlike(doc);
+      // A fifth of a second for the one decoding, where forty took eight.
+      expect(performance.now() - started).toBeLessThan(2500);
+    });
+
+    it.each<[string, ColourCase]>([
+      ['seven lookup tables of 4 MiB, each a RunLength block a byte', lookups(1, (doc) => Array.from({ length: 7 }, (_unused, n) => stream(doc, blockAByte(lookupOf(4 * MIB, n)), { Filter: 'RunLengthDecode' })))],
+      ['a lookup table of 4 MiB behind RunLength three times over', lookups(1, (doc) => [stream(doc, blockAByte(blockAByte(blockAByte(lookupOf(4 * MIB)))), { Filter: ['RunLengthDecode', 'RunLengthDecode', 'RunLengthDecode'] })])],
+    ])('refuses a copy of %s, as too complex', async (_name, build) => {
+      const doc = await colourDocument(build);
+      const started = performance.now();
+      await expect(assertCopyResourcesDrawAlike(doc)).rejects.toBeInstanceOf(PdfComplexityError);
+      expect(performance.now() - started).toBeLessThan(4000);
+      expect(await upload(build)).toEqual({ ok: false, key: 'pdf_too_complex' });
+    });
+
+    it.each<[string, (doc: PDFDocument) => unknown]>([
+      ['Flate', (doc) => stream(doc, new Uint8Array(deflateSync(lookupOf(768))), { Filter: 'FlateDecode' })],
+      // As an encoder writes it: runs as repeats, the rest in literal blocks of up to 128.
+      ['RunLength', (doc) => stream(doc, Uint8Array.from([...Array.from({ length: 6 }, (_unused, n) => [127, ...lookupOf(128, n)]).flat(), 128]), { Filter: 'RunLengthDecode' })],
+      ['ASCIIHex and Flate', (doc) => stream(doc, new TextEncoder().encode(`${Buffer.from(deflateSync(lookupOf(768))).toString('hex')}>`), { Filter: ['ASCIIHexDecode', 'FlateDecode'] })],
+    ])('accepts a palette of 256 /Lab colours behind %s, under two hundred spaces', async (_name, lookup) => {
+      const build = lookups(200, (doc) => [lookup(doc)]);
+      expect(await drawsAlike(build)).toBe('ok');
+      expect((await upload(build)).ok).toBe(true);
     });
 
     it('still follows one such function under a few inks, and a long program once', async () => {

@@ -450,18 +450,20 @@ export const LAB_CALCULATOR_STRETCHES_A_COPY = 8 * LAB_CALCULATOR_STRETCHES;
  * work grow: a charge by the function or by the stretch did not (one
  * sampled function of 20,000 results under 1,000 inks was 20 s of work
  * for an eighth of the bound; one program of 19,000 tokens under 8,000,
- * 12 s).
+ * 12 s). And a stream is decoded once for the copy, at what its filters
+ * cost (work-budget.ts, FILTER_WORK), whatever names it.
  *
  * The bound is what a book of calculator inks takes at the most stretches
  * a copy could already follow (LAB_CALCULATOR_STRETCHES_A_COPY: 1,547 inks
  * as Ghostscript writes them, 2,826,000 steps, 1.02 s), and a little over,
  * so that no copy of short programs that passed is refused. The kinds of
  * work are weighed against each other so that the bound is about as long
- * whatever it is spent on: of some forty copies made to spend it each on
+ * whatever it is spent on: of some fifty copies made to spend it each on
  * one kind (a function of many results, a long program, a program of
  * blanks, stitching functions wide and deep, samples of 1 and 24 bits,
- * /Indexed tables, tables of several inks, /CalRGB spaces, profiles, each
- * alone and shared by thousands of spaces), none that passes took more
+ * /Indexed tables, tables of several inks, /CalRGB spaces, profiles,
+ * streams behind each filter and chains of them, each alone and shared by
+ * thousands of spaces), none that passes took more
  * than 1.3 s, and those past the bound were refused within 1.3 s.
  *
  * These rules run on every copy of an envelope at every seal, in one job
@@ -728,6 +730,25 @@ export function assertColourResourcesDrawAlike(doc: PDFDocument): void {
 
 function checkColourResources(doc: PDFDocument): void {
   const { resolve, refuse, isType4, calculator, checkCalculatorUse } = functionReaders(doc);
+  // A stream's data, decoded once for the copy however many colour spaces
+  // name the stream: bytes are the same for every use, where a verdict
+  // would hang on the space as well. (One RunLength lookup table of 4 MB
+  // under 40 /Indexed spaces was decoded 40 times over, 8 s a copy.)
+  const decodedOnce = new Map<PDFStream, Uint8Array | undefined>();
+  const decoded = (stream: PDFStream): Uint8Array | undefined => {
+    if (!decodedOnce.has(stream)) decodedOnce.set(stream, decodedAsPdfjs(doc, stream));
+    return decodedOnce.get(stream);
+  };
+  // And a lookup table written as a string, which is read out of its escapes or its hex digits at every asking.
+  const stringsOnce = new Map<PDFString | PDFHexString, Uint8Array>();
+  const stringBytes = (value: PDFString | PDFHexString): Uint8Array => {
+    let bytes = stringsOnce.get(value);
+    if (!bytes) {
+      spendWork(WORK.byte * 4 * value.asString().length);
+      stringsOnce.set(value, bytes = value.asBytes());
+    }
+    return bytes;
+  };
   const spendShaper: SpendSteps = (steps) => spendWork(WORK.shaperStep * steps);
 
   /**
@@ -762,7 +783,7 @@ function checkColourResources(doc: PDFDocument): void {
    */
   let labStretches = 0;
   const labCalculatorFar = (fn: PDFStream, over: readonly number[], lab: readonly number[]): boolean => {
-    const program = decodedAsPdfjs(doc, fn);
+    const program = decoded(fn);
     const range = directNumbers(resolve(fn.dict.get(N('Range'))));
     const inputs = over.length / 2;
     if (!program || !range || range.length < 6) return true;
@@ -803,7 +824,7 @@ function checkColourResources(doc: PDFDocument): void {
   const resultBox = (fn: PDFObject | undefined, from: number, to: number): number[] | undefined => {
     const target = resolve(fn);
     if (isType4(target)) {
-      const program = decodedAsPdfjs(doc, target);
+      const program = decoded(target);
       const range = directNumbers(resolve(target.dict.get(N('Range'))));
       const span = program && range ? postScriptFunctionSpan(program, [from, to], range.length / 2) : undefined;
       return span?.map((end, i) => Math.min(Math.max(end, range![i - (i % 2)]!), range![i - (i % 2) + 1]!));
@@ -864,11 +885,11 @@ function checkColourResources(doc: PDFDocument): void {
       refuse('An /ICCBased colour space has an /Alternate other than the device space of its /N');
     }
     if (!profiles.has(profile)) {
-      const data = decodedAsPdfjs(doc, profile);
+      const data = decoded(profile);
       let fault: string | undefined = 'cannot be decoded as pdf.js decodes it';
       if (data) {
         // A byte a character, each copied into the key.
-        spendWork(WORK.decodedByte * data.length);
+        spendWork(WORK.byte * data.length);
         const written = `${components} ${Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('latin1')}`;
         if (!profilesMeasured.has(written)) profilesMeasured.set(written, iccProfileFault(data, components, spendShaper));
         fault = profilesMeasured.get(written);
@@ -1126,7 +1147,6 @@ function checkColourResources(doc: PDFDocument): void {
 
   // An /Indexed space (see the module comment). Its lookup table is a
   // string, or a stream, which is decoded once.
-  const lookupSizes = new Map<PDFStream, number | undefined>();
   const checkIndexed = (space: PDFArray) => {
     const shape = colourSpaceShape(doc, space);
     const base = colourSpaceShape(doc, space.get(1));
@@ -1134,21 +1154,15 @@ function checkColourResources(doc: PDFDocument): void {
       return refuse('An /Indexed colour space is not one viewers build alike');
     }
     const lookup = resolve(space.get(3));
-    let size: number | undefined;
-    if (lookup instanceof PDFStream) {
-      if (!lookupSizes.has(lookup)) lookupSizes.set(lookup, decodedAsPdfjs(doc, lookup)?.length);
-      size = lookupSizes.get(lookup);
-    } else {
-      size = (lookup as PDFString | PDFHexString).asBytes().length;
-    }
+    const table = lookup instanceof PDFStream ? decoded(lookup) : stringBytes(lookup as PDFString | PDFHexString);
+    const size = table?.length;
     if (size === undefined) refuse('An /Indexed colour space has a lookup table that cannot be decoded as pdf.js decodes it');
     if (size! < (shape.high + 1) * base.components) refuse('An /Indexed colour space has a lookup table shorter than its highest index needs');
     // Over a /Lab space: each entry is a colour, its three bytes spread over 0 to 100 and the /Range by both viewers.
     if (base.lab) {
-      const table = lookup instanceof PDFStream ? decodedAsPdfjs(doc, lookup)! : (lookup as PDFString | PDFHexString).asBytes();
       const [, , aMin, aMax, bMin, bMax] = base.lab as [number, number, number, number, number, number];
       for (let i = 0; i <= shape.high; i++) {
-        const [l, a, b] = [table[3 * i]! / 255, table[3 * i + 1]! / 255, table[3 * i + 2]! / 255];
+        const [l, a, b] = [table![3 * i]! / 255, table![3 * i + 1]! / 255, table![3 * i + 2]! / 255];
         if (labFar(100 * l, aMin + a * (aMax - aMin), bMin + b * (bMax - bMin), base.lab)) {
           refuse('An /Indexed colour space over a /Lab space holds a colour the two viewers paint more than a shade apart');
         }
