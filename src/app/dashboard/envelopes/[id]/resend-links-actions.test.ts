@@ -12,7 +12,8 @@ vi.mock('@/lib/auth/session', () => ({ getSession: async () => mocks.session }))
 vi.mock('@/lib/logger', () => ({ childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) }));
 vi.mock('@/lib/envelopes/resend-links', () => ({ resendSigningLinks: mocks.resend }));
 vi.mock('@/lib/audit/chain-budget', () => ({
-  chainRefusalMessage: (err: unknown) => ((err as { code?: string }).code === 'audit_chain_full' ? (err as Error).message : null),
+  chainRefusalMessage: (err: unknown) =>
+    ['audit_chain_full', 'audit_event_budget'].includes((err as { code?: string }).code ?? '') ? (err as Error).message : null,
 }));
 vi.mock('@/lib/ratelimit', () => ({
   checkRateLimit: async (key: string, action: string) => {
@@ -34,7 +35,7 @@ beforeEach(() => {
   mocks.session = { user: { id: 'u_owner' }, orgId: 'org_1', role: 'SENDER' };
   mocks.rateLimit = { allowed: true, retryAfterSeconds: 42 };
   mocks.rateLimitKeys = [];
-  mocks.resend.mockResolvedValue({ sent: ['A', 'B'], failed: [], skipped: [], chainFull: false });
+  mocks.resend.mockResolvedValue({ sent: ['A', 'B'], failed: [], skipped: [], notRecordable: [] });
 });
 
 describe('resendLinksAction', () => {
@@ -58,21 +59,29 @@ describe('resendLinksAction', () => {
   });
 
   it('names failed deliveries and counts the ones left alone', async () => {
-    mocks.resend.mockResolvedValue({ sent: ['A'], failed: ['B'], skipped: ['C'], chainFull: true });
+    mocks.resend.mockResolvedValue({ sent: ['A'], failed: ['B'], skipped: ['C'], notRecordable: ['Dana', 'Eli'] });
     const result = await submit();
     expect(result.ok).toBe(true);
     expect(result.messageText).toContain('New signing links sent to 1 signer.');
     expect(result.messageText).toContain('The email to B was not delivered; use Send reminder to try again.');
     expect(result.messageText).toContain('1 signer already received a link in the last 10 minutes and was not mailed again.');
-    expect(result.messageText).toContain('audit trail is full');
+    expect(result.messageText).toContain("Dana, Eli: not mailed, because this document's audit trail is full and cannot record another mail to them.");
   });
 
   it('is an error when no one was mailed', async () => {
-    mocks.resend.mockResolvedValue({ sent: [], failed: [], skipped: ['A', 'B'], chainFull: false });
+    mocks.resend.mockResolvedValue({ sent: [], failed: [], skipped: ['A', 'B'], notRecordable: [] });
     expect(await submit()).toEqual({
       ok: false,
       error: '2 signers already received a link in the last 10 minutes and were not mailed again.',
     });
+  });
+
+  it.each([
+    ['audit_event_budget', 'The signing links of this document have been sent again 3 times in the last 24 hours. Try again tomorrow.'],
+    ['audit_chain_full', "This document's audit trail is full, and this signer's link has been sent again as often as it can still record."],
+  ])('shows the audit chain\'s own message when it refuses (%s)', async (code, message) => {
+    mocks.resend.mockRejectedValue(Object.assign(new Error(message), { code }));
+    expect(await submit()).toEqual({ ok: false, error: message });
   });
 
   it('shows why the envelope refused', async () => {

@@ -1,6 +1,6 @@
 import { prisma } from '../prisma';
 import { authorize, type AuthnContext } from '../authz/can';
-import { assertChainOpenForChange, EnvelopeChainFullError } from '../audit/chain-budget';
+import { assertBulkResendAllowed } from '../audit/chain-budget';
 import { dispatchSigningInvite, expireEnvelope } from './lifecycle';
 
 /**
@@ -27,8 +27,11 @@ import { dispatchSigningInvite, expireEnvelope } from './lifecycle';
  *     the original invitation (`dispatchSigningInvite`), so the new link
  *     replaces the old one, and is recorded as `email.sent` or
  *     `email.failed` carrying the user who asked and `resend: true`.
- *   - The audit chain's append ceiling is checked before each mail, as it is
- *     for a reminder: a mail that could not be recorded is not sent.
+ *   - The audit chain decides, once and before anyone is claimed or mailed,
+ *     whether and to whom (`assertBulkResendAllowed`): a few uses per
+ *     envelope a day, and, on a chain at its append ceiling, only the
+ *     recipients who still have a reserved mail. A mail that could not be
+ *     recorded is not sent, and whoever was left out is reported by name.
  */
 
 /** A recipient sent a link or reminder more recently than this is left alone. */
@@ -43,8 +46,8 @@ export interface ResendLinksResult {
   failed: string[];
   /** Sent a link or reminder within the cooldown, or changed while this ran. */
   skipped: string[];
-  /** The audit chain filled up part-way: the remaining recipients were not mailed. */
-  chainFull: boolean;
+  /** Not mailed: the audit chain is full and this recipient's reserved mails are used up. */
+  notRecordable: string[];
 }
 
 export async function resendSigningLinks(args: {
@@ -73,8 +76,11 @@ export async function resendSigningLinks(args: {
   const due = env.routingMode === 'PARALLEL' ? pending : pending.slice(0, 1);
   if (due.length === 0) throw new Error('No pending signer to send a link to.');
 
-  // Refuse outright, before anyone is claimed, when nothing could be recorded.
-  await assertChainOpenForChange(env.id);
+  // The chain's rule, once, before anyone is claimed or mailed. Throws when
+  // this envelope's resends for the day are used up, or when no one who is
+  // due can still have a mail recorded.
+  const grant = await assertBulkResendAllowed(env.id, due.map((r) => r.id), args.now);
+  const allowed = new Set(grant.recipientIds);
 
   const [sender, org] = await Promise.all([
     prisma.user.findUnique({ where: { id: env.createdById } }),
@@ -82,15 +88,12 @@ export async function resendSigningLinks(args: {
   ]);
   const senderName = org?.senderEmailFromName?.trim() || sender?.name || 'A DocuRidge sender';
 
-  const result: ResendLinksResult = { sent: [], failed: [], skipped: [], chainFull: false };
+  const result: ResendLinksResult = { sent: [], failed: [], skipped: [], notRecordable: [] };
   const now = args.now ?? new Date();
   for (const recipient of due) {
-    try {
-      await assertChainOpenForChange(env.id);
-    } catch (err) {
-      if (!(err instanceof EnvelopeChainFullError)) throw err;
-      result.chainFull = true;
-      break;
+    if (!allowed.has(recipient.id)) {
+      result.notRecordable.push(recipient.name);
+      continue;
     }
     // The claim. Only one request can move lastReminderSentAt across the
     // cooldown for this row, and only while the row is still this person's
@@ -125,7 +128,9 @@ export async function resendSigningLinks(args: {
         brandColor: org?.brandColor ?? undefined,
       },
       recipient.tokenJti,
-      { actorUserId: args.ctx.userId, data: { resend: true } },
+      // The event names the row (actorRecipientId, which the chain's rule
+      // counts by) and the user who asked; `eventData` is how uses are counted.
+      { actorUserId: args.ctx.userId, data: { resend: true, ...grant.eventData } },
     );
     // dispatchSigningInvite reports through the row: a new jti means the link
     // was replaced, and sendStatus says what the mail backend answered.

@@ -443,9 +443,13 @@ its organisation, opens the envelope and clicks **Resend signing links**:
 - Each of them is mailed once. A second click, or two people clicking at the
   same moment, mails no one again for 10 minutes; a signer who was just sent
   a reminder is left alone for the same time.
-- Each mail is recorded in the envelope's audit trail with the user who asked
-  for it. If the trail is full the mail is not sent, and the page says so:
-  void that envelope and send a new copy.
+- An envelope allows this 3 times in any 24 hours. The fourth is refused with
+  a message saying so; try again the next day.
+- Each mail is recorded in the envelope's audit trail with the signer it went
+  to and the user who asked for it. On an envelope whose trail is full, only
+  signers who can still have a mail recorded are mailed; the others are
+  listed by name, and can use the latest link they have, or the envelope is
+  voided and sent again as a new copy.
 - A delivery the mail server refused is listed by name; **Send reminder**
   retries it.
 

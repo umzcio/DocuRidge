@@ -23,6 +23,11 @@ const mocks = vi.hoisted(() => ({
   rows: [] as Row[],
   envelope: null as Record<string, unknown> | null,
   chainSeq: 0,
+  /** Mails carrying `bulkResend` in the last 24 hours, per recipient row. */
+  bulkToday: {} as Record<string, number>,
+  /** Mails recorded past the append ceiling, per recipient row. */
+  reservedUsed: {} as Record<string, number>,
+  budgetChecks: 0,
   sendMail: vi.fn(),
   event: vi.fn(),
   expire: vi.fn(),
@@ -62,7 +67,18 @@ vi.mock('../prisma', () => ({
     user: { findUnique: async () => ({ name: 'Sam Sender' }) },
     organisation: { findUnique: async () => null },
     // The chain's head, read by assertChainOpenForChange.
-    auditEvent: { findFirst: async () => (mocks.chainSeq ? { seq: mocks.chainSeq } : null) },
+    auditEvent: {
+      findFirst: async () => (mocks.chainSeq ? { seq: mocks.chainSeq } : null),
+      // assertBulkResendAllowed's two counts: the day's resends (filtered on
+      // data), and the reserved mails used (filtered on seq).
+      groupBy: async ({ where }: { where: { data?: unknown; actorRecipientId?: { in: string[] } } }) => {
+        if (where.data) mocks.budgetChecks++;
+        const counts = where.data ? mocks.bulkToday : mocks.reservedUsed;
+        return Object.entries(counts)
+          .filter(([id]) => !where.actorRecipientId || where.actorRecipientId.in.includes(id))
+          .map(([actorRecipientId, n]) => ({ actorRecipientId, _count: { _all: n } }));
+      },
+    },
   },
 }));
 vi.mock('../signing/token', () => ({
@@ -76,7 +92,7 @@ vi.mock('../mail', () => ({ sendMail: mocks.sendMail }));
 vi.mock('../env', () => ({ getEnv: () => ({ PUBLIC_URL: 'http://localhost:3738/DocuRidge' }) }));
 vi.mock('../pdf/seal', () => ({ buildSealedEnvelope: vi.fn(), persistSealedEnvelope: vi.fn() }));
 
-import { CHAIN_APPEND_MAX } from '../audit/chain-budget';
+import { BULK_RESENDS_PER_DAY, CHAIN_APPEND_MAX, MAILS_RESERVED_PER_RECIPIENT } from '../audit/chain-budget';
 import { resendSigningLinks, RESEND_COOLDOWN_MS } from './resend-links';
 
 const owner = { userId: 'u_owner', orgId: 'org_1', role: 'SENDER' as const };
@@ -111,6 +127,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.minted = 0;
   mocks.chainSeq = 10;
+  mocks.bulkToday = {};
+  mocks.reservedUsed = {};
+  mocks.budgetChecks = 0;
   mocks.sendMail.mockResolvedValue({ delivered: true, refusedByAllowlist: false, messageId: 'm' });
 });
 
@@ -125,8 +144,10 @@ describe('resendSigningLinks', () => {
     ]);
     const result = await resendSigningLinks({ ctx: owner, envelopeId: 'env_1' });
 
-    expect(result).toEqual({ sent: ['Signer 1', 'Signer 3', 'Signer 5'], failed: [], skipped: [], chainFull: false });
+    expect(result).toEqual({ sent: ['Signer 1', 'Signer 3', 'Signer 5'], failed: [], skipped: [], notRecordable: [] });
     expect(mailedTo()).toEqual(['signer1@example.com', 'signer3@example.com', 'signer5@example.com']);
+    // The chain's rule is asked once for the whole resend, not per mail.
+    expect(mocks.budgetChecks).toBe(1);
     for (const n of [1, 3, 5]) {
       const row = mocks.rows.find((r) => r.id === `r${n}`)!;
       expect(row.tokenJti).toMatch(new RegExp(`^jti-r${n}-`));
@@ -138,7 +159,7 @@ describe('resendSigningLinks', () => {
     expect(mocks.rows[3]!.tokenJti).toBe('old-jti-4');
   });
 
-  it('records each mail with the user who asked', async () => {
+  it('records each mail with its recipient row, the user who asked, and the mark the daily limit counts', async () => {
     setEnvelope('PARALLEL', [recipient(1), recipient(2)]);
     await resendSigningLinks({ ctx: owner, envelopeId: 'env_1' });
     expect(mocks.event).toHaveBeenCalledTimes(2);
@@ -148,7 +169,7 @@ describe('resendSigningLinks', () => {
       actorUserId: 'u_owner',
       actorRecipientId: 'r1',
       actorEmail: 'signer1@example.com',
-      data: { resend: true, messageId: 'm', refusedByAllowlist: false },
+      data: { resend: true, bulkResend: true, messageId: 'm', refusedByAllowlist: false },
     });
   });
 
@@ -170,7 +191,7 @@ describe('resendSigningLinks', () => {
     expect(mailedTo().sort()).toEqual(['signer1@example.com', 'signer2@example.com', 'signer3@example.com']);
 
     const again = await resendSigningLinks({ ctx: owner, envelopeId: 'env_1' });
-    expect(again).toEqual({ sent: [], failed: [], skipped: ['Signer 1', 'Signer 2', 'Signer 3'], chainFull: false });
+    expect(again).toEqual({ sent: [], failed: [], skipped: ['Signer 1', 'Signer 2', 'Signer 3'], notRecordable: [] });
     expect(mocks.sendMail).toHaveBeenCalledTimes(3);
 
     // After the cooldown it works again.
@@ -207,12 +228,38 @@ describe('resendSigningLinks', () => {
     expect(mailedTo()).toEqual(['signer1@example.com']);
   });
 
-  it('mails no one when the audit chain cannot record the mail', async () => {
+  it('is refused, with no one claimed or mailed, once the envelope has had its resends for the day', async () => {
     setEnvelope('PARALLEL', [recipient(1), recipient(2)]);
-    mocks.chainSeq = CHAIN_APPEND_MAX.events;
-    await expect(resendSigningLinks({ ctx: owner, envelopeId: 'env_1' })).rejects.toThrow(/audit trail is full/);
+    mocks.bulkToday = { r1: BULK_RESENDS_PER_DAY, r2: 1 };
+    await expect(resendSigningLinks({ ctx: owner, envelopeId: 'env_1' })).rejects.toThrow(
+      /sent again 3 times in the last 24 hours\. Try again tomorrow\./,
+    );
     expect(mocks.sendMail).not.toHaveBeenCalled();
-    expect(mocks.rows.every((r) => r.lastReminderSentAt === null)).toBe(true);
+    expect(mocks.rows.every((r) => r.lastReminderSentAt === null && r.tokenJti!.startsWith('old-'))).toBe(true);
+  });
+
+  describe('on a chain at its append ceiling', () => {
+    beforeEach(() => {
+      mocks.chainSeq = CHAIN_APPEND_MAX.events;
+    });
+
+    it('still mails signers who have a reserved mail left, and names the ones who do not', async () => {
+      setEnvelope('PARALLEL', [recipient(1), recipient(2), recipient(3)]);
+      mocks.reservedUsed = { r2: MAILS_RESERVED_PER_RECIPIENT, r3: MAILS_RESERVED_PER_RECIPIENT - 1 };
+      const result = await resendSigningLinks({ ctx: owner, envelopeId: 'env_1' });
+      expect(result).toEqual({ sent: ['Signer 1', 'Signer 3'], failed: [], skipped: [], notRecordable: ['Signer 2'] });
+      expect(mailedTo()).toEqual(['signer1@example.com', 'signer3@example.com']);
+      // The one left out keeps the link and the cooldown they had.
+      expect(mocks.rows[1]).toMatchObject({ tokenJti: 'old-jti-2', lastReminderSentAt: null });
+    });
+
+    it('mails no one when no signer can have another mail recorded', async () => {
+      setEnvelope('PARALLEL', [recipient(1), recipient(2)]);
+      mocks.reservedUsed = { r1: MAILS_RESERVED_PER_RECIPIENT, r2: MAILS_RESERVED_PER_RECIPIENT };
+      await expect(resendSigningLinks({ ctx: owner, envelopeId: 'env_1' })).rejects.toThrow(/audit trail is full/);
+      expect(mocks.sendMail).not.toHaveBeenCalled();
+      expect(mocks.rows.every((r) => r.lastReminderSentAt === null)).toBe(true);
+    });
   });
 
   it.each([

@@ -18,7 +18,8 @@ const people = (names: string[]) => `${names.length} signer${names.length === 1 
 /**
  * "Resend signing links": mail a new link to every signer the envelope is
  * waiting on (see `resendSigningLinks` for who that is and why each is
- * mailed at most once). The owner or an ADMIN, as for a reminder. Counted in
+ * mailed at most once, and how often an envelope allows it). Anyone who may
+ * send the envelope, as for a reminder. Counted in
  * the `envelope_event` bucket per user and envelope, like the other
  * dashboard requests that append to an envelope's audit chain.
  */
@@ -54,8 +55,10 @@ export async function resendLinksAction(
     if (result.skipped.length > 0) {
       parts.push(`${people(result.skipped)} already received a link in the last 10 minutes and ${result.skipped.length === 1 ? 'was' : 'were'} not mailed again.`);
     }
-    if (result.chainFull) {
-      parts.push("This document's audit trail is full, so the remaining signers were not mailed.");
+    if (result.notRecordable.length > 0) {
+      parts.push(
+        `${result.notRecordable.join(', ')}: not mailed, because this document's audit trail is full and cannot record another mail to them. They can use the latest link they have; otherwise void the document and send a new copy.`,
+      );
     }
     return result.sent.length > 0
       ? { ok: true, messageText: parts.join(' ') }

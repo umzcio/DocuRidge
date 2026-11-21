@@ -140,6 +140,8 @@ export default async function EnvelopeDetailPage({
     (r) => ['SIGNER', 'APPROVER', 'WITNESS', 'IN_PERSON_SIGNER'].includes(r.recipientRole) && r.signingStatus === 'NOT_SIGNED',
   ).length;
   const signersDue = env.routingMode === 'PARALLEL' ? signersPending : Math.min(signersPending, 1);
+  // The same check the action makes, so the button is not offered to someone it would refuse.
+  const mayResendLinks = can(ctx, 'envelope:send', ownerScope);
   const canSignNow =
     !!myRecipient &&
     myRecipient.signingStatus === 'NOT_SIGNED' &&
@@ -182,7 +184,7 @@ export default async function EnvelopeDetailPage({
           {(env.status === 'SENT' || env.status === 'IN_PROGRESS') && (!canSignNow || failedDeliveries.length > 0) && (
             <SendReminderButton envelopeId={env.id} />
           )}
-          {(env.status === 'SENT' || env.status === 'IN_PROGRESS') && signersDue > 0 && (
+          {(env.status === 'SENT' || env.status === 'IN_PROGRESS') && signersDue > 0 && mayResendLinks && (
             <ResendLinksButton envelopeId={env.id} pendingSigners={signersDue} />
           )}
           {env.status === 'COMPLETED' && <ForwardButton envelopeId={env.id} />}
