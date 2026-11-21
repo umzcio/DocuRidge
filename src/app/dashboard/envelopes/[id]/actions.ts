@@ -34,6 +34,7 @@ import { prisma } from '@/lib/prisma';
 import { revalidatePath } from 'next/cache';
 import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE, isEmailAddress } from '@/lib/email-address';
 
 export interface VoidActionState {
   ok: boolean;
@@ -399,7 +400,9 @@ export async function forwardCompletedAction(
     .filter(Boolean);
   const valid: string[] = [];
   for (const e of emails) {
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) {
+    // Length before anything reads the address, and an over-long one is not echoed back.
+    if (e.length > EMAIL_ADDRESS_MAX) return { ok: false, error: EMAIL_ADDRESS_TOO_LONG_MESSAGE };
+    if (!isEmailAddress(e)) {
       return { ok: false, error: `"${e}" is not a valid email address.` };
     }
     if (!valid.includes(e)) valid.push(e);

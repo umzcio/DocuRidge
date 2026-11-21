@@ -28,6 +28,9 @@ const mocks = vi.hoisted(() => ({
   retryEnvelopeSealing: vi.fn(),
   rateLimit: { allowed: true, retryAfterSeconds: 60 },
   rateLimitKeys: [] as string[],
+  shareCreate: vi.fn(),
+  sendMail: vi.fn(),
+  mayMailRecipient: vi.fn(),
 }));
 
 vi.mock('next/navigation', () => ({ redirect: (url: string) => { throw new Error(`REDIRECT:${url}`); } }));
@@ -66,8 +69,14 @@ vi.mock('@/lib/prisma', () => ({
       findMany: mocks.envelopeFindMany,
       updateMany: mocks.envelopeUpdateMany,
     },
+    envelopeShare: { create: mocks.shareCreate },
   },
 }));
+vi.mock('@/lib/mail', () => ({ sendMail: mocks.sendMail, mayMailRecipient: mocks.mayMailRecipient }));
+vi.mock('@/lib/email/templates', () => ({
+  envelopeForwardTemplate: () => ({ subject: 'Forwarded', text: 'text', html: '<p>html</p>' }),
+}));
+vi.mock('@/lib/env', () => ({ getEnv: () => ({ PUBLIC_URL: 'https://sign.example.com' }) }));
 
 import {
   bulkDeleteDraftsAction,
@@ -299,6 +308,59 @@ describe('forwardCompletedAction — send permission', () => {
     const result = await forwardCompletedAction({ ok: false }, forwardForm());
     expect(result.error ?? '').not.toMatch(/permission to forward/);
     expect(mocks.envelopeFindFirst).toHaveBeenCalled();
+  });
+});
+
+describe('forwardCompletedAction — recipient list', () => {
+  function forwardForm(emails: string): FormData {
+    const data = new FormData();
+    data.set('envelopeId', 'env_1');
+    data.set('emails', emails);
+    return data;
+  }
+
+  function expectNothingSharedOrMailed() {
+    expect(mocks.shareCreate).not.toHaveBeenCalled();
+    expect(mocks.sendMail).not.toHaveBeenCalled();
+    expect(mocks.recordEnvelopeEvent).not.toHaveBeenCalled();
+  }
+
+  beforeEach(() => {
+    mocks.envelopeFindFirst.mockImplementation(async () => ({ ...inFlightEnvelope(), status: 'COMPLETED' }));
+    mocks.mayMailRecipient.mockReturnValue(true);
+  });
+
+  it('forwards to each address once, however it is separated or cased', async () => {
+    const result = await forwardCompletedAction(
+      { ok: false },
+      forwardForm('Finance@Example.com, hr@example.com;\nfinance@example.com\n legal@example.com ,'),
+    );
+    expect(result).toEqual({ ok: true, success: 'Forwarded to 3 recipients.' });
+    expect(mocks.shareCreate).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        envelopeId: 'env_1',
+        recipientEmails: 'finance@example.com, hr@example.com, legal@example.com',
+      }),
+    });
+    expect(mocks.sendMail.mock.calls.map(([mail]) => mail.to)).toEqual([
+      'finance@example.com', 'hr@example.com', 'legal@example.com',
+    ]);
+  });
+
+  it('names an address that is not one', async () => {
+    const result = await forwardCompletedAction({ ok: false }, forwardForm('finance@example.com, hr.example.com'));
+    expect(result).toEqual({ ok: false, error: '"hr.example.com" is not a valid email address.' });
+    expectNothingSharedOrMailed();
+  });
+
+  it('refuses an over-long address by its length, before any pattern reads it and without echoing it back', async () => {
+    // 'a@' + n dots + ' x' made the old pattern backtrack n² steps: 0.3 s here, 5 s at 80 KB.
+    const evil = `a@${'.'.repeat(20_000)} x`;
+    const started = performance.now();
+    const result = await forwardCompletedAction({ ok: false }, forwardForm(`finance@example.com, ${evil}`));
+    expect(performance.now() - started).toBeLessThan(200);
+    expect(result).toEqual({ ok: false, error: 'An email address can be at most 320 characters.' });
+    expectNothingSharedOrMailed();
   });
 });
 

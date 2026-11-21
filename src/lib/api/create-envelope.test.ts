@@ -56,6 +56,27 @@ describe('CreateEnvelopeBodySchema', () => {
     if (!parsed.success) expect(parsed.error.errors[0]?.message).toMatch(/valid recipient email/i);
   });
 
+  it('refuses an over-long email by its length, without running a pattern over it', () => {
+    // zod runs a .refine() even after .max() has failed, and the address
+    // pattern this schema used backtracked n² steps on this input (8 s here).
+    const evil = `a@${'.'.repeat(100_000)} x`;
+    const started = performance.now();
+    const parsed = CreateEnvelopeBodySchema.safeParse({
+      templateId: 'tpl_1',
+      recipients: [{ name: 'Ada', email: evil }],
+    });
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) expect(parsed.error.errors[0]?.message).toBe('Recipient email is too long.');
+  });
+
+  it('accepts an email of 320 characters and lower-cases it', () => {
+    const email = `${'A'.repeat(308)}@example.com`;
+    const parsed = CreateEnvelopeBodySchema.safeParse({ templateId: 'tpl_1', recipients: [{ name: 'Ada', email }] });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data.recipients[0]?.email).toBe(email.toLowerCase());
+  });
+
   it('rejects an empty recipient name', () => {
     expect(
       CreateEnvelopeBodySchema.safeParse({ templateId: 'tpl_1', recipients: [{ name: '  ', email: 'a@b.co' }] }).success,

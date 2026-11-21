@@ -1,11 +1,10 @@
 import { z } from 'zod';
+import { EMAIL_ADDRESS_MAX, isEmailAddress } from '../email-address';
 
 /**
  * POST /api/v1/envelopes body validation + template role mapping.
  * Kept separate from the route handler so the validation matrix is unit-testable.
  */
-
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const RecipientSchema = z.object({
   name: z.string().trim().min(1, 'Recipient name is required.').max(120, 'Recipient name is too long.'),
@@ -13,8 +12,10 @@ const RecipientSchema = z.object({
     .string()
     .trim()
     .toLowerCase()
-    .max(320, 'Recipient email is too long.')
-    .refine((v) => EMAIL_RE.test(v), 'Enter a valid recipient email.'),
+    .max(EMAIL_ADDRESS_MAX, 'Recipient email is too long.')
+    // zod runs this even when .max() has failed; isEmailAddress checks the
+    // length itself before reading the value, so an over-long one costs nothing.
+    .refine(isEmailAddress, 'Enter a valid recipient email.'),
   /**
    * Optional template-role label (free text, matched case-insensitively against
    * the template's role labels). Omit to map recipients to roles in order.

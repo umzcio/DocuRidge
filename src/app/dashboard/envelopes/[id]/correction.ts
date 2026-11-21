@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { EMAIL_ADDRESS_MAX, isEmailAddress } from '@/lib/email-address';
 
 /**
  * Envelope correction (DocuSign-style) — pure guard + validation logic for
@@ -84,9 +85,6 @@ export function canRemoveRecipient(args: {
   return { ok: true };
 }
 
-/** Same shape the repo uses elsewhere for outbound email validation. */
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
 export const CORRECT_OPERATIONS = [
   'updateDetails',
   'addRecipient',
@@ -105,7 +103,7 @@ export const CorrectEnvelopeSchema = z
     operation: z.enum(CORRECT_OPERATIONS),
     recipientId: z.string().min(1).optional(),
     name: z.string().trim().max(200).optional(),
-    email: z.string().trim().max(320).optional(),
+    email: z.string().trim().max(EMAIL_ADDRESS_MAX).optional(),
     role: z.enum(['SIGNER', 'APPROVER', 'WITNESS', 'IN_PERSON_SIGNER', 'CC', 'VIEWER']).optional(),
     message: z.string().trim().max(5000).optional(),
     expiration: z.string().max(10).optional(),
@@ -115,7 +113,9 @@ export const CorrectEnvelopeSchema = z
       ctx.addIssue({ code: z.ZodIssueCode.custom, message, path: [] });
     if (val.operation === 'addRecipient' || val.operation === 'replaceRecipient') {
       if (!val.name || val.name.length === 0) return issue('Name is required.');
-      if (!val.email || !EMAIL_RE.test(val.email)) {
+      // This runs even when the field's .max() above has already failed:
+      // isEmailAddress checks the length itself before reading the value.
+      if (!val.email || !isEmailAddress(val.email)) {
         return issue('A valid email address is required.');
       }
     }

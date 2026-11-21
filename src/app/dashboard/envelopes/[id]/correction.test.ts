@@ -113,6 +113,19 @@ describe('CorrectEnvelopeSchema', () => {
     ).toBe(true);
   });
 
+  it.each(['addRecipient', 'replaceRecipient'] as const)(
+    'refuses an over-long email for %s by its length, without running a pattern over it',
+    (operation) => {
+      // The object's superRefine runs even after the field's .max(320) has
+      // failed, and the pattern it used backtracked n² steps on this input (8 s here).
+      const evil = `a@${'.'.repeat(100_000)} x`;
+      const started = performance.now();
+      const parsed = CorrectEnvelopeSchema.safeParse({ ...base, operation, recipientId: 'r1', name: 'Jane', email: evil });
+      expect(performance.now() - started).toBeLessThan(500);
+      expect(parsed.success).toBe(false);
+    },
+  );
+
   it('requires recipientId for replace and remove', () => {
     expect(
       CorrectEnvelopeSchema.safeParse({ ...base, operation: 'removeRecipient' }).success,

@@ -5,6 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { filterDuplicateSuggestions, SUGGESTION_TYPES, type FieldSuggestion } from '@/lib/ai/field-suggestions';
 import { detectSigningLines, refineSignaturePlacement } from '@/lib/ai/signature-placement';
 import { detectCheckboxes, refineCheckboxPlacement } from '@/lib/ai/checkbox-placement';
+import { isEmailAddress } from '@/lib/email-address';
 import { openBrowserPdf, PdfPreview } from './pdf-preview';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 
@@ -125,7 +126,7 @@ export function FieldSuggestionsDialog({ file, pageCount, existingFields, recipi
     if (busy || !onAddSigner) return;
     const name = signerName.trim(), email = signerEmail.trim().toLowerCase();
     if (!name) { setSignerError('Enter the signer’s name.'); return; }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { setSignerError('Enter a valid email address.'); return; }
+    if (!isEmailAddress(email)) { setSignerError('Enter a valid email address.'); return; }
     if (recipients.some(r => r.email.toLowerCase() === email)) { setSignerError('That recipient already exists. Use a different signer or update their role in document preparation.'); return; }
     try {
       const recipientClientId = onAddSigner(name, email);

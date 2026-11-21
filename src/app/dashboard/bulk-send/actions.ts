@@ -9,6 +9,7 @@ import { prisma } from '@/lib/prisma';
 import { instantiateTemplate } from '@/lib/templates/service';
 import { sendEnvelope } from '@/lib/envelopes/lifecycle';
 import { mayMailRecipient } from '@/lib/mail';
+import { EMAIL_ADDRESS_MAX, isEmailAddress } from '@/lib/email-address';
 import { childLogger } from '@/lib/logger';
 
 const log = childLogger({ action: 'bulk_send' });
@@ -130,7 +131,11 @@ export async function startBulkSendAction(
     const email = (r.email ?? '').trim();
     if (!name) return { ok: false, error: `Row ${i + 2}: missing name.` };
     if (!email) return { ok: false, error: `Row ${i + 2}: missing email.` };
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    // Length before anything reads the cell, and an over-long one is not echoed back.
+    if (email.length > EMAIL_ADDRESS_MAX) {
+      return { ok: false, error: `Row ${i + 2}: email is longer than ${EMAIL_ADDRESS_MAX} characters.` };
+    }
+    if (!isEmailAddress(email)) {
       return { ok: false, error: `Row ${i + 2}: "${email}" is not a valid email.` };
     }
   }
