@@ -10,9 +10,9 @@ beforeAll(() => {
   // Avoid touching the real env loader for these pure-function tests.
   process.env.PUBLIC_URL = 'https://test.example/DocuRidge';
   process.env.DATABASE_URL = 'postgresql://test:test@127.0.0.1:5432/test';
-  process.env.SESSION_SECRET = 'x'.repeat(32);
-  process.env.JWS_SIGNING_TOKEN_SECRET = 'y'.repeat(32);
-  process.env.JWS_RESET_TOKEN_SECRET = 'z'.repeat(32);
+  process.env.SESSION_SECRET = 'Jq3vX8mT1zK6pW0bL5cN9rF2hD7sG4yA';
+  process.env.JWS_SIGNING_TOKEN_SECRET = 'uE4oR9aM2xV7kB1tZ6wC0nP5jH8dS3fQ';
+  process.env.JWS_RESET_TOKEN_SECRET = 'gY7bN2sK5dW9fT1xM4rP8vL0cJ3hZ6qA';
   process.env.BOOTSTRAP_TOKEN = 'abcdefghijklmnop';
   (process.env as Record<string, string>).NODE_ENV = 'test';
 });

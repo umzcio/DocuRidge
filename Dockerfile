@@ -56,6 +56,11 @@ COPY --from=build /app/dist/pdf-worker.cjs ./pdf-worker.cjs
 # worker bundle, mode 0644.
 COPY --from=build /app/dist/canonical-backfill.cjs ./canonical-backfill.cjs
 RUN chmod 0644 /app/canonical-backfill.cjs
+# Secret check the entrypoint runs first (esbuild bundle of
+# scripts/boot-secrets.ts); operators run it with --check, see SECURITY.md
+# §3.9.2. Root-owned like the bundles above.
+COPY --from=build /app/dist/boot-secrets.cjs ./boot-secrets.cjs
+RUN chmod 0644 /app/boot-secrets.cjs
 
 # Defense in depth: .dockerignore keeps .env out of the build context, but
 # Next's standalone output would copy one into the image if it ever got in.
@@ -74,7 +79,7 @@ COPY --chown=docuridge:docuridge scripts/docker-entrypoint.sh /usr/local/bin/doc
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
 # Data volume mount points (created here so chown works before mount)
-RUN mkdir -p /data/uploads /data/sealed /data/keys && chown -R docuridge:docuridge /data
+RUN mkdir -p /data/uploads /data/sealed /data/keys /data/secrets && chmod 700 /data/secrets && chown -R docuridge:docuridge /data
 VOLUME ["/data"]
 
 USER docuridge

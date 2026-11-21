@@ -14,9 +14,9 @@ vi.mock('nodemailer', () => ({
 const REQUIRED_ENV = {
   PUBLIC_URL: 'https://test.example/DocuRidge',
   DATABASE_URL: 'postgresql://test:test@127.0.0.1:5432/test',
-  SESSION_SECRET: 'x'.repeat(32),
-  JWS_SIGNING_TOKEN_SECRET: 'y'.repeat(32),
-  JWS_RESET_TOKEN_SECRET: 'z'.repeat(32),
+  SESSION_SECRET: 'Jq3vX8mT1zK6pW0bL5cN9rF2hD7sG4yA',
+  JWS_SIGNING_TOKEN_SECRET: 'uE4oR9aM2xV7kB1tZ6wC0nP5jH8dS3fQ',
+  JWS_RESET_TOKEN_SECRET: 'gY7bN2sK5dW9fT1xM4rP8vL0cJ3hZ6qA',
   BOOTSTRAP_TOKEN: 'abcdefghijklmnop',
   NODE_ENV: 'test',
 } as const;

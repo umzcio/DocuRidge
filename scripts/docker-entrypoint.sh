@@ -2,7 +2,8 @@
 # DocuRidge container entrypoint.
 #
 # Responsibilities:
-#   1. Generate randomized cryptographic secrets if env vars are blank.
+#   1. Refuse secrets that are not plausibly random; generate the ones left
+#      blank and keep them on the data volume (SECRETS_DIR).
 #   2. Ensure /data subdirectories exist with correct permissions.
 #   3. Run database migrations (prisma migrate deploy).
 #   4. If the bootstrap state row is absent, create the org + admin (with
@@ -13,44 +14,30 @@
 #      previous one (/setup itself also checks the live value).
 #   5. exec the app process.
 #
-# This script must NOT log secrets to stdout. The ".env" file is the
-# canonical persistence target for any randomly-generated secret.
+# This script must NOT log secrets to stdout. It never writes to ".env":
+# that file stays on the host and reaches the container only as environment.
 
 set -euo pipefail
-
-ENV_FILE="/app/.env"
 
 log() {
   printf '[entrypoint] %s\n' "$1"
 }
 
-ensure_secret() {
-  # Args: VAR_NAME, BYTE_LENGTH
-  local name="$1"
-  local bytes="$2"
-  local current
-  current=$(printenv "$name" || true)
-  if [ -z "$current" ]; then
-    local generated
-    generated=$(node -e "process.stdout.write(require('crypto').randomBytes(${bytes}).toString('base64url'))")
-    export "$name"="$generated"
-    # `/app` is root-owned while the process runs as `docuridge`, so an absent
-    # ENV_FILE is only writable if the containing directory is. Without the
-    # dirname test, `set -e` aborts boot on the failed append.
-    if [ -w "$ENV_FILE" ] || { [ ! -e "$ENV_FILE" ] && [ -w "$(dirname "$ENV_FILE")" ]; }; then
-      printf '%s=%s\n' "$name" "$generated" >> "$ENV_FILE"
-      log "generated $name and appended to $ENV_FILE"
-    else
-      log "generated $name (in-process only — $ENV_FILE not writable)"
-    fi
-  fi
-}
-
 # ─── Step 1: secrets ─────────────────────────────────────────────────────
-ensure_secret SESSION_SECRET 32
-ensure_secret JWS_SIGNING_TOKEN_SECRET 32
-ensure_secret JWS_RESET_TOKEN_SECRET 32
-ensure_secret BOOTSTRAP_TOKEN 24
+# boot-secrets.cjs refuses any of the four secrets that is not plausibly
+# random (a comment or placeholder copied from an env template) and stops the
+# boot here, before migrations, the bootstrap row or the app can use it. For
+# each one left empty it generates a value and keeps it in SECRETS_DIR on the
+# data volume, so it is the same on the next boot. See SECURITY.md §3.9.
+SECRETS_DIR="${SECRETS_DIR:-/data/secrets}"
+export SECRETS_DIR
+node /app/boot-secrets.cjs
+
+for name in SESSION_SECRET JWS_SIGNING_TOKEN_SECRET JWS_RESET_TOKEN_SECRET BOOTSTRAP_TOKEN; do
+  if [ -z "$(printenv "$name" || true)" ]; then
+    export "$name"="$(cat "$SECRETS_DIR/$name")"
+  fi
+done
 
 # ─── Step 2: data dirs ───────────────────────────────────────────────────
 mkdir -p "${UPLOADS_DIR:-/data/uploads}" "${SEALED_DIR:-/data/sealed}" "${KEYS_DIR:-/data/keys}"

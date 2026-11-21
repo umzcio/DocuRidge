@@ -172,9 +172,13 @@ Authenticated user sessions vs. unauthenticated signing-token sessions are *diff
 - All secrets in env vars, loaded once at startup; never logged (Pino redaction list configured)
 - Org Ed25519 private key generated on first boot, written to `/data/keys/org_signing_ed25519.key` with `0600` permissions
 - Key file lives in a dedicated Docker volume; never on a host bind mount
-- Bootstrap token (one-time) ditto: ephemeral, written to `.env`, used once, can be deleted after first admin password set
-- `/setup` accepts only the `BOOTSTRAP_TOKEN` the app is running with now. It does not accept the token from first boot. While setup is pending, the entrypoint also re-syncs `bootstrap_state.tokenHash` to the current token on every boot. Rotating the value (`npm run bootstrap-token`, put it in `.env`, recreate the container) therefore revokes the old token at once. Once setup is complete the token no longer matters.
-- If `BOOTSTRAP_TOKEN` is blank and the entrypoint cannot write `.env` (the default image: `/app` is root-owned), the generated token exists only inside the process. It changes on every boot and nobody can read it. Set `BOOTSTRAP_TOKEN` yourself in `.env` before you run `/setup`.
+- The four secrets (`SESSION_SECRET`, `JWS_SIGNING_TOKEN_SECRET`, `JWS_RESET_TOKEN_SECRET`, `BOOTSTRAP_TOKEN`) each come from one of two places, decided at every boot by the entrypoint (`src/lib/ops/boot-secrets.ts`):
+  - **Set in `.env`**: used as given. Compose passes it to the container as environment; nothing in the container writes to `.env`.
+  - **Left empty**: generated on first boot (32 random bytes; 24 for the bootstrap token) and kept in `/data/secrets/<NAME>` on the data volume, mode `600` in a `700` directory, then read back on later boots. A value that cannot be stored stops the boot: a secret that changed on every restart would void every signing link. Backups of the data volume therefore hold these secrets, as they already hold the org signing key.
+- **A secret must be plausibly random, or the container does not start.** The entrypoint checks before migrations, the bootstrap row and the app, and `getEnv()` checks again (`src/lib/secret-check.ts`). Refused: a value that starts with `#`, contains whitespace, is text any shipped template has carried or an obvious placeholder, is shorter than 32 characters (16 for the bootstrap token), or repeats a handful of characters. A refused value is never used and never silently replaced; the log names the secret and the reason, not the value. Output of `openssl rand -base64 32`, `openssl rand -hex 32` and the entrypoint's own base64url passes.
+- **Before exposing an instance, confirm what the container is actually running with**: `docker compose -p docuridge exec app node boot-secrets.cjs --check`. It reports each secret's source and whether it is usable, prints no value, and exits non-zero unless all four are fine. Reading `.env` is not a substitute: the file shows what you wrote, not what Compose made of it (§3.9.2).
+- Bootstrap token (one-time): read it from your `.env`, or with `docker compose -p docuridge exec app cat /data/secrets/BOOTSTRAP_TOKEN` if you left it empty. It is used once and can be removed after the first admin password is set.
+- `/setup` accepts only the `BOOTSTRAP_TOKEN` the app is running with now. It does not accept the token from first boot. While setup is pending, the entrypoint also re-syncs `bootstrap_state.tokenHash` to the current token on every boot. Rotating the value (`npm run bootstrap-token`, put it in `.env`, recreate the container; or delete `/data/secrets/BOOTSTRAP_TOKEN` and restart) therefore revokes the old token at once. Once setup is complete the token no longer matters.
 - No secret is ever returned by an API endpoint or rendered to a client view
 
 #### 3.9.1 Secrets baked into images built before the `.dockerignore` fix
@@ -208,8 +212,9 @@ Authenticated user sessions vs. unauthenticated signing-token sessions are *diff
     distribute later without having to remember this caveat.
 - **Blast radius per rotation**, when rotation is warranted, so an operator can
   sequence it:
-  - `JWS_SIGNING_TOKEN_SECRET` — invalidates every outstanding signing link;
-    in-flight recipients need a fresh invite. Rotate in a quiet window.
+  - `JWS_SIGNING_TOKEN_SECRET` — invalidates every outstanding signing link
+    and access-code unlock; in-flight recipients need a fresh invite. Rotate
+    in a quiet window.
   - `JWS_RESET_TOKEN_SECRET` — invalidates outstanding password-reset and
     email-verification links. Low impact.
   - `BOOTSTRAP_TOKEN` — only matters before `/setup` is completed. Rotating it and recreating the container revokes the old value even while setup is pending (§3.9).
@@ -227,6 +232,68 @@ Authenticated user sessions vs. unauthenticated signing-token sessions are *diff
   (§3.10 unaffected — `LOG_LEVEL` and `NODE_ENV` are read directly), which is
   what let a populated `.env` be removed from the build context without
   breaking `next build`.
+
+#### 3.9.2 Template comments used as secrets (releases before 2026-11-20)
+
+- **What happened**: `.env.example` wrote each of the four secrets as an empty
+  value, padding, and a comment on the same line
+  (`SESSION_SECRET=                 # 32-byte random base64 …`), and the
+  README said to leave them blank. Docker Compose does not treat that as a
+  comment: with nothing before the `#`, the comment text becomes the value.
+  The entrypoint generated a secret only for an empty value, and the app
+  checked only length, so the container ran with four strings anyone can read
+  in this repository.
+- **Who is affected**: any deployment whose `.env` was copied from the
+  template with one or more of those four lines left as shipped. A deployment
+  that set its own random values, or wrote the lines as a bare `NAME=`, is not.
+- **Check** (works on any release; prints names only):
+
+  ```bash
+  docker exec docuridge_app sh -c 'for n in SESSION_SECRET JWS_SIGNING_TOKEN_SECRET \
+    JWS_RESET_TOKEN_SECRET BOOTSTRAP_TOKEN; do
+    printenv "$n" | grep -q "[#[:space:]]" && echo "$n: TEMPLATE TEXT"; done; true'
+  ```
+
+  No output means none of the four holds template text. On a current release,
+  `node boot-secrets.cjs --check` (§3.9) does the same and more, and a current
+  image refuses to start at all with such a value: `docker compose logs app`
+  shows `refusing to start` and names each one.
+- **What an attacker could do while it lasted**, per secret:
+  - `BOOTSTRAP_TOKEN`, while `/setup` was still pending: complete setup with a
+    password of their choice and become the bootstrap ADMIN.
+  - `JWS_SIGNING_TOKEN_SECRET`: anyone holding a signing link could forge the
+    access-code proof and open or sign that document without the code. A
+    forged proof leaves no `recipient.access_code_unlocked` event, so a
+    recipient with an access code whose trail shows a view or signature with
+    no unlock before it is the trace to look for.
+  - `JWS_RESET_TOKEN_SECRET`: the signature on reset and verification links
+    proved nothing; only the single-use database row behind each link still
+    protected it.
+  - `SESSION_SECRET`: nothing. Sessions are random server-side IDs.
+- **Fix it**:
+  1. In `.env`, make each affected line a bare `NAME=` (to have a value
+     generated) or set `NAME=<openssl rand -base64 32>`. No comment on the line.
+  2. Upgrade and recreate the container: `docker compose -p docuridge up -d --build`.
+  3. Run the check in §3.9 and confirm four `ok` lines.
+- **What the rotation costs**: all four change at once. Outstanding signing
+  links stop working (rotating `JWS_SIGNING_TOKEN_SECRET` always does this):
+  resend each in-flight envelope's invitations. Recipients who had entered an
+  access code enter it again. Pending password-reset and email-verification
+  links must be requested again. Signed-in users stay signed in. Completed
+  envelopes, sealed PDFs, the audit chain and the org signing key are not
+  touched.
+- **If setup was still pending**: nothing else is needed. The new bootstrap
+  token replaces the old one at boot (above) and the template text is refused
+  from then on.
+- **If setup was already complete**: it stays complete, and the new bootstrap
+  token is never asked for. Establish who completed it. If it was not you
+  (`/setup` says "already completed" although you never set a password, or the
+  `bootstrap_completed` security event carries a time or IP address that is
+  not yours), the admin account was taken: treat every envelope, API token,
+  webhook and SSO setting of that organisation, and anything sealed under its
+  key since, as attacker-controlled. An instance with nothing worth keeping is
+  best rebuilt from empty volumes. If it was you, rotate as above and review
+  open envelopes that use access codes for the trace described earlier.
 
 ### 3.10 Logging hygiene
 

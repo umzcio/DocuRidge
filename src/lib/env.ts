@@ -1,11 +1,26 @@
 import { z } from 'zod';
 import { parseSsoIssuerBindings } from './auth/sso-bindings';
+import { secretProblem, secretSpec } from './secret-check';
+
+/**
+ * One of the four secrets. Length is not enough: a comment or placeholder
+ * copied from an env template is long, and public. Same rules as the
+ * entrypoint (see ./secret-check).
+ */
+function secret(name: string) {
+  const spec = secretSpec(name);
+  return z.string().superRefine((value, ctx) => {
+    const problem = secretProblem(spec, value);
+    if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+  });
+}
 
 /**
  * Environment validation. Failures here halt boot — better than a 500 mid-flow.
  * Secrets that the entrypoint script generates if blank (SESSION_SECRET,
  * JWS_*_SECRET, BOOTSTRAP_TOKEN) are required to be present by the time the
- * app process starts; the entrypoint enforces that.
+ * app process starts; the entrypoint enforces that, and refuses a value that
+ * is not plausibly random before this module ever sees it.
  */
 const Schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('production'),
@@ -65,11 +80,11 @@ const Schema = z.object({
       }
     }),
 
-  SESSION_SECRET: z.string().min(32),
-  JWS_SIGNING_TOKEN_SECRET: z.string().min(32),
-  JWS_RESET_TOKEN_SECRET: z.string().min(32),
+  SESSION_SECRET: secret('SESSION_SECRET'),
+  JWS_SIGNING_TOKEN_SECRET: secret('JWS_SIGNING_TOKEN_SECRET'),
+  JWS_RESET_TOKEN_SECRET: secret('JWS_RESET_TOKEN_SECRET'),
 
-  BOOTSTRAP_TOKEN: z.string().min(16),
+  BOOTSTRAP_TOKEN: secret('BOOTSTRAP_TOKEN'),
   BOOTSTRAP_ADMIN_EMAIL: z.string().email().default('admin@example.com'),
   BOOTSTRAP_ADMIN_NAME: z.string().default('DocuRidge Admin'),
   BOOTSTRAP_ORG_NAME: z.string().default('Acme Org'),

@@ -17,6 +17,8 @@ DocuRidge is licensed under [GPL-3.0](LICENSE). Contributions are welcome — bu
 git clone https://github.com/umzcio/DocuRidge.git
 cd DocuRidge
 cp .env.example .env
+# The four secrets may stay empty (the container generates them). Never put a
+# comment on the same line as a value: Compose would pass it on as the value.
 
 # Start the stack (project name MUST be docuridge — every container,
 # network, and volume is scoped to that prefix)
@@ -29,8 +31,9 @@ docker compose -p docuridge \
   -f docker-compose.local.yml \
   up --build -d
 
-# Read the auto-generated bootstrap token
-grep '^BOOTSTRAP_TOKEN=' .env
+# Read the bootstrap token. Left empty in .env, it is generated on the
+# data volume (set in .env, it is simply that value):
+docker compose -p docuridge exec app cat /data/secrets/BOOTSTRAP_TOKEN
 
 # Visit http://127.0.0.1:3737/DocuRidge/setup
 ```

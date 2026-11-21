@@ -108,15 +108,17 @@ export async function recipientTypedSign(
 /**
  * Resolve the BOOTSTRAP_TOKEN value the running app expects.
  *
- * Strategy: read it from inside the running app container's environment.
- * If we can't reach Docker (e.g., tests run outside the host), fall back
- * to the host's .env file.
+ * Strategy: ask the running app container. A token set in the env file is
+ * in the container's environment; one the entrypoint generated (the value was
+ * left empty) is in /data/secrets on the data volume. If we can't reach
+ * Docker (e.g., tests run outside the host), fall back to the host's .env
+ * file.
  */
 export async function resolveBootstrapToken(): Promise<string> {
   if (process.env.BOOTSTRAP_TOKEN) return process.env.BOOTSTRAP_TOKEN;
   try {
     const out = execSync(
-      `docker exec ${APP_CONTAINER} sh -c 'echo $BOOTSTRAP_TOKEN'`,
+      `docker exec ${APP_CONTAINER} sh -c 'if [ -n "$BOOTSTRAP_TOKEN" ]; then echo "$BOOTSTRAP_TOKEN"; else cat "\${SECRETS_DIR:-/data/secrets}/BOOTSTRAP_TOKEN"; fi'`,
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
     ).trim();
     if (out) return out;
