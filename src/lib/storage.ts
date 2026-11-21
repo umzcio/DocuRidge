@@ -349,33 +349,63 @@ export class CanonicalIntegrityError extends CanonicalUnavailableError {
  * bytes the row does not describe.
  */
 export async function readCanonicalPdf(doc: { storagePath: string; sha256: string }): Promise<Buffer> {
-  const env = getEnv();
-  const root = resolve(env.UPLOADS_DIR);
-  const full = resolve(root, doc.storagePath);
-  if (!full.startsWith(root + '/')) {
-    throw new CanonicalUnavailableError('Invalid canonical storage path');
-  }
+  const full = canonicalPdfPath(doc);
   let bytes: Buffer;
   try {
     bytes = await readFile(full);
   } catch {
     throw new CanonicalUnavailableError();
   }
-  if (createHash('sha256').update(bytes).digest('hex') !== doc.sha256) {
+  if ((await sha256InSlices(bytes)) !== doc.sha256) {
     throw new CanonicalIntegrityError();
   }
   return bytes;
 }
 
-export async function readPdfFromStorage(relativePath: string): Promise<Buffer> {
-  const env = getEnv();
-  const root = resolve(env.UPLOADS_DIR);
+/** Bytes hashed between two turns of the event loop (a few milliseconds' work). */
+const HASH_SLICE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * sha256 of bytes already in memory, without holding the event loop for the
+ * whole of a large file: one synchronous digest of a copy at the size cap
+ * kept every other request waiting while it ran.
+ */
+async function sha256InSlices(bytes: Buffer): Promise<string> {
+  const hash = createHash('sha256');
+  for (let at = 0; at < bytes.length; at += HASH_SLICE_BYTES) {
+    if (at > 0) await new Promise<void>((next) => setImmediate(next));
+    hash.update(bytes.subarray(at, at + HASH_SLICE_BYTES));
+  }
+  return hash.digest('hex');
+}
+
+/**
+ * Where a canonical file lives on disk; a path outside the uploads root is
+ * CanonicalUnavailableError. For the routes that stream a stored file
+ * (documents/serve.ts); everything else reads through `readCanonicalPdf`.
+ */
+export function canonicalPdfPath(doc: { storagePath: string }): string {
+  const root = resolve(getEnv().UPLOADS_DIR);
+  const full = resolve(root, doc.storagePath);
+  if (!full.startsWith(root + '/')) {
+    throw new CanonicalUnavailableError('Invalid canonical storage path');
+  }
+  return full;
+}
+
+/** Where an uploaded file lives on disk; throws for a path outside the uploads root. */
+export function uploadedPdfPath(relativePath: string): string {
+  const root = resolve(getEnv().UPLOADS_DIR);
   const full = resolve(root, relativePath);
   // Path-traversal guard.
   if (!full.startsWith(root + '/')) {
     throw new Error('Invalid storage path');
   }
-  return readFile(full);
+  return full;
+}
+
+export async function readPdfFromStorage(relativePath: string): Promise<Buffer> {
+  return readFile(uploadedPdfPath(relativePath));
 }
 
 export interface StagedSealedPdf {
@@ -434,14 +464,22 @@ export async function stageSealedPdf(args: {
   };
 }
 
-export async function readSealedPdf(relativePath: string): Promise<Buffer> {
-  const env = getEnv();
-  const root = resolve(env.SEALED_DIR);
+/** Where a sealed file lives on disk; throws for a path outside the sealed root. */
+export function sealedPdfPath(relativePath: string): string {
+  const root = resolve(getEnv().SEALED_DIR);
   const full = resolve(root, relativePath);
   if (!full.startsWith(root + '/')) {
     throw new Error('Invalid sealed path');
   }
-  return readFile(full);
+  return full;
+}
+
+/**
+ * A sealed file, whole, in memory. Not for a request that serves it: those
+ * stream it through documents/serve.ts, which bounds the reads in flight.
+ */
+export async function readSealedPdf(relativePath: string): Promise<Buffer> {
+  return readFile(sealedPdfPath(relativePath));
 }
 
 /**

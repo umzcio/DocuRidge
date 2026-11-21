@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { loadGatedSigningSession } from '@/lib/signing/session-gate';
-import { canonicalFailureResponse, serveCanonicalDocument } from '@/lib/documents/serve';
+import { documentRefusalResponse, serveCanonicalDocument, storedPdfResponse } from '@/lib/documents/serve';
 
 /**
  * Serve one of the envelope's PDFs for a signing session. Auth: signing token,
@@ -8,6 +8,9 @@ import { canonicalFailureResponse, serveCanonicalDocument } from '@/lib/document
  * code. `?item=<envelope item id>` picks the document; without it, the first.
  * A signer is only ever shown the canonical copy (what the seal starts from),
  * never the uploaded original; if it cannot be shown, nothing is served.
+ * Each request counts against the recipient's `document_read` limit and the
+ * process-wide limit on reads in flight, and the file is streamed, never
+ * held whole (documents/serve.ts).
  * Intentionally separate from the sender-facing sealed-PDF download route.
  */
 export async function GET(
@@ -24,13 +27,10 @@ export async function GET(
     ? session.envelope.items.find((i) => i.id === itemId)
     : session.envelope.items[0];
   if (!item) return new NextResponse('No document', { status: 404 });
-  const served = await serveCanonicalDocument(item.documentFileId);
-  if (!served.ok) return canonicalFailureResponse(served.status);
-  return new NextResponse(new Uint8Array(served.bytes), {
-    status: 200,
-    headers: {
-      'content-type': 'application/pdf',
-      'cache-control': 'private, max-age=60',
-    },
+  const served = await serveCanonicalDocument(item.documentFileId, { key: `sign:${session.recipient.id}` });
+  if (!served.ok) return documentRefusalResponse(served);
+  return storedPdfResponse(served.body, {
+    'content-type': 'application/pdf',
+    'cache-control': 'private, max-age=60',
   });
 }

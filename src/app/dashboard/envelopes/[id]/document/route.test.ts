@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,8 +21,13 @@ const state = vi.hoisted(() => ({
   env: null as Record<string, unknown> | null,
   sealed: null as Record<string, unknown> | null,
   audit: [] as unknown[],
+  /** The `envelope_event` limiter (the ?upload=1 download appends to the chain): its answer, and the calls to it. */
   rateLimit: { allowed: true, retryAfterSeconds: 60 },
   rateLimitKeys: [] as string[],
+  auditFails: false,
+  /** The `document_read` limiter (every stored PDF served): the calls to it, and whether it allows them. */
+  limited: [] as Array<[string, string]>,
+  allowed: true,
 }));
 vi.mock('@/lib/prisma', async () => {
   const { fakeDocumentFileTable } = await import('@/lib/documents/__fixtures__/stored-documents');
@@ -35,6 +40,10 @@ vi.mock('@/lib/prisma', async () => {
 });
 vi.mock('@/lib/ratelimit', () => ({
   checkRateLimit: async (key: string, action: string) => {
+    if (action === 'document_read') {
+      state.limited.push([key, action]);
+      return { allowed: state.allowed, count: 1, limit: 0, retryAfterSeconds: 23 };
+    }
     state.rateLimitKeys.push(`${action} ${key}`);
     return state.rateLimit;
   },
@@ -46,11 +55,13 @@ vi.mock('@/lib/auth/session', () => ({
 vi.mock('@/lib/envelopes/service', () => ({ getEnvelopeForOwner: async () => state.env }));
 vi.mock('@/lib/audit/envelope', () => ({
   recordEnvelopeEvent: async (e: unknown) => {
+    if (state.auditFails) throw new Error('audit chain unavailable');
     state.audit.push(e);
   },
 }));
 
 const { GET } = await import('./route');
+const { documentReadsInFlight } = await import('@/lib/documents/read-gate');
 
 const UNAVAILABLE = "This document can't be shown right now. Contact the sender.";
 const get = (query = '') =>
@@ -66,7 +77,12 @@ beforeEach(() => {
   state.audit.length = 0;
   state.rateLimit = { allowed: true, retryAfterSeconds: 60 };
   state.rateLimitKeys.length = 0;
+  state.auditFails = false;
+  state.limited.length = 0;
+  state.allowed = true;
 });
+// Every response was read to its end, refused or dropped: no read keeps a slot.
+afterEach(() => expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 }));
 afterAll(() => {
   rmSync(uploadsDir, { recursive: true, force: true });
   rmSync(sealedDir, { recursive: true, force: true });
@@ -125,7 +141,9 @@ describe('GET /dashboard/envelopes/[id]/document', () => {
     seedLegacyDocument(state.rows, uploadsDir, 'dfb', refused);
     state.env = envelopeOf('dfa', 'dfb');
 
-    expect((await get('?item=0')).status).toBe(200);
+    const first = await get('?item=0');
+    expect(first.status).toBe(200);
+    await body(first);
     const res = await get('?item=1');
     expect(res.status).toBe(409);
     expect(await res.text()).toBe(UNAVAILABLE);
@@ -136,7 +154,9 @@ describe('GET /dashboard/envelopes/[id]/document', () => {
     seedLegacyDocument(state.rows, uploadsDir, 'df1', original);
     state.env = envelopeOf('df1');
 
-    expect((await get('?upload=1')).status).toBe(200);
+    const served = await get('?upload=1');
+    expect(served.status).toBe(200);
+    await body(served);
     expect(state.rateLimitKeys).toEqual(['envelope_event u1:e1']);
 
     state.rateLimit = { allowed: false, retryAfterSeconds: 17 };
@@ -146,9 +166,13 @@ describe('GET /dashboard/envelopes/[id]/document', () => {
     // Nothing more was recorded, and no file was served.
     expect(state.audit).toHaveLength(1);
     expect((await body(refused)).toString()).toBe('Too many requests');
+    // Refused before the read's own limit: it spent none of `document_read` and took no slot.
+    expect(state.limited).toHaveLength(1);
 
     // The canonical preview appends nothing, so it is not counted.
-    expect((await get()).status).toBe(200);
+    const preview = await get();
+    expect(preview.status).toBe(200);
+    await body(preview);
     expect(state.rateLimitKeys).toHaveLength(2);
   });
 
@@ -156,9 +180,44 @@ describe('GET /dashboard/envelopes/[id]/document', () => {
     const original = await generatedTextFormPdf({ text: 'Alice' });
     seedLegacyDocument(state.rows, uploadsDir, 'df1', original);
     state.env = envelopeOf('df1');
-    expect((await get()).status).toBe(200);
+    const first = await get();
+    expect(first.status).toBe(200);
+    await body(first);
     const row = state.rows.get('df1')!;
     writeFileSync(join(uploadsDir, row.canonicalStoragePath as string), original);
     expect((await get()).status).toBe(409);
+  });
+
+  it.each(['', '?original=1', '?upload=1'])(
+    "counts a request for '%s' against the user's document_read limit and answers 429 past it",
+    async (query) => {
+      // A document of its own: an earlier case changed the stored copy of the form fixture.
+      const drawn = await PDFDocument.create();
+      drawn.addPage([200, 200]).drawText('limits');
+      const original = await drawn.save();
+      seedLegacyDocument(state.rows, uploadsDir, 'df1', original);
+      state.env = envelopeOf('df1');
+      writeFileSync(join(sealedDir, 'sealed.pdf'), original);
+      state.sealed = { documentFile: { storagePath: 'sealed.pdf' } };
+
+      const ok = await get(query);
+      expect(ok.status).toBe(200);
+      expect(ok.headers.get('content-length')).toBe(String((await body(ok)).byteLength));
+      state.allowed = false;
+      const res = await get(query);
+      expect(res.status).toBe(429);
+      expect(res.headers.get('retry-after')).toBe('23');
+      expect(state.limited).toEqual([
+        ['doc:user:u1', 'document_read'],
+        ['doc:user:u1', 'document_read'],
+      ]);
+    },
+  );
+
+  it('an upload download that cannot be recorded is not served and keeps no slot', async () => {
+    seedLegacyDocument(state.rows, uploadsDir, 'df1', await generatedTextFormPdf({ text: 'Alice' }));
+    state.env = envelopeOf('df1');
+    state.auditFails = true;
+    await expect(get('?upload=1')).rejects.toThrow('audit chain unavailable');
   });
 });

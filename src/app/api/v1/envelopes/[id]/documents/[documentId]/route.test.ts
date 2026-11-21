@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,7 +26,7 @@ vi.mock('@/lib/prisma', async () => {
 });
 vi.mock('@/lib/env', () => ({ getEnv: () => ({ UPLOADS_DIR: uploadsDir }) }));
 vi.mock('@/lib/api/guard', () => ({
-  guardApiRequest: async () => ({ ok: true, auth: { token: { orgId: 'orgr', userId: 'u1' } } }),
+  guardApiRequest: async () => ({ ok: true, auth: { token: { id: 'tok1', orgId: 'orgr', userId: 'u1' } } }),
   notFoundJson: (m: string) => NextResponse.json({ error: m }, { status: 404 }),
 }));
 vi.mock('@/lib/api/auth', () => ({ resolveApiActor: async () => ({ userId: 'u1', orgId: 'orgr', role: 'OWNER' }) }));
@@ -46,6 +46,7 @@ vi.mock('@/lib/pdf-worker/runner', async (orig) => {
 
 const { GET } = await import('./route');
 const { runPdfJob, PdfWorkerError } = await import('@/lib/pdf-worker/runner');
+const { documentReadsInFlight } = await import('@/lib/documents/read-gate');
 
 const UNAVAILABLE = "This document can't be shown right now. Contact the sender.";
 const get = (query = '') =>
@@ -66,6 +67,11 @@ beforeEach(() => {
   state.rows.clear();
   state.audit.length = 0;
   vi.mocked(runPdfJob).mockClear();
+});
+afterEach(() => {
+  delete process.env.DOCUMENT_READ_CONCURRENCY;
+  delete process.env.DOCUMENT_READ_QUEUE_MS;
+  expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 });
 });
 afterAll(() => rmSync(uploadsDir, { recursive: true, force: true }));
 
@@ -114,4 +120,28 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
     expect(res.headers.get('retry-after')).toBe('30');
     expect(await res.json()).toEqual({ error: UNAVAILABLE });
   });
+
+  it.each(['', '?original=1'])(
+    "a download of '%s' past the process-wide limit answers 503 with Retry-After and records nothing",
+    async (query) => {
+      process.env.DOCUMENT_READ_CONCURRENCY = '1';
+      process.env.DOCUMENT_READ_QUEUE_MS = '30';
+      seedLegacyDocument(state.rows, uploadsDir, 'df1', await generatedTextFormPdf({ text: 'Alice' }));
+      state.env = envelopeOf('df1');
+
+      const held = await get(query);
+      expect(held.status).toBe(200);
+      const res = await get(query);
+      expect(res.status).toBe(503);
+      expect(res.headers.get('retry-after')).toBe('30');
+      expect(await res.json()).toEqual({ error: UNAVAILABLE });
+      expect(state.audit).toHaveLength(1);
+
+      // The first download's stream holds the slot until it has been read.
+      expect(held.headers.get('content-length')).toBe(String((await held.arrayBuffer()).byteLength));
+      const next = await get(query);
+      expect(next.status).toBe(200);
+      await next.arrayBuffer();
+    },
+  );
 });

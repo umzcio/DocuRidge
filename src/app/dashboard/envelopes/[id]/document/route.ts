@@ -1,8 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth/session';
 import { getEnvelopeForOwner } from '@/lib/envelopes/service';
-import { canonicalFailureResponse, serveCanonicalDocument } from '@/lib/documents/serve';
-import { readPdfFromStorage, readSealedPdf } from '@/lib/storage';
+import {
+  documentRefusalResponse,
+  serveCanonicalDocument,
+  serveStoredPdf,
+  storedPdfResponse,
+} from '@/lib/documents/serve';
 import { prisma } from '@/lib/prisma';
 import { recordEnvelopeEvent } from '@/lib/audit/envelope';
 import { getClientIp } from '@/lib/util';
@@ -18,7 +22,10 @@ import { checkRateLimit } from '@/lib/ratelimit';
  * `variant: 'original'` (ordinary previews are not recorded), so it is
  * rate-limited per user and envelope, and the chain records a fixed number
  * of downloads per user (`REPEAT_BUDGETS`, audit/chain-budget.ts): the file
- * is still served past that number, the event is not added.
+ * is still served past that number, the event is not added. Whichever file
+ * it is, the request also counts against the user's `document_read` limit
+ * and the process-wide limit on reads in flight, and the file is streamed
+ * (documents/serve.ts).
  */
 export async function GET(
   req: NextRequest,
@@ -30,6 +37,8 @@ export async function GET(
   const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
   const env = await getEnvelopeForOwner(ctx, id);
   if (!env) return new NextResponse('Not found', { status: 404 });
+  const reader = { key: `user:${session.user.id}` };
+  const headers = { 'content-type': 'application/pdf', 'cache-control': 'private, max-age=60' };
 
   const wantsOriginal = req.nextUrl.searchParams.get('original') === '1';
   const wantsUpload = req.nextUrl.searchParams.get('upload') === '1';
@@ -39,14 +48,8 @@ export async function GET(
       include: { documentFile: true },
     });
     if (sealed) {
-      const buf = await readSealedPdf(sealed.documentFile.storagePath);
-      return new NextResponse(new Uint8Array(buf), {
-        status: 200,
-        headers: {
-          'content-type': 'application/pdf',
-          'cache-control': 'private, max-age=60',
-        },
-      });
+      const served = await serveStoredPdf('sealed', sealed.documentFile.storagePath, reader);
+      return served.ok ? storedPdfResponse(served.body, headers) : documentRefusalResponse(served);
     }
   }
 
@@ -55,18 +58,25 @@ export async function GET(
   const item = env.items[itemIdx] ?? env.items[0];
   if (!item) return new NextResponse('No document', { status: 404 });
 
-  let body: Buffer;
-  if (wantsUpload) {
-    // Every such download appends `envelope.downloaded` to the envelope's
-    // chain, and any member who can read the envelope can ask for it.
-    const rl = await checkRateLimit(`${session.user.id}:${env.id}`, 'envelope_event');
-    if (!rl.allowed) {
-      return new NextResponse('Too many requests', {
-        status: 429,
-        headers: { 'retry-after': String(rl.retryAfterSeconds) },
-      });
-    }
-    body = await readPdfFromStorage(item.documentFile.storagePath);
+  if (!wantsUpload) {
+    const served = await serveCanonicalDocument(item.documentFileId, reader);
+    return served.ok ? storedPdfResponse(served.body, headers) : documentRefusalResponse(served);
+  }
+  // Every such download appends `envelope.downloaded` to the envelope's
+  // chain, and any member who can read the envelope can ask for it. This
+  // limit comes before the read's own: it is the tighter of the two, so the
+  // request it refuses spends none of the user's `document_read` limit,
+  // waits for no read slot and opens no file.
+  const rl = await checkRateLimit(`${session.user.id}:${env.id}`, 'envelope_event');
+  if (!rl.allowed) {
+    return new NextResponse('Too many requests', {
+      status: 429,
+      headers: { 'retry-after': String(rl.retryAfterSeconds) },
+    });
+  }
+  const served = await serveStoredPdf('upload', item.documentFile.storagePath, reader);
+  if (!served.ok) return documentRefusalResponse(served);
+  try {
     await recordEnvelopeEvent({
       envelopeId: env.id,
       type: 'envelope.downloaded',
@@ -75,16 +85,10 @@ export async function GET(
       ipAddress: getClientIp(req.headers),
       userAgent: req.headers.get('user-agent') ?? 'unknown',
     });
-  } else {
-    const served = await serveCanonicalDocument(item.documentFileId);
-    if (!served.ok) return canonicalFailureResponse(served.status);
-    body = served.bytes;
+  } catch (err) {
+    // Not recorded, so not served; the open file and its slot are given back.
+    served.body.discard();
+    throw err;
   }
-  return new NextResponse(new Uint8Array(body), {
-    status: 200,
-    headers: {
-      'content-type': 'application/pdf',
-      'cache-control': 'private, max-age=60',
-    },
-  });
+  return storedPdfResponse(served.body, headers);
 }

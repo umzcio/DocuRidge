@@ -20,6 +20,8 @@ export type Action =
   /** Builder Save/Send: one canonicalize job per document of the envelope, per user. */
   | 'envelope_create'
   | 'share_view'
+  /** One stored PDF served (canonical copy, upload or sealed file), per signing recipient, user or share link. */
+  | 'document_read'
   /** Dashboard requests that append to an envelope's audit chain (audit JSON, comments), per user and envelope. */
   | 'envelope_event'
   /** Adding a webhook subscription (one name lookup each), per org. */
@@ -40,6 +42,7 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   // sender who saves or sends several small envelopes in a row.
   envelope_create: () => 20,
   share_view: () => getEnv().RL_SHARE_VIEW_PER_MIN,
+  document_read: () => getEnv().RL_DOCUMENT_READ_PER_MIN,
   envelope_event: () => 10,
   // The per-org subscription limit by default (WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG), so an admin can set an org up in one go.
   webhook_create: () => 10,

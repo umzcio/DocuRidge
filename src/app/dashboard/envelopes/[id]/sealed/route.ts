@@ -3,7 +3,7 @@ import { redirectTo } from '@/lib/request-origin';
 import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { authorize } from '@/lib/authz/can';
-import { readSealedPdf } from '@/lib/storage';
+import { documentRefusalResponse, serveStoredPdf, storedPdfResponse } from '@/lib/documents/serve';
 import { recordEnvelopeEvent } from '@/lib/audit/envelope';
 import { childLogger } from '@/lib/logger';
 import { getClientIp } from '@/lib/util';
@@ -26,26 +26,32 @@ export async function GET(
   }
   authorize(ctx, 'envelope:download_sealed', { orgId: env.orgId, createdById: env.createdById });
 
-  const buffer = await readSealedPdf(env.sealed.documentFile.storagePath);
-  await recordEnvelopeEvent({
-    envelopeId: env.id,
-    type: 'envelope.downloaded',
-    actorUserId: ctx.userId,
-    ipAddress: getClientIp(req.headers),
-    userAgent: req.headers.get('user-agent') ?? 'unknown',
-  });
+  // Counted against the user's `document_read` limit and the process-wide
+  // limit on reads in flight, and streamed (documents/serve.ts).
+  const served = await serveStoredPdf('sealed', env.sealed.documentFile.storagePath, { key: `user:${ctx.userId}` });
+  if (!served.ok) return documentRefusalResponse(served);
+  try {
+    await recordEnvelopeEvent({
+      envelopeId: env.id,
+      type: 'envelope.downloaded',
+      actorUserId: ctx.userId,
+      ipAddress: getClientIp(req.headers),
+      userAgent: req.headers.get('user-agent') ?? 'unknown',
+    });
+  } catch (err) {
+    // Not recorded, so not served; the open file and its slot are given back.
+    served.body.discard();
+    throw err;
+  }
   childLogger({ route: 'envelope-sealed-download' }).info(
     { envelopeId: env.id, userId: ctx.userId },
     'sealed PDF downloaded',
   );
 
-  return new NextResponse(new Uint8Array(buffer), {
-    status: 200,
-    headers: {
-      'content-type': 'application/pdf',
-      'content-disposition': `attachment; filename="${escapeFilename(env.title)}.signed.pdf"`,
-      'cache-control': 'private, no-cache, no-store, must-revalidate',
-    },
+  return storedPdfResponse(served.body, {
+    'content-type': 'application/pdf',
+    'content-disposition': `attachment; filename="${escapeFilename(env.title)}.signed.pdf"`,
+    'cache-control': 'private, no-cache, no-store, must-revalidate',
   });
 }
 

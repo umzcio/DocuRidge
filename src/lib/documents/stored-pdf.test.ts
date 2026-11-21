@@ -1,0 +1,203 @@
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtempSync, openSync, rmSync, writeFileSync, writeSync, closeSync, appendFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { admitDocumentRead, documentReadsInFlight } from './read-gate';
+import { STORED_PDF_CHUNK_BYTES, STORED_PDF_STALL_MS, StoredPdfIntegrityError, openStoredPdf } from './stored-pdf';
+
+const dir = mkdtempSync(join(tmpdir(), 'docuridge-stored-pdf-'));
+const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+let n = 0;
+function fileOf(bytes: Uint8Array): string {
+  const path = join(dir, `f${n++}.pdf`);
+  writeFileSync(path, bytes);
+  return path;
+}
+/** Overwrite bytes in place: the same file (inode) an open handle reads. */
+function overwrite(path: string, at: number, bytes: Uint8Array): void {
+  const fd = openSync(path, 'r+');
+  writeSync(fd, bytes, 0, bytes.byteLength, at);
+  closeSync(fd);
+}
+async function readAll(stream: ReadableStream<Uint8Array>): Promise<{ chunks: Uint8Array[]; error: unknown }> {
+  const chunks: Uint8Array[] = [];
+  const reader = stream.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return { chunks, error: null };
+      chunks.push(value);
+    }
+  } catch (error) {
+    return { chunks, error };
+  }
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 });
+});
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+describe('openStoredPdf', () => {
+  it.each([0, 1, STORED_PDF_CHUNK_BYTES, STORED_PDF_CHUNK_BYTES + 1, 1_000_003])(
+    'streams a %d-byte file whole, in chunks no larger than the chunk size, then gives its slot back',
+    async (size) => {
+      const bytes = randomBytes(size);
+      const slot = await admitDocumentRead('k');
+      const body = await openStoredPdf(fileOf(bytes), slot, { sha256: sha256(bytes) });
+      expect(body.size).toBe(size);
+      expect(slot.released).toBe(false);
+      const { chunks, error } = await readAll(body.stream);
+      expect(error).toBeNull();
+      expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
+      expect(chunks.every((c) => c.byteLength <= STORED_PDF_CHUNK_BYTES)).toBe(true);
+      expect(slot.released).toBe(true);
+    },
+  );
+
+  it('reads nothing from the file until the consumer asks', async () => {
+    const bytes = randomBytes(500_000);
+    const path = fileOf(bytes);
+    const slot = await admitDocumentRead('k');
+    // No sha256: nothing reads the file before the stream is pulled.
+    const body = await openStoredPdf(path, slot);
+    overwrite(path, 0, Buffer.from('changed before the first pull'));
+    const { chunks } = await readAll(body.stream);
+    expect(Buffer.concat(chunks).subarray(0, 7).toString()).toBe('changed');
+  });
+
+  it('refuses a file that is not the bytes its record names, serving nothing', async () => {
+    const bytes = randomBytes(200_000);
+    const slot = await admitDocumentRead('k');
+    await expect(openStoredPdf(fileOf(bytes), slot, { sha256: sha256(randomBytes(8)) })).rejects.toBeInstanceOf(
+      StoredPdfIntegrityError,
+    );
+    // The slot stays the caller's to release when opening fails.
+    expect(slot.released).toBe(false);
+    slot.release();
+  });
+
+  it('refuses a file with bytes after the ones that hash to its record', async () => {
+    const bytes = randomBytes(1000);
+    const path = fileOf(bytes);
+    const slot = await admitDocumentRead('k');
+    const body = await openStoredPdf(path, slot, { sha256: sha256(bytes) });
+    body.discard();
+    // The same prefix with more appended is another file.
+    const longer = fileOf(Buffer.concat([bytes, Buffer.from('x')]));
+    const slot2 = await admitDocumentRead('k');
+    const size1000 = { sha256: sha256(bytes) };
+    await expect(openStoredPdf(longer, slot2, size1000)).rejects.toBeInstanceOf(StoredPdfIntegrityError);
+    slot2.release();
+  });
+
+  it('rejects for a missing file and leaves the slot to the caller', async () => {
+    const slot = await admitDocumentRead('k');
+    await expect(openStoredPdf(join(dir, 'missing.pdf'), slot)).rejects.toMatchObject({ code: 'ENOENT' });
+    slot.release();
+  });
+
+  it.each([
+    ['at its start', 0],
+    ['in its last chunk', 5 * STORED_PDF_CHUNK_BYTES + 10],
+  ])('bytes changed %s after the check never arrive as a whole response', async (_where, at) => {
+    const bytes = randomBytes(5 * STORED_PDF_CHUNK_BYTES + 100);
+    const path = fileOf(bytes);
+    const slot = await admitDocumentRead('k');
+    const changed = vi.fn();
+    const body = await openStoredPdf(path, slot, { sha256: sha256(bytes), onIntegrityFailure: changed });
+    overwrite(path, at, Buffer.from('forged'));
+
+    const { chunks, error } = await readAll(body.stream);
+    expect(error).toBeInstanceOf(StoredPdfIntegrityError);
+    // The stream failed with the last chunk unsent: fewer bytes than the declared length.
+    expect(Buffer.concat(chunks).byteLength).toBe(5 * STORED_PDF_CHUNK_BYTES);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(slot.released).toBe(true);
+  });
+
+  it('a file cut short after the check fails the stream', async () => {
+    const bytes = randomBytes(3 * STORED_PDF_CHUNK_BYTES);
+    const path = fileOf(bytes);
+    const slot = await admitDocumentRead('k');
+    const body = await openStoredPdf(path, slot, { sha256: sha256(bytes) });
+    writeFileSync(path, bytes.subarray(0, STORED_PDF_CHUNK_BYTES));
+    const { chunks, error } = await readAll(body.stream);
+    expect(error).toBeInstanceOf(StoredPdfIntegrityError);
+    expect(Buffer.concat(chunks).byteLength).toBe(STORED_PDF_CHUNK_BYTES);
+  });
+
+  it('a file that grows after the check is served only up to the bytes that were checked', async () => {
+    const bytes = randomBytes(STORED_PDF_CHUNK_BYTES + 5);
+    const path = fileOf(bytes);
+    const slot = await admitDocumentRead('k');
+    const body = await openStoredPdf(path, slot, { sha256: sha256(bytes) });
+    appendFileSync(path, 'appended');
+    const { chunks, error } = await readAll(body.stream);
+    expect(error).toBeNull();
+    expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
+  });
+
+  it('cancelling or discarding the body closes it and gives the slot back', async () => {
+    const bytes = randomBytes(300_000);
+    const cancelled = await admitDocumentRead('k');
+    const a = await openStoredPdf(fileOf(bytes), cancelled, { sha256: sha256(bytes) });
+    const reader = a.stream.getReader();
+    await reader.read();
+    await reader.cancel();
+    expect(cancelled.released).toBe(true);
+
+    const discarded = await admitDocumentRead('k');
+    const b = await openStoredPdf(fileOf(bytes), discarded);
+    b.discard();
+    b.discard();
+    expect(discarded.released).toBe(true);
+    expect((await readAll(b.stream)).error).toBeInstanceOf(Error);
+  });
+
+  it('a consumer that stops reading loses the stream and its slot', async () => {
+    const bytes = randomBytes(300_000);
+    const slot = await admitDocumentRead('k');
+    const body = await openStoredPdf(fileOf(bytes), slot, { sha256: sha256(bytes) });
+    const reader = body.stream.getReader();
+    await reader.read();
+    vi.useFakeTimers();
+    // The timer armed by the last pull is a real one; a pull under fake timers arms the one advanced here.
+    await reader.read();
+    vi.advanceTimersByTime(STORED_PDF_STALL_MS);
+    vi.useRealTimers();
+    expect(slot.released).toBe(true);
+    await expect(reader.read()).rejects.toThrow('not read in time');
+  });
+
+  it('a body whose slot is released from outside (its time ran out) fails for its consumer', async () => {
+    const bytes = randomBytes(300_000);
+    const slot = await admitDocumentRead('k');
+    const body = await openStoredPdf(fileOf(bytes), slot, { sha256: sha256(bytes) });
+    const reader = body.stream.getReader();
+    await reader.read();
+    slot.release();
+    await expect(reader.read()).rejects.toThrow('not read in time');
+  });
+
+  it('many large bodies open at once hold a chunk each, not their files', async () => {
+    const bytes = randomBytes(48 * 1024 * 1024);
+    const path = fileOf(bytes);
+    const expected = { sha256: sha256(bytes) };
+    globalThis.gc?.();
+    const before = process.memoryUsage();
+    const bodies = [];
+    for (let i = 0; i < 12; i++) {
+      bodies.push(await openStoredPdf(path, await admitDocumentRead(`k${i}`), expected));
+    }
+    const readers = bodies.map((b) => b.stream.getReader());
+    for (const reader of readers) expect((await reader.read()).value!.byteLength).toBe(STORED_PDF_CHUNK_BYTES);
+    const after = process.memoryUsage();
+    // Read whole, twelve copies are 576 MiB. Streamed, they are twelve chunks and a hash buffer.
+    const grown = after.arrayBuffers + after.external - (before.arrayBuffers + before.external);
+    expect(grown).toBeLessThan(16 * 1024 * 1024);
+    await Promise.all(readers.map((r) => r.cancel()));
+  });
+});

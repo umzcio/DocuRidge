@@ -148,6 +148,13 @@ const Schema = z.object({
   RL_PASSWORD_RESET_PER_MIN: z.coerce.number().int().positive().default(3),
   RL_SIGNING_TOKEN_PER_MIN: z.coerce.number().int().positive().default(30),
   RL_SHARE_VIEW_PER_MIN: z.coerce.number().int().positive().default(20),
+  /**
+   * Stored PDFs served per minute to one signing recipient, signed-in user or
+   * share link (API tokens have their own limit). A signing page fetches each
+   * document of its envelope once per load, at most PDF_MAX_ENVELOPE_ITEMS
+   * (25), so the default leaves room for several reloads of a full envelope.
+   */
+  RL_DOCUMENT_READ_PER_MIN: z.coerce.number().int().positive().default(120),
 
   /**
    * Minutes during which repeat views of the same share link update the view
@@ -253,6 +260,14 @@ const Schema = z.object({
   PDF_WORKER_QUEUE_MS: z.coerce.number().int().positive().default(30000),
   PDF_JOB_TIMEOUT_UPLOAD_MS: z.coerce.number().int().positive().default(30000),
   PDF_JOB_TIMEOUT_SEAL_MS: z.coerce.number().int().positive().default(60000),
+  /**
+   * Serving stored PDFs (src/lib/documents/read-gate.ts): at most
+   * DOCUMENT_READ_CONCURRENCY responses stream a stored file at once, and a
+   * request waits at most DOCUMENT_READ_QUEUE_MS for its turn before it is
+   * answered 503. Read directly by the gate on every request.
+   */
+  DOCUMENT_READ_CONCURRENCY: z.coerce.number().int().positive().default(32),
+  DOCUMENT_READ_QUEUE_MS: z.coerce.number().int().positive().default(15000),
 });
 
 export type Env = z.infer<typeof Schema>;

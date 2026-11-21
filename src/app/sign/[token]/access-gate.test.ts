@@ -55,7 +55,8 @@ vi.mock('@/lib/storage', () => ({
 }));
 vi.mock('@/lib/documents/serve', () => ({
   serveCanonicalDocument: mocks.serveCanonicalDocument,
-  canonicalFailureResponse: () => new Response('unavailable', { status: 409 }),
+  documentRefusalResponse: () => new Response('unavailable', { status: 409 }),
+  storedPdfResponse: (body: { stream: ReadableStream<Uint8Array> }) => new Response(body.stream, { status: 200 }),
   documentsUnavailableMessage: async () => null,
 }));
 vi.mock('@/lib/mail', () => ({ mayMailRecipient: () => true }));
@@ -187,7 +188,11 @@ beforeEach(() => {
     filename: 'a.pdf', mimeType: 'application/pdf', sizeBytes: 3, sha256: 'ab', relativePath: 'x',
     commit: vi.fn(), discard: vi.fn(),
   });
-  mocks.serveCanonicalDocument.mockResolvedValue({ ok: true, bytes: Buffer.from('%PDF-1.7'), sha256: 'c' });
+  mocks.serveCanonicalDocument.mockResolvedValue({
+    ok: true,
+    body: { size: 8, stream: new Response('%PDF-1.7').body, discard: () => undefined },
+    sha256: 'c',
+  });
 });
 
 describe.each(paths)('$name with a code-protected recipient', ({ call, effect }) => {
@@ -249,12 +254,12 @@ describe('document route', () => {
 
     it('serves the document named by ?item', async () => {
       expect((await get('?item=item-b')).status).toBe(200);
-      expect(mocks.serveCanonicalDocument).toHaveBeenCalledWith('file-b');
+      expect(mocks.serveCanonicalDocument).toHaveBeenCalledWith('file-b', { key: 'sign:r1' });
     });
 
     it('serves the first document without ?item', async () => {
       expect((await get()).status).toBe(200);
-      expect(mocks.serveCanonicalDocument).toHaveBeenCalledWith('file-a');
+      expect(mocks.serveCanonicalDocument).toHaveBeenCalledWith('file-a', { key: 'sign:r1' });
     });
 
     it('answers 404 for an item outside the envelope', async () => {

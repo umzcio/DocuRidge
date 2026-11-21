@@ -516,6 +516,24 @@ describe('saveUploadedPdf canonical copy', () => {
     await expect(readCanonicalPdf(doc)).rejects.toBeInstanceOf(CanonicalIntegrityError);
   });
 
+  it('readCanonicalPdf hashes a large copy in slices, giving way to other work, and still checks every byte', async () => {
+    // Larger than one slice (4 MiB), and not a whole number of them.
+    const bytes = Buffer.alloc(9 * MiB + 17, 7);
+    const written = await writeCanonicalPdf({ orgId: 'org8', bytes });
+    const doc = { storagePath: written.relativePath, sha256: written.sha256 };
+    let turns = 0;
+    const ticking = setInterval(() => turns++, 0);
+    const read = await readCanonicalPdf(doc);
+    clearInterval(ticking);
+    expect(read.equals(bytes)).toBe(true);
+    expect(turns).toBeGreaterThan(0);
+
+    // One changed byte in the last slice is another file.
+    bytes[bytes.length - 1] = 8;
+    writeFileSync(join(uploadsDir, doc.storagePath), bytes);
+    await expect(readCanonicalPdf(doc)).rejects.toBeInstanceOf(CanonicalIntegrityError);
+  });
+
   it('readCanonicalPdf refuses a missing file and a path outside the uploads root', async () => {
     await expect(readCanonicalPdf({ storagePath: `org9/canonical/${'0'.repeat(64)}.pdf`, sha256: '0'.repeat(64) }))
       .rejects.toBeInstanceOf(CanonicalUnavailableError);

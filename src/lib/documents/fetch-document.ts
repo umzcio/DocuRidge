@@ -1,8 +1,9 @@
 /**
  * Fetch a document's bytes for a viewer in the browser, turning every failure
  * into text fit to show: a 409's own fixed body ("can't be shown right now"),
- * a 503 waited out per its Retry-After a few times and then a fixed "busy"
- * text, and anything else a fixed "couldn't be loaded" text. A bare status
+ * a 503 (busy) or 429 (this viewer's per-minute limit) waited out per its
+ * Retry-After a few times and then a fixed "busy" text, and anything else a
+ * fixed "couldn't be loaded" text. A bare status
  * code is never the message. Client-safe: no server imports.
  */
 import {
@@ -56,7 +57,7 @@ export async function fetchDocumentBytes(url: string, options: DocumentFetchOpti
       const body = await res.text().catch(() => '');
       return { ok: false, message: conflictMessage(body) };
     }
-    if (res.status === 503) {
+    if (res.status === 503 || res.status === 429) {
       if (attempt >= maxTries) return { ok: false, message: CANONICAL_BUSY_MESSAGE };
       await sleep(retryAfterSeconds(res, ceiling) * 1000);
       continue;

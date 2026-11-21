@@ -1,24 +1,63 @@
 /**
- * Serving a pre-seal document: the canonical copy, never the upload. Shared by
- * every route that shows or hands out a document before it is sealed, and by
- * the signing submission, so they map the same failures to the same answers.
+ * Serving a stored PDF. Before the seal that is the canonical copy, never
+ * the upload (except to the sender who asks for the upload by name);
+ * afterwards the sealed file. Shared by every route that shows or hands out
+ * a stored PDF, and by the signing submission, so they map the same failures
+ * to the same answers and spend the same bounded memory:
+ *
+ *   - each read counts against its caller's per-minute limit
+ *     (`document_read`), then waits for a slot in the process-wide limit on
+ *     reads in flight (read-gate.ts);
+ *   - the file is streamed from disk a chunk at a time, never read whole
+ *     (stored-pdf.ts);
+ *   - a canonical copy is served only if it hashes to the sha256 its row
+ *     records.
  */
 
 import { CanonicalRefusedError, ensureCanonicalDocument } from '../pdf/canonical-source';
 import { QpdfMissingError } from '../pdf/decrypt';
 import { PdfWorkerError } from '../pdf-worker/runner';
 import { childLogger } from '../logger';
-import { CanonicalIntegrityError, CanonicalUnavailableError, readCanonicalPdf } from '../storage';
+import { prisma } from '../prisma';
+import { checkRateLimit } from '../ratelimit';
+import {
+  CanonicalIntegrityError,
+  CanonicalUnavailableError,
+  canonicalPdfPath,
+  sealedPdfPath,
+  uploadedPdfPath,
+} from '../storage';
 import { CANONICAL_BUSY_MESSAGE, CANONICAL_UNAVAILABLE_MESSAGE } from './messages';
+import { DocumentReadBusyError, admitDocumentRead, withDocumentMake, type DocumentReadSlot } from './read-gate';
+import { StoredPdfIntegrityError, openStoredPdf, type StoredPdfBody } from './stored-pdf';
 
 export { CANONICAL_BUSY_MESSAGE, CANONICAL_UNAVAILABLE_MESSAGE };
 export const CANONICAL_RETRY_AFTER_SECONDS = 30;
+export const DOCUMENT_READ_LIMITED_MESSAGE = 'Too many requests. Try again shortly.';
 
 const log = childLogger({ module: 'documents-serve' });
 
-export type CanonicalServe =
-  | { ok: true; bytes: Buffer; sha256: string }
-  | { ok: false; status: 409 | 503 };
+/**
+ * Who is reading, for the per-caller limits: `sign:<recipient id>`,
+ * `user:<user id>`, `share:<share id>` or `api:<token id>`. `limited` says a
+ * per-minute limit on this caller was already counted for this request (the
+ * API guard's), so `document_read` is not counted on top of it.
+ */
+export interface DocumentReader {
+  key: string;
+  limited?: boolean;
+}
+
+/** Why a stored PDF is not served: 409 cannot be shown, 429 over the caller's limit, 503 busy. */
+export interface DocumentRefusal {
+  ok: false;
+  status: 409 | 429 | 503;
+  /** For Retry-After on a 429 or 503. */
+  retryAfterSeconds?: number;
+}
+
+export type StoredServe = { ok: true; body: StoredPdfBody } | DocumentRefusal;
+export type CanonicalServe = { ok: true; body: StoredPdfBody; sha256: string } | DocumentRefusal;
 
 /**
  * The answer for a failure to produce or read a canonical copy: 409 when this
@@ -41,20 +80,95 @@ export function canonicalFailureStatus(err: unknown, documentFileId: string): 40
 }
 
 /**
- * The canonical bytes of a stored document, or the status to answer with
- * (`canonicalFailureStatus`). Other errors propagate. It never falls back to
- * the original bytes.
+ * Count the read against its caller and wait for a slot, then run `open`
+ * holding it. The slot passes to the body `open` returns; when `open` throws
+ * it is given back here.
  */
-export async function serveCanonicalDocument(documentFileId: string): Promise<CanonicalServe> {
+async function admitted<T extends { body: StoredPdfBody }>(
+  reader: DocumentReader,
+  open: (slot: DocumentReadSlot) => Promise<T>,
+): Promise<({ ok: true } & T) | DocumentRefusal> {
+  if (!reader.limited) {
+    const limit = await checkRateLimit(`doc:${reader.key}`, 'document_read');
+    if (!limit.allowed) return { ok: false, status: 429, retryAfterSeconds: limit.retryAfterSeconds };
+  }
+  let slot: DocumentReadSlot;
   try {
-    const canonical = await ensureCanonicalDocument(documentFileId);
-    const bytes = await readCanonicalPdf(canonical);
-    return { ok: true, bytes, sha256: canonical.sha256 };
+    slot = await admitDocumentRead(reader.key);
+  } catch (err) {
+    if (!(err instanceof DocumentReadBusyError)) throw err;
+    return { ok: false, status: 503, retryAfterSeconds: CANONICAL_RETRY_AFTER_SECONDS };
+  }
+  try {
+    return { ok: true, ...(await open(slot)) };
+  } catch (err) {
+    slot.release();
+    throw err;
+  }
+}
+
+/**
+ * `ensureCanonicalDocument`, with the rare making of a missing copy (a row
+ * from before canonical copies existed) held to a few at a time: each one
+ * reads the upload into memory and waits for a worker job, and a burst of
+ * requests for such a document would otherwise each hold an upload while
+ * they queue for the worker.
+ */
+async function canonicalOf(documentFileId: string) {
+  const row = await prisma.documentFile.findUnique({
+    where: { id: documentFileId },
+    select: { canonicalSha256: true, canonicalRefusal: true },
+  });
+  if (!row || row.canonicalSha256 !== null || row.canonicalRefusal !== null) {
+    return ensureCanonicalDocument(documentFileId);
+  }
+  // Those that waited find the row settled by the one before them.
+  return withDocumentMake(() => ensureCanonicalDocument(documentFileId));
+}
+
+/**
+ * The canonical copy of a stored document as a response body, or the status
+ * to answer with (`canonicalFailureStatus`, 429 or 503 from admission). Other
+ * errors propagate. It never falls back to the original bytes, and serves
+ * only bytes that hash to the sha256 the row records.
+ */
+export async function serveCanonicalDocument(documentFileId: string, reader: DocumentReader): Promise<CanonicalServe> {
+  try {
+    return await admitted(reader, async (slot) => {
+      const canonical = await canonicalOf(documentFileId);
+      const path = canonicalPdfPath(canonical);
+      const changed = () => log.error({ documentFileId }, 'canonical copy does not match its record');
+      let body: StoredPdfBody;
+      try {
+        body = await openStoredPdf(path, slot, { sha256: canonical.sha256, onIntegrityFailure: changed });
+      } catch (err) {
+        if (err instanceof StoredPdfIntegrityError) throw new CanonicalIntegrityError();
+        // Missing or unreadable; the file system's text (which names paths) goes no further.
+        throw new CanonicalUnavailableError();
+      }
+      return { body, sha256: canonical.sha256 };
+    });
   } catch (err) {
     const status = canonicalFailureStatus(err, documentFileId);
     if (status === null) throw err;
-    return { ok: false, status };
+    return status === 503 ? { ok: false, status, retryAfterSeconds: CANONICAL_RETRY_AFTER_SECONDS } : { ok: false, status };
   }
+}
+
+/**
+ * A sealed file (`sealed`, under SEALED_DIR) or an upload as it was stored
+ * (`upload`, under UPLOADS_DIR) as a response body, admitted and streamed
+ * like a canonical copy. A missing file or a path outside its root throws,
+ * as reading it whole did.
+ */
+export async function serveStoredPdf(
+  kind: 'sealed' | 'upload',
+  relativePath: string,
+  reader: DocumentReader,
+): Promise<StoredServe> {
+  return admitted(reader, async (slot) => ({
+    body: await openStoredPdf(kind === 'sealed' ? sealedPdfPath(relativePath) : uploadedPdfPath(relativePath), slot),
+  }));
 }
 
 /**
@@ -77,10 +191,15 @@ export async function documentsUnavailableMessage(documentFileIds: readonly stri
   return null;
 }
 
-/** The plain-text response for a failed `serveCanonicalDocument`. */
-export function canonicalFailureResponse(status: 409 | 503): Response {
-  return new Response(CANONICAL_UNAVAILABLE_MESSAGE, {
-    status,
-    headers: status === 503 ? { 'retry-after': String(CANONICAL_RETRY_AFTER_SECONDS) } : undefined,
+/** The 200 response that streams `body`, with its length declared. */
+export function storedPdfResponse(body: StoredPdfBody, headers: Record<string, string>): Response {
+  return new Response(body.stream, { status: 200, headers: { ...headers, 'content-length': String(body.size) } });
+}
+
+/** The plain-text response for a refused `serveCanonicalDocument` or `serveStoredPdf`. */
+export function documentRefusalResponse(refusal: DocumentRefusal): Response {
+  return new Response(refusal.status === 429 ? DOCUMENT_READ_LIMITED_MESSAGE : CANONICAL_UNAVAILABLE_MESSAGE, {
+    status: refusal.status,
+    headers: refusal.retryAfterSeconds ? { 'retry-after': String(refusal.retryAfterSeconds) } : undefined,
   });
 }

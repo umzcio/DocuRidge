@@ -1,13 +1,15 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { readSealedPdf } from '@/lib/storage';
+import { documentRefusalResponse, serveStoredPdf, storedPdfResponse } from '@/lib/documents/serve';
 
 export const dynamic = 'force-dynamic';
 
 /**
  * Public sealed-PDF download route gated by the share token. Mirrors
  * /share/[token]/page.tsx's checks (token exists, not expired, not
- * revoked, envelope completed) and serves the sealed PDF stream.
+ * revoked, envelope completed) and serves the sealed PDF stream. Each
+ * download counts against the link's `document_read` limit and the
+ * process-wide limit on reads in flight (documents/serve.ts).
  */
 export async function GET(
   _req: Request,
@@ -31,15 +33,13 @@ export async function GET(
   const sealed = share.envelope.sealed;
   if (!sealed) return new NextResponse('Not sealed', { status: 404 });
 
-  const buf = await readSealedPdf(sealed.documentFile.storagePath);
+  const served = await serveStoredPdf('sealed', sealed.documentFile.storagePath, { key: `share:${share.id}` });
+  if (!served.ok) return documentRefusalResponse(served);
   // Suggest a friendly filename to clients without leaking the envelope id.
   const filename = `${share.envelope.title.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 80) || 'document'}.pdf`;
-  return new NextResponse(new Uint8Array(buf), {
-    status: 200,
-    headers: {
-      'content-type': 'application/pdf',
-      'content-disposition': `attachment; filename="${filename}"`,
-      'cache-control': 'private, max-age=30',
-    },
+  return storedPdfResponse(served.body, {
+    'content-type': 'application/pdf',
+    'content-disposition': `attachment; filename="${filename}"`,
+    'cache-control': 'private, max-age=30',
   });
 }

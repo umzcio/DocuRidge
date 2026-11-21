@@ -107,7 +107,7 @@ Upload PDFs --> Place Fields --> Send Envelope --> Recipient Signs --> Seal & Ve
 - **Org-scoped multi-tenancy** with `ADMIN` / `SENDER` / `VIEWER` roles
 - **Centralized `can(user, action, resource)`**: the only authorization surface in the app — every endpoint, every action, every resource passes through it
 - **Strategy-swap auth**: SSO (SAML / OIDC / CAS / Shibboleth) is plug-in work, not a rewrite — the auth layer is designed for the swap
-- **Rate limiting** on `/login`, `/register`, `/password-reset`, signing-token endpoints — in-process token bucket, documented upgrade path to Redis
+- **Rate limiting** on `/login`, `/register`, `/password-reset`, signing-token endpoints and document downloads (which are also streamed, with a process-wide limit on reads in flight) — in-process token bucket, documented upgrade path to Redis
 
 ### Accessibility & Polish
 - **WCAG 2.1 AA verified**, axe-core run in Playwright

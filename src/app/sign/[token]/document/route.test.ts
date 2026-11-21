@@ -1,5 +1,6 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NextRequest } from 'next/server';
@@ -7,6 +8,7 @@ import { PDFDocument, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
 import { generatedTextFormPdf } from '@/lib/pdf/__fixtures__/hostile-form-pdf';
 import { opaqueSquareOverText } from '@/lib/pdf/__fixtures__/policy-pdfs';
 import {
+  ORG,
   seedLegacyDocument,
   sha256,
   storeCanonicalCopy,
@@ -20,7 +22,19 @@ import {
  */
 
 const uploadsDir = mkdtempSync(join(tmpdir(), 'docuridge-sign-doc-route-'));
-const state = vi.hoisted(() => ({ rows: new Map<string, Row>(), session: { ok: true } as Record<string, unknown> }));
+const state = vi.hoisted(() => ({
+  rows: new Map<string, Row>(),
+  session: { ok: true } as Record<string, unknown>,
+  /** Calls to checkRateLimit, and how many of them the limiter allows. */
+  limited: [] as Array<[string, string]>,
+  allowance: Infinity,
+}));
+vi.mock('@/lib/ratelimit', () => ({
+  checkRateLimit: async (key: string, action: string) => {
+    state.limited.push([key, action]);
+    return { allowed: state.limited.length <= state.allowance, count: state.limited.length, limit: 0, retryAfterSeconds: 17 };
+  },
+}));
 vi.mock('@/lib/prisma', async () => {
   const { fakeDocumentFileTable } = await import('@/lib/documents/__fixtures__/stored-documents');
   return { prisma: { documentFile: fakeDocumentFileTable(state.rows) } };
@@ -34,6 +48,7 @@ vi.mock('@/lib/pdf-worker/runner', async (orig) => {
 
 const { GET } = await import('./route');
 const { runPdfJob, PdfWorkerError } = await import('@/lib/pdf-worker/runner');
+const { documentReadsInFlight } = await import('@/lib/documents/read-gate');
 
 const UNAVAILABLE = "This document can't be shown right now. Contact the sender.";
 
@@ -46,6 +61,7 @@ async function pdf(label: string): Promise<Uint8Array> {
 function sessionFor(...documentFileIds: string[]) {
   return {
     ok: true,
+    recipient: { id: 'r1' },
     envelope: {
       items: documentFileIds.map((documentFileId, i) => ({
         id: `item${i}`,
@@ -59,10 +75,38 @@ function sessionFor(...documentFileIds: string[]) {
 const get = (query = '') =>
   GET(new NextRequest(`http://localhost/sign/tok/document${query}`), { params: Promise.resolve({ token: 'tok' }) });
 
+/**
+ * A stored document whose canonical copy is `bytes` as they are (no PDF is
+ * parsed on the way out, so any bytes do): for copies larger than a fixture
+ * PDF, without running the canonicalizer on them.
+ */
+function seedCanonicalBytes(id: string, bytes: Uint8Array): Row {
+  const row = seedLegacyDocument(state.rows, uploadsDir, id, new TextEncoder().encode(`%PDF-1.7 ${id}`));
+  const hash = sha256(bytes);
+  mkdirSync(join(uploadsDir, ORG, 'canonical'), { recursive: true });
+  writeFileSync(join(uploadsDir, ORG, 'canonical', `${hash}.pdf`), bytes);
+  Object.assign(row, {
+    canonicalStoragePath: `${ORG}/canonical/${hash}.pdf`,
+    canonicalSha256: hash,
+    canonicalVersion: 1,
+    canonicalPageCount: 1,
+    canonicalSealCost: { pages: 1, objects: 1, bytes: bytes.byteLength },
+  });
+  return row;
+}
+
 beforeEach(() => {
   state.rows.clear();
   state.session = { ok: true };
+  state.limited.length = 0;
+  state.allowance = Infinity;
   vi.mocked(runPdfJob).mockClear();
+});
+afterEach(() => {
+  delete process.env.DOCUMENT_READ_CONCURRENCY;
+  delete process.env.DOCUMENT_READ_QUEUE_MS;
+  // Every response was read to its end, refused or cancelled: no read keeps a slot.
+  expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 });
 });
 afterAll(() => rmSync(uploadsDir, { recursive: true, force: true }));
 
@@ -164,5 +208,84 @@ describe('GET /sign/[token]/document', () => {
       if (object instanceof PDFRawStream) streams += Buffer.from(decodePDFRawStream(object).decode()).toString('latin1');
     }
     expect(streams).not.toContain('Alice');
+  });
+
+  it('streams a large copy in small chunks with its length declared, never as one buffer', async () => {
+    const bytes = randomBytes(3 * 1024 * 1024 + 123);
+    const row = seedCanonicalBytes('big', bytes);
+    state.session = sessionFor('big');
+
+    const res = await get();
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-length')).toBe(String(bytes.byteLength));
+    const chunks: Uint8Array[] = [];
+    for (const reader = res.body!.getReader(); ; ) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+    }
+    expect(chunks.length).toBeGreaterThan(40);
+    expect(Math.max(...chunks.map((c) => c.byteLength))).toBeLessThanOrEqual(64 * 1024);
+    expect(sha256(Buffer.concat(chunks))).toBe(row.canonicalSha256);
+  });
+
+  it("counts each request against the recipient's document_read limit and answers 429 past it", async () => {
+    seedCanonicalBytes('df1', randomBytes(1000));
+    state.session = sessionFor('df1');
+    state.allowance = 2;
+
+    for (let i = 0; i < 2; i++) {
+      const ok = await get();
+      expect(ok.status).toBe(200);
+      await ok.arrayBuffer();
+    }
+    const res = await get();
+    expect(res.status).toBe(429);
+    expect(res.headers.get('retry-after')).toBe('17');
+    expect(await res.text()).toBe('Too many requests. Try again shortly.');
+    expect(state.limited).toEqual(Array.from({ length: 3 }, () => ['doc:sign:r1', 'document_read']));
+  });
+
+  it('a request that is not for a document of the session is not counted or admitted', async () => {
+    state.session = { ok: false };
+    expect((await get()).status).toBe(403);
+    expect(state.limited).toEqual([]);
+  });
+
+  it('a burst is admitted up to the process-wide limit; the rest answer 503 until a read ends', async () => {
+    process.env.DOCUMENT_READ_CONCURRENCY = '2';
+    process.env.DOCUMENT_READ_QUEUE_MS = '40';
+    seedCanonicalBytes('df1', randomBytes(300_000));
+    state.session = sessionFor('df1');
+
+    const burst = await Promise.all(Array.from({ length: 7 }, () => get()));
+    const admitted = burst.filter((r) => r.status === 200);
+    const refused = burst.filter((r) => r.status === 503);
+    expect(admitted).toHaveLength(2);
+    expect(refused).toHaveLength(5);
+    expect(refused[0]!.headers.get('retry-after')).toBe('30');
+    expect(documentReadsInFlight().active).toBe(2);
+
+    // A read that ends, read through or abandoned, frees its slot for the next.
+    await admitted[0]!.arrayBuffer();
+    await admitted[1]!.body!.cancel();
+    const next = await get();
+    expect(next.status).toBe(200);
+    await next.arrayBuffer();
+  });
+
+  it('a signer loading a full envelope at once is served every document', async () => {
+    const rows = Array.from({ length: 25 }, (_, i) => seedCanonicalBytes(`d${i}`, randomBytes(50_000 + i)));
+    state.session = sessionFor(...rows.map((r) => r.id));
+
+    // 25 requests at once (PDF_MAX_ENVELOPE_ITEMS), as a browser over HTTP/2 sends them.
+    const hashes = await Promise.all(
+      rows.map(async (_, i) => {
+        const res = await get(`?item=item${i}`);
+        expect(res.status).toBe(200);
+        return sha256(Buffer.from(await res.arrayBuffer()));
+      }),
+    );
+    expect(hashes).toEqual(rows.map((r) => r.canonicalSha256));
   });
 });
