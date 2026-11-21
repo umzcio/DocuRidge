@@ -1559,6 +1559,23 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
     expect((err as Error).message).not.toMatch(/re-saved|printed-to-PDF|child text/i);
   });
 
+  it('records a stored image the seal cannot embed by name, and tells the sender to void and send a clone', async () => {
+    vi.mocked(buildSealedEnvelope).mockRejectedValue(new PdfComplexityError('seal_image_unreadable', 'child text'));
+    await completeRecipientSigning(submit());
+
+    expect(db.state.audit.find((e) => e.type === 'envelope.seal_failed')?.data).toEqual({
+      stage: 'build',
+      reason: 'pdf_too_complex',
+      limit: 'seal_image_unreadable',
+      message: 'A signature, drawing or stamp image stored on this envelope is damaged or in a form the sealed document cannot show',
+    });
+    const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
+    expect((err as Error).message).toBe(
+      'The final document could not be sealed: A signature, drawing or stamp image stored on this envelope is damaged or in a form the sealed document cannot show. Retrying will not help. Void the envelope, clone it and send the copy, so the image is drawn or uploaded again.',
+    );
+    expect((err as Error).message).not.toMatch(/try again in a minute|administrator|child text/i);
+  });
+
   it('refuses a retry from a sender who does not own the envelope', async () => {
     vi.mocked(persistSealedEnvelope).mockRejectedValueOnce(new Error('disk full'));
     await completeRecipientSigning(submit());

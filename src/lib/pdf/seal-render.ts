@@ -21,7 +21,14 @@ import {
   PDFArray, PDFDict, PDFDocument, PDFName, PDFStream, StandardFonts, endPath, rgb, type PDFFont, type PDFPage,
 } from 'pdf-lib';
 import type { PdfJobContext } from '../pdf-worker/protocol';
-import { assertSealImagePixels, embedCachedImage, sealImageSet, type ImageEmbedCache } from '../signing/signature-image';
+import {
+  assertSealImagePixels,
+  embedCachedImage,
+  sealImageSet,
+  sealImageUses,
+  type ImageEmbedCache,
+} from '../signing/signature-image';
+import { assertSealImagesEmbeddable } from '../signing/png-decode-check';
 import { checkPdfStructure } from '../verify/pdf-structure';
 import {
   CURRENT_SEALED_CONTENT_DIGEST_VERSION,
@@ -199,6 +206,11 @@ export async function renderSealedEnvelope(
   // bounded as at upload and send, checked before each document is copied.
   assertEnvelopeItemCount(input.items.length);
   assertSealImagePixels(sealImageSet(input.recipients, input.items.flatMap((item) => item.fields)));
+  // Every stored image is held to the rule images are accepted under, before
+  // any is embedded: rows from before that rule may hold a file pdf-lib's
+  // decoder never returns from, and this job would then die at its time
+  // limit on every retry.
+  await assertSealImagesEmbeddable(sealImageUses(input.recipients, input.items.flatMap((item) => item.fields)));
   const imageCache: ImageEmbedCache = new Map();
   const itemCosts: PdfSealCost[] = [];
   // The image bytes the copies checked below may decode, across the

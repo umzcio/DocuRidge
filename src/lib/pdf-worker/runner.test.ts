@@ -568,6 +568,26 @@ describe('the bundled worker under the permission model', () => {
     expect(longest).toBeLessThan(200);
   }, 20_000);
 
+  it('refuses, in the sandbox and at once, the PNGs pdf-lib\'s decoder cannot be trusted with', async () => {
+    const { deflateSync } = await import('node:zlib');
+    const { makePng } = await import('../signing/__fixtures__/images');
+    const whole = deflateSync(Buffer.alloc((40 * 4 + 1) * 20));
+    const badFilter = Buffer.alloc((40 * 4 + 1) * 20);
+    badFilter[0] = 9;
+    const images = [
+      // Image data cut to three bytes: the decoder never returned from this, and a seal died at its time limit.
+      makePng({ width: 40, height: 20, idat: whole.subarray(0, 3) }),
+      makePng({ width: 40, height: 20, idat: deflateSync(Buffer.alloc((40 * 4 + 1) * 10)) }),
+      makePng({ width: 40, height: 20, idat: deflateSync(badFilter) }),
+      makePng({ width: 40, height: 20, colorType: 3 }),
+      makePng({ width: 40, height: 20 }),
+    ].map((png) => new Uint8Array(png));
+    const started = Date.now();
+    const out = await runPdfJob('inspectImages', { images }, { timeoutMs: 5000 });
+    expect(Date.now() - started).toBeLessThan(4000);
+    expect(out.results).toEqual([{ ok: false }, { ok: false }, { ok: false }, { ok: false }, { ok: true, width: 40, height: 20 }]);
+  }, 20_000);
+
   it('runs pdf.js\'s evaluator over a canonical copy in the sandbox, without reading files', async () => {
     const { EVALUATOR_STOP, evaluatorStopPdf } = await import('../pdf/__fixtures__/divergence-pdf');
     const square = '0 g 100 100 200 200 re f';

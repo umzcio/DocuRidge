@@ -20,8 +20,13 @@
  *      from its header without decompressing it, and the declared pixels of
  *      all of them together (SEAL_MAX_IMAGE_PIXELS, likewise the seal's);
  *
- * and only then is each distinct PNG decompressed, in the PDF worker (one
- * `inspectImages` job, a worker slot like any other), never in this process.
+ * and only then is each distinct image held to the whole rule for an image
+ * the seal may embed (png-decode-check.ts): decompressed, read strictly, and
+ * run through the seal's own decoder and embedder. That happens in the PDF
+ * worker (one `inspectImages` job), never in this process, under a time
+ * limit set from the pixels the headers declare, since a decoder that does
+ * not return can only be stopped with its process. An image is accepted here
+ * only if a seal will draw it, and draw what was checked.
  * Between steps that touch bytes it gives way to other requests about every
  * MiB. The caller has already capped the number of images.
  *
@@ -61,6 +66,17 @@ export type ImageSetCheck =
 const GIVE_WAY_BYTES = 1024 * 1024;
 
 const giveWay = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
+ * The time limit on inspecting images that together declare `pixels`: the
+ * child's start, and half a second per megapixel. Measured, the whole rule
+ * costs 15 ms for a 600 x 200 signature and about 0.6 s for an image at the
+ * 8 MP cap (0.1 to 0.2 s a megapixel), so this is several times what a sound
+ * set needs on a busy host and far below what a seal has.
+ */
+export function inspectionTimeoutMs(pixels: number): number {
+  return 3000 + Math.ceil(pixels / 1_000_000) * 500;
+}
 
 /**
  * Check `images` (bare base64, empty or undefined for none) as described
@@ -118,7 +134,7 @@ export async function checkImageSet(
   const pixelLimit = getSealImagePixelLimit();
   let pixels = 0;
   const formatOf = new Map<string, EmbeddableImageFormat>();
-  const pngs: Array<{ index: number; bytes: Uint8Array }> = [];
+  const distinct: Array<{ index: number; bytes: Uint8Array }> = [];
   sinceYield = 0;
   for (const [digest, index] of firstOf) {
     const base64 = images[index]!;
@@ -135,14 +151,13 @@ export async function checkImageSet(
     pixels += check.width * check.height;
     if (pixels > pixelLimit) return { ok: false, reason: 'too_large' };
     formatOf.set(digest, check.format);
-    // A JPEG's inspection reads only its headers, so it is complete already.
-    if (check.format === 'png') pngs.push({ index, bytes: check.bytes });
+    distinct.push({ index, bytes: check.bytes });
   }
   for (let i = 0; i < images.length; i++) {
     const digest = digestOf[i];
     if (digest) formats[i] = formatOf.get(digest);
   }
-  if (pngs.length === 0) return { ok: true, formats };
+  if (distinct.length === 0) return { ok: true, formats };
 
   // The image data itself, decompressed in the worker. The child parses
   // untrusted files, so its answer is checked, not taken on trust.
@@ -154,7 +169,11 @@ export async function checkImageSet(
   });
   let results: unknown;
   try {
-    const output: unknown = await runPdfJob('inspectImages', { images: pngs.map((p) => p.bytes) });
+    const output: unknown = await runPdfJob(
+      'inspectImages',
+      { images: distinct.map((p) => p.bytes) },
+      { timeoutMs: inspectionTimeoutMs(pixels) },
+    );
     results = (typeof output === 'object' && output !== null ? (output as { results?: unknown }) : {}).results;
   } catch (err) {
     if (err instanceof PdfWorkerError && (err.reason === 'busy' || err.reason === 'unavailable')) {
@@ -163,11 +182,11 @@ export async function checkImageSet(
     // Out of time or memory on these images, or a failed job: not images to store.
     return unreadable(null);
   }
-  if (!Array.isArray(results) || results.length !== pngs.length) return unreadable(null);
-  for (let i = 0; i < pngs.length; i++) {
+  if (!Array.isArray(results) || results.length !== distinct.length) return unreadable(null);
+  for (let i = 0; i < distinct.length; i++) {
     const verdict: unknown = results[i];
     if (typeof verdict !== 'object' || verdict === null || (verdict as { ok?: unknown }).ok !== true) {
-      return unreadable(pngs[i]!.index);
+      return unreadable(distinct[i]!.index);
     }
   }
   return { ok: true, formats };

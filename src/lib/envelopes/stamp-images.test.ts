@@ -63,21 +63,54 @@ describe('checkStampImages', () => {
     expect(runPdfJob).not.toHaveBeenCalled();
   });
 
-  it('accepts ordinary stamps, decompressing each distinct PNG once, in one worker job', async () => {
+  it('accepts ordinary stamps, checking each distinct image once, in one worker job', async () => {
     const seal = makePng({ width: 300, height: 300 });
     const logo = makePng({ width: 120, height: 60, tag: 'logo' });
-    // A company seal on every page: forty fields, two distinct images, and a JPEG.
-    const fields = [...Array.from({ length: 39 }, () => png(seal)), png(logo), jpeg(makeJpeg(640, 480)), {}];
+    const photo = makeJpeg(640, 480);
+    // A company seal on every page: forty fields, two distinct PNGs, and a JPEG.
+    const fields = [...Array.from({ length: 39 }, () => png(seal)), png(logo), jpeg(photo), {}];
 
     expect(await checkStampImages(fields)).toEqual({ ok: true });
     expect(jobImages()).toHaveLength(1);
-    expect(jobImages()[0]!.map((b) => Buffer.from(b).equals(seal) || Buffer.from(b).equals(logo))).toEqual([true, true]);
+    expect(jobImages()[0]!.map((b) => Buffer.from(b))).toEqual([seal, logo, photo]);
+    // One strict reading (one inflate) per distinct PNG, inside the job.
     expect(track.inflates).toEqual([true, true]);
   });
 
-  it('a JPEG needs no job: its inspection reads headers only', async () => {
+  it("a JPEG goes through the job too: the seal's own embedder must take it", async () => {
     expect(await checkStampImages([jpeg(makeJpeg(800, 600))])).toEqual({ ok: true });
-    expect(runPdfJob).not.toHaveBeenCalled();
+    expect(runPdfJob).toHaveBeenCalledTimes(1);
+    // A file with a JPEG's first bytes and no frame the embedder can use is refused where it is uploaded.
+    const headless = Buffer.concat([makeJpeg(8, 8).subarray(0, 20), Buffer.from([0xff, 0xd9])]);
+    expect(await checkStampImages([jpeg(headless)])).toEqual(unreadableAt(0));
+  });
+
+  it('gives the job a time limit from the pixels the headers declare', async () => {
+    await checkStampImages([png(makePng({ width: 300, height: 300 }))]);
+    expect(vi.mocked(runPdfJob).mock.calls[0]![2]).toMatchObject({ timeoutMs: 3500 });
+    vi.mocked(runPdfJob).mockClear();
+    await checkStampImages([png(maximalPng()), png(maximalPng('second'))]);
+    expect(vi.mocked(runPdfJob).mock.calls[0]![2]).toMatchObject({ timeoutMs: 3000 + 17 * 500 });
+  }, 20_000);
+
+  it('refuses an image only the seal could not draw: image data cut short, a bad filter, a colour the palette lacks', async () => {
+    const { deflateSync: deflate } = await import('node:zlib');
+    const whole = deflate(Buffer.alloc((20 * 4 + 1) * 20));
+    const badFilter = Buffer.alloc((20 * 4 + 1) * 20);
+    badFilter[0] = 9;
+    const cases: Array<[string, Buffer]> = [
+      // Three bytes of image data: pdf-lib's decoder never returned from this one.
+      ['image data of three bytes', makePng({ width: 20, height: 20, idat: whole.subarray(0, 3) })],
+      ['image data without its end', makePng({ width: 20, height: 20, idat: whole.subarray(0, whole.length - 5) })],
+      ['half the rows', makePng({ width: 20, height: 20, idat: deflate(Buffer.alloc((20 * 4 + 1) * 10)) })],
+      ['a filter byte no filter has', makePng({ width: 20, height: 20, idat: deflate(badFilter) })],
+      ['colour type 3 with no palette', makePng({ width: 20, height: 20, colorType: 3 })],
+    ];
+    for (const [what, bytes] of cases) {
+      const started = performance.now();
+      expect(await checkStampImages([png(bytes)]), what).toEqual(unreadableAt(0));
+      expect(performance.now() - started, what).toBeLessThan(2000);
+    }
   });
 
   it('refuses hundreds of maximal stamps by their stored size, decoding none of them', async () => {

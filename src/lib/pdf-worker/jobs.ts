@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { CANONICALIZER_VERSION, canonicalizeUploadedPdf } from '../pdf/canonicalize';
 import { checkStoredCopy } from '../pdf/copy-checks';
 import { runSealJob } from '../pdf/seal-render';
-import { inspectEmbeddableImageBytes } from '../signing/signature-image';
+import { inspectImagesForEmbedding } from '../signing/png-decode-check';
 import { PING_REPLY, type DiagnosticInput, type DiagnosticOutput, type PdfJobContext, type PdfJobHandler, type PdfJobKind } from './protocol';
 
 type HandlerTable = { [K in PdfJobKind]?: PdfJobHandler<K> };
@@ -24,14 +24,12 @@ const HANDLERS: HandlerTable = {
   // parent records a copy as checked only by the version it expects.
   checkCopy: async (input) => ({ ...(await checkStoredCopy(input.bytes)), version: CANONICALIZER_VERSION }),
   seal: (input, ctx) => runSealJob(input, ctx),
-  // Decompresses each PNG to its declared size, here and not in the app
-  // process. The caller bounds the set first (count, bytes, declared pixels).
-  inspectImages: async (input) => ({
-    results: input.images.map((bytes) => {
-      const inspection = inspectEmbeddableImageBytes(bytes);
-      return inspection.ok ? { ok: true, width: inspection.width, height: inspection.height } : { ok: false };
-    }),
-  }),
+  // The whole rule for an image the seal may embed (png-decode-check.ts):
+  // each is decompressed, read strictly and run through the seal's own
+  // decoder and embedder, here and not in the app process. The caller bounds
+  // the set first (count, bytes, declared pixels) and sets the time limit:
+  // a decoder that does not return ends with this process.
+  inspectImages: async (input) => ({ results: await inspectImagesForEmbedding(input.images) }),
   // Registered in production too: /readyz uses it as a smoke test.
   ping: async () => PING_REPLY,
 };

@@ -348,26 +348,54 @@ describe('renderSealedEnvelope', () => {
     expect((err as PdfComplexityError).limit).toBe('envelope_items');
   });
 
-  it('returns an image that cannot be embedded as a structured warning and falls back to the typed signature', async () => {
+  it.each([
+    ['a signature', { signature: true }],
+    ['a drawing', { drawing: true }],
+    ['a stamp', { stamp: true }],
+  ])('fails the seal, by name, for %s stored on the envelope that cannot be embedded', async (_what, which: Record<string, boolean>) => {
+    // Rows from before images were held to the seal's own decoder can hold
+    // anything. Such an image used to be left out (an empty box, or the typed
+    // name, in a sealed document), and one kind kept pdf-lib's decoder
+    // spinning until the job was killed, on every retry.
     const warnings: SealRenderWarning[] = [];
     const broken = Buffer.from('not an image').toString('base64');
-    const bytes = await renderSealedEnvelope(
+    const err = await renderSealedEnvelope(
       input(
-        [{ bytes: await sourcePdf(1, 'doc'), fields: [field('SIGNATURE', 1), field('DRAWING', 1, broken), field('STAMP', 1, null, { meta: { stampImageBase64: broken } })] }],
+        [{
+          bytes: await sourcePdf(1, 'doc'),
+          fields: [
+            field('SIGNATURE', 1),
+            ...(which.drawing ? [field('DRAWING', 1, broken)] : []),
+            ...(which.stamp ? [field('STAMP', 1, null, { meta: { stampImageBase64: broken } })] : []),
+          ],
+        }],
         {
-          recipients: [{ id: 'r1', name: 'Alice', email: 'alice@example.com', signatures: [{ imagePngBase64: broken, typedSignature: 'Alice', fieldId: null }] }],
+          recipients: [{ id: 'r1', name: 'Alice', email: 'alice@example.com', signatures: [{ imagePngBase64: which.signature ? broken : null, typedSignature: 'Alice', fieldId: null }] }],
         },
       ),
       signer(),
       { onWarning: (w) => warnings.push(w) },
-    );
+    ).catch((e: unknown) => e);
 
-    expect((await verifySealedPdf(bytes, trust())).ok).toBe(true);
-    expect(warnings).toEqual([
-      { kind: 'signature_image_embed_failed', recipientId: 'r1', fieldType: 'SIGNATURE' },
-      { kind: 'drawing_image_embed_failed', recipientId: 'r1', fieldType: 'DRAWING' },
-      { kind: 'stamp_image_embed_failed', recipientId: 'r1', fieldType: 'STAMP' },
-    ]);
+    expect(err).toBeInstanceOf(PdfComplexityError);
+    expect((err as PdfComplexityError).limit).toBe('seal_image_unreadable');
+    expect(warnings).toEqual([]);
+  });
+
+  it('fails the seal at once for a stored PNG whose image data is cut short, which the decoder never returns from', async () => {
+    const { deflateSync } = await import('node:zlib');
+    const { makePng } = await import('../signing/__fixtures__/images');
+    const whole = deflateSync(Buffer.alloc((40 * 4 + 1) * 20));
+    const cut = makePng({ width: 40, height: 20, idat: whole.subarray(0, 3) }).toString('base64');
+    const started = performance.now();
+    const err = await renderSealedEnvelope(
+      input([{ bytes: await sourcePdf(1, 'doc'), fields: [field('SIGNATURE', 1)] }], {
+        recipients: [{ id: 'r1', name: 'Alice', email: 'alice@example.com', signatures: [{ imagePngBase64: cut, typedSignature: null, fieldId: null }] }],
+      }),
+      signer(),
+    ).catch((e: unknown) => e);
+    expect((err as PdfComplexityError).limit).toBe('seal_image_unreadable');
+    expect(performance.now() - started).toBeLessThan(5000);
   });
 
   it('draws a field value only inside its box, however long or padded', async () => {

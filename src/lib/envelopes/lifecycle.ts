@@ -2025,6 +2025,7 @@ function sealLimitMessage(err: PdfComplexityError | PdfDecodeLimitError): string
     seal_bytes: () => `PDF pages reach more than ${doc.maxSealBytes} bytes of stream data`,
     seal_image_pixels: () => `The envelope's images together declare more than ${getSealImagePixelLimit()} pixels`,
     seal_image_bytes: () => `The envelope's images together take more than ${getSealImageByteLimit()} bytes`,
+    seal_image_unreadable: () => SEAL_IMAGE_UNREADABLE_MESSAGE,
     form_fields: () => `PDF form has more than ${doc.maxFormFields} fields`,
     form_widgets: () => `PDF form has more than ${doc.maxFormWidgets} widgets`,
     form_depth: () => `PDF form fields nest deeper than ${doc.maxFormDepth} levels`,
@@ -2035,6 +2036,14 @@ function sealLimitMessage(err: PdfComplexityError | PdfDecodeLimitError): string
     ? messages[err.limit]()
     : 'PDF exceeds a configured limit';
 }
+
+/**
+ * Fixed text for an image stored on the envelope (a signature, initials, a
+ * drawing or a stamp) that the seal cannot embed. Only rows from before
+ * images were held to the seal's own decoder when they arrive can hold one.
+ */
+const SEAL_IMAGE_UNREADABLE_MESSAGE =
+  'A signature, drawing or stamp image stored on this envelope is damaged or in a form the sealed document cannot show';
 
 /** Fixed text for a source document whose page tree sealing cannot read. */
 const SEAL_STRUCTURE_MESSAGE = "A document's page structure is malformed in a way DocuRidge cannot seal";
@@ -2157,6 +2166,12 @@ function sealFailureMessage(err: unknown, completed = false): string {
   if (err instanceof SealedContentStructureError) {
     // Permanent: the stored source never changes, so retrying cannot help.
     return `The final document could not be sealed: ${SEAL_STRUCTURE_MESSAGE}. Void the envelope, replace the document with a re-saved or printed-to-PDF copy, and send it again.`;
+  }
+  if (err instanceof PdfComplexityError && err.limit === 'seal_image_unreadable') {
+    // Permanent: the stored image never changes, and no setting admits it.
+    // The signatures cannot be kept, because one of them (or a stamp placed
+    // under them) is the image at fault.
+    return `The final document could not be sealed: ${SEAL_IMAGE_UNREADABLE_MESSAGE}. Retrying will not help. Void the envelope, clone it and send the copy, so the image is drawn or uploaded again.`;
   }
   if (err instanceof PdfComplexityError && isSealImageBudgetError(err)) {
     // The images, not the PDF: re-saving the document would not help.

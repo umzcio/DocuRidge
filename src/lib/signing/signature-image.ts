@@ -20,9 +20,9 @@
  */
 
 import { createHash } from 'node:crypto';
-import { constants as zlibConstants, inflateSync } from 'node:zlib';
 import type { PDFDocument, PDFImage } from 'pdf-lib';
 import { PdfComplexityError } from '../pdf/seal-limits';
+import { readPngScanlines } from './png-scanlines';
 
 export type SignatureImageRejection =
   | 'not_base64'
@@ -222,16 +222,14 @@ function pngLayout(buf: Buffer, limits: ImageDimensionLimits): PngLayout {
 function inspectPng(buf: Buffer, limits: ImageDimensionLimits): ImageInspection {
   const layout = pngLayout(buf, limits);
   if (!layout.ok) return layout;
-  // Inflate once with a hard output ceiling equal to the declared raw size,
-  // so image data that would expand past it is refused instead of decoded.
-  // This is the costly part (tens of MiB and tens of milliseconds for an
-  // image at the pixel cap): never on a request's own thread for input a
-  // caller chose the amount of; see `inspectEmbeddableImageHeader`.
-  try {
-    inflateSync(Buffer.concat(layout.idat), { maxOutputLength: layout.maxRaw, finishFlush: zlibConstants.Z_SYNC_FLUSH });
-  } catch {
-    return { ok: false, reason: 'unreadable', detail: 'png image data is corrupt or inflates past its declared size' };
-  }
+  // The strict reading (png-scanlines.ts): a whole, valid PNG of exactly the
+  // declared image, inflated with a hard ceiling at the declared raw size and
+  // unfiltered. This is the costly part (tens of MiB and hundreds of
+  // milliseconds for an image at the pixel cap): never on a request's own
+  // thread for input a caller chose the amount of; see
+  // `inspectEmbeddableImageHeader`.
+  const read = readPngScanlines(buf);
+  if (!read.ok) return { ok: false, reason: 'unreadable', detail: read.detail };
   return { ok: true, format: 'png', width: layout.width, height: layout.height };
 }
 
@@ -466,7 +464,12 @@ export async function embedStoredImage<I extends { width: number; height: number
   allowed: readonly EmbeddableImageFormat[],
 ): Promise<I> {
   const checked = decodeStoredImageForEmbedding(base64, allowed);
-  const img = checked.format === 'jpeg' ? await doc.embedJpg(checked.bytes) : await doc.embedPng(checked.bytes);
+  // A copy that is the whole of its buffer: pdf-lib's JPEG embedder reads
+  // `bytes.buffer` from its start, and a small Buffer is a view into a pool
+  // shared with other Buffers, so a JPEG under 4 KB was read as whatever the
+  // pool held and refused.
+  const own = new Uint8Array(checked.bytes);
+  const img = checked.format === 'jpeg' ? await doc.embedJpg(own) : await doc.embedPng(own);
   if (img.width !== checked.width || img.height !== checked.height) {
     throw new Error(
       `refusing to embed image: decoded as ${img.width}x${img.height}, checked as ${checked.width}x${checked.height}`,
@@ -585,6 +588,22 @@ export function* sealImageSet(
       const b64 = (f.meta as { stampImageBase64?: unknown }).stampImageBase64;
       if (typeof b64 === 'string' && b64) yield b64;
     }
+  }
+}
+
+/**
+ * `sealImageSet` with the formats each image may be where it is used: a
+ * signature, initials or drawing is drawn only as a PNG, a stamp as a PNG or
+ * a JPEG.
+ */
+export function* sealImageUses(
+  recipients: ReadonlyArray<{ signatures: ReadonlyArray<{ imagePngBase64: string | null }> }>,
+  fields: ReadonlyArray<{ type: string; value: string | null; meta?: unknown }>,
+): Iterable<{ base64: string; formats: readonly EmbeddableImageFormat[] }> {
+  const signatures = sealImageSet(recipients, []);
+  for (const base64 of signatures) yield { base64, formats: ['png'] };
+  for (const f of fields) {
+    for (const base64 of sealImageSet([], [f])) yield { base64, formats: f.type === 'STAMP' ? ['png', 'jpeg'] : ['png'] };
   }
 }
 
