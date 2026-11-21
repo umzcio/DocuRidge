@@ -312,6 +312,9 @@ async function createAndSend(
       const at = stamps.reason === 'unreadable' && stamps.field !== null ? ` ${stamps.field + 1} · stampImageBase64` : '';
       return { ok: false, error: `Fields${at}: ${stamps.message}` };
     }
+    // What is stored is the image as it was checked, in normal form, not the
+    // strings as they arrived.
+    parsedFields = parsedFields.map((f, i) => (stamps.stamps[i] ? { ...f, ...stamps.stamps[i] } : f));
     validationSection = 'Recipients';
     parsedRecipients = recipientsSchema.parse(JSON.parse(String(formData.get('recipients') ?? '[]')));
   } catch (err) {

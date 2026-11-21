@@ -9,14 +9,19 @@
  * number of fields.
  */
 
-import { checkImageSet } from '../signing/image-set';
+import { checkImageSet, storedImageValue } from '../signing/image-set';
 
 export const STAMP_UNREADABLE_MESSAGE = 'Stamp image could not be read, or does not match its declared file type.';
 export const STAMPS_TOO_LARGE_MESSAGE =
   'The stamp images on this envelope are too large to seal together. Use fewer or smaller stamp images.';
 
 export type StampCheck =
-  | { ok: true }
+  /**
+   * `stamps[i]`: what to store for field `i`'s stamp (undefined for a field
+   * without one): the image in normal form and the MIME type its bytes are.
+   * The field's own values, as they arrived, are not stored.
+   */
+  | { ok: true; stamps: Array<Required<StampField> | undefined> }
   /** `field`: the index of the first field carrying the image at fault, when it is one image's. */
   | { ok: false; reason: 'unreadable'; field: number | null; message: string }
   | { ok: false; reason: 'too_large'; message: string }
@@ -52,9 +57,15 @@ export async function checkStampImages(
   // The declared MIME comes from the browser's `File.type` and is not
   // trustworthy: it must name what the bytes are, so a JPEG labelled
   // image/png (or vice versa) can't reach the sealer's mime-keyed branch.
+  const stamps: Array<Required<StampField> | undefined> = new Array(fields.length);
   for (let i = 0; i < fields.length; i++) {
     const format = checked.formats[i];
-    if (format && format !== (fields[i]!.stampMimeType === 'image/jpeg' ? 'jpeg' : 'png')) return unreadable(i);
+    const base64 = checked.stored[i];
+    if (!format || !base64) continue;
+    if (format !== (fields[i]!.stampMimeType === 'image/jpeg' ? 'jpeg' : 'png')) return unreadable(i);
+    const value = storedImageValue(base64, 'bare');
+    if (value === null) return unreadable(i);
+    stamps[i] = { stampImageBase64: value, stampMimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png' };
   }
-  return { ok: true };
+  return { ok: true, stamps };
 }

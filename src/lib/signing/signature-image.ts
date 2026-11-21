@@ -23,6 +23,7 @@ import { createHash } from 'node:crypto';
 import type { PDFDocument, PDFImage } from 'pdf-lib';
 import { PdfComplexityError } from '../pdf/seal-limits';
 import { readPngScanlines } from './png-scanlines';
+import { imageFormatOf, readImageValue } from './stored-image';
 
 export type SignatureImageRejection =
   | 'not_base64'
@@ -63,14 +64,6 @@ export const DEFAULT_SEAL_MAX_IMAGE_PIXELS = 67108864;
  * than the pixel budget's eight maximum-size images.
  */
 export const DEFAULT_SEAL_MAX_IMAGE_BYTES = 33554432;
-
-/** PNG file signature — required to be the first 8 bytes of the file. */
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-
-/** JPEG file signature — the first 3 bytes of any JPEG/JFIF/EXIF file. */
-const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
-
-const BASE64_SHAPE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function positiveIntFromEnv(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -124,15 +117,7 @@ export const IMAGE_UNREADABLE_CHECK: SignatureImageCheck = { ok: false, reason: 
 export type EmbeddableImageFormat = 'png' | 'jpeg';
 
 /** Detect the embeddable format from decoded bytes, if any. */
-function detectEmbeddableFormat(decoded: Buffer): EmbeddableImageFormat | undefined {
-  if (decoded.length >= PNG_MAGIC.length && decoded.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)) {
-    return 'png';
-  }
-  if (decoded.length >= JPEG_MAGIC.length && decoded.subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC)) {
-    return 'jpeg';
-  }
-  return undefined;
-}
+const detectEmbeddableFormat: (decoded: Buffer) => EmbeddableImageFormat | undefined = imageFormatOf;
 
 export type ImageInspection =
   | { ok: true; format: EmbeddableImageFormat; width: number; height: number }
@@ -303,7 +288,7 @@ export function inspectEmbeddableImageHeader(
 }
 
 /**
- * Validate a bare base64 image payload (strip any `data:` prefix first).
+ * Validate an image value (any form `readImageValue` reads).
  * `allowed` is the set of formats the PDF sealer can actually embed — pdf-lib
  * has `embedPng` and `embedJpg` and nothing else, so anything outside this set
  * would seal as a blank box.
@@ -312,14 +297,19 @@ export function checkEmbeddableImage(
   base64: string,
   allowed: readonly EmbeddableImageFormat[],
 ): SignatureImageCheck & { format?: EmbeddableImageFormat } {
-  const { bytes: _bytes, width: _width, height: _height, ...check } = checkImage(base64, allowed, inspectEmbeddableImageBytes);
+  const { bytes: _bytes, base64: _base64, width: _width, height: _height, ...check } = checkImage(
+    base64,
+    allowed,
+    inspectEmbeddableImageBytes,
+  );
   return check;
 }
 
 export type EmbeddableImageHeaderCheck = SignatureImageCheck & {
   format?: EmbeddableImageFormat;
-  /** The decoded file, and the size it declares, when `ok`. */
+  /** The decoded file, its base64 in normal form (stored-image.ts), and the size it declares, when `ok`. */
   bytes?: Buffer;
+  base64?: string;
   width?: number;
   height?: number;
 };
@@ -359,48 +349,26 @@ function tooLarge(maxBytes: number, byteLength: number): SignatureImageCheck {
 }
 
 function checkImage(
-  base64: string,
+  value: string,
   allowed: readonly EmbeddableImageFormat[],
   inspect: (bytes: Uint8Array) => ImageInspection,
 ): EmbeddableImageHeaderCheck {
-  // Longer than any file under the size cap encodes to, line breaks
-  // included: refused by its length as it arrived, before anything walks it.
-  // Stripping white space first walked a string of any size (a 32 MB string
+  // The one reader of an image value (stored-image.ts). It refuses a value
+  // longer than any file under the size cap encodes to, line breaks
+  // included, by its length as it arrived, before anything walks it:
+  // stripping white space first walked a string of any size (a 32 MB string
   // of base64 and spaces held the event loop for a quarter of a second, and
   // was then accepted).
   const maxBytes = getMaxBytes();
-  if (base64.length > maxImageBase64Length(maxBytes)) {
-    return tooLarge(maxBytes, Math.floor((base64.length / 4) * 3));
+  const read = readImageValue(value, maxImageBase64Length(maxBytes));
+  if (!read.ok) {
+    if (read.reason === 'too_long') return tooLarge(maxBytes, Math.floor((value.length / 4) * 3));
+    return read.reason === 'empty' ? EMPTY_RESULT : NOT_BASE64_RESULT;
   }
-  const cleaned = base64.replace(/\s+/g, '');
-
-  if (cleaned.length === 0) {
-    return EMPTY_RESULT;
-  }
-
-  if (cleaned.length > Math.ceil(maxBytes / 3) * 4) {
-    return tooLarge(maxBytes, Math.floor((cleaned.length / 4) * 3));
-  }
-
-  if (!BASE64_SHAPE.test(cleaned) || cleaned.length % 4 !== 0) {
-    return NOT_BASE64_RESULT;
-  }
-
-  const decoded = Buffer.from(cleaned, 'base64');
-
-  // Node's base64 decoder is tolerant of some non-canonical input; round-trip
-  // it to catch what the shape/length check above didn't.
-  if (decoded.toString('base64') !== cleaned) {
-    return NOT_BASE64_RESULT;
-  }
-
-  if (decoded.length === 0) {
-    return EMPTY_RESULT;
-  }
-
+  const decoded = read.bytes;
   if (decoded.length > maxBytes) return tooLarge(maxBytes, decoded.length);
 
-  const format = detectEmbeddableFormat(decoded);
+  const format = read.format;
   if (!format || !allowed.includes(format)) {
     return {
       ok: false,
@@ -425,7 +393,15 @@ function checkImage(
     return { ok: false, reason: 'unreadable', message: UNREADABLE_MESSAGE, byteLength: decoded.length };
   }
 
-  return { ok: true, byteLength: decoded.length, format, bytes: decoded, width: inspection.width, height: inspection.height };
+  return {
+    ok: true,
+    byteLength: decoded.length,
+    format,
+    bytes: decoded,
+    base64: read.base64,
+    width: inspection.width,
+    height: inspection.height,
+  };
 }
 
 /**
@@ -437,7 +413,9 @@ export function decodeStoredImageForEmbedding(
   base64: string,
   allowed: readonly EmbeddableImageFormat[],
 ): { bytes: Buffer; format: EmbeddableImageFormat; width: number; height: number } {
-  const bytes = Buffer.from(base64, 'base64');
+  const read = readImageValue(base64);
+  if (!read.ok) throw new Error('refusing to embed image: the stored value is not base64');
+  const bytes = read.bytes;
   const inspection = inspectEmbeddableImageBytes(bytes);
   if (!inspection.ok) throw new Error(`refusing to embed image: ${inspection.detail}`);
   if (!allowed.includes(inspection.format)) {
@@ -528,7 +506,9 @@ export function assertSealImagePixels(images: Iterable<string>, max: number = ge
     const key = createHash('sha256').update(base64).digest('hex');
     if (seen.has(key)) continue;
     seen.add(key);
-    const inspection = inspectEmbeddableImageHeader(Buffer.from(base64, 'base64'));
+    const read = readImageValue(base64);
+    if (!read.ok) continue;
+    const inspection = inspectEmbeddableImageHeader(read.bytes);
     if (!inspection.ok) continue;
     pixels += inspection.width * inspection.height;
     if (pixels > max) {
@@ -582,8 +562,8 @@ export function* sealImageSet(
   for (const r of recipients) for (const s of r.signatures) if (s.imagePngBase64) yield s.imagePngBase64;
   for (const f of fields) {
     if (f.type === 'DRAWING' && f.value) {
-      const m = f.value.match(/^data:image\/png;base64,(.+)$/);
-      yield m ? m[1]! : f.value;
+      // As stored: whoever takes it apart does so with `readImageValue`.
+      yield f.value;
     } else if (f.type === 'STAMP' && f.meta && typeof f.meta === 'object') {
       const b64 = (f.meta as { stampImageBase64?: unknown }).stampImageBase64;
       if (typeof b64 === 'string' && b64) yield b64;

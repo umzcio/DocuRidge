@@ -47,8 +47,8 @@ interface FieldDef {
   options?: string[];
   formula?: string;
   noteText?: string;
-  stampImageBase64?: string;
-  stampMimeType?: string;
+  /** STAMP: the sender's image as a data URL, made on the server from the stored value. */
+  stampSrc?: string;
   condition?: { whenFieldId: string; equals: string };
   /** ATTACHMENT only: existing uploaded file (null if not yet uploaded). */
   attachment?: { filename: string; sizeBytes: number; sha256: string } | null;
@@ -655,9 +655,7 @@ function SignStage(props: {
                       // STAMP is a sender-uploaded image rendered on the doc.
                       // No interactivity, no button chrome.
                       if (f.type === 'STAMP') {
-                        const src = f.stampImageBase64 && f.stampMimeType
-                          ? `data:${f.stampMimeType};base64,${f.stampImageBase64}`
-                          : null;
+                        const src = f.stampSrc ?? null;
                         return (
                           <div
                             key={f.id}

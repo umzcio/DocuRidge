@@ -15,7 +15,7 @@ import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { stageRecipientAttachment, AttachmentValidationError } from '@/lib/storage';
 import { signatureImageMessage } from '@/lib/signing/signature-image';
-import { SIGNING_IMAGES_TOO_LARGE_MESSAGE, checkImageSet } from '@/lib/signing/image-set';
+import { SIGNING_IMAGES_TOO_LARGE_MESSAGE, checkImageSet, storedImageValue } from '@/lib/signing/image-set';
 import {
   loadGatedSigningSession,
   unlockSigningSession,
@@ -162,10 +162,10 @@ export async function submitSigningAction(
     parsed = SubmitSchema.parse({
       token: formData.get('token'),
       fieldValues: JSON.parse(String(formData.get('fieldValues') ?? '{}')),
-      signatureImagePngBase64: stripDataUrl(formData.get('signatureImagePngBase64')),
+      signatureImagePngBase64: imageField(formData.get('signatureImagePngBase64')),
       typedSignature: formData.get('typedSignature') || undefined,
       signatureFont: formData.get('signatureFont') || undefined,
-      initialsImagePngBase64: stripDataUrl(formData.get('initialsImagePngBase64')),
+      initialsImagePngBase64: imageField(formData.get('initialsImagePngBase64')),
       typedInitials: formData.get('typedInitials') || undefined,
       initialsFont: formData.get('initialsFont') || undefined,
       timeZone: formData.get('timeZone') || undefined,
@@ -202,26 +202,39 @@ export async function submitSigningAction(
   // distinct ones are decompressed in the PDF worker, never on this thread.
   // Their number is already bounded: two, plus one per field of the
   // recipient's own (the check above).
-  const images: Array<{ base64: string; kind: 'signature' | 'drawing' }> = [];
-  if (parsed.signatureImagePngBase64) images.push({ base64: parsed.signatureImagePngBase64, kind: 'signature' });
-  if (parsed.initialsImagePngBase64) images.push({ base64: parsed.initialsImagePngBase64, kind: 'signature' });
+  //
+  // Each value is handed to the check as it arrived and read there by the one
+  // reader of image values (signing/stored-image.ts); what goes on to be
+  // stored is the checked image in normal form, read back with the reader
+  // the seal uses, never the string as posted. (A drawing posted under a
+  // `data:image/jpeg` prefix was once checked without its prefix, stored
+  // with it, and read by the seal as no image at all.)
+  const images: Array<{ value: string; kind: 'signature' | 'initials' | 'drawing'; fieldId?: string }> = [];
+  if (parsed.signatureImagePngBase64) images.push({ value: parsed.signatureImagePngBase64, kind: 'signature' });
+  if (parsed.initialsImagePngBase64) images.push({ value: parsed.initialsImagePngBase64, kind: 'initials' });
   const drawingFieldIds = new Set(session.envelope.fields.filter((f) => f.type === 'DRAWING').map((f) => f.id));
   for (const [fieldId, rawValue] of Object.entries(parsed.fieldValues)) {
-    if (!rawValue || !drawingFieldIds.has(fieldId)) continue;
-    const payload = stripDrawingDataUrl(rawValue);
-    if (payload === undefined) {
-      return { ok: false, error: 'Drawing on one field could not be read: unsupported image format.' };
-    }
-    images.push({ base64: payload, kind: 'drawing' });
+    if (rawValue && drawingFieldIds.has(fieldId)) images.push({ value: rawValue, kind: 'drawing', fieldId });
   }
+  const accepted = { ...parsed, fieldValues: { ...parsed.fieldValues } };
   if (images.length > 0) {
-    const checked = await checkImageSet(images.map((image) => image.base64), ['png'], `sign:${session.recipient.id}`);
+    const checked = await checkImageSet(images.map((image) => image.value), ['png'], `sign:${session.recipient.id}`);
     if (!checked.ok) {
       if (checked.reason === 'busy') return { ok: false, error: CANONICAL_BUSY_MESSAGE };
       if (checked.reason === 'too_large') return { ok: false, error: SIGNING_IMAGES_TOO_LARGE_MESSAGE };
       const image = checked.index === null ? undefined : images[checked.index];
-      if (image?.kind === 'signature') return { ok: false, error: signatureImageMessage(checked.check) };
-      return { ok: false, error: `Drawing on one field could not be read: ${checked.check.message}` };
+      if (image && image.kind !== 'drawing') return { ok: false, error: signatureImageMessage(checked.check) };
+      const why = checked.check.reason === 'not_base64' ? 'unsupported image format.' : checked.check.message;
+      return { ok: false, error: `Drawing on one field could not be read: ${why}` };
+    }
+    for (let i = 0; i < images.length; i++) {
+      const image = images[i]!;
+      const base64 = checked.stored[i];
+      const value = base64 ? storedImageValue(base64, image.kind === 'drawing' ? 'drawing' : 'bare') : null;
+      if (value === null) return { ok: false, error: 'One of your images could not be read. Try drawing it again.' };
+      if (image.kind === 'signature') accepted.signatureImagePngBase64 = value;
+      else if (image.kind === 'initials') accepted.initialsImagePngBase64 = value;
+      else accepted.fieldValues[image.fieldId!] = value;
     }
   }
 
@@ -250,11 +263,11 @@ export async function submitSigningAction(
       sessionUserId: dashSession?.user.id ?? null,
       ipAddress,
       userAgent,
-      fieldValues: parsed.fieldValues,
-      signatureImagePngBase64: parsed.signatureImagePngBase64,
+      fieldValues: accepted.fieldValues,
+      signatureImagePngBase64: accepted.signatureImagePngBase64,
       typedSignature: parsed.typedSignature,
       signatureFont: parsed.signatureFont,
-      initialsImagePngBase64: parsed.initialsImagePngBase64,
+      initialsImagePngBase64: accepted.initialsImagePngBase64,
       typedInitials: parsed.typedInitials,
       initialsFont: parsed.initialsFont,
       timeZone: parsed.timeZone,
@@ -324,34 +337,9 @@ export async function declineAction(
   return { ok: true, message: 'You have declined this document. The sender has been notified.' };
 }
 
-/**
- * Accept either a bare base64 payload or a `data:image/png;base64,` URL.
- * A `data:` prefix that isn't PNG base64 is rejected outright rather than
- * passed through — previously any non-matching string was forwarded verbatim,
- * which is how unvalidated junk reached the database.
- */
-function stripDataUrl(v: FormDataEntryValue | null): string | undefined {
-  if (typeof v !== 'string' || !v) return undefined;
-  if (v.startsWith('data:')) {
-    const m = v.match(/^data:image\/png;base64,(.+)$/);
-    return m ? m[1] : undefined;
-  }
-  return v;
-}
-
-/**
- * Same tightened shape as `stripDataUrl` above, but for DRAWING field values:
- * accepts a bare base64 payload, or a `data:image/png;base64,` /
- * `data:image/jpeg;base64,` prefix. A `data:` prefix matching neither is a
- * rejection, not a pass-through. The byte-format decision (PNG only) is left
- * to `checkEmbeddableImage`, not this parser.
- */
-function stripDrawingDataUrl(v: string): string | undefined {
-  if (v.startsWith('data:')) {
-    const m = v.match(/^data:image\/(?:png|jpeg);base64,(.+)$/);
-    return m ? m[1] : undefined;
-  }
-  return v;
+/** A posted image value, as it arrived: read later, with every other image value, by `readImageValue`. */
+function imageField(v: FormDataEntryValue | null): string | undefined {
+  return typeof v === 'string' && v ? v : undefined;
 }
 
 export interface AttachmentActionState {

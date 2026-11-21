@@ -633,16 +633,14 @@ async function stampField(args: {
       return;
     }
     case 'DRAWING': {
-      // Recipient-drawn freeform mark stored as a base64 data URL in
-      // field.value. Embed as PNG (the ceremony always exports PNG, and the
-      // ceremony action validates DRAWING values as PNG-only before they
-      // ever reach here) and scale-to-fit the placed field box.
+      // Recipient-drawn freeform mark stored as an image value in
+      // field.value, handed on as stored: the embedder reads it with the one
+      // reader of image values (signing/stored-image.ts), as the check did
+      // when it arrived. Embedded as a PNG, scaled to fit the field's box.
       const v = field.value ?? '';
       if (!v) return;
-      const m = v.match(/^data:image\/png;base64,(.+)$/);
-      const b64 = m ? m[1]! : v;
       try {
-        const img = await embedCachedImage(doc, b64, ['png'], imageCache);
+        const img = await embedCachedImage(doc, v, ['png'], imageCache);
         const scaled = img.scaleToFit(box.width, box.height);
         page.drawImage(img, {
           x: box.x + (box.width - scaled.width) / 2,

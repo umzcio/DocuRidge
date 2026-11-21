@@ -1,3 +1,4 @@
+import { imageDataUrl } from '@/lib/signing/stored-image';
 import Link from 'next/link';
 import { headers } from 'next/headers';
 import { recordRecipientOpened } from '@/lib/envelopes/lifecycle';
@@ -107,8 +108,9 @@ export default async function SignPage({
             options: Array.isArray(m.options) ? m.options : undefined,
             formula: m.formula,
             noteText: m.noteText,
-            stampImageBase64: m.stampImageBase64,
-            stampMimeType: m.stampMimeType,
+            // What the signer is shown is the stored value read by the one
+            // reader of image values, the bytes the seal will draw.
+            stampSrc: imageDataUrl(m.stampImageBase64) ?? undefined,
             condition: m.condition,
             attachment: f.attachment
               ? { filename: f.attachment.filename, sizeBytes: f.attachment.sizeBytes, sha256: f.attachment.sha256 }

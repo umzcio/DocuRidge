@@ -25,6 +25,7 @@ import UPNG from '@pdf-lib/upng';
 import { PDFDocument } from 'pdf-lib';
 import { PdfComplexityError } from '../pdf/seal-limits';
 import { readPngScanlines } from './png-scanlines';
+import { readImageValue } from './stored-image';
 import {
   inspectEmbeddableImageHeader,
   type EmbeddableImageFormat,
@@ -128,8 +129,9 @@ export async function assertSealImagesEmbeddable(
     const key = `${formats.join(',')}:${createHash('sha256').update(base64).digest('hex')}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const inspection = await inspectImageForEmbedding(Buffer.from(base64, 'base64'));
-    if (!inspection.ok || !formats.includes(inspection.format)) {
+    const read = readImageValue(base64);
+    const inspection = read.ok ? await inspectImageForEmbedding(read.bytes) : null;
+    if (!inspection || !inspection.ok || !formats.includes(inspection.format)) {
       throw new PdfComplexityError(
         'seal_image_unreadable',
         'An image stored on the envelope is not one the seal can embed',

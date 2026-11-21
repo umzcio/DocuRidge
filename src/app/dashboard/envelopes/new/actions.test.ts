@@ -721,4 +721,12 @@ describe('Save/Send: who may ask, how often, and what its stamp images may cost'
     expect(result.error).toMatch(/^Fields 1 · documentClientId: /);
     expect(mocks.createDraft).not.toHaveBeenCalled();
   });
+
+  it('stores a stamp in normal form with the MIME type its bytes are, whatever form it was posted in', async () => {
+    const png = makePng({ width: 60, height: 60 });
+    const b64 = png.toString('base64');
+    const posted = { ...field, id: 's1', type: 'STAMP', stampImageBase64: b64.replace(/(.{76})/g, '$1\r\n'), stampMimeType: 'image/png' };
+    await expect(createAndSendEnvelopeAction({ ok: false }, submission({ fields: [field, posted] }))).rejects.toThrow('REDIRECT:');
+    expect(mocks.addField.mock.calls[1]![0].meta).toMatchObject({ stampImageBase64: b64, stampMimeType: 'image/png' });
+  });
 });

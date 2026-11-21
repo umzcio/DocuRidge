@@ -56,12 +56,17 @@ import {
   type EmbeddableImageFormat,
   type SignatureImageCheck,
 } from './signature-image';
+import { readImageValue } from './stored-image';
 
 export { SIGNING_IMAGES_TOO_LARGE_MESSAGE };
 
 export type ImageSetCheck =
-  /** `formats[i]` is what image `i` is; undefined for an empty one. */
-  | { ok: true; formats: Array<EmbeddableImageFormat | undefined> }
+  /**
+   * `formats[i]` is what image `i` is, and `stored[i]` the value to store
+   * for it: the base64 of exactly the bytes that were checked, in normal
+   * form (stored-image.ts). Both undefined for an empty one.
+   */
+  | { ok: true; formats: Array<EmbeddableImageFormat | undefined>; stored: Array<string | undefined> }
   /**
    * `index`: the first image at fault, when it is one image's (null when the
    * worker could not say which). `check` carries the reason and the text a
@@ -100,8 +105,10 @@ export function inspectionTimeoutMs(pixels: number): number {
 }
 
 /**
- * Check `images` (bare base64, empty or undefined for none) as described
- * above. `allowed` is the formats any of them may be.
+ * Check `images` (image values in any form `readImageValue` reads; empty or
+ * undefined for none) as described above. `allowed` is the formats any of
+ * them may be. What is stored afterwards must be `stored[i]` (see
+ * `storedImageValue`), not the value as it arrived.
  */
 export async function checkImageSet(
   images: ReadonlyArray<string | undefined>,
@@ -124,7 +131,7 @@ export async function checkImageSet(
   // One string longer than any image may be is refused here, by the check
   // that words it, before the digests below walk it in one piece.
   if (overlong >= 0) {
-    const { bytes: _bytes, width: _width, height: _height, format: _format, ...check } = checkEmbeddableImageHeader(
+    const { bytes: _bytes, base64: _base64, width: _width, height: _height, format: _format, ...check } = checkEmbeddableImageHeader(
       images[overlong]!,
       allowed,
     );
@@ -151,12 +158,14 @@ export async function checkImageSet(
     if (!firstOf.has(digest)) firstOf.set(digest, i);
   }
   const formats: Array<EmbeddableImageFormat | undefined> = new Array(images.length);
-  if (firstOf.size === 0) return { ok: true, formats };
+  const normal: Array<string | undefined> = new Array(images.length);
+  if (firstOf.size === 0) return { ok: true, formats, stored: normal };
 
   // 3. Headers only: format, declared size, structure, and the pixels declared in all.
   const pixelLimit = getSealImagePixelLimit();
   let pixels = 0;
   const formatOf = new Map<string, EmbeddableImageFormat>();
+  const storedOf = new Map<string, string>();
   const distinct: Array<{ index: number; bytes: Uint8Array }> = [];
   sinceYield = 0;
   for (const [digest, index] of firstOf) {
@@ -167,20 +176,24 @@ export async function checkImageSet(
     }
     sinceYield += base64.length;
     const check = checkEmbeddableImageHeader(base64, allowed);
-    if (!check.ok || !check.format || !check.bytes || !check.width || !check.height) {
-      const { bytes: _bytes, width: _width, height: _height, format: _format, ...failed } = check;
+    if (!check.ok || !check.format || !check.bytes || !check.base64 || !check.width || !check.height) {
+      const { bytes: _bytes, base64: _base64, width: _width, height: _height, format: _format, ...failed } = check;
       return { ok: false, reason: 'unreadable', index, check: failed.ok ? IMAGE_UNREADABLE_CHECK : failed };
     }
     pixels += check.width * check.height;
     if (pixels > pixelLimit) return { ok: false, reason: 'too_large' };
     formatOf.set(digest, check.format);
+    storedOf.set(digest, check.base64);
     distinct.push({ index, bytes: check.bytes });
   }
   for (let i = 0; i < images.length; i++) {
     const digest = digestOf[i];
-    if (digest) formats[i] = formatOf.get(digest);
+    if (digest) {
+      formats[i] = formatOf.get(digest);
+      normal[i] = storedOf.get(digest);
+    }
   }
-  if (distinct.length === 0) return { ok: true, formats };
+  if (distinct.length === 0) return { ok: true, formats, stored: normal };
 
   // The image data itself, decompressed in the worker. The child parses
   // untrusted files, so its answer is checked, not taken on trust.
@@ -214,5 +227,19 @@ export async function checkImageSet(
       return unreadable(distinct[i]!.index);
     }
   }
-  return { ok: true, formats };
+  return { ok: true, formats, stored: normal };
+}
+
+/**
+ * The value to store for a checked image: its normal form, wrapped as the
+ * place it is stored expects (`drawing`: a DRAWING field's value is a PNG
+ * data URL, which is what the signing page shows; everything else is bare
+ * base64). Before it is returned it is read back with the reader the seal
+ * uses and must give the very bytes that were checked: null if it does not,
+ * so that nothing is stored that a seal would read as something else.
+ */
+export function storedImageValue(checkedBase64: string, as: 'bare' | 'drawing'): string | null {
+  const value = as === 'drawing' ? `data:image/png;base64,${checkedBase64}` : checkedBase64;
+  const read = readImageValue(value);
+  return read.ok && read.base64 === checkedBase64 ? value : null;
 }

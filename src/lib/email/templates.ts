@@ -1,3 +1,4 @@
+import { imageDataUrl } from '../signing/stored-image';
 /**
  * Email templates. Plain text + minimal HTML. No images, no marketing chrome.
  * Subject lines deliberately specific to fight phishing fatigue (R-1).
@@ -223,8 +224,9 @@ through a channel you trust (not from the PDF itself), then run:
 
   const sigBlocks = (args.signers ?? []).map((s) => {
     const initials = s.name.trim().split(/\s+/).filter(Boolean).map((p) => p[0]).slice(0, 2).join('').toUpperCase() || '?';
-    const sigCell = s.signatureImageBase64
-      ? `<img src="data:image/png;base64,${s.signatureImageBase64}" alt="Signature of ${escapeAttr(s.name)}" style="max-height:48px;max-width:220px;background:#FFFFFF;display:block;" />`
+    const signatureSrc = imageDataUrl(s.signatureImageBase64);
+    const sigCell = signatureSrc
+      ? `<img src="${signatureSrc}" alt="Signature of ${escapeAttr(s.name)}" style="max-height:48px;max-width:220px;background:#FFFFFF;display:block;" />`
       : s.typedSignature
         ? `<span style="font-family:'Brush Script MT','Lucida Handwriting',cursive;font-size:26px;color:#0F1115;line-height:1;">${escapeHtml(s.typedSignature)}</span>`
         : `<span style="font-family:system-ui,sans-serif;font-size:12px;color:#6B7280;font-style:italic;">No signature recorded</span>`;

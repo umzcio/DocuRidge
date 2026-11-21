@@ -60,7 +60,7 @@ afterEach(() => {
 
 describe('checkStampImages', () => {
   it('accepts fields without stamps without a job', async () => {
-    expect(await checkStampImages([{}, { stampImageBase64: '' }, {}])).toEqual({ ok: true });
+    expect(await checkStampImages([{}, { stampImageBase64: '' }, {}])).toMatchObject({ ok: true });
     expect(runPdfJob).not.toHaveBeenCalled();
   });
 
@@ -71,7 +71,7 @@ describe('checkStampImages', () => {
     // A company seal on every page: forty fields, two distinct PNGs, and a JPEG.
     const fields = [...Array.from({ length: 39 }, () => png(seal)), png(logo), jpeg(photo), {}];
 
-    expect(await checkStampImages(fields)).toEqual({ ok: true });
+    expect(await checkStampImages(fields)).toMatchObject({ ok: true });
     expect(jobImages()).toHaveLength(1);
     expect(jobImages()[0]!.map((b) => Buffer.from(b))).toEqual([seal, logo, photo]);
     // One strict reading (one inflate) per distinct PNG, inside the job.
@@ -79,7 +79,7 @@ describe('checkStampImages', () => {
   });
 
   it("a JPEG goes through the job too: the seal's own embedder must take it", async () => {
-    expect(await checkStampImages([jpeg(makeJpeg(800, 600))])).toEqual({ ok: true });
+    expect(await checkStampImages([jpeg(makeJpeg(800, 600))])).toMatchObject({ ok: true });
     expect(runPdfJob).toHaveBeenCalledTimes(1);
     // A file with a JPEG's first bytes and no frame the embedder can use is refused where it is uploaded.
     const headless = Buffer.concat([makeJpeg(8, 8).subarray(0, 20), Buffer.from([0xff, 0xd9])]);
@@ -197,7 +197,7 @@ describe('checkStampImages', () => {
 
   it('still takes an image whose base64 is wrapped in lines, as mail and some tools write it', async () => {
     const wrapped = makePng({ width: 30, height: 30 }).toString('base64').replace(/(.{76})/g, '$1\r\n');
-    expect(await checkStampImages([{ stampImageBase64: wrapped, stampMimeType: 'image/png' }])).toEqual({ ok: true });
+    expect(await checkStampImages([{ stampImageBase64: wrapped, stampMimeType: 'image/png' }])).toMatchObject({ ok: true });
   });
 
   it('a string that is not an image never passes as a copy of one that is', async () => {
@@ -211,14 +211,14 @@ describe('checkStampImages', () => {
     const a = png(makePng({ width: 100, height: 100 }));
     const b = png(makePng({ width: 100, height: 100, tag: 'b' }));
     process.env.SEAL_MAX_IMAGE_PIXELS = '20000';
-    expect(await checkStampImages([a, b])).toEqual({ ok: true });
+    expect(await checkStampImages([a, b])).toMatchObject({ ok: true });
     // The same image again is no more pixels; a third distinct one is.
-    expect(await checkStampImages([a, b, a, b])).toEqual({ ok: true });
+    expect(await checkStampImages([a, b, a, b])).toMatchObject({ ok: true });
     expect(await checkStampImages([a, b, png(makePng({ width: 1, height: 1, tag: 'c' }))])).toEqual(tooLarge);
 
     // Every copy's stored bytes count, the same image included.
     process.env.SEAL_MAX_IMAGE_BYTES = String(a.stampImageBase64.length * 3);
-    expect(await checkStampImages([a, a, a])).toEqual({ ok: true });
+    expect(await checkStampImages([a, a, a])).toMatchObject({ ok: true });
     expect(await checkStampImages([a, a, a, a])).toEqual(tooLarge);
   });
 

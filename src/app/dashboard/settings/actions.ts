@@ -1,5 +1,7 @@
 'use server';
 
+import { checkImageSet, storedImageValue } from '@/lib/signing/image-set';
+import { signatureImageMessage } from '@/lib/signing/signature-image';
 import { z } from 'zod';
 import { revalidatePath } from 'next/cache';
 import { getSession } from '@/lib/auth/session';
@@ -260,11 +262,23 @@ export async function saveDefaultSignatureAction(
 
   const pngRaw = formData.get('pngBase64');
   const typedRaw = formData.get('typed');
-  const png = typeof pngRaw === 'string' && pngRaw ? pngRaw.replace(/^data:image\/png;base64,/, '') : null;
   const typed = typeof typedRaw === 'string' && typedRaw ? typedRaw.slice(0, 120) : null;
 
-  if (png && Buffer.byteLength(png, 'base64') > MAX_SIG_BYTES) {
-    return { ok: false, error: 'Signature image too large.' };
+  // The image is read and checked as a signature posted at signing is (it is
+  // what a later ceremony pre-fills and posts), and stored in the same
+  // normal form: it used to be stored as it arrived, whatever it was.
+  let png: string | null = null;
+  if (typeof pngRaw === 'string' && pngRaw) {
+    if (pngRaw.length > Math.ceil(MAX_SIG_BYTES / 3) * 4 + 64) return { ok: false, error: 'Signature image too large.' };
+    const checked = await checkImageSet([pngRaw], ['png'], `user:${session.user.id}`);
+    if (!checked.ok) {
+      if (checked.reason === 'busy') return { ok: false, error: 'DocuRidge is busy. Try again shortly.' };
+      if (checked.reason === 'too_large') return { ok: false, error: 'Signature image too large.' };
+      return { ok: false, error: signatureImageMessage(checked.check) };
+    }
+    png = checked.stored[0] ? storedImageValue(checked.stored[0], 'bare') : null;
+    if (png === null) return { ok: false, error: 'That signature image could not be read.' };
+    if (Buffer.byteLength(png, 'base64') > MAX_SIG_BYTES) return { ok: false, error: 'Signature image too large.' };
   }
 
   const data = kind === 'SIGNATURE'

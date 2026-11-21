@@ -214,4 +214,39 @@ describe('submitSigningAction and the images of a submission', () => {
     expect(await submit({ text: dataUrl(maximalPng()) })).toMatchObject({ ok: true });
     expect(runPdfJob).not.toHaveBeenCalled();
   });
+
+  it('stores every image in normal form, whatever form it was posted in: a PNG drawing under a JPEG prefix seals', async () => {
+    // Posted this way, a drawing was checked without its prefix, stored with it, and read by
+    // the seal (which knew only the PNG prefix) as no image: the envelope could never be sealed.
+    sessionWithDrawings(2);
+    const png = makePng({ width: 40, height: 30 });
+    const b64 = png.toString('base64');
+    const result = await submit(
+      { d0: `data:image/jpeg;base64,${b64}`, d1: b64.replace(/(.{76})/g, '$1\n') },
+      { signatureImagePngBase64: `data:image/jpeg;base64,${b64}`, initialsImagePngBase64: ` ${b64} ` },
+    );
+    expect(result).toMatchObject({ ok: true });
+    const stored = mocks.completeRecipientSigning.mock.calls[0]![0];
+    expect(stored.fieldValues).toEqual({ d0: `data:image/png;base64,${b64}`, d1: `data:image/png;base64,${b64}` });
+    expect(stored.signatureImagePngBase64).toBe(b64);
+    expect(stored.initialsImagePngBase64).toBe(b64);
+
+    // What a seal reads from exactly those stored values is the file that was checked.
+    const { sealImageUses, decodeStoredImageForEmbedding } = await import('@/lib/signing/signature-image');
+    const { assertSealImagesEmbeddable } = await import('@/lib/signing/png-decode-check');
+    const uses = [
+      ...sealImageUses(
+        [{ signatures: [{ imagePngBase64: stored.signatureImagePngBase64 }, { imagePngBase64: stored.initialsImagePngBase64 }] }],
+        Object.values(stored.fieldValues as Record<string, string>).map((value) => ({ type: 'DRAWING', value })),
+      ),
+    ];
+    expect(uses).toHaveLength(4);
+    track.inJob = true;
+    try {
+      await expect(assertSealImagesEmbeddable(uses)).resolves.toBeUndefined();
+      for (const use of uses) expect(decodeStoredImageForEmbedding(use.base64, ['png']).bytes.equals(png)).toBe(true);
+    } finally {
+      track.inJob = false;
+    }
+  });
 });

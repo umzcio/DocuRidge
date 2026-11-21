@@ -1,3 +1,4 @@
+import { imageDataUrl } from '@/lib/signing/stored-image';
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { getSession } from '@/lib/auth/session';
@@ -187,7 +188,7 @@ async function SignaturesPanel({ userId }: { userId: string }) {
               <div className="flex-shrink-0 h-12 w-32 rounded border border-border bg-muted/30 flex items-center justify-center px-2 overflow-hidden">
                 {s.imagePngBase64 ? (
                   <img
-                    src={`data:image/png;base64,${s.imagePngBase64}`}
+                    src={imageDataUrl(s.imagePngBase64) ?? undefined}
                     alt="Signature preview"
                     className="max-h-10 max-w-full object-contain"
                   />
