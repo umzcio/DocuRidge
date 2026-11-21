@@ -25,7 +25,8 @@ import { getEnvelopeSealLimits, getPdfSealLimits } from '@/lib/pdf/seal-limits';
 import { emailSchema, nameSchema } from '@/lib/auth/passwords';
 import { ACCESS_CODE_PATTERN } from '@/lib/access-code';
 import { hashAccessCode } from '@/lib/access-code-server';
-import { checkFieldPattern } from '@/lib/fields/pattern';
+import { checkFieldPattern, slowPatternMessage } from '@/lib/fields/pattern';
+import { checkFieldPatternSpeeds } from '@/lib/fields/pattern-server';
 import { FieldCapError, assertFieldCaps, assertFieldCount, assertPatternFieldCap } from '@/lib/envelopes/field-caps';
 import { checkStampImages } from '@/lib/envelopes/stamp-images';
 import { DOCUMENT_WORK_BUSY_MESSAGE, beginDocumentWork } from '@/lib/envelopes/document-work';
@@ -371,6 +372,18 @@ async function createAndSend(
   } catch (err) {
     if (err instanceof FieldCapError) return { ok: false, error: err.message };
     throw err;
+  }
+
+  // Whether a pattern is slow is measured, in a worker, against values built
+  // from the pattern (src/lib/fields/pattern-server.ts). One that is slow is
+  // refused here, where the sender can change it, before anything is created.
+  const fieldPatterns = parsedFields.map((f) => f.pattern).filter((p): p is string => !!p);
+  if (fieldPatterns.length > 0) {
+    const speeds = await checkFieldPatternSpeeds(fieldPatterns, { sender: session.orgId });
+    if (speeds.slow.length > 0) return { ok: false, error: slowPatternMessage(speeds.slow[0]!) };
+    if (speeds.untimed.length > 0) {
+      return { ok: false, error: 'The validation patterns could not be checked just now. Try again shortly.' };
+    }
   }
 
   // Validate every field references a known document and recipient. Each

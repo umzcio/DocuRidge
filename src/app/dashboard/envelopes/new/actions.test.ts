@@ -224,8 +224,28 @@ describe('create-and-send validation before persistence', () => {
 
   it('rejects a validation pattern with catastrophic backtracking before creating a draft', async () => {
     const result = await createAndSendEnvelopeAction({ ok: false }, submission({ fields: [{ ...field, type: 'TEXT', pattern: '^(a+)+$' }] }));
-    expect(result.error).toMatch(/Fields 1.*pattern.*nested/i);
+    expect(result.error).toMatch(/^The validation pattern \^\(a\+\)\+\$ takes too long to check on a long value/);
     expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it('rejects a phone rule whose optional separators make it slow, and says how to bound it', async () => {
+    // Timed, not read off its syntax: a second on 256 digits.
+    const pattern = '^\\d+[ -]?\\d+[ -]?\\d+[ -]?\\d+$';
+    const result = await createAndSendEnvelopeAction({ ok: false }, submission({ fields: [{ ...field, type: 'TEXT', pattern }] }));
+    expect(result).toEqual({
+      ok: false,
+      error: `The validation pattern ${pattern} takes too long to check on a long value: it has several repeats that can match the same text. Bound them (for example \\d{1,4} in place of \\d+), or make what stands between them required.`,
+    });
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it('stores the same rule once its repeats are bounded, and one that repeats a group', async () => {
+    for (const pattern of ['^\\d{1,4}[ -]?\\d{1,4}[ -]?\\d{1,4}[ -]?\\d{1,4}$', '^\\d{1,3}(,\\d{3})*$']) {
+      vi.clearAllMocks();
+      await expect(createAndSendEnvelopeAction({ ok: false }, submission({ fields: [{ ...field, type: 'TEXT', pattern }] })))
+        .rejects.toThrow('REDIRECT:/dashboard/envelopes/envelope');
+      expect(mocks.addField).toHaveBeenCalledWith(expect.objectContaining({ meta: expect.objectContaining({ pattern }) }));
+    }
   });
 
   it('stores an ordinary validation pattern', async () => {
