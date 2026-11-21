@@ -6,6 +6,11 @@ const nextConfig = {
   poweredByHeader: false,
   output: 'standalone',
   experimental: {
+    // Every path passes the middleware, and Next keeps only this much of a
+    // request body that does (10 MB by default): a larger upload reached its
+    // server action cut short and failed as "Unexpected end of form". Held
+    // equal to the server actions' own limit below, which is what bounds a body.
+    middlewareClientMaxBodySize: '50mb',
     serverActions: {
       bodySizeLimit: '50mb',
       // Trust the public origin behind nginx.
