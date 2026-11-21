@@ -8,11 +8,17 @@ import { getSession } from '@/lib/auth/session';
 import { can } from '@/lib/authz/can';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { BULK_CSV_MAX_BYTES, BULK_CSV_TOO_LARGE_MESSAGE, bulkRowError, parseBulkCsv } from '@/lib/bulk-send/csv';
-import { beginBulkSend } from '@/lib/bulk-send/slots';
+import { admitBulkSend, stopBulkSend } from '@/lib/bulk-send/queue';
+import {
+  BULK_JOB_MAX_HOLD_MS,
+  NOT_SENT_CANCELLED,
+  NOT_SENT_WAIT_EXPIRED,
+  endBulkSendJob,
+  endInterruptedBulkSends,
+  endInterruptedBulkSendsOnce,
+  runBulkSendJob,
+} from '@/lib/bulk-send/runner';
 import { prisma } from '@/lib/prisma';
-import { instantiateTemplate } from '@/lib/templates/service';
-import { sendEnvelope } from '@/lib/envelopes/lifecycle';
-import { mayMailRecipient } from '@/lib/mail';
 import { childLogger } from '@/lib/logger';
 
 const log = childLogger({ action: 'bulk_send' });
@@ -23,6 +29,11 @@ export interface BulkSendActionState {
   jobId?: string;
 }
 
+export interface BulkSendCancelState {
+  ok: boolean;
+  error?: string;
+}
+
 const StartSchema = z.object({
   templateId: z.string().min(1),
   csv: z.string().trim().min(1, 'CSV file is empty'),
@@ -30,14 +41,14 @@ const StartSchema = z.object({
 });
 
 /**
- * Kick off a bulk-send job. Parses the CSV, creates the job + per-row
- * records, then synchronously instantiates an envelope per row and sends
- * it. Synchronous keeps v1 simple — for ≤50-row jobs this finishes in
- * a couple of seconds. Background queue is a v1.1 upgrade.
+ * Start a bulk-send job. Parses the CSV, writes the job + per-row records,
+ * and hands the job to the queue (src/lib/bulk-send/queue.ts), which runs
+ * its loop when it gets a place: one envelope instantiated and sent per
+ * row, in order (src/lib/bulk-send/runner.ts). The request returns as soon
+ * as the job is queued.
  *
- * CSV shape: header row with at least `name` and `email` columns. Optional
- * additional columns map to template recipient roles by lowercase name —
- * future: per-field overrides. v1 only routes to a single SIGNER role.
+ * CSV shape: header row with at least `name` and `email` columns; any other
+ * column is ignored. v1 only routes to a single SIGNER role.
  */
 export async function startBulkSendAction(
   _prev: BulkSendActionState,
@@ -107,17 +118,23 @@ export async function startBulkSendAction(
     if (error) return { ok: false, error };
   }
 
-  // One job at a time per user and a few across the process (slots.ts),
-  // taken once nothing else can refuse the upload and before anything is
-  // written. The send loop gives the slot back when it ends.
-  const slot = beginBulkSend(ctx.userId);
-  if (!slot.ok) {
-    log.warn({ userId: ctx.userId }, 'bulk send refused: jobs in flight');
-    return { ok: false, error: slot.error };
+  // Jobs a restart left PENDING or RUNNING are ended first, so none of them
+  // is mistaken for work in flight.
+  await endInterruptedBulkSendsOnce();
+  await endInterruptedBulkSends({ orgId: ctx.orgId });
+
+  // A place in the queue (queue.ts), reserved once nothing else can refuse
+  // the upload and before anything is written: one job per user, a few
+  // waiting per organisation and across the process.
+  const admission = admitBulkSend({ userId: ctx.userId, orgId: ctx.orgId });
+  if (!admission.ok) {
+    log.warn({ userId: ctx.userId }, 'bulk send refused: queue bounds');
+    return { ok: false, error: admission.error };
   }
 
   // Create the job + row records in one transaction so the dashboard always
-  // shows the full picture even if processing fails halfway.
+  // shows the full picture even if processing fails halfway. The job is
+  // PENDING until its loop gets a place and claims it.
   const csvSha256 = createHash('sha256').update(parsed.data.csv).digest('hex');
   let job: { id: string };
   try {
@@ -127,7 +144,7 @@ export async function startBulkSendAction(
           orgId: session.orgId,
           templateEnvelopeId: tpl.id,
           createdById: session.user.id,
-          status: 'RUNNING',
+          status: 'PENDING',
           totalRows: rows.length,
           csvFilename: filename.slice(0, 200),
           csvSha256,
@@ -143,81 +160,67 @@ export async function startBulkSendAction(
       return j;
     });
   } catch (err) {
-    slot.release();
+    admission.ticket.release();
     throw err;
   }
 
-  // Fire-and-forget the actual send loop. The job id is already returned to
-  // the caller so the UI can redirect into the status page; rows update as
-  // each send completes.
-  void processBulkSend(job.id, ctx, targetRole.id)
-    .catch((err) => {
-      log.error({ err: err instanceof Error ? err.message : String(err), jobId: job.id }, 'bulk send loop failed');
-    })
-    .finally(slot.release);
+  // Hand the send loop to the queue. The job id is already returned to the
+  // caller so the UI can redirect into the status page; rows update as each
+  // send completes, and the page says when the job is still waiting.
+  const jobId = job.id;
+  const onError = (err: unknown) => {
+    log.error({ err: err instanceof Error ? err.message : String(err), jobId }, 'bulk send loop failed');
+  };
+  const placed = admission.ticket.start(jobId, {
+    run: (signal) => runBulkSendJob({ jobId, ctx, targetRoleRecipientId: targetRole.id, signal }),
+    onWaitExpired: async () => {
+      log.warn({ jobId }, 'bulk send not started: waited too long for a place');
+      await endBulkSendJob(jobId, 'FAILED', NOT_SENT_WAIT_EXPIRED);
+    },
+    maxRunMs: BULK_JOB_MAX_HOLD_MS,
+    onError,
+  });
 
-  log.info({ jobId: job.id, rowCount: rows.length, templateId: tpl.id }, 'bulk send started');
-  redirect(`/dashboard/bulk-send/${job.id}`);
+  log.info({ jobId, rowCount: rows.length, templateId: tpl.id, placed }, 'bulk send queued');
+  redirect(`/dashboard/bulk-send/${jobId}`);
 }
 
-async function processBulkSend(
-  jobId: string,
-  ctx: { userId: string; orgId: string; role: 'ADMIN' | 'SENDER' | 'VIEWER' },
-  targetRoleRecipientId: string,
-): Promise<void> {
-  const rows = await prisma.bulkSendRow.findMany({
-    where: { jobId, status: 'PENDING' },
-    orderBy: { rowNumber: 'asc' },
+/**
+ * Stop a job that is waiting or running. Its creator may, and an ADMIN may
+ * stop any job of the organisation (`bulksend:cancel`, owner-scoped for a
+ * SENDER); a VIEWER may not.
+ * Rows not sent yet are marked so; a row in flight at this moment finishes
+ * and shows as sent. Nothing is undone: envelopes already sent stay sent.
+ * A job that has already ended is left as it ended.
+ */
+export async function cancelBulkSendAction(
+  _prev: BulkSendCancelState,
+  formData: FormData,
+): Promise<BulkSendCancelState> {
+  const session = await getSession();
+  if (!session) return { ok: false, error: 'Sign in required.' };
+  const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
+  const jobId = String(formData.get('jobId') ?? '');
+  if (!jobId || jobId.length > 64) return { ok: false, error: 'Bulk send not found.' };
+
+  const job = await prisma.bulkSendJob.findFirst({
+    where: { id: jobId, orgId: ctx.orgId },
+    select: { id: true, orgId: true, createdById: true },
   });
-  for (const row of rows) {
-    const m = row.recipientMap as { name: string; email: string };
-    if (!mayMailRecipient(m.email)) {
-      await prisma.bulkSendRow.update({
-        where: { id: row.id },
-        data: { status: 'SKIPPED_ALLOWLIST', error: 'Email not on allowlist (smtp_relay mode)' },
-      });
-      continue;
-    }
-    try {
-      const { envelopeId } = await instantiateTemplate({
-        ctx,
-        templateId: (await prisma.bulkSendJob.findUnique({
-          where: { id: jobId }, select: { templateEnvelopeId: true },
-        }))!.templateEnvelopeId,
-        roleMappings: { [targetRoleRecipientId]: { name: m.name, email: m.email } },
-      });
-      await sendEnvelope({ ctx, envelopeId });
-      await prisma.bulkSendRow.update({
-        where: { id: row.id },
-        data: { status: 'DISPATCHED', envelopeId },
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      await prisma.bulkSendRow.update({
-        where: { id: row.id },
-        data: { status: 'FAILED', error: msg.slice(0, 500) },
-      });
-    }
+  if (!job) return { ok: false, error: 'Bulk send not found.' };
+  if (!can(ctx, 'bulksend:cancel', { orgId: job.orgId, createdById: job.createdById })) {
+    log.warn({ userId: ctx.userId, role: ctx.role, jobId }, 'bulk send cancel refused: no permission');
+    return { ok: false, error: 'You do not have permission to cancel this bulk send.' };
   }
-  // Aggregate the final counts onto the job row.
-  const counts = await prisma.bulkSendRow.groupBy({
-    by: ['status'],
-    where: { jobId },
-    _count: { _all: true },
-  });
-  const succeeded = counts.find((c) => c.status === 'DISPATCHED')?._count._all ?? 0;
-  const failed = (counts.find((c) => c.status === 'FAILED')?._count._all ?? 0)
-    + (counts.find((c) => c.status === 'SKIPPED_ALLOWLIST')?._count._all ?? 0);
-  await prisma.bulkSendJob.update({
-    where: { id: jobId },
-    data: {
-      succeededRows: succeeded,
-      failedRows: failed,
-      status: 'COMPLETED',
-      completedAt: new Date(),
-    },
-  });
-  revalidatePath(`/dashboard/bulk-send/${jobId}`);
+
+  // The loop first (a waiting job leaves the queue, a running one stops
+  // before its next row), then the record.
+  const held = stopBulkSend(job.id);
+  const ended = await endBulkSendJob(job.id, 'CANCELLED', NOT_SENT_CANCELLED);
+  if (ended) log.info({ jobId, userId: ctx.userId, held }, 'bulk send cancelled');
+  revalidatePath(`/dashboard/bulk-send/${job.id}`);
+  // A job that had already ended is not an error: the page now shows how.
+  return { ok: true };
 }
 
 // Re-export Prisma for the InputJsonValue cast above without a direct import.

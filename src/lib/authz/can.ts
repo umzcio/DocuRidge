@@ -140,6 +140,8 @@ export const OWNER_SCOPED_FOR_SENDER: ReadonlySet<Action> = new Set<Action>([
   'envelope:delete',
   'template:delete',
   'template:publish_public_form',
+  // Stopping a bulk send decides which of its recipients are never mailed.
+  'bulksend:cancel',
 ]);
 
 export function can(ctx: AuthnContext, action: Action, resource?: Resource): boolean {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BULK_CSV_MAX_BYTES, BULK_CSV_MAX_COLUMNS, BULK_CSV_MAX_ROWS, bulkRowError, parseBulkCsv } from './csv';
+import { BULK_CSV_MAX_BYTES, BULK_CSV_MAX_ROWS, bulkRowError, parseBulkCsv } from './csv';
 
 function rowsOf(body: string) {
   const out = parseBulkCsv(body);
@@ -58,10 +58,9 @@ describe('parseBulkCsv — bounds', () => {
   const header = (columns: number) =>
     ['name', 'email', ...Array.from({ length: columns - 2 }, (_, i) => `c${i.toString(36)}`)].join(',');
 
-  it('accepts the most columns and rows allowed, and refuses one more of either', () => {
+  it('accepts the most rows allowed and refuses one more', () => {
     const rows = (n: number) => 'Ada,ada@example.com\n'.repeat(n);
-    expect(rowsOf(`${header(BULK_CSV_MAX_COLUMNS)}\n${rows(BULK_CSV_MAX_ROWS)}`)).toHaveLength(BULK_CSV_MAX_ROWS);
-    expect(errorOf(`${header(BULK_CSV_MAX_COLUMNS + 1)}\n${rows(1)}`)).toBe('CSV has too many columns: the limit is 50.');
+    expect(rowsOf(`${header(2)}\n${rows(BULK_CSV_MAX_ROWS)}`)).toHaveLength(BULK_CSV_MAX_ROWS);
     expect(errorOf(`${header(2)}\n${rows(BULK_CSV_MAX_ROWS + 1)}`)).toBe('Bulk send is capped at 200 rows; got 201.');
   });
 
@@ -70,24 +69,45 @@ describe('parseBulkCsv — bounds', () => {
     expect(errorOf(body)).toBe('CSV file is too large: the limit is 1 MB.');
   });
 
-  it('refuses an oversized header in time linear in the file, whatever its shape', () => {
-    // The largest file allowed, shaped as the old rows × columns worst case:
-    // half header (distinct columns), half one-character rows. The old parser
-    // needed 87,000 × 262,000 property writes for it and died of memory first.
+  it('ignores any number of other columns, wherever name and email sit among them', () => {
+    const columns = Array.from({ length: 5_000 }, (_, i) => `c${i}`);
+    columns[1_234] = 'Email';
+    columns[4_999] = 'NAME';
+    const cells = columns.map((_, i) => (i === 1_234 ? 'ada@example.com' : i === 4_999 ? 'Ada' : `v${i}`));
+    expect(rowsOf(`${columns.join(',')}\n${cells.join(',')}\n${cells.join(',')}`)).toEqual([
+      { rowNumber: 2, name: 'Ada', email: 'ada@example.com' },
+      { rowNumber: 3, name: 'Ada', email: 'ada@example.com' },
+    ]);
+  });
+
+  it('reads the widest header the size limit allows in time linear in the file', () => {
+    // The largest file allowed, shaped as the first parser's rows × columns
+    // worst case: half header (distinct columns), half one-character rows.
+    // That parser needed 87,000 × 262,000 property writes for it and died of
+    // memory first. Here the header costs one pass and each kept row one more.
     const columns: string[] = [];
     for (let i = 0, size = 0; size < BULK_CSV_MAX_BYTES / 2; i++) {
       const name = `c${i.toString(36)}`;
       columns.push(name);
       size += name.length + 1;
     }
+    expect(columns.length).toBeGreaterThan(80_000);
+    columns[columns.length - 2] = 'name';
+    columns[columns.length - 1] = 'email';
     const wide = columns.join(',');
     const body = `${wide}\n${'x\n'.repeat((BULK_CSV_MAX_BYTES - wide.length - 1) / 2)}`;
     expect(body.length).toBeLessThanOrEqual(BULK_CSV_MAX_BYTES);
-    expect(columns.length).toBeGreaterThan(80_000);
 
     const started = performance.now();
-    expect(errorOf(body)).toBe('CSV has too many columns: the limit is 50.');
+    expect(errorOf(body)).toMatch(/^Bulk send is capped at 200 rows; got 2\d{5}\.$/);
     expect(performance.now() - started).toBeLessThan(500);
+
+    // And with as many rows as are allowed, each as wide as the header.
+    const row = `${'x,'.repeat(columns.length - 2)}Ada,ada@example.com`;
+    const full = `${wide}\n${row}`;
+    const startedFull = performance.now();
+    expect(rowsOf(full)).toEqual([{ rowNumber: 2, name: 'Ada', email: 'ada@example.com' }]);
+    expect(performance.now() - startedFull).toBeLessThan(500);
   });
 
   it('counts the rows of the largest file allowed without building them', () => {
@@ -97,7 +117,7 @@ describe('parseBulkCsv — bounds', () => {
     expect(performance.now() - started).toBeLessThan(500);
   });
 
-  it('splits a row no further than the cells it reads', () => {
+  it('reads 200 rows of 2,500 cells each in one pass per row', () => {
     // 200 rows of 2,500 cells each under a two-column header: the rows are read, their tails are not split.
     const body = `name,email\n${`Ada,ada@example.com${',x'.repeat(2_500)}\n`.repeat(BULK_CSV_MAX_ROWS)}`;
     expect(body.length).toBeLessThanOrEqual(BULK_CSV_MAX_BYTES);
@@ -106,6 +126,21 @@ describe('parseBulkCsv — bounds', () => {
     expect(performance.now() - started).toBeLessThan(500);
     expect(rows).toHaveLength(BULK_CSV_MAX_ROWS);
     expect(rows[199]).toEqual({ rowNumber: 201, name: 'Ada', email: 'ada@example.com' });
+  });
+});
+
+describe('parseBulkCsv — tabs in a name', () => {
+  it('turns a tab inside a name into a space, and drops tabs around a cell with the other whitespace', () => {
+    expect(rowsOf('name,email\nAda\tLovelace,\tada@example.com\t\n\tGrace\t\tHopper\t,grace@example.com')).toEqual([
+      { rowNumber: 2, name: 'Ada Lovelace', email: 'ada@example.com' },
+      { rowNumber: 3, name: 'Grace  Hopper', email: 'grace@example.com' },
+    ]);
+  });
+
+  it('leaves a tab inside an address for the address check to refuse', () => {
+    const [row] = rowsOf('name,email\nAda,ada\t@example.com');
+    expect(row).toEqual({ rowNumber: 2, name: 'Ada', email: 'ada\t@example.com' });
+    expect(bulkRowError(row!)).toBe('Row 2: email contains unsupported characters.');
   });
 });
 

@@ -30,7 +30,7 @@ The allowlist is a code-level gate, not just an env var:
 - The gate is called from two places: `sendMail()` in `src/lib/mail/index.ts`
   (the actual send path), and `mayMailRecipient()` at four call sites that
   pre-check before doing other work — `src/app/form/[token]/actions.ts`,
-  `src/app/dashboard/bulk-send/actions.ts`, `src/app/sign/[token]/actions.ts`,
+  `src/lib/bulk-send/runner.ts`, `src/app/sign/[token]/actions.ts`,
   and `src/app/dashboard/envelopes/[id]/actions.ts`.
 
 To remove the allowlist for full production, both of these must change in the

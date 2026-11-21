@@ -9,9 +9,10 @@ import { isSingleLineText } from '../storable-text';
  *
  * The file is whatever a signed-in user uploads, and it is read on the one
  * event loop every tenant shares, so each of its dimensions is bounded before
- * the work that depends on it: the size before anything, the header's columns
- * before a row is looked at, the row count before a row is split. A row is
- * then split only as far as its `name` and `email` cells. The parser this
+ * the work that depends on it: the size before anything, and the row count
+ * before a row is read. The number of columns is not limited, because no
+ * work depends on it: only the `name` and `email` cells are kept, found in
+ * one pass over each line that builds nothing per column. The parser this
  * replaced gave every row a property per header column before checking any
  * limit: 8,000 columns over 8,000 one-character rows (53 KB) took 5 s and
  * 3 GB of heap, and twice the columns ran the process out of memory.
@@ -22,10 +23,8 @@ import { isSingleLineText } from '../storable-text';
 /** Longest recipient name, as in the builder and the public form (`nameSchema`). */
 export const BULK_NAME_MAX = 120;
 
-/** Largest upload read. 200 rows of 50 cells fit several times over; the caller checks the file's byte size first. */
+/** Largest upload read: about 5 KB a row at 200 rows. The caller checks the file's byte size first. */
 export const BULK_CSV_MAX_BYTES = 1024 * 1024;
-/** Most header columns. Only `name` and `email` are used; the rest is what a spreadsheet export carries along. */
-export const BULK_CSV_MAX_COLUMNS = 50;
 /** Most recipients (data rows) in one job. */
 export const BULK_CSV_MAX_ROWS = 200;
 
@@ -71,14 +70,17 @@ export function parseBulkCsv(body: string): BulkCsvResult {
     return { ok: false, error: 'CSV must have a header row plus at least one data row.' };
   }
 
-  // One cell past the cap is enough to know the header is over it.
-  const headers = header.split(',', BULK_CSV_MAX_COLUMNS + 1).map((h) => h.trim().toLowerCase());
-  if (headers.length > BULK_CSV_MAX_COLUMNS) {
-    return { ok: false, error: `CSV has too many columns: the limit is ${BULK_CSV_MAX_COLUMNS}.` };
-  }
-  // When a header name repeats, the last column of that name is the one read.
-  const nameAt = headers.lastIndexOf('name');
-  const emailAt = headers.lastIndexOf('email');
+  // Only `name` and `email` are read, so the header is searched for those
+  // two, cell by cell, without building a list of its columns: a wide
+  // spreadsheet export is accepted, and its width costs one pass over the
+  // header line. When a header name repeats, the last column of it is read.
+  let nameAt = -1;
+  let emailAt = -1;
+  eachCell(header, (cell, at) => {
+    const h = cell.trim().toLowerCase();
+    if (h === 'name') nameAt = at;
+    else if (h === 'email') emailAt = at;
+  });
   if (nameAt === -1 || emailAt === -1) {
     return { ok: false, error: 'CSV must include columns named "name" and "email".' };
   }
@@ -86,16 +88,29 @@ export function parseBulkCsv(body: string): BulkCsvResult {
     return { ok: false, error: `Bulk send is capped at ${BULK_CSV_MAX_ROWS} rows; got ${dataLines}.` };
   }
 
-  const cellsNeeded = Math.max(nameAt, emailAt) + 1;
   const rows = kept.map((line, i) => {
-    const cells = line.split(',', cellsNeeded);
-    return {
-      rowNumber: i + 2,
-      name: (cells[nameAt] ?? '').trim(),
-      email: (cells[emailAt] ?? '').trim(),
-    };
+    let name = '';
+    let email = '';
+    eachCell(line, (cell, at) => {
+      if (at === nameAt) name = cell.trim();
+      else if (at === emailAt) email = cell.trim();
+    });
+    // A tab inside a name becomes a space, as it does in a value a signer
+    // types (toDrawableText): spreadsheets leave them in pasted cells.
+    return { rowNumber: i + 2, name: name.replace(/\t/g, ' '), email };
   });
   return { ok: true, rows };
+}
+
+/** Call `visit` with each comma-separated cell of `line` and its index, in one pass and without an array of cells. */
+function eachCell(line: string, visit: (cell: string, at: number) => void): void {
+  let at = 0;
+  for (let start = 0; start <= line.length; at += 1) {
+    let end = line.indexOf(',', start);
+    if (end === -1) end = line.length;
+    visit(line.slice(start, end), at);
+    start = end + 1;
+  }
 }
 
 /**

@@ -125,11 +125,20 @@ describe('can() — bulk send', () => {
     expect(can(viewerCtx, 'bulksend:create')).toBe(false);
   });
 
-  it('all roles can read; only admin/sender can cancel', () => {
+  it('all roles can read', () => {
     expect(can(viewerCtx, 'bulksend:read')).toBe(true);
-    expect(can(viewerCtx, 'bulksend:cancel')).toBe(false);
-    expect(can(senderCtx, 'bulksend:cancel')).toBe(true);
-    expect(can(adminCtx, 'bulksend:cancel')).toBe(true);
+  });
+
+  it('cancel is owner-scoped for a sender: their own job, an admin any job of the org, a viewer none', () => {
+    expect(can(senderCtx, 'bulksend:cancel', ownEnv)).toBe(true);
+    expect(can(senderCtx, 'bulksend:cancel', otherEnv)).toBe(false);
+    // Fail closed: without the job's creator the question cannot be answered.
+    expect(can(senderCtx, 'bulksend:cancel')).toBe(false);
+    expect(can(senderCtx, 'bulksend:cancel', { orgId: 'org_1' })).toBe(false);
+    expect(can(adminCtx, 'bulksend:cancel', otherEnv)).toBe(true);
+    expect(can(adminCtx, 'bulksend:cancel', crossOrgEnv)).toBe(false);
+    expect(can(senderCtx, 'bulksend:cancel', crossOrgEnv)).toBe(false);
+    expect(can(viewerCtx, 'bulksend:cancel', { orgId: 'org_1', createdById: 'u_viewer' })).toBe(false);
   });
 });
 
