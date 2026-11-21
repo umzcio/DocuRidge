@@ -60,9 +60,25 @@ afterEach(() => {
 });
 
 describe('secret env validation', () => {
-  it.each(NAMES)('refuses to boot when %s is the old template comment text', async (name) => {
+  it.each(NAMES.slice(0, 3))('refuses to boot when %s is the old template comment text', async (name) => {
     const getEnv = await loadEnv({ [name]: OLD_TEMPLATE_VALUES[name] });
-    expect(() => getEnv()).toThrow(new RegExp(`${name} \\(set in the environment\\) starts with "#"`));
+    expect(() => getEnv()).toThrow(new RegExp(`${name} \\(set in the environment\\) starts with "# "`));
+  });
+
+  // The token guards only the one-time /setup. An instance that finished
+  // setup long ago must start whatever the token is; while setup is pending,
+  // the entrypoint and setupAction refuse an empty one.
+  it.each([
+    ['the old template comment text', OLD_TEMPLATE_VALUES.BOOTSTRAP_TOKEN],
+    ['words someone typed', 'our-setup-token-for-the-admin'],
+  ])('starts with BOOTSTRAP_TOKEN set to %s, but never hands that value out', async (_label, value) => {
+    const env = (await loadEnv({ BOOTSTRAP_TOKEN: value }))();
+    expect(env.BOOTSTRAP_TOKEN).toBe('');
+  });
+
+  it('accepts a random value that happens to start with "#"', async () => {
+    const value = `#${randomBytes(32).toString('base64url')}`;
+    expect((await loadEnv({ SESSION_SECRET: value }))().SESSION_SECRET).toBe(value);
   });
 
   it('refuses words someone typed, whatever the words', async () => {
@@ -119,7 +135,7 @@ describe('secrets left empty in the environment', () => {
 
   it('say which file is missing when nothing is stored', async () => {
     const text = message(await loadEnv(blank));
-    for (const name of NAMES) {
+    for (const name of NAMES.slice(0, 3)) {
       expect(text).toContain(`${name} is not set, and no generated value is stored in ${path.join(dir, name)}`);
     }
     expect(text).not.toMatch(/Required|must be at least/);
@@ -131,7 +147,7 @@ describe('secrets left empty in the environment', () => {
     const text = message(await loadEnv(blank));
     expect(text).toContain(`JWS_SIGNING_TOKEN_SECRET (stored in ${file}) is empty`);
     expect(text).toContain(`The file ${file} was not written whole, or was changed by hand`);
-    expect(text).toMatch(/delete it and restart to have a new one generated/);
+    expect(text).toMatch(/with every container on this volume stopped, delete it and start again/);
   });
 });
 

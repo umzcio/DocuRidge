@@ -426,10 +426,15 @@ interface DispatchArgs {
  * longer pending or no longer addressed to `recipientEmail` (or no longer
  * holds `expectedTokenJti`, when given), a concurrent request won and has
  * already dealt with the link, so nothing is pinned and no mail goes out.
+ *
+ * `audit` names the dashboard user who asked for this mail, when one did
+ * (resending links, see ./resend-links): the mail's event then carries that
+ * user and `audit.data`.
  */
 export async function dispatchSigningInvite(
   args: DispatchArgs,
   expectedTokenJti?: string | null,
+  audit?: InviteAudit,
 ): Promise<void> {
   const minted = await mintSigningToken({
     envelopeId: args.envelopeId,
@@ -449,7 +454,12 @@ export async function dispatchSigningInvite(
     );
     return;
   }
-  await deliverSigningInvite(args, minted);
+  await deliverSigningInvite(args, minted, audit);
+}
+
+export interface InviteAudit {
+  actorUserId: string;
+  data?: Record<string, unknown>;
 }
 
 /**
@@ -486,7 +496,7 @@ async function pinSigningToken(args: {
 }
 
 /** Mail an invite for a token that is already pinned on the recipient. */
-async function deliverSigningInvite(args: DispatchArgs, minted: MintedSigningToken) {
+async function deliverSigningInvite(args: DispatchArgs, minted: MintedSigningToken, audit?: InviteAudit) {
   const env = getEnv();
   const url = `${env.PUBLIC_URL}/sign/${encodeURIComponent(minted.token)}`;
   const tmpl = envelopeSentTemplate({
@@ -523,9 +533,10 @@ async function deliverSigningInvite(args: DispatchArgs, minted: MintedSigningTok
   await recordEnvelopeEvent({
     envelopeId: args.envelopeId,
     type: result.delivered ? 'email.sent' : 'email.failed',
+    ...(audit ? { actorUserId: audit.actorUserId } : {}),
     actorRecipientId: args.recipientId,
     actorEmail: args.recipientEmail,
-    data: { messageId: result.messageId, refusedByAllowlist: result.refusedByAllowlist },
+    data: { ...audit?.data, messageId: result.messageId, refusedByAllowlist: result.refusedByAllowlist },
   });
 }
 

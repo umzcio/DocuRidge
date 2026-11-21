@@ -318,30 +318,32 @@ replacement.
 ## 6. Upgrading an instance whose secrets may be refused (2026-11)
 
 From this release the container does not start unless `SESSION_SECRET`,
-`JWS_SIGNING_TOKEN_SECRET`, `JWS_RESET_TOKEN_SECRET` and `BOOTSTRAP_TOKEN`
-each look like the output of a random generator (SECURITY.md §3.9). An
-instance set up from the old `.env.example` with those lines left as shipped,
-or one whose secrets someone typed, will be refused. Find out before the
-deploy, not from a container that will not start.
+`JWS_SIGNING_TOKEN_SECRET` and `JWS_RESET_TOKEN_SECRET` each look like the
+output of a random generator (SECURITY.md §3.9). `BOOTSTRAP_TOKEN` is held to
+the same test, but stops the start only while `/setup` has not been
+completed. An instance set up from the old `.env.example` with those lines
+left as shipped, or one whose secrets someone typed, will be refused. Find
+out before the deploy, not from a container that will not start.
 
 ### 6.1 Check the running instance first
 
 The check ships in the new image, but it is one self-contained file and runs
 in the old container, against the environment that container really has.
-Nothing here restarts or changes the running app, and no secret is printed.
+Nothing here restarts or changes the running app, no secret is printed, and
+no file is left in your checkout.
 
 ```sh
 # 1. Build the new image under a tag of its own. The running container keeps its image.
 git pull
 docker build -t docuridge_app:next .
 
-# 2. Take the checker out of the new image (the container is created, never started).
+# 2. Copy the checker from the new image into the running (old) container.
+#    The new image's container is created, never started.
 docker create --name docuridge_next docuridge_app:next
-docker cp docuridge_next:/app/boot-secrets.cjs ./boot-secrets.cjs
+docker cp docuridge_next:/app/boot-secrets.cjs - | docker cp - docuridge_app:/tmp/
 docker rm docuridge_next
 
-# 3. Run it inside the running (old) container.
-docker cp ./boot-secrets.cjs docuridge_app:/tmp/boot-secrets.cjs
+# 3. Run it there.
 docker exec docuridge_app node /tmp/boot-secrets.cjs --check
 ```
 
@@ -352,6 +354,7 @@ Each of the four lines reads one of:
 | `ok (in use: the value set in the environment)` | Your `.env` value passes. Nothing to do. |
 | `not set, and nothing is stored …` | The line is empty in `.env`. The old release made up a new value at every start; the new one generates it once and keeps it in `/data/secrets`. Nothing to do. |
 | `REFUSED. …` | The new release will not start with this value. The line says why. Rotate it (6.3). |
+| `NOT USABLE. …` (bootstrap token only) | Stops the start only if `/setup` was never completed. If it was, nothing to do; emptying the line tidies it up. |
 
 If you cannot build yet, this catches the template-comment case only (not
 typed secrets), on any release:
@@ -368,7 +371,7 @@ Rotate only what was refused. A secret that passes stays as it is.
 
 | Secret | What stops working when it changes | What to do afterwards |
 |---|---|---|
-| `JWS_SIGNING_TOKEN_SECRET` | Every signing link already sent, and every access-code unlock in progress. | Send each in-flight envelope's invitation again (Send reminder on the envelope page mints a new link). Recipients enter their access code again. |
+| `JWS_SIGNING_TOKEN_SECRET` | Every signing link already sent, and every access-code unlock in progress. | On each envelope that is out for signature, use **Resend signing links** (6.4). Recipients enter their access code again. |
 | `JWS_RESET_TOKEN_SECRET` | Password-reset and email-verification links not yet used. | Users request a new link. |
 | `BOOTSTRAP_TOKEN` | Nothing once `/setup` has been completed. Before that, the old token. | If setup is pending, read the new token (README, Quick Start). |
 | `SESSION_SECRET` | Nothing. Sessions are random IDs kept in the database. | Nothing. |
@@ -378,32 +381,101 @@ chain and the org signing key are not affected by any of the four.
 
 ### 6.3 Order of steps
 
-1. Run the check in 6.1. If nothing is refused, deploy as usual and skip to step 6.
-2. If `JWS_SIGNING_TOKEN_SECRET` is refused, pick a quiet time and note which
-   envelopes are out for signature: their links will need sending again.
-3. Back up the database and the data volume as you do before any deploy.
+1. Run the check in 6.1. If nothing is refused, deploy as usual and go to step 7.
+2. If `JWS_SIGNING_TOKEN_SECRET` is refused, pick a quiet time and list the
+   envelopes that are out for signature (the envelope list, filtered to In
+   progress, in each organisation): their signers will need new links.
+3. Keep what a rollback needs (6.5): back up the database and the data
+   volume as before any deploy, and
+
+   ```sh
+   cp -p .env .env.before-rotation
+   docker tag docuridge_app:latest docuridge_app:before-rotation
+   ```
+
 4. Edit `.env`. For each refused secret, either leave the line empty
    (`NAME=`, nothing after the `=`, no comment on the line) to have a value
    generated and kept on the data volume, or set it to the output of
    `openssl rand -base64 32`. Do not compose a value by hand, and do not use
    one containing `$` (SECURITY.md §3.9).
-5. Deploy: `docker compose -p docuridge up -d --build`. Watch
+5. Check the edited file before anything is restarted. The checker from 6.1
+   reads the file from standard input, judges the four lines as Compose will
+   deliver them, and prints no value:
+
+   ```sh
+   docker exec -i docuridge_app node /tmp/boot-secrets.cjs --check-env-file - < .env
+   ```
+
+   Go on only when no line says `REFUSED` (the command then exits 0). A
+   refused value found now costs nothing; found at the next step it leaves
+   the site down, restarting in a loop, until `.env` is fixed.
+6. Deploy: `docker compose -p docuridge up -d --build`. Watch
    `docker compose -p docuridge logs -f app`. `secrets checked` means the
    step passed. `refusing to start` names the secret, the reason and the
-   remedy; fix `.env` and run `up -d` again (the container restarts itself
-   in the meantime and logs the same lines).
-6. Confirm from inside the new container:
+   remedy; fix `.env`, repeat step 5 against a copy of the checker
+   (`docker run --rm -i --entrypoint node docuridge_app:latest boot-secrets.cjs --check-env-file - < .env`),
+   and run `up -d` again.
+7. Confirm from inside the new container:
    `docker compose -p docuridge exec app node boot-secrets.cjs --check`.
    Four `ok` lines and no `WARNING`.
-7. Send the invitations again for the envelopes noted in step 2, and tell
-   anyone waiting on a password-reset link to request a new one.
-8. If a refused value was text from the old template (the check said
-   `starts with "#"` or `is example text`), the instance ran with public
+8. Give the waiting signers new links (6.4), and tell anyone waiting on a
+   password-reset link to request a new one. From here on a rollback of the
+   secret would kill the links you have just sent.
+9. If a refused value was text from the old template (the check said
+   `starts with "# "` or `is example text`), the instance ran with public
    secrets: read SECURITY.md §3.9.2 for what to review, in particular who
    completed `/setup`.
+10. When you are satisfied, remove what the procedure left behind:
+    `docker image rm docuridge_app:next docuridge_app:before-rotation`, and
+    delete `.env.before-rotation` (it holds the old secrets).
+
+### 6.4 Giving signers new links after a rotation
+
+A rotated `JWS_SIGNING_TOKEN_SECRET` kills every outstanding signing link at
+once. Nothing re-sends them automatically: that would mail people outside
+your organisation on a restart. The sender of each envelope, or an admin of
+its organisation, opens the envelope and clicks **Resend signing links**:
+
+- It mails a new link to every signer the envelope is waiting on: all who
+  have not signed when it was sent to everyone at once, the one whose turn it
+  is when it goes in order (later signers get theirs when their turn comes,
+  as always).
+- Each of them is mailed once. A second click, or two people clicking at the
+  same moment, mails no one again for 10 minutes; a signer who was just sent
+  a reminder is left alone for the same time.
+- Each mail is recorded in the envelope's audit trail with the user who asked
+  for it. If the trail is full the mail is not sent, and the page says so:
+  void that envelope and send a new copy.
+- A delivery the mail server refused is listed by name; **Send reminder**
+  retries it.
+
+**Send reminder** is not a substitute: it mails one recipient per click, and
+on an envelope sent to everyone at once it is always the same one.
+
+### 6.5 Rolling back
+
+A refused value needs no rollback: fix `.env` and start again (steps 5 and
+6). To return to the previous release for any other reason, before step 8:
+
+```sh
+cp -p .env.before-rotation .env
+docker tag docuridge_app:before-rotation docuridge_app:latest
+docker compose -p docuridge up -d --no-build
+```
+
+The old secrets are back, so the links sent before the rotation work again.
+Know what you are returning to: if those secrets were refused because they
+are public or guessable, the instance is exposed again for as long as it
+runs this way (SECURITY.md §3.9.2). Values the new release generated stay in
+`/data/secrets`; the old release ignores them and the new one finds them
+again at the next upgrade. A release in between that changed the database
+schema needs its database backup restored as well; this one changes none.
+
+After step 8, do not roll the secret back: the links sent in 6.4 were made
+with the new one. Roll back the image only, keeping the new `.env`.
 
 Later, a stored secret can be rotated by deleting its file in `/data/secrets`
-and restarting (a new one is generated), or by setting a value in `.env`. A
-value in `.env` wins over a stored one; `--check` warns while both exist and
-differ, because emptying the `.env` line again would bring the stored value
-back.
+with the container stopped and starting again (a new one is generated), or
+by setting a value in `.env`. A value in `.env` wins over a stored one;
+`--check` warns while both exist and differ, because emptying the `.env`
+line again would bring the stored value back.

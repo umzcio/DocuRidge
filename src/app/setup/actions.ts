@@ -58,8 +58,15 @@ export async function setupAction(
   // boot: rotating BOOTSTRAP_TOKEN and restarting must revoke the old value
   // while setup is still pending. The entrypoint also re-syncs tokenHash on
   // every boot until setup completes.
+  // '' means the configured token is missing or was refused as not random
+  // (getEnv): setup stays closed until the operator sets a usable one.
+  const configured = getEnv().BOOTSTRAP_TOKEN;
+  if (!configured) {
+    log.error({}, 'BOOTSTRAP_TOKEN is not usable; setup refused');
+    return { ok: false, error: 'Setup is not available.' };
+  }
   const provided = await sha256Hex(parsed.data.bootstrapToken);
-  const expected = await sha256Hex(getEnv().BOOTSTRAP_TOKEN);
+  const expected = await sha256Hex(configured);
   if (!timingSafeEqual(provided, expected)) {
     log.warn({ ipAddress }, 'bootstrap token mismatch');
     return { ok: false, error: 'Bootstrap token is incorrect.' };

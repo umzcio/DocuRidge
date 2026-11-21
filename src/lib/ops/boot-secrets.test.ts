@@ -1,12 +1,12 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { build } from 'esbuild';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { main, resolveSecrets } from './boot-secrets';
+import { envFileValue, main, resolveSecrets } from './boot-secrets';
 
 const NAMES = ['SESSION_SECRET', 'JWS_SIGNING_TOKEN_SECRET', 'JWS_RESET_TOKEN_SECRET', 'BOOTSTRAP_TOKEN'];
 
@@ -41,8 +41,8 @@ describe('boot-secrets', () => {
   it('stops the boot on the old template copied unchanged, and stores nothing', () => {
     const r = run(OLD_TEMPLATE_ENV);
     expect(r.code).toBe(1);
-    for (const name of NAMES) {
-      expect(r.err.join('\n')).toMatch(new RegExp(`${name} \\(set in the environment\\) starts with "#"`));
+    for (const name of NAMES.slice(0, 3)) {
+      expect(r.err.join('\n')).toMatch(new RegExp(`${name} \\(set in the environment\\) starts with "# "`));
     }
     expect(r.err.join('\n')).toContain('DEPLOYMENT.md §6');
     expect(() => readdirSync(dir)).toThrow();
@@ -110,7 +110,8 @@ describe('boot-secrets', () => {
       expect(text).toMatch(reason);
       expect(text).toContain(`The file ${file} was not written whole, or was changed by hand`);
       expect(text).toMatch(/restore the file from a backup of the\s+data volume/);
-      expect(text).toMatch(/Otherwise delete it and restart to have a new one generated/);
+      expect(text).toMatch(/start this one again before changing anything/);
+      expect(text).toMatch(/with every container on this volume stopped, delete it and\s+start again/);
       // The .env advice would be wrong here: the operator already left it empty.
       expect(text).not.toMatch(/Empty JWS_SIGNING_TOKEN_SECRET in \.env/);
       expect(readFileSync(file, 'utf8')).toBe(content);
@@ -172,7 +173,8 @@ describe('boot-secrets', () => {
     it('flags template text and typed words', () => {
       const r = run(OLD_TEMPLATE_ENV, ['--check']);
       expect(r.code).toBe(1);
-      expect(r.out.filter((l) => /REFUSED\. .* \(set in the environment\) starts with "#"/.test(l))).toHaveLength(4);
+      expect(r.out.filter((l) => /REFUSED\. .* \(set in the environment\) starts with "# "/.test(l))).toHaveLength(3);
+      expect(r.out.join('\n')).toMatch(/BOOTSTRAP_TOKEN: NOT USABLE\. .*starts with "# ".*only while \/setup has not been completed/);
       const typed = run({ SESSION_SECRET: 'session_secret_placeholder_value_here' }, ['--check']);
       expect(typed.code).toBe(1);
       expect(typed.out.join('\n')).toMatch(/SESSION_SECRET: REFUSED\. .*reads as words someone typed/);
@@ -190,6 +192,145 @@ describe('boot-secrets', () => {
       expect(text).not.toContain(stored('JWS_SIGNING_TOKEN_SECRET'));
       expect(text.match(/WARNING/g)).toHaveLength(1);
     });
+  });
+
+  // getEnv() and this step run on every start, long after /setup is done,
+  // when the token no longer guards anything.
+  describe('a bootstrap token that is not usable', () => {
+    const typed = { BOOTSTRAP_TOKEN: 'our-setup-token-for-the-admin' };
+
+    it('does not stop the boot here: the bootstrap step decides, knowing whether setup is pending', () => {
+      const r = run(typed);
+      expect(r.code).toBe(0);
+      expect(r.out.join('\n')).toMatch(
+        /BOOTSTRAP_TOKEN \(set in the environment\) reads as words someone typed.*only while \/setup has not been completed/,
+      );
+      // The other three were still generated.
+      expect(readdirSync(dir).sort()).toEqual(NAMES.slice(0, 3).sort());
+      expect(r.text).not.toContain(typed.BOOTSTRAP_TOKEN);
+    });
+
+    it('--check reports it without failing', () => {
+      expect(run(typed).code).toBe(0);
+      const r = run(typed, ['--check']);
+      expect(r.code).toBe(0);
+      expect(r.out.join('\n')).toMatch(/BOOTSTRAP_TOKEN: NOT USABLE\. /);
+    });
+  });
+
+  describe('--check-env-file', () => {
+    const good = () => randomBytes(32).toString('base64');
+    const check = (text: string, viaStdin = false) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const file = path.join(root, 'candidate.env');
+      if (!viaStdin) writeFileSync(file, text);
+      const code = main(['--check-env-file', viaStdin ? '-' : file], {
+        env: { SECRETS_DIR: dir },
+        out: (l) => out.push(l),
+        err: (l) => err.push(l),
+        stdin: () => text,
+      });
+      return { code, out, err, text: [...out, ...err].join('\n') };
+    };
+
+    it('refuses the old template as Compose would deliver it', () => {
+      const r = check(
+        [
+          'PUBLIC_URL=http://localhost:3737',
+          'SESSION_SECRET=                 # 32-byte random base64 — server-side session signing',
+          'JWS_SIGNING_TOKEN_SECRET=       # 32-byte random base64 — signs recipient signing tokens',
+          'JWS_RESET_TOKEN_SECRET=         # 32-byte random base64 — signs password-reset/email-verify tokens',
+          'BOOTSTRAP_TOKEN=                # auto-generated on first boot if blank',
+        ].join('\n'),
+      );
+      expect(r.code).toBe(1);
+      expect(r.out.filter((l) => /: REFUSED\. .* \(set in the file\) starts with "# "/.test(l))).toHaveLength(3);
+      expect(r.out.join('\n')).toMatch(/BOOTSTRAP_TOKEN: NOT USABLE\. /);
+      expect(r.out.join('\n')).toMatch(/will not start/);
+    });
+
+    it('passes the new template, random values, quotes and trailing comments, from a file or standard input', () => {
+      const text = [
+        'SESSION_SECRET=',
+        `JWS_SIGNING_TOKEN_SECRET=${good()}`,
+        `JWS_RESET_TOKEN_SECRET="${good()}"   # rotated in May`,
+        `export BOOTSTRAP_TOKEN='${randomBytes(24).toString('base64url')}'`,
+      ].join('\r\n');
+      for (const viaStdin of [false, true]) {
+        const r = check(text, viaStdin);
+        expect(r.code).toBe(0);
+        expect(r.out).toEqual([
+          'SESSION_SECRET: ok (empty: generated at the first start and kept on the data volume)',
+          'JWS_SIGNING_TOKEN_SECRET: ok (set in the file)',
+          'JWS_RESET_TOKEN_SECRET: ok (set in the file)',
+          'BOOTSTRAP_TOKEN: ok (set in the file)',
+        ]);
+      }
+      // Nothing was generated or read from the secrets directory.
+      expect(() => readdirSync(dir)).toThrow();
+    });
+
+    it('refuses typed words and a value Compose would cut at a "$", and prints no value', () => {
+      const typed = 'our_signing_token_secret_for_production';
+      const dollar = `${randomBytes(12).toString('base64url')}$${randomBytes(12).toString('base64url')}`;
+      const r = check(`JWS_SIGNING_TOKEN_SECRET=${typed}\nJWS_RESET_TOKEN_SECRET=${dollar}\nSESSION_SECRET='${dollar}'\n`);
+      expect(r.code).toBe(1);
+      expect(r.out.join('\n')).toMatch(/JWS_SIGNING_TOKEN_SECRET: REFUSED\. .*reads as words someone typed/);
+      expect(r.out.join('\n')).toMatch(/JWS_RESET_TOKEN_SECRET: REFUSED\. .*contains "\$"/);
+      // Single quotes keep a "$" literal.
+      expect(r.out).toContain('SESSION_SECRET: ok (set in the file)');
+      expect(r.text).not.toContain(typed);
+      expect(r.text).not.toContain(dollar);
+    });
+
+    it('takes the last assignment of a name, as Compose does', () => {
+      expect(envFileValue('A=one\nA=two\n', 'A')).toEqual({ value: 'two', dollar: false });
+      expect(envFileValue('AB=one\n', 'A')).toBeNull();
+      expect(envFileValue('A=   # note', 'A')).toEqual({ value: '# note', dollar: false });
+      expect(envFileValue('A=value # note', 'A')).toEqual({ value: 'value', dollar: false });
+    });
+
+    it('says so when the file cannot be read', () => {
+      const lines: string[] = [];
+      const code = main(['--check-env-file', path.join(root, 'absent.env')], { out: () => undefined, err: (l) => lines.push(l) });
+      expect(code).toBe(2);
+      expect(lines.join('\n')).toMatch(/cannot read .*absent\.env/);
+    });
+  });
+
+  describe('on a volume that cannot hard-link', () => {
+    it('still generates each secret whole, and never replaces one that is there', () => {
+      mkdirSync(dir, { recursive: true });
+      const kept = randomBytes(32).toString('base64url');
+      writeFileSync(path.join(dir, 'SESSION_SECRET'), `${kept}\n`);
+      const r = run({}, ['--no-hard-links']);
+      expect(r.code).toBe(0);
+      expect(readdirSync(dir).sort()).toEqual([...NAMES].sort());
+      expect(stored('SESSION_SECRET')).toBe(kept);
+      for (const name of NAMES) expect(stored(name)).toMatch(/^[A-Za-z0-9_-]{32,}$/);
+    });
+
+    it('takes over a lock a dead boot left behind', () => {
+      mkdirSync(path.join(dir, 'SESSION_SECRET.lock'), { recursive: true });
+      const old = new Date(Date.now() - 5 * 60_000);
+      utimesSync(path.join(dir, 'SESSION_SECRET.lock'), old, old);
+      expect(run({}, ['--no-hard-links']).code).toBe(0);
+      expect(readdirSync(dir).sort()).toEqual([...NAMES].sort());
+    });
+  });
+
+  it('clears temporary files a dead boot left, once they are old, and nothing else', () => {
+    mkdirSync(dir, { recursive: true });
+    const stale = path.join(dir, '.SESSION_SECRET.4242.0123456789ab.tmp');
+    const fresh = path.join(dir, '.JWS_RESET_TOKEN_SECRET.4243.ba9876543210.tmp');
+    const foreign = path.join(dir, '.notes.tmp');
+    for (const file of [stale, fresh, foreign]) writeFileSync(file, 'x');
+    const old = new Date(Date.now() - 3 * 60 * 60_000);
+    utimesSync(stale, old, old);
+    utimesSync(foreign, old, old);
+    expect(run({}).code).toBe(0);
+    expect(readdirSync(dir).sort()).toEqual([...NAMES, path.basename(fresh), path.basename(foreign)].sort());
   });
 
   it('resolveSecrets reports a missing secret without generating when asked not to', () => {
@@ -221,11 +362,14 @@ describe('boot-secrets.cjs', () => {
 
   const env = () => ({ PATH: process.env.PATH ?? '', SECRETS_DIR: dir }) as unknown as NodeJS.ProcessEnv;
 
-  it('boots racing on one empty volume all succeed and all end with the same four values', async () => {
+  it.each([
+    ['hard links', []],
+    ['the lock used where hard links are missing', ['--no-hard-links']],
+  ])('boots racing on one empty volume all succeed and all end with the same four values (%s)', async (_label, flags) => {
     for (let round = 0; round < 5; round++) {
       rmSync(dir, { recursive: true, force: true });
       const boots = await Promise.allSettled(
-        Array.from({ length: 12 }, () => run(process.execPath, [bundle], { env: env() })),
+        Array.from({ length: 12 }, () => run(process.execPath, [bundle, ...flags], { env: env() })),
       );
       expect(boots.filter((b) => b.status === 'rejected')).toEqual([]);
       expect(readdirSync(dir).sort()).toEqual([...NAMES].sort());

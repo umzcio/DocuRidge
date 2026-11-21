@@ -50,6 +50,16 @@ beforeEach(() => {
 });
 
 describe('setupAction — only the currently configured BOOTSTRAP_TOKEN is accepted', () => {
+  it('stays closed when no usable token is configured (getEnv hands out an empty one)', async () => {
+    mocks.configuredToken = '';
+    mocks.stateFind.mockResolvedValue(pendingState(sha('')));
+    for (const attempt of ['', ' ', 'anything']) {
+      expect(await submit(attempt)).toMatchObject({ ok: false });
+    }
+    expect(await submit('anything')).toEqual({ ok: false, error: 'Setup is not available.' });
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
   it('accepts the first-boot token when it is still the configured one', async () => {
     mocks.configuredToken = TOKEN_A;
     mocks.stateFind.mockResolvedValue(pendingState(sha(TOKEN_A)));

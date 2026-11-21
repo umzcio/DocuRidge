@@ -16,6 +16,7 @@ import { describeProblem, effectiveSecret } from './secret-store';
  * volume, where the entrypoint generated it, by the reader every process
  * shares (./secret-store). Each must look like generator output
  * (./secret-check); the entrypoint has already refused to boot otherwise.
+ * BOOTSTRAP_TOKEN alone may come back as '' (see getEnv).
  */
 const Schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('production'),
@@ -291,9 +292,13 @@ export function getEnv(): Env {
   for (const spec of SECRET_SPECS) {
     const secret = effectiveSecret(spec, process.env);
     const problem = describeProblem(secret);
-    if (problem) secretIssues.push(`  - ${problem}`);
-    // Keeps zod from adding its own "Required" beside the line above.
-    input[spec.name] = secret.value ?? '';
+    // The bootstrap token is needed only while /setup is pending, which is
+    // not known here. An unusable one reads as '' (never as its value), and
+    // the two places that use it refuse: the entrypoint's bootstrap step and
+    // setupAction. An instance whose setup is complete starts regardless.
+    if (problem && spec.name !== 'BOOTSTRAP_TOKEN') secretIssues.push(`  - ${problem}`);
+    // '' also keeps zod from adding its own "Required" beside the line above.
+    input[spec.name] = problem ? '' : (secret.value ?? '');
   }
   const parsed = Schema.safeParse(input);
   if (!parsed.success || secretIssues.length > 0) {

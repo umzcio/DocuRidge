@@ -38,6 +38,34 @@ const TYPED_BY_HAND = [
   '11111111222222223333333344444444',
   'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
   'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx',
+  // Words run together, capitals marking each, and phrases dressed up with
+  // look-alike characters, years and punctuation.
+  'ThisIsMyVerySecretSessionKeyForAcmeApp',
+  'AcmeAppSigningTokenSecretForProduction',
+  'AcmeWidgetsRiverTeamSigningKey2025',
+  'StateCollegeOfAcmeAppSessionKey1!',
+  'acmeAppSessionSecretProduction2025xyz',
+  'P@ssw0rd!2025-AcmeApp-Prod-Session-Key',
+  'Summer2025!Winter2025!Spring2025!Fall25!',
+  's3cr3t-k3y-f0r-acm3-pr0duct10n-2024!!',
+  'Password123!Password456!Password789!Pass',
+  'correct-horse-battery-staple-for-the-team',
+  'CHANGE_ME_TO_A_LONG_RANDOM_STRING_IN_PROD',
+  'replace-with-output-of-openssl-rand-base64-32',
+  // A random value's worth of length, but drawn from four characters.
+  'abbadcabcddbacbdaabcdbcadbbacdacbdabcadb',
+];
+
+/**
+ * What no test of the value alone can tell from generator output, and so is
+ * accepted: typed text that was encoded or hashed, a pronounceable password
+ * from a generator, a passphrase of uncommon words. SECURITY.md §3.9 says so.
+ */
+const LOOKS_RANDOM = [
+  'dGhpcyBpcyBub3QgYSByZWFsIHNlY3JldCBhdCBhbGw=',
+  '057ba03d6c44104863dc7361fe4578965d1887360f90a0895882e58a6248fc86',
+  'dulhiwrijRurHemsEvnudvoonUgyaloy',
+  'quiver-anthem-plaza-gravel-mosaic-thunder',
 ];
 
 /** The same for the shorter bootstrap token. */
@@ -48,7 +76,7 @@ const TYPED_TOKENS = [
   'bootstrap_placeholder',
   'admin-setup-token-2026',
   'letmein-letmein-letmein',
-  '1234567890123456',
+  '12345678901234567890',
   'abcdefghijklmnop',
   'qwertyuiopasdfgh',
   'bbbbbbbbbbbbbbbb',
@@ -66,7 +94,8 @@ describe('secretProblem', () => {
 
   it.each([
     ['nothing', '', /is empty/],
-    ['a comment', `#${randomBytes(32).toString('hex')}`, /starts with "#"/],
+    ['a comment', '# 32 random bytes, base64', /starts with "# "/],
+    ['a comment after a tab', '#\tset me', /starts with "# "/],
     ['a space', `${randomBytes(16).toString('hex')} ${randomBytes(16).toString('hex')}`, /whitespace/],
     ['a tab', `${randomBytes(32).toString('hex')}\t`, /whitespace/],
     ['a newline', `${randomBytes(32).toString('hex')}\n`, /whitespace/],
@@ -81,6 +110,21 @@ describe('secretProblem', () => {
     expect(secretProblem(session, value)).toMatch(/reads as words someone typed|is not random/);
   });
 
+  it.each(LOOKS_RANDOM)('cannot tell from generator output, and accepts: %s', (value) => {
+    expect(secretProblem(session, value)).toBeNull();
+  });
+
+  // One random value in ninety starts with "#" when the generator has
+  // symbols. Only "#" followed by whitespace is a template comment.
+  it('accepts random values that start with "#"', () => {
+    const symbols = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*()-_=+[]{};:,.<>/?~';
+    for (let i = 0; i < 20_000; i++) {
+      const value = `#${Array.from({ length: 31 }, () => symbols[randomInt(symbols.length)]).join('')}`;
+      expect(secretProblem(session, value), value).toBeNull();
+      expect(secretProblem(bootstrap, value.slice(0, 16)), value).toBeNull();
+    }
+  });
+
   it.each(TYPED_TOKENS)('refuses a bootstrap token someone typed: %s', (value) => {
     expect(secretProblem(bootstrap, value)).toMatch(/reads as words someone typed|is not random/);
   });
@@ -89,6 +133,7 @@ describe('secretProblem', () => {
     expect(secretProblem(session, 'your_session_secret_goes_here_please')).toMatch(/reads as words someone typed/);
     expect(secretProblem(session, 'qwertyuiopasdfghjklzxcvbnm1234567890')).toMatch(/runs through neighbouring characters/);
     expect(secretProblem(session, 'kT9x!Lm2kT9x!Lm2kT9x!Lm2kT9x!Lm2kT9x!Lm2')).toMatch(/repeats itself/);
+    expect(secretProblem(session, 'abbadcabcddbacbdaabcdbcadbbacdacbdabcadb')).toMatch(/only a few different characters/);
   });
 
   it('never repeats the value in the reason', () => {
@@ -134,15 +179,17 @@ describe('secretProblem', () => {
       ['letters and digits', () => draw(lower + lower.toUpperCase() + digits, 40)],
       ['lowercase and digits', () => draw(lower + digits, 40)],
       ['digits', () => draw(digits, 48)],
+      ['16 digits', () => draw(digits, 16)],
+      ['symbols only', () => draw('!@#$%^&*()-_=+[]{};:,.<>/?~', 32)],
+      ['padded base32', () => `${draw('ABCDEFGHIJKLMNOPQRSTUVWXYZ234567', 26)}======`],
       ['password manager, with punctuation', () => draw(`${lower}${lower.toUpperCase()}${digits}!@#$%^&*()-_=+[]{};:,.<>/?~`, 40)],
       ['16 random bytes, hex', () => randomBytes(16).toString('hex')],
     ];
     for (const [label, make] of kinds) {
       for (let i = 0; i < 20_000; i++) {
         const value = make();
-        // A draw from a small alphabet can start with '#' only in the last kind.
-        if (value.startsWith('#')) continue;
-        expect(secretProblem(session, value), `${label}: ${value}`).toBeNull();
+        // The 16-character kinds are bootstrap tokens; everything is held to the same bar.
+        expect(secretProblem(value.length < 32 ? bootstrap : session, value), `${label}: ${value}`).toBeNull();
       }
     }
   }, 120_000);
@@ -156,5 +203,9 @@ describe('secretProblem', () => {
 
   it('holds the bootstrap token to its own, shorter minimum', () => {
     expect(secretProblem(bootstrap, 'short')).toMatch(/at least 16 characters/);
+  });
+
+  it('holds all four to the same bar against typed text', () => {
+    expect(new Set(SECRET_SPECS.map((s) => s.patternBits))).toEqual(new Set([44]));
   });
 });

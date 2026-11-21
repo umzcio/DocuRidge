@@ -105,8 +105,10 @@ export function remedy(secret: EffectiveSecret): string {
   if (secret.source === 'stored') {
     return (
       `The file ${secret.file} was not written whole, or was changed by hand. Nothing deletes or replaces it ` +
-      'for you. If links signed with its old value must keep working, restore the file from a backup of the ' +
-      `data volume. Otherwise delete it and restart to have a new one generated, or set ${secret.name} in .env.`
+      'for you. If another container was starting on this volume at the same moment, start this one again ' +
+      'before changing anything. If links signed with its old value must keep working, restore the file from ' +
+      'a backup of the data volume. Otherwise, with every container on this volume stopped, delete it and ' +
+      `start again to have a new one generated, or set ${secret.name} in .env.`
     );
   }
   if (secret.problem) {

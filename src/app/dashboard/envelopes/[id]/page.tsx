@@ -13,6 +13,7 @@ import { canCorrectEnvelope, needsSealRetry } from './correction';
 import { RetrySealButton } from './retry-seal-button';
 import { SaveAsTemplateButton } from './save-template-button';
 import { SendReminderButton } from './send-reminder-button';
+import { ResendLinksButton } from './resend-links-button';
 import { SignNowButton } from '../sign-now-button';
 import { CloneButton } from './clone-button';
 import { ForwardButton } from './forward-button';
@@ -133,6 +134,12 @@ export default async function EnvelopeDetailPage({
         .filter((r) => r.recipientRole === 'SIGNER' && r.signingOrder < myRecipient.signingOrder)
         .some((r) => r.signingStatus === 'NOT_SIGNED')
     : false;
+  // Who "Resend signing links" would mail: every unsigned signer when the
+  // envelope went to all at once, the one whose turn it is otherwise.
+  const signersPending = env.recipients.filter(
+    (r) => ['SIGNER', 'APPROVER', 'WITNESS', 'IN_PERSON_SIGNER'].includes(r.recipientRole) && r.signingStatus === 'NOT_SIGNED',
+  ).length;
+  const signersDue = env.routingMode === 'PARALLEL' ? signersPending : Math.min(signersPending, 1);
   const canSignNow =
     !!myRecipient &&
     myRecipient.signingStatus === 'NOT_SIGNED' &&
@@ -174,6 +181,9 @@ export default async function EnvelopeDetailPage({
           {canSignNow && <SignNowButton envelopeId={env.id} />}
           {(env.status === 'SENT' || env.status === 'IN_PROGRESS') && (!canSignNow || failedDeliveries.length > 0) && (
             <SendReminderButton envelopeId={env.id} />
+          )}
+          {(env.status === 'SENT' || env.status === 'IN_PROGRESS') && signersDue > 0 && (
+            <ResendLinksButton envelopeId={env.id} pendingSigners={signersDue} />
           )}
           {env.status === 'COMPLETED' && <ForwardButton envelopeId={env.id} />}
           <FolderPicker
