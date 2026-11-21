@@ -832,6 +832,7 @@ function activityMeta(type: string): { verb: string; icon: React.ReactNode; tone
     case 'envelope.sealed':            return { verb: 'sealed the document', icon: <ShieldCheck />, tone: 'bg-success-bg text-success' };
     case 'envelope.seal_failed':       return { verb: 'could not seal the document', icon: <AlertIcon />, tone: 'bg-destructive-bg text-destructive' };
     case 'envelope.downloaded':        return { verb: 'downloaded the sealed PDF', icon: <DownloadIcon />, tone: 'bg-muted text-muted-foreground' };
+    case 'envelope.download_not_served': return { verb: 'asked for a download that could not be served', icon: <DownloadIcon />, tone: 'bg-muted text-muted-foreground' };
     case 'envelope.verified':          return { verb: 'verified the audit chain', icon: <ShieldCheck />, tone: 'bg-success-bg text-success' };
     case 'envelope.field_added':       return { verb: 'placed a field', icon: <PenIcon />, tone: 'bg-muted text-muted-foreground' };
     case 'envelope.field_removed':     return { verb: 'removed a field', icon: <X />, tone: 'bg-muted text-faint' };

@@ -80,6 +80,7 @@ export const ENVELOPE_EVENT_TYPES = [
   'envelope.sealed',
   'envelope.seal_failed',
   'envelope.downloaded',
+  'envelope.download_not_served',
   'envelope.verified',
   /**
    * A template's public form was published, rotated (re-published with a new

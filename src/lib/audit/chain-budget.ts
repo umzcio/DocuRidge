@@ -555,6 +555,13 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     kind: 'thinned', key: downloadKey, baseMs: HOUR, maxMs: DAY, actor: 'user', unrecordable: 'refuse',
     bound: 'first per user and artifact always (refused, not served, if it cannot be recorded); repeats one per hour, widening to one per day',
   },
+  'envelope.download_not_served': {
+    // The follow-up to a recorded download that was then not served (the
+    // read gate was busy, or the file went between the check and the read):
+    // the record of a download that did not happen is corrected, not left.
+    kind: 'thinned', key: downloadKey, baseMs: HOUR, maxMs: DAY, actor: 'user', unrecordable: 'skip',
+    bound: 'no more often than envelope.downloaded for the same user and artifact',
+  },
   'envelope.verified': {
     kind: 'thinned', key: userKey, baseMs: HOUR, maxMs: DAY, actor: 'user', unrecordable: 'refuse',
     bound: 'first per user always (refused if it cannot be recorded); repeats one per hour, widening to one per day',

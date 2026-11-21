@@ -222,6 +222,7 @@ describe('every event type has a decision', () => {
     'recipient.access_code_locked': 'thinned',
     'envelope.viewed_by_sender': 'thinned',
     'envelope.downloaded': 'thinned',
+    'envelope.download_not_served': 'thinned',
     'envelope.verified': 'thinned',
     'envelope.cloned': 'thinned',
     'envelope.share_viewed': 'thinned',
