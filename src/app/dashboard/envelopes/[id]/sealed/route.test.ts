@@ -28,7 +28,12 @@ vi.mock('@/lib/ratelimit', () => ({
 }));
 /** Work the audit record does before it returns (a wait on the chain's lock, say), run inside the mock. */
 const slowAudit = vi.hoisted(() => ({ run: null as null | (() => Promise<void>) }));
+/** The event types the audit chain knows; a test adds the not-served type to see it recorded. */
+const eventTypes = vi.hoisted(() => ({ list: ['envelope.downloaded'] as string[] }));
 vi.mock('@/lib/audit/envelope', () => ({
+  get ENVELOPE_EVENT_TYPES() {
+    return eventTypes.list;
+  },
   recordEnvelopeEvent: async (e: unknown) => {
     if (slowAudit.run) await slowAudit.run();
     if (state.auditError) throw state.auditError;
@@ -126,4 +131,13 @@ describe('GET /dashboard/envelopes/[id]/sealed', () => {
       }
     },
   );
+
+  it('answers 410, recording nothing, for a sealed file that is gone', async () => {
+    state.env = { ...state.env!, sealed: { documentFile: { storagePath: 'missing.pdf' } } };
+    const res = await GET(request(), params);
+    expect(res.status).toBe(410);
+    expect(await res.text()).toBe('This file is no longer available.');
+    expect(state.audit).toEqual([]);
+    expect(state.limited).toHaveLength(1);
+  });
 });

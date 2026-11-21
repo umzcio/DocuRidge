@@ -20,7 +20,14 @@ import { PdfWorkerError } from '../pdf-worker/runner';
 import { childLogger } from '../logger';
 import { prisma } from '../prisma';
 import { checkRateLimit } from '../ratelimit';
+import { stat } from 'node:fs/promises';
 import { chainRefusalMessage } from '../audit/chain-budget';
+import {
+  ENVELOPE_EVENT_TYPES,
+  recordEnvelopeEvent,
+  type EnvelopeEventType,
+  type RecordEnvelopeEventArgs,
+} from '../audit/envelope';
 import {
   CanonicalIntegrityError,
   CanonicalUnavailableError,
@@ -61,10 +68,10 @@ export interface DocumentReader {
   signal?: AbortSignal;
 }
 
-/** Why a stored PDF is not served: 409 cannot be shown, 429 over the caller's limit, 503 busy. */
+/** Why a stored PDF is not served: 409 cannot be shown, 410 its file is gone, 429 over the caller's limit, 503 busy. */
 export interface DocumentRefusal {
   ok: false;
-  status: 409 | 429 | 503;
+  status: 409 | 410 | 429 | 503;
   /** For Retry-After on a 429 or 503. */
   retryAfterSeconds?: number;
 }
@@ -216,9 +223,80 @@ export async function serveStoredPdf(
   relativePath: string,
   reader: DocumentReader,
 ): Promise<StoredServe> {
-  return admitted(reader, async (slot) => ({
-    body: await openStoredPdf(kind === 'sealed' ? sealedPdfPath(relativePath) : uploadedPdfPath(relativePath), slot),
-  }));
+  const path = kind === 'sealed' ? sealedPdfPath(relativePath) : uploadedPdfPath(relativePath);
+  try {
+    return await admitted(reader, async (slot) => ({ body: await openStoredPdf(path, slot) }));
+  } catch (err) {
+    // The row is there and its file is not: gone, not a server error.
+    if (isMissingFile(err)) {
+      log.error({ kind }, 'a stored file is missing from disk');
+      return { ok: false, status: 410 };
+    }
+    throw err;
+  }
+}
+
+function isMissingFile(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR';
+}
+
+/**
+ * Whether a sealed file or an upload is there to serve, without taking a
+ * read slot or opening it: null, or the 410 `serveStoredPdf` would answer
+ * with. For a route that records the download before it serves, so a file
+ * that is gone is refused before anything is recorded.
+ */
+export async function storedPdfRefusal(kind: 'sealed' | 'upload', relativePath: string): Promise<DocumentRefusal | null> {
+  const path = kind === 'sealed' ? sealedPdfPath(relativePath) : uploadedPdfPath(relativePath);
+  try {
+    if ((await stat(path)).isFile()) return null;
+  } catch (err) {
+    if (!isMissingFile(err)) throw err;
+  }
+  log.error({ kind }, 'a stored file is missing from disk');
+  return { ok: false, status: 410 };
+}
+
+/** The event type that corrects a recorded download that was then not served, once the audit policy has it. */
+const NOT_SERVED_EVENT = 'envelope.download_not_served';
+
+/**
+ * A download was recorded (`envelope.downloaded`, before its read slot was
+ * taken, so that nothing is served unrecorded) and then could not be served:
+ * the read gate was busy, or the file went missing or failed its check in
+ * between. The chain is append-only, so the record stands; this adds what
+ * became of it, so that it is not a record of something that did not happen.
+ *
+ * It appends `envelope.download_not_served`, carrying the download's own
+ * `data` and the reason, when the audit chain knows that type (it needs an
+ * entry in audit/chain-budget.ts's EVENT_POLICY, which decides how often it
+ * may be recorded); until then, and whenever the append fails, the outcome
+ * is in the application log. Never throws: the response is already decided.
+ */
+export async function recordDownloadNotServed(
+  download: Omit<RecordEnvelopeEventArgs, 'type'>,
+  reason: 'busy' | 'unavailable' | 'gone' | 'error',
+): Promise<void> {
+  log.warn({ envelopeId: download.envelopeId, userId: download.actorUserId ?? null, reason }, 'a recorded download was not served');
+  if (!(ENVELOPE_EVENT_TYPES as readonly string[]).includes(NOT_SERVED_EVENT)) return;
+  try {
+    await recordEnvelopeEvent({
+      ...download,
+      type: NOT_SERVED_EVENT as EnvelopeEventType,
+      data: { ...(download.data ?? {}), reason },
+    });
+  } catch (err) {
+    log.error(
+      { envelopeId: download.envelopeId, err: err instanceof Error ? err.name : 'unknown' },
+      'could not record that a download was not served',
+    );
+  }
+}
+
+/** The reason to record for a refusal that came after the download was recorded. */
+export function notServedReason(refusal: DocumentRefusal): 'busy' | 'unavailable' | 'gone' {
+  return refusal.status === 410 ? 'gone' : refusal.status === 409 ? 'unavailable' : 'busy';
 }
 
 /**
@@ -278,9 +356,17 @@ export function downloadNotRecordedStatus(err: unknown): { status: 409; message:
   return message === null ? null : { status: 409, message };
 }
 
+export const DOCUMENT_GONE_MESSAGE = 'This file is no longer available.';
+
+/** The text for a refusal: fixed, whatever went wrong underneath. */
+export function documentRefusalMessage(refusal: DocumentRefusal): string {
+  if (refusal.status === 429) return DOCUMENT_READ_LIMITED_MESSAGE;
+  return refusal.status === 410 ? DOCUMENT_GONE_MESSAGE : CANONICAL_UNAVAILABLE_MESSAGE;
+}
+
 /** The plain-text response for a refused `serveCanonicalDocument` or `serveStoredPdf`. */
 export function documentRefusalResponse(refusal: DocumentRefusal): Response {
-  return new Response(refusal.status === 429 ? DOCUMENT_READ_LIMITED_MESSAGE : CANONICAL_UNAVAILABLE_MESSAGE, {
+  return new Response(documentRefusalMessage(refusal), {
     status: refusal.status,
     headers: refusal.retryAfterSeconds ? { 'retry-after': String(refusal.retryAfterSeconds) } : undefined,
   });

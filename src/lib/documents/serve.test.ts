@@ -36,7 +36,7 @@ vi.mock('../pdf-worker/runner', async (orig) => {
   return { ...actual, runPdfJob: vi.fn(actual.runPdfJob) };
 });
 
-const { documentRefusalResponse, serveCanonicalDocument, serveStoredPdf, storedPdfResponse } = await import('./serve');
+const { documentRefusalResponse, serveCanonicalDocument, serveStoredPdf, storedPdfRefusal, storedPdfResponse } = await import('./serve');
 const { documentReadsInFlight, DOCUMENT_MAKE_CONCURRENCY } = await import('./read-gate');
 const { runPdfJob } = await import('../pdf-worker/runner');
 
@@ -103,8 +103,13 @@ describe('serveStoredPdf', () => {
     if (held.ok) held.body.discard();
   });
 
-  it('a missing file or a path outside the root throws and keeps no slot', async () => {
-    await expect(serveStoredPdf('sealed', 'missing.pdf', { key: 'user:u1' })).rejects.toMatchObject({ code: 'ENOENT' });
+  it('a missing file answers 410 and a path outside the root throws; neither keeps a slot', async () => {
+    expect(await serveStoredPdf('sealed', 'missing.pdf', { key: 'user:u1' })).toEqual({ ok: false, status: 410 });
+    expect(await storedPdfRefusal('sealed', 'missing.pdf')).toEqual({ ok: false, status: 410 });
+    expect(await storedPdfRefusal('upload', 'orgr/missing.pdf')).toEqual({ ok: false, status: 410 });
+    writeFileSync(join(sealedDir, 'there.pdf'), 'x');
+    expect(await storedPdfRefusal('sealed', 'there.pdf')).toBeNull();
+    await expect(storedPdfRefusal('sealed', '../outside.pdf')).rejects.toThrow('Invalid sealed path');
     await expect(serveStoredPdf('sealed', '../outside.pdf', { key: 'user:u1' })).rejects.toThrow('Invalid sealed path');
     await expect(serveStoredPdf('upload', '../outside.pdf', { key: 'user:u1' })).rejects.toThrow('Invalid storage path');
   });

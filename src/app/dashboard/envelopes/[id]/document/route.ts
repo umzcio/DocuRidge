@@ -4,10 +4,13 @@ import { getEnvelopeForOwner } from '@/lib/envelopes/service';
 import {
   documentReadLimit,
   documentRefusalResponse,
+  notServedReason,
+  recordDownloadNotServed,
   downloadNotRecordedStatus,
   isHeadRequest,
   serveCanonicalDocument,
   serveStoredPdf,
+  storedPdfRefusal,
   storedPdfHeadResponse,
   storedPdfResponse,
 } from '@/lib/documents/serve';
@@ -104,21 +107,28 @@ async function respond(
   // or a seal's fence). A download that cannot be recorded is not served.
   const over = await documentReadLimit(reader);
   if (over) return documentRefusalResponse(over);
+  // A file that is gone is refused before anything is recorded.
+  const gone = await storedPdfRefusal('upload', item.documentFile.storagePath);
+  if (gone) return documentRefusalResponse(gone);
+  const download = {
+    envelopeId: env.id,
+    actorUserId: session.user.id,
+    data: { itemId: item.id, variant: 'original' },
+    ipAddress: getClientIp(req.headers),
+    userAgent: req.headers.get('user-agent') ?? 'unknown',
+  };
   try {
-    await recordEnvelopeEvent({
-      envelopeId: env.id,
-      type: 'envelope.downloaded',
-      actorUserId: session.user.id,
-      data: { itemId: item.id, variant: 'original' },
-      ipAddress: getClientIp(req.headers),
-      userAgent: req.headers.get('user-agent') ?? 'unknown',
-    });
+    await recordEnvelopeEvent({ ...download, type: 'envelope.downloaded' });
   } catch (err) {
     const refused = downloadNotRecordedStatus(err);
     if (refused) return new Response(refused.message, { status: refused.status });
     throw err;
   }
   const served = await serveStoredPdf('upload', item.documentFile.storagePath, { ...reader, limited: true });
-  if (!served.ok) return documentRefusalResponse(served);
+  if (!served.ok) {
+    // Recorded, and then not served: the chain is told what became of it.
+    await recordDownloadNotServed(download, notServedReason(served));
+    return documentRefusalResponse(served);
+  }
   return storedPdfResponse(served.body, headers);
 }

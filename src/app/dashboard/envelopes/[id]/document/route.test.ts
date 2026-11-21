@@ -57,7 +57,12 @@ vi.mock('@/lib/auth/session', () => ({
 vi.mock('@/lib/envelopes/service', () => ({ getEnvelopeForOwner: async () => state.env }));
 /** Work the audit record does before it returns (a wait on the chain's lock, say), run inside the mock. */
 const slowAudit = vi.hoisted(() => ({ run: null as null | (() => Promise<void>) }));
+/** The event types the audit chain knows; a test adds the not-served type to see it recorded. */
+const eventTypes = vi.hoisted(() => ({ list: ['envelope.downloaded'] as string[] }));
 vi.mock('@/lib/audit/envelope', () => ({
+  get ENVELOPE_EVENT_TYPES() {
+    return eventTypes.list;
+  },
   recordEnvelopeEvent: async (e: unknown) => {
     if (slowAudit.run) await slowAudit.run();
     if (state.auditError) throw state.auditError;

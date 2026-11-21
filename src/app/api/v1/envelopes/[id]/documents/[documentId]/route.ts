@@ -4,8 +4,12 @@ import { guardApiRequest, notFoundJson } from '@/lib/api/guard';
 import { resolveApiActor } from '@/lib/api/auth';
 import { authorize, AuthorizationError } from '@/lib/authz/can';
 import {
-  CANONICAL_UNAVAILABLE_MESSAGE,
   canonicalRefusal,
+  documentRefusalMessage,
+  notServedReason,
+  recordDownloadNotServed,
+  storedPdfRefusal,
+  type DocumentRefusal,
   downloadNotRecordedStatus,
   isHeadRequest,
   serveCanonicalDocument,
@@ -96,32 +100,34 @@ async function respond(req: NextRequest, { params }: RouteContext, head: boolean
 
   const variant = req.nextUrl.searchParams.get('original') === '1' ? 'original' : 'canonical';
   const reader = { key: `api:${guard.auth.token.id}`, limited: true, signal: req.signal };
-  const refusal = (refused: { status: number; retryAfterSeconds?: number }) =>
+  const refusal = (refused: DocumentRefusal) =>
     NextResponse.json(
-      { error: CANONICAL_UNAVAILABLE_MESSAGE },
+      { error: documentRefusalMessage(refused) },
       {
         status: refused.status,
         headers: refused.retryAfterSeconds ? { 'retry-after': String(refused.retryAfterSeconds) } : undefined,
       },
     );
   // A document that cannot be shown is refused before anything is recorded.
-  if (variant === 'canonical') {
-    const unavailable = await canonicalRefusal(item.documentFileId);
-    if (unavailable) return refusal(unavailable);
-  }
+  // So is an upload whose file is gone (it used to end in a 500).
+  const unavailable =
+    variant === 'canonical'
+      ? await canonicalRefusal(item.documentFileId)
+      : await storedPdfRefusal('upload', item.documentFile.storagePath);
+  if (unavailable) return refusal(unavailable);
+  const download = {
+    envelopeId: env.id,
+    actorUserId: ctx.userId,
+    data: { itemId: item.id, variant },
+    ipAddress: getClientIp(req.headers),
+    userAgent: req.headers.get('user-agent') ?? 'unknown',
+  };
   // The record first, then the slot and the file: nothing is held while the
   // record waits on the chain (its lock, or a seal's fence). A download that
   // cannot be recorded is not served; one recorded whose file then cannot be
   // served (409, 503) stays recorded, as one cut off partway does.
   try {
-    await recordEnvelopeEvent({
-      envelopeId: env.id,
-      type: 'envelope.downloaded',
-      actorUserId: ctx.userId,
-      data: { itemId: item.id, variant },
-      ipAddress: getClientIp(req.headers),
-      userAgent: req.headers.get('user-agent') ?? 'unknown',
-    });
+    await recordEnvelopeEvent({ ...download, type: 'envelope.downloaded' });
   } catch (err) {
     const refused = downloadNotRecordedStatus(err);
     if (refused) return NextResponse.json({ error: refused.message }, { status: refused.status });
@@ -131,7 +137,11 @@ async function respond(req: NextRequest, { params }: RouteContext, head: boolean
     variant === 'original'
       ? await serveStoredPdf('upload', item.documentFile.storagePath, reader)
       : await serveCanonicalDocument(item.documentFileId, reader);
-  if (!served.ok) return refusal(served);
+  if (!served.ok) {
+    // Recorded, and then not served: the chain is told what became of it.
+    await recordDownloadNotServed(download, notServedReason(served));
+    return refusal(served);
+  }
   childLogger({ route: 'api-document-download' }).info(
     { envelopeId: env.id, documentId: item.id, userId: ctx.userId },
     'document downloaded via API',

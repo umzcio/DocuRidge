@@ -6,9 +6,12 @@ import { authorize } from '@/lib/authz/can';
 import {
   documentReadLimit,
   documentRefusalResponse,
+  notServedReason,
+  recordDownloadNotServed,
   downloadNotRecordedStatus,
   isHeadRequest,
   serveStoredPdf,
+  storedPdfRefusal,
   storedPdfHeadResponse,
   storedPdfResponse,
 } from '@/lib/documents/serve';
@@ -65,21 +68,28 @@ async function respond(
   const reader = { key: `user:${ctx.userId}`, signal: req.signal };
   const over = await documentReadLimit(reader);
   if (over) return documentRefusalResponse(over);
+  // A file that is gone is refused before anything is recorded.
+  const gone = await storedPdfRefusal('sealed', env.sealed.documentFile.storagePath);
+  if (gone) return documentRefusalResponse(gone);
+  const download = {
+    envelopeId: env.id,
+    actorUserId: ctx.userId,
+    ipAddress: getClientIp(req.headers),
+    userAgent: req.headers.get('user-agent') ?? 'unknown',
+  };
   try {
-    await recordEnvelopeEvent({
-      envelopeId: env.id,
-      type: 'envelope.downloaded',
-      actorUserId: ctx.userId,
-      ipAddress: getClientIp(req.headers),
-      userAgent: req.headers.get('user-agent') ?? 'unknown',
-    });
+    await recordEnvelopeEvent({ ...download, type: 'envelope.downloaded' });
   } catch (err) {
     const refused = downloadNotRecordedStatus(err);
     if (refused) return new Response(refused.message, { status: refused.status });
     throw err;
   }
   const served = await serveStoredPdf('sealed', env.sealed.documentFile.storagePath, { ...reader, limited: true });
-  if (!served.ok) return documentRefusalResponse(served);
+  if (!served.ok) {
+    // Recorded, and then not served: the chain is told what became of it.
+    await recordDownloadNotServed(download, notServedReason(served));
+    return documentRefusalResponse(served);
+  }
   childLogger({ route: 'envelope-sealed-download' }).info(
     { envelopeId: env.id, userId: ctx.userId },
     'sealed PDF downloaded',

@@ -38,7 +38,12 @@ vi.mock('@/lib/authz/can', () => ({
 const auditFailure = vi.hoisted(() => ({ error: null as Error | null }));
 /** Work the audit record does before it returns (a wait on the chain's lock, say), run inside the mock. */
 const slowAudit = vi.hoisted(() => ({ run: null as null | (() => Promise<void>) }));
+/** The event types the audit chain knows; a test adds the not-served type to see it recorded. */
+const eventTypes = vi.hoisted(() => ({ list: ['envelope.downloaded'] as string[] }));
 vi.mock('@/lib/audit/envelope', () => ({
+  get ENVELOPE_EVENT_TYPES() {
+    return eventTypes.list;
+  },
   recordEnvelopeEvent: async (e: unknown) => {
     if (slowAudit.run) await slowAudit.run();
     if (auditFailure.error) throw auditFailure.error;
@@ -143,7 +148,8 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
       expect(res.headers.get('retry-after')).toBe('30');
       expect(await res.json()).toEqual({ error: UNAVAILABLE });
       // The download is recorded before a slot is asked for (so that no slot waits on the audit
-      // chain): the refused attempt is on record, as an attempt cut off partway would be.
+      // chain), so the refused attempt is on record too. Until the audit policy has an event for
+      // "recorded, then not served", what became of it is in the application log.
       expect(state.audit).toHaveLength(2);
 
       // The first download's stream holds the slot until it has been read.
@@ -221,4 +227,35 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
       }
     },
   );
+
+  it('once the audit chain knows the event, a download recorded and then refused as busy is followed by what became of it', async () => {
+    eventTypes.list = ['envelope.downloaded', 'envelope.download_not_served'];
+    try {
+      process.env.DOCUMENT_READ_CONCURRENCY = '1';
+      process.env.DOCUMENT_READ_QUEUE_MS = '30';
+      seedLegacyDocument(state.rows, uploadsDir, 'dfn', await generatedTextFormPdf({ text: 'Busy' }));
+      state.env = envelopeOf('dfn');
+      const held = await get('?original=1');
+      const res = await get('?original=1');
+      expect(res.status).toBe(503);
+      expect(state.audit.map((e) => [(e as { type: string }).type, (e as { data: unknown }).data])).toEqual([
+        ['envelope.downloaded', { itemId: 'item1', variant: 'original' }],
+        ['envelope.downloaded', { itemId: 'item1', variant: 'original' }],
+        ['envelope.download_not_served', { itemId: 'item1', variant: 'original', reason: 'busy' }],
+      ]);
+      await held.arrayBuffer();
+    } finally {
+      eventTypes.list = ['envelope.downloaded'];
+    }
+  });
+
+  it('answers 410, recording nothing, for an upload whose file is gone (it was a 500)', async () => {
+    const row = seedLegacyDocument(state.rows, uploadsDir, 'dfg', await generatedTextFormPdf({ text: 'Gone' }));
+    state.env = envelopeOf('dfg');
+    rmSync(join(uploadsDir, row.storagePath as string));
+    const res = await get('?original=1');
+    expect(res.status).toBe(410);
+    expect(await res.json()).toEqual({ error: 'This file is no longer available.' });
+    expect(state.audit).toHaveLength(0);
+  });
 });
