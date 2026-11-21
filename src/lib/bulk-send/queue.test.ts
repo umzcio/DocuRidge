@@ -9,8 +9,10 @@ import {
   BULK_SEND_USER_BUSY_MESSAGE,
   _resetBulkSendQueue,
   admitBulkSend,
+  bulkSendJobsAhead,
   hasBulkSendEntry,
   isBulkSendLive,
+  signalBulkSend,
   stopBulkSend,
   type BulkSendSignal,
 } from './queue';
@@ -28,7 +30,7 @@ interface Handle {
 const order: string[] = [];
 const errors: unknown[] = [];
 
-function queue(user: string, org: string, maxRunMs = 60 * 60_000): Handle {
+function queue(user: string, org: string, maxRunMs = 24 * 60 * 60_000): Handle {
   const admission = admitBulkSend({ userId: user, orgId: org });
   if (!admission.ok) throw new Error(admission.error);
   let finish!: () => void;
@@ -158,23 +160,68 @@ describe('admitBulkSend — fairness between organisations', () => {
     expect(y.started).toBe(false);
   });
 
-  it('serves waiting organisations in turn, least recently served first, arrival breaking ties', async () => {
+  it('is first come, first served: an organisation\'s second job is passed over only while its first is running', async () => {
     const h0 = queue('h0', 'orgH0');
     const h1 = queue('h1', 'orgH1');
     await tick();
     order.length = 0;
     // orgA queues two jobs before orgB and orgC queue one each.
     const a1 = queue('a1', 'orgA');
-    queue('a2', 'orgA');
+    const a2 = queue('a2', 'orgA');
     const b1 = queue('b1', 'orgB');
-    queue('c1', 'orgC');
+    const c1 = queue('c1', 'orgC');
+    expect([a1, a2, b1, c1].map((h) => bulkSendJobsAhead(h.jobId))).toEqual([0, 1, 2, 3]);
 
-    h0.finish(); await tick(); // a1: the earliest arrival among organisations never served
-    h1.finish(); await tick(); // b1: orgA has its one running job, and orgB arrived before orgC
-    a1.finish(); await tick(); // c1: never served, so ahead of orgA's second job
-    b1.finish(); await tick(); // a2
-    expect(order).toEqual(['a1', 'b1', 'c1', 'a2']);
+    h0.finish(); await tick(); // a1: the longest-waiting
+    h1.finish(); await tick(); // b1: a2 has waited longer, but orgA is running a1
+    a1.finish(); await tick(); // a2: now the longest-waiting job that may run
+    b1.finish(); await tick(); // c1
+    expect(order).toEqual(['a1', 'b1', 'a2', 'c1']);
   });
+
+  it('an organisation that has bulk-sent before is not outranked by a stream of brand-new organisations', async () => {
+    // L ran a job earlier.
+    const earlier = queue('L1', 'orgL');
+    await tick();
+    earlier.finish();
+    await tick();
+    // Two fresh organisations take both places, then L queues its next job.
+    const running = [queue('att0', 'fresh0'), queue('att1', 'fresh1')];
+    await tick();
+    const legit = queue('L1', 'orgL');
+    // From now on, every time a place is about to come free, one more fresh organisation is already waiting.
+    for (let k = 2; k < 8 && !legit.started; k++) {
+      running.push(queue(`att${k}`, `fresh${k}`));
+      running.shift()!.finish();
+      await tick();
+    }
+    // L got the first place that came free: nobody who arrived after it went ahead.
+    expect(legit.started).toBe(true);
+    expect(order.filter((u) => u.startsWith('att'))).toEqual(['att0', 'att1']);
+  });
+
+  it.each([0, 1, 5, 12])(
+    'a job with %i ahead of it starts after exactly that many starts and one more place, whatever arrives after it',
+    async (ahead) => {
+      const running = [queue('r0', 'orgR0'), queue('r1', 'orgR1')];
+      for (let i = 0; i < ahead; i++) running.push(queue(`w${i}`, `orgW${i}`));
+      await tick();
+      const victim = queue('v', 'orgV');
+      expect(bulkSendJobsAhead(victim.jobId)).toBe(ahead);
+
+      // Places come free one at a time; a new organisation queues before each.
+      let released = 0;
+      for (let k = 0; !victim.started; k++) {
+        running.push(queue(`late${k}`, `orgLate${k}`));
+        running.shift()!.finish();
+        released += 1;
+        await tick();
+        expect(released).toBeLessThanOrEqual(ahead + 1);
+      }
+      expect(released).toBe(ahead + 1);
+      expect(order.some((u) => u.startsWith('late'))).toBe(false);
+    },
+  );
 });
 
 describe('admitBulkSend — a place is always given back', () => {
@@ -186,6 +233,7 @@ describe('admitBulkSend — a place is always given back', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(waiting.expired).toBe(true);
     expect(isBulkSendLive(waiting.jobId)).toBe(false);
+    expect(BULK_SEND_MAX_WAIT_MS).toBe(2 * 60 * 60_000);
 
     holders[0]!.finish();
     await tick();
@@ -221,6 +269,54 @@ describe('admitBulkSend — a place is always given back', () => {
     expect(errors).toHaveLength(1);
     expect(isBulkSendLive('job1')).toBe(false);
     expect(refusal('u1', 'org1')).toBeNull();
+  });
+});
+
+describe('a job whose wait expired', () => {
+  it('stays held until its end is written, so nothing takes it for a job a restart left behind', async () => {
+    Array.from({ length: BULK_SEND_MAX_RUNNING }, (_, i) => queue(`u${i}`, `org${i}`));
+    const admission = admitBulkSend({ userId: 'late', orgId: 'org_late' });
+    if (!admission.ok) throw new Error(admission.error);
+    let written!: () => void;
+    admission.ticket.start('job:late', {
+      run: async () => undefined,
+      onWaitExpired: () => new Promise<void>((resolve) => { written = resolve; }),
+      maxRunMs: 60_000,
+      onError: (err) => errors.push(err),
+    });
+    await vi.advanceTimersByTimeAsync(BULK_SEND_MAX_WAIT_MS);
+    expect(isBulkSendLive('job:late')).toBe(true);
+    expect(stopBulkSend('job:late')).toBe('absent');
+    written();
+    await tick();
+    expect(isBulkSendLive('job:late')).toBe(false);
+  });
+});
+
+describe('signalBulkSend', () => {
+  it('sets a running job\'s signal and keeps the job held', async () => {
+    const job = queue('u1', 'org1');
+    await tick();
+    expect(signalBulkSend(job.jobId)).toBe('running');
+    expect(job.signal!.stopped()).toBe(true);
+    expect(isBulkSendLive(job.jobId)).toBe(true);
+  });
+
+  it('keeps a waiting job held but never gives it a place', async () => {
+    const holders = Array.from({ length: BULK_SEND_MAX_RUNNING }, (_, i) => queue(`u${i}`, `org${i}`));
+    const waiting = queue('late', 'org_late');
+    const behind = queue('later', 'org_later');
+    expect(signalBulkSend(waiting.jobId)).toBe('waiting');
+    expect(isBulkSendLive(waiting.jobId)).toBe(true);
+    holders[0]!.finish();
+    await tick();
+    expect(waiting.started).toBe(false);
+    expect(behind.started).toBe(true);
+    expect(stopBulkSend(waiting.jobId)).toBe('dequeued');
+  });
+
+  it('says so when the process holds no such job', () => {
+    expect(signalBulkSend('job:nobody')).toBe('absent');
   });
 });
 

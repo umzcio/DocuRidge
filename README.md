@@ -80,7 +80,7 @@ Upload PDFs --> Place Fields --> Send Envelope --> Recipient Signs --> Seal & Ve
 ### Templates & Bulk
 - **Reusable templates**: save any envelope's structure (documents + fields + recipient roles) as a template, instantiate with role → email mapping
 - **PowerForms**: public template links that mint a fresh envelope per submission (anonymous senders, optional)
-- **Bulk send**: upload a CSV against a chosen template, one envelope per row (up to 200 rows and 1 MB, columns other than `name` and `email` ignored; needs the sender or admin role; one job at a time per user, queued fairly between organisations when the server is busy, cancellable, and never resumed on its own after a restart), allowlist gate still applies, status dashboard surfaces per-row errors
+- **Bulk send**: upload a CSV against a chosen template, one envelope per row (up to 200 rows and 1 MB, columns other than `name` and `email` ignored; needs the sender or admin role; one job at a time per user, queued first come, first served when the server is busy, with one running job per organisation, cancellable, and never resumed on its own after a restart), allowlist gate still applies, status dashboard surfaces per-row errors
 
 ### Cryptographic Audit Chain
 - **Every state-change** is an `AuditEvent` row — `envelope.sent`, `recipient.signed`, `email.failed`, `envelope.voided`, etc. — with `{prev_hash, event_data, actor, ip, user_agent, timestamp, signature}`

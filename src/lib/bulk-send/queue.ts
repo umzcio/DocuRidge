@@ -8,28 +8,37 @@
  * unbounded, those loops stack on the database pool, the audit chain and the
  * mail transport that every tenant shares.
  *
- * The bound is BULK_SEND_MAX_RUNNING jobs across the process, and it is
- * shared fairly rather than first come, first served:
+ * The bound is BULK_SEND_MAX_RUNNING jobs across the process:
  *
  *  - an organisation runs BULK_SEND_MAX_RUNNING_PER_ORG job at a time, so
  *    one organisation's jobs never hold every place;
- *  - a job that cannot start waits, and a free place goes to the waiting
- *    organisation that was served longest ago (never served first), so two
- *    accounts that restart their jobs the moment they end take turns with
- *    everybody else instead of shutting them out;
+ *  - a job that cannot start waits, and a free place goes to the job that
+ *    has waited longest among those whose organisation is not already
+ *    running one: first come, first served. Nothing that arrives later is
+ *    ever put ahead, whoever it belongs to, so accounts that restart their
+ *    jobs the moment they end go to the back, and a stream of brand-new
+ *    organisations cannot keep an earlier job from starting;
  *  - a user has one job running or waiting, an organisation
  *    BULK_SEND_MAX_WAITING_PER_ORG waiting, the process
  *    BULK_SEND_MAX_WAITING; past those a job is refused before anything is
  *    written;
- *  - a job that has waited BULK_SEND_MAX_WAIT_MS is taken off the queue and
- *    ended as not started, and a job that has held a place for its `maxRunMs`
- *    loses it whether or not its loop has returned, so a loop stuck on an
- *    await cannot keep a place until the next restart.
+ *  - a job that has held a place for its `maxRunMs` loses it whether or not
+ *    its loop has returned, so a loop stuck on an await cannot keep a place
+ *    until the next restart.
+ *
+ * The bound that follows: a job with k jobs ahead of it when it is queued
+ * starts after at most k of them have started and one more place has come
+ * free, that is within (floor(k / BULK_SEND_MAX_RUNNING) + 1) holds of at
+ * most `maxRunMs` each, plus, if its own organisation is running a job,
+ * that job's hold. k is under BULK_SEND_MAX_WAITING and does not grow once
+ * the job is queued. A job still waiting after BULK_SEND_MAX_WAIT_MS is
+ * ended as not started rather than left to start hours after it was asked
+ * for; with holds at their measured sizes that is not reached.
  *
  * What this does not solve: registration is open, so many throwaway
- * organisations each get a turn. Each turn is bounded, and an organisation
- * already served goes behind one that was not, but a queue full of new
- * organisations still delays, or at BULK_SEND_MAX_WAITING refuses, the next.
+ * organisations can each queue jobs ahead of whoever arrives next, and can
+ * fill the waiting places so that the next job is refused. Each has to wait
+ * its own turn, and none gets ahead of a job already waiting.
  *
  * In-process, like the PDF worker's slots (one app process per deployment):
  * a restart empties it. The jobs it held stay in the database as PENDING or
@@ -41,11 +50,15 @@
 export const BULK_SEND_MAX_RUNNING = 2;
 /** Of those, how many one organisation may hold: fewer than all of them. */
 export const BULK_SEND_MAX_RUNNING_PER_ORG = 1;
-/** Jobs waiting for a place across the process, and per organisation. */
-export const BULK_SEND_MAX_WAITING = 20;
+/**
+ * Jobs waiting for a place across the process, and per organisation. The
+ * total is twenty organisations' worth, so a few organisations with several
+ * senders each cannot take every waiting place.
+ */
+export const BULK_SEND_MAX_WAITING = 40;
 export const BULK_SEND_MAX_WAITING_PER_ORG = 2;
 /** Longest a job waits for a place before it is ended as not started. */
-export const BULK_SEND_MAX_WAIT_MS = 15 * 60_000;
+export const BULK_SEND_MAX_WAIT_MS = 2 * 60 * 60_000;
 
 export const BULK_SEND_USER_BUSY_MESSAGE =
   'Another bulk send of yours is still waiting or running. Wait for it to finish, or cancel it, then start this one.';
@@ -83,8 +96,9 @@ interface Entry {
   userId: string;
   orgId: string;
   jobId: string | null;
-  state: 'reserved' | 'waiting' | 'running';
-  /** Order of arrival, the tie-break between organisations served equally long ago. */
+  /** `expiring`: off the queue for good, its `onWaitExpired` still writing the job's end. */
+  state: 'reserved' | 'waiting' | 'running' | 'expiring';
+  /** Order of arrival: the order of service. */
   seq: number;
   work: BulkSendWork | null;
   timer: ReturnType<typeof setTimeout> | null;
@@ -94,28 +108,25 @@ interface Entry {
 interface QueueState {
   /** One entry per user: the user's reservation, waiting job or running job. */
   entries: Map<string, Entry>;
-  /** Per organisation, the turn at which a job of its last got a place. */
-  lastServed: Map<string, number>;
-  turn: number;
   seq: number;
 }
 
 // Shared through globalThis: Next can hold several instances of this module.
-const STATE = Symbol.for('docuridge.bulkSend.queue');
+const STATE = Symbol.for('docuridge.bulkSend.queue.v2');
 const state: QueueState = ((globalThis as Record<symbol, unknown>)[STATE] ??= {
   entries: new Map<string, Entry>(),
-  lastServed: new Map<string, number>(),
-  turn: 0,
   seq: 0,
 }) as QueueState;
-
-/** Organisations remembered for fairness; past this the memory starts over (everyone is "never served" again). */
-const LAST_SERVED_MAX = 10_000;
 
 function count(test: (e: Entry) => boolean): number {
   let n = 0;
   for (const e of state.entries.values()) if (test(e)) n += 1;
   return n;
+}
+
+function entryOf(jobId: string): Entry | null {
+  for (const entry of state.entries.values()) if (entry.jobId === jobId) return entry;
+  return null;
 }
 
 /**
@@ -176,23 +187,32 @@ function remove(entry: Entry): void {
 function expire(entry: Entry): void {
   if (entry.state !== 'waiting') return;
   const work = entry.work!;
-  remove(entry);
-  void work.onWaitExpired().catch(work.onError);
-  pump();
+  // Held, not removed, until the job's end is written: a job this process
+  // still answers for is not one a restart left behind (runner.ts).
+  entry.state = 'expiring';
+  entry.timer = null;
+  void work
+    .onWaitExpired()
+    .catch(work.onError)
+    .finally(() => {
+      remove(entry);
+      pump();
+    });
 }
 
-/** Give free places to waiting jobs: the organisation served longest ago first, then the earliest arrival. */
+/**
+ * Give free places to waiting jobs, the longest-waiting first. A job whose
+ * organisation is already running one is passed over until that one ends;
+ * nothing else is ever put ahead of an earlier arrival.
+ */
 function pump(): void {
   for (;;) {
     if (count((e) => e.state === 'running') >= BULK_SEND_MAX_RUNNING) return;
     let next: Entry | null = null;
     for (const e of state.entries.values()) {
-      if (e.state !== 'waiting') continue;
+      if (e.state !== 'waiting' || e.stopped) continue;
       if (count((r) => r.state === 'running' && r.orgId === e.orgId) >= BULK_SEND_MAX_RUNNING_PER_ORG) continue;
-      if (!next) { next = e; continue; }
-      const a = state.lastServed.get(e.orgId) ?? 0;
-      const b = state.lastServed.get(next.orgId) ?? 0;
-      if (a < b || (a === b && e.seq < next.seq)) next = e;
+      if (!next || e.seq < next.seq) next = e;
     }
     if (!next) return;
     begin(next);
@@ -203,8 +223,6 @@ function begin(entry: Entry): void {
   const work = entry.work!;
   if (entry.timer) clearTimeout(entry.timer);
   entry.state = 'running';
-  if (state.lastServed.size >= LAST_SERVED_MAX) state.lastServed.clear();
-  state.lastServed.set(entry.orgId, (state.turn += 1));
 
   let over = false;
   const end = () => {
@@ -227,28 +245,46 @@ function begin(entry: Entry): void {
 }
 
 /**
+ * Tell a job this process holds to stop, without letting go of it: a
+ * running one's signal is set, so its loop starts no further send; a
+ * waiting one will not be given a place. The job stays held (and so is not
+ * mistaken for one a restart left behind) until its loop returns or
+ * `stopBulkSend` takes it off the queue. Says what state it was in.
+ */
+export function signalBulkSend(jobId: string): 'waiting' | 'running' | 'absent' {
+  const entry = entryOf(jobId);
+  if (!entry || entry.state === 'reserved' || entry.state === 'expiring') return 'absent';
+  entry.stopped = true;
+  return entry.state;
+}
+
+/**
  * Stop a job this process holds: a waiting one leaves the queue (its `run`
  * is never called), a running one has its signal set so its loop stops
- * before the next row. Says which, or 'absent' when no such job is held.
+ * before the next send. Says which, or 'absent' when no such job is held.
  */
 export function stopBulkSend(jobId: string): 'dequeued' | 'signalled' | 'absent' {
-  for (const entry of state.entries.values()) {
-    if (entry.jobId !== jobId) continue;
-    if (entry.state === 'waiting') {
-      remove(entry);
-      pump();
-      return 'dequeued';
-    }
-    entry.stopped = true;
-    return 'signalled';
+  const entry = entryOf(jobId);
+  if (!entry || entry.state === 'reserved' || entry.state === 'expiring') return 'absent';
+  if (entry.state === 'waiting') {
+    remove(entry);
+    pump();
+    return 'dequeued';
   }
-  return 'absent';
+  entry.stopped = true;
+  return 'signalled';
 }
 
 /** Whether this process holds `jobId`, waiting or running. */
 export function isBulkSendLive(jobId: string): boolean {
-  for (const entry of state.entries.values()) if (entry.jobId === jobId) return true;
-  return false;
+  return entryOf(jobId) !== null;
+}
+
+/** How many jobs are ahead of waiting job `jobId` in the queue, or null when it is not waiting here. */
+export function bulkSendJobsAhead(jobId: string): number | null {
+  const entry = entryOf(jobId);
+  if (!entry || entry.state !== 'waiting') return null;
+  return count((e) => e.state === 'waiting' && e.seq < entry.seq);
 }
 
 /** Whether `userId` holds a reservation or a job here: a job of theirs in the database may be one just being written. */
@@ -256,11 +292,9 @@ export function hasBulkSendEntry(userId: string): boolean {
   return state.entries.has(userId);
 }
 
-/** Test-only: forget every job and every organisation's turn. */
+/** Test-only: forget every job. */
 export function _resetBulkSendQueue(): void {
   for (const entry of state.entries.values()) if (entry.timer) clearTimeout(entry.timer);
   state.entries.clear();
-  state.lastServed.clear();
-  state.turn = 0;
   state.seq = 0;
 }

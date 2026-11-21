@@ -28,7 +28,12 @@ vi.mock('@/lib/mail', () => ({ mayMailRecipient: mocks.mayMailRecipient }));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: mocks.checkRateLimit }));
 vi.mock('@/lib/prisma', async () => {
   const { fakeDb } = await import('@/lib/bulk-send/__fixtures__/fake-db');
-  return { prisma: { ...fakeDb.client, envelope: { findFirst: mocks.envelopeFindFirst } } };
+  return {
+    prisma: {
+      ...fakeDb.client,
+      envelope: { findFirst: mocks.envelopeFindFirst, findUnique: fakeDb.client.envelope.findUnique },
+    },
+  };
 });
 
 import { cancelBulkSendAction, startBulkSendAction } from './actions';
@@ -39,7 +44,14 @@ import {
   BULK_SEND_USER_BUSY_MESSAGE,
   _resetBulkSendQueue,
 } from '@/lib/bulk-send/queue';
-import { NOT_SENT_CANCELLED, NOT_SENT_INTERRUPTED, _resetBulkSendSweep } from '@/lib/bulk-send/runner';
+import {
+  NOT_SENT_CANCELLED,
+  NOT_SENT_DRAFT_LEFT,
+  NOT_SENT_INTERRUPTED,
+  ROW_SENDING,
+  _resetBulkSendSweep,
+  bulkRowView,
+} from '@/lib/bulk-send/runner';
 
 function actAs(userId: string, orgId = 'org_1', role: Role = 'SENDER') {
   mocks.session = { user: { id: userId, name: userId, email: `${userId}@example.com` }, orgId, role };
@@ -111,8 +123,14 @@ beforeEach(() => {
   });
   mocks.mayMailRecipient.mockReturnValue(true);
   let n = 0;
-  mocks.instantiateTemplate.mockImplementation(async () => ({ envelopeId: `env_${++n}` }));
-  mocks.sendEnvelope.mockResolvedValue(undefined);
+  mocks.instantiateTemplate.mockImplementation(async () => {
+    const envelopeId = `env_${++n}`;
+    db.setEnvelope(envelopeId);
+    return { envelopeId };
+  });
+  mocks.sendEnvelope.mockImplementation(async ({ envelopeId }: { envelopeId: string }) => {
+    db.setEnvelope(envelopeId, 'IN_PROGRESS', 'SENT');
+  });
 });
 
 describe('startBulkSendAction — ordinary use', () => {
@@ -386,13 +404,16 @@ describe('startBulkSendAction — jobs a restart left behind', () => {
 describe('cancelBulkSendAction', () => {
   const threeRows = 'name,email\nAda,ada@example.com\nGrace,grace@example.com\nAlan,alan@example.com';
 
-  it('stops a running job before its next row: the row in flight counts as sent, the rest are marked not sent', async () => {
+  it('during a send: that row shows Sending until it is done and then Sent; the rest are marked not sent and never sent', async () => {
     const letRowFinish = holdNextSend();
     const jobId = await started(upload(threeRows));
     await settle();
 
     expect(await cancel(jobId)).toEqual({ ok: true });
     expect(db.job(jobId).status).toBe('CANCELLED');
+    // The page right after the cancel says nothing it does not know.
+    expect(db.rowsOf(jobId).map((r) => bulkRowView(r))).toEqual(['sending', 'not_sent', 'not_sent']);
+    expect(db.rowsOf(jobId)[0]).toMatchObject({ status: 'PENDING', error: ROW_SENDING, envelopeId: 'env_1' });
     letRowFinish();
     await settle();
 
@@ -403,6 +424,29 @@ describe('cancelBulkSendAction', () => {
     // The user's place is free again.
     await started(upload(CSV));
     await settle();
+  });
+
+  it('while an envelope is being prepared: no send is started afterwards, and the row links the unsent draft', async () => {
+    let releaseInstantiate!: () => void;
+    mocks.instantiateTemplate.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        releaseInstantiate = () => {
+          db.setEnvelope('env_A');
+          resolve({ envelopeId: 'env_A' });
+        };
+      }),
+    );
+    const jobId = await started(upload(threeRows));
+    await settle();
+
+    expect(await cancel(jobId)).toEqual({ ok: true });
+    expect(db.rowsOf(jobId).map((r) => bulkRowView(r))).toEqual(['sending', 'not_sent', 'not_sent']);
+    releaseInstantiate();
+    await settle();
+
+    expect(mocks.sendEnvelope).not.toHaveBeenCalled();
+    expect(db.rowsOf(jobId)[0]).toMatchObject({ status: 'FAILED', error: NOT_SENT_DRAFT_LEFT, envelopeId: 'env_A' });
+    expect(db.job(jobId)).toMatchObject({ status: 'CANCELLED', succeededRows: 0, failedRows: 3 });
   });
 
   it('takes a waiting job off the queue: it is never sent', async () => {
@@ -451,10 +495,15 @@ describe('cancelBulkSendAction', () => {
     expect(db.job(jobId)).toMatchObject({ status: 'COMPLETED', succeededRows: 1, failedRows: 0 });
   });
 
-  it('ends a job a restart left RUNNING, which no loop holds, as cancelled', async () => {
-    const stale = db.addJob({ rowCount: 2, status: 'RUNNING', createdById: 'u_sender' });
+  it('ends a job a restart left RUNNING, which no loop holds, as cancelled, its row in flight settled from the envelope', async () => {
+    const stale = db.addJob({ rowCount: 3, status: 'RUNNING', createdById: 'u_sender' });
+    // The process died after this row's invitation went out and before the row was updated.
+    Object.assign(db.rowsOf(stale.id)[0]!, { error: ROW_SENDING, envelopeId: 'env_old' });
+    db.setEnvelope('env_old', 'IN_PROGRESS', 'SENT');
     expect(await cancel(stale.id)).toEqual({ ok: true });
-    expect(db.job(stale.id)).toMatchObject({ status: 'CANCELLED', succeededRows: 0, failedRows: 2 });
+    expect(db.rowsOf(stale.id).map((r) => bulkRowView(r))).toEqual(['sent', 'not_sent', 'not_sent']);
+    expect(db.job(stale.id)).toMatchObject({ status: 'CANCELLED', succeededRows: 1, failedRows: 2 });
+    expect(mocks.sendEnvelope).not.toHaveBeenCalled();
   });
 
   it('requires a session', async () => {

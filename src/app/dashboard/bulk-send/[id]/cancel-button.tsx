@@ -7,9 +7,9 @@ import { cancelBulkSendAction, type BulkSendCancelState } from '../actions';
 const initial: BulkSendCancelState = { ok: false };
 
 /**
- * Stops a waiting or running bulk send. Two clicks: the first asks, because
- * rows not sent yet are never sent afterwards and envelopes already sent
- * stay sent.
+ * Stops a waiting or running bulk send. Two clicks: the first asks, and says
+ * exactly what cancelling guarantees (cancelBulkSendAction): no send starts
+ * afterwards, a send already under way finishes, sent envelopes stay sent.
  */
 export function CancelBulkSendButton({ jobId }: { jobId: string }) {
   const [asking, setAsking] = useState(false);
@@ -30,7 +30,7 @@ export function CancelBulkSendButton({ jobId }: { jobId: string }) {
     <form action={formAction} className="flex flex-col items-center gap-2">
       <input type="hidden" name="jobId" value={jobId} />
       <p className="text-[12.5px] text-muted-foreground text-center">
-        Rows not sent yet will not be sent. Envelopes already sent stay sent.
+        After you cancel, no new envelope is sent: rows not started are marked Not sent. An envelope that is already being sent at that moment is not stopped: its row shows Sending until it is done, then its outcome. Envelopes already sent stay sent.
       </p>
       {state.error && (
         <p role="alert" className="text-[12.5px] text-destructive">{state.error}</p>

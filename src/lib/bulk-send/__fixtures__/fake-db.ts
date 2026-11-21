@@ -1,7 +1,8 @@
 /**
  * An in-memory stand-in for the two bulk-send tables, for the tests of the
  * runner and of the server actions: just the Prisma calls those make, with
- * `where` matched on id / jobId / orgId / status (a value or `{ in: [...] }`).
+ * `where` matched on plain columns (a value, null, or `{ in: [...] }`) and,
+ * for a job, `rows: { some: {...} }`.
  */
 
 export interface FakeJob {
@@ -31,17 +32,33 @@ export interface FakeRow {
 
 type Where = Record<string, unknown>;
 
-function matches(record: object, where: Where = {}): boolean {
+function matches(record: object, where: Where = {}, related?: (key: string, want: unknown) => boolean | undefined): boolean {
   return Object.entries(where).every(([key, want]) => {
+    const viaRelation = related?.(key, want);
+    if (viaRelation !== undefined) return viaRelation;
     const have = (record as Record<string, unknown>)[key];
     if (want && typeof want === 'object' && 'in' in want) return (want as { in: unknown[] }).in.includes(have);
     return have === want;
   });
 }
 
+export interface FakeEnvelope {
+  id: string;
+  status: string;
+  recipients: Array<{ sendStatus: string }>;
+}
+
 export function createFakeDb() {
   const jobs: FakeJob[] = [];
   const rows: FakeRow[] = [];
+  /** The envelopes a row's `envelopeId` may point at: only what settling a row reads. */
+  const envelopes = new Map<string, FakeEnvelope>();
+  /** `rows: { some: {...} }` on a job. */
+  const jobMatches = (job: FakeJob, where: Where) =>
+    matches(job, where, (key, want) =>
+      key === 'rows'
+        ? rows.some((r) => r.jobId === job.id && matches(r, (want as { some: Where }).some))
+        : undefined);
   let seq = 0;
   /** Set to make every call fail, as a database that is down does. */
   const fault: { error: Error | null } = { error: null };
@@ -63,21 +80,21 @@ export function createFakeDb() {
       },
       findFirst: async ({ where }: { where: Where }) => {
         check();
-        const job = jobs.find((j) => matches(j, where));
+        const job = jobs.find((j) => jobMatches(j, where));
         return job ? { ...job } : null;
       },
       findUnique: async ({ where }: { where: Where }) => {
         check();
-        const job = jobs.find((j) => matches(j, where));
+        const job = jobs.find((j) => jobMatches(j, where));
         return job ? { ...job } : null;
       },
       findMany: async ({ where }: { where: Where }) => {
         check();
-        return jobs.filter((j) => matches(j, where)).map((j) => ({ ...j }));
+        return jobs.filter((j) => jobMatches(j, where)).map((j) => ({ ...j }));
       },
       updateMany: async ({ where, data }: { where: Where; data: Partial<FakeJob> }) => {
         check();
-        const hit = jobs.filter((j) => matches(j, where));
+        const hit = jobs.filter((j) => jobMatches(j, where));
         for (const j of hit) Object.assign(j, data);
         return { count: hit.length };
       },
@@ -120,6 +137,13 @@ export function createFakeDb() {
         return [...counts].map(([status, n]) => ({ status, _count: { _all: n } }));
       },
     },
+    envelope: {
+      findUnique: async ({ where }: { where: { id: string } }) => {
+        check();
+        const envelope = envelopes.get(where.id);
+        return envelope ? structuredClone(envelope) : null;
+      },
+    },
     $transaction: async (fn: (tx: unknown) => Promise<unknown>) => {
       check();
       return fn(client);
@@ -130,6 +154,11 @@ export function createFakeDb() {
     client,
     jobs,
     rows,
+    envelopes,
+    /** Record an envelope as instantiateTemplate leaves it (DRAFT), or in a later state. */
+    setEnvelope(id: string, status = 'DRAFT', sendStatus = 'NOT_SENT'): void {
+      envelopes.set(id, { id, status, recipients: [{ sendStatus }] });
+    },
     fault,
     /** A job with `rowCount` PENDING rows, as startBulkSendAction writes one. */
     addJob(job: Partial<FakeJob> & { rowCount?: number } = {}): FakeJob {
@@ -158,6 +187,7 @@ export function createFakeDb() {
     reset(): void {
       jobs.length = 0;
       rows.length = 0;
+      envelopes.clear();
       seq = 0;
       fault.error = null;
     },

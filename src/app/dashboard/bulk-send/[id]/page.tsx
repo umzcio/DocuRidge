@@ -3,7 +3,14 @@ import { notFound, redirect } from 'next/navigation';
 import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { can } from '@/lib/authz/can';
-import { BULK_STOP_REASONS, endInterruptedBulkSends, endInterruptedBulkSendsOnce } from '@/lib/bulk-send/runner';
+import {
+  BULK_STOP_REASONS,
+  bulkRowView,
+  endInterruptedBulkSends,
+  endInterruptedBulkSendsOnce,
+  type BulkRowView,
+} from '@/lib/bulk-send/runner';
+import { bulkSendJobsAhead } from '@/lib/bulk-send/queue';
 import { CancelBulkSendButton } from './cancel-button';
 
 export const dynamic = 'force-dynamic';
@@ -37,9 +44,18 @@ export default async function BulkSendJobPage({
   });
 
   const total = job.totalRows;
-  const dispatched = job.rows.filter((r) => r.status === 'DISPATCHED').length;
-  const failed = job.rows.filter((r) => r.status === 'FAILED' || r.status === 'SKIPPED_ALLOWLIST').length;
-  const pending = job.rows.filter((r) => r.status === 'PENDING').length;
+  // What each row is known to be (runner.ts): a row is "not sent" only when
+  // it is certain no mail went, and a row whose send had begun is never
+  // counted there.
+  const views = job.rows.map((r) => bulkRowView(r));
+  const n = (view: BulkRowView) => views.filter((v) => v === view).length;
+  const dispatched = n('sent');
+  const notSent = n('not_sent');
+  const check = n('check');
+  const sending = n('sending');
+  const failed = notSent + check + n('failed') + n('skipped');
+  const pending = n('pending') + sending;
+  const ahead = job.status === 'PENDING' ? bulkSendJobsAhead(job.id) : null;
   const pct = total === 0 ? 0 : Math.round(((dispatched + failed) / total) * 100);
   const stillRunning = job.status === 'PENDING' || job.status === 'RUNNING';
   const heading = {
@@ -96,12 +112,14 @@ export default async function BulkSendJobPage({
         </div>
         <div className="mt-4 grid grid-cols-3 gap-3 text-center">
           <Stat label="Sent" value={dispatched} tone="completed" />
-          <Stat label="Failed" value={failed} tone="declined" />
+          <Stat label="Not sent or failed" value={failed} tone="declined" />
           <Stat label="Pending" value={pending} tone="muted" />
         </div>
         {job.status === 'PENDING' && (
           <p className="mt-4 text-[12.5px] text-muted-foreground text-center">
-            Other bulk sends are running. This one starts when one of them finishes; if it has not started within 15 minutes it is stopped and nothing is sent.
+            Other bulk sends are running, and they start in the order they were asked for.
+            {ahead !== null && ` ${ahead === 0 ? 'This one is next.' : `${ahead} ${ahead === 1 ? 'is' : 'are'} ahead of this one.`}`}
+            {' '}If it has not started within 2 hours it is stopped and nothing is sent.
           </p>
         )}
         {(job.status === 'FAILED' || job.status === 'CANCELLED') && (
@@ -111,7 +129,10 @@ export default async function BulkSendJobPage({
               : stopReason
               ? `${stopReason.replace(/^Not sent: /, '').replace(/^./, (c) => c.toUpperCase())}`
               : 'This bulk send was stopped before it finished.'}{' '}
-            {dispatched} of {total} envelopes were sent. The rows marked not sent below were not sent and will not be sent later: to reach them, start a new bulk send with those rows.
+            {dispatched} of {total} envelopes were sent.
+            {notSent > 0 && ` ${notSent} ${notSent === 1 ? 'row is' : 'rows are'} marked Not sent: no email went to ${notSent === 1 ? 'it' : 'them'} and none will. To reach ${notSent === 1 ? 'it' : 'them'}, start a new bulk send with ${notSent === 1 ? 'that row' : 'those rows'}.`}
+            {sending > 0 && ` ${sending} ${sending === 1 ? 'row was' : 'rows were'} being sent when the bulk send stopped and still ${sending === 1 ? 'shows' : 'show'} Sending: refresh to see the outcome.`}
+            {check > 0 && ` ${check} ${check === 1 ? 'row' : 'rows'} may have been sent: open the linked envelope to check before sending to ${check === 1 ? 'that recipient' : 'those recipients'} again.`}
           </p>
         )}
         {stillRunning && (
@@ -184,28 +205,33 @@ function Stat({ label, value, tone }: { label: string; value: number; tone: 'com
 }
 
 function RowStatus({ status, error }: { status: string; error: string | null }) {
-  const map: Record<string, { tone: string; label: string }> = {
-    PENDING: { tone: 'bg-muted text-muted-foreground', label: 'Pending' },
-    DISPATCHED: { tone: 'bg-success-bg/60 text-success', label: 'Sent' },
-    FAILED: { tone: 'bg-destructive-bg/60 text-destructive', label: 'Failed' },
-    SKIPPED_ALLOWLIST: { tone: 'bg-status-voided-bg/60 text-status-voided', label: 'Skipped (allowlist)' },
+  const view = bulkRowView({ status, error });
+  const badge: Record<BulkRowView, { tone: string; label: string }> = {
+    pending: { tone: 'bg-muted text-muted-foreground', label: 'Pending' },
+    sending: { tone: 'bg-muted text-foreground', label: 'Sending…' },
+    sent: { tone: 'bg-success-bg/60 text-success', label: 'Sent' },
+    // A row the job never sent is not a failed send.
+    not_sent: { tone: 'bg-muted text-muted-foreground', label: 'Not sent' },
+    check: { tone: 'bg-destructive-bg/60 text-destructive', label: 'May have been sent' },
+    failed: { tone: 'bg-destructive-bg/60 text-destructive', label: 'Failed' },
+    skipped: { tone: 'bg-status-voided-bg/60 text-status-voided', label: 'Skipped (allowlist)' },
   };
-  // A row the job never reached is not a failed send: say "not sent".
-  const notSent = status === 'FAILED' && error !== null && error.startsWith('Not sent:');
-  const v = notSent
-    ? { tone: 'bg-muted text-muted-foreground', label: 'Not sent' }
-    : (map[status] ?? map.PENDING!);
+  const v = badge[view];
+  // The badge already says "Sending…", "Not sent" or "May have been sent"; the line under it says why.
+  const detail = view === 'sending' || error === null
+    ? null
+    : error.replace(/^(Not sent|May have been sent): /, '').replace(/^./, (c) => c.toUpperCase());
   return (
     <div className="flex flex-col gap-0.5">
       <span className={`inline-flex w-fit items-center px-2 py-0.5 rounded-full text-[10.5px] font-medium ${v.tone}`}>
         {v.label}
       </span>
-      {error && (
+      {detail && (
         <span
-          className={notSent ? 'text-[10.5px] text-faint max-w-[40ch]' : 'text-[10.5px] text-destructive truncate max-w-[40ch]'}
-          title={error}
+          className={view === 'not_sent' ? 'text-[10.5px] text-faint max-w-[40ch]' : 'text-[10.5px] text-destructive max-w-[40ch]'}
+          title={error ?? undefined}
         >
-          {notSent ? error.replace(/^Not sent: /, '').replace(/^./, (c) => c.toUpperCase()) : error}
+          {detail}
         </span>
       )}
     </div>
