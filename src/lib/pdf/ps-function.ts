@@ -51,8 +51,11 @@
  * function's outputs. Tokens must be separated by whitespace or braces: pdf.js splits
  * `1exch` into a number and an operator, PDFium reads one word.
  *
- * Worker-side and pure: no imports at all.
+ * Worker-side and pure: work-budget.ts only, which counts what following
+ * a program takes when a caller has a budget open.
  */
+
+import { WORK, spendWork } from './work-budget';
 
 /** A value on the stack, for every input in the function's /Domain at once. */
 interface Value {
@@ -188,8 +191,11 @@ export function postScriptFunctionSpan(program: Uint8Array, domain: readonly num
 
 /** `program` run once for every input in `domain` at once: the stack it leaves, or why it cannot be followed. */
 function followed(program: Uint8Array, domain: readonly number[]): Value[] | string {
+  // Split and run anew at every call, whatever the stretch of inputs asked about.
+  spendWork(WORK.program + WORK.programByte * program.length);
   const words = tokens(program);
   if (!words) return 'a byte its two readers split differently';
+  spendWork(WORK.programToken * words.length);
   if (words.length < 2 || words[0] !== '{' || words[words.length - 1] !== '}') return 'no braces around the whole program';
 
   // The inputs: pdf.js rounds each to a float as PDFium holds it, but the
@@ -367,6 +373,7 @@ function followed(program: Uint8Array, domain: readonly number[]): Value[] | str
         const n = count();
         if (n < 0 || n > stack.length || stack.length + n > MAX_STACK) fault ??= 'a copy past the stack';
         else stack.push(...stack.slice(stack.length - n));
+        spendWork(WORK.programMove * Math.max(n, 0));
         break;
       }
       case 'roll': {
@@ -376,6 +383,7 @@ function followed(program: Uint8Array, domain: readonly number[]): Value[] | str
           fault ??= 'a roll past the stack';
           break;
         }
+        spendWork(WORK.programMove * n);
         const group = stack.splice(stack.length - n, n);
         // Positive `j` moves the top `j` values to the bottom of the group.
         const shift = ((j % n) + n) % n;

@@ -53,12 +53,13 @@
  *   - a Type3 font's `/FontMatrix`: six numbers (pdf.js falls back to
  *     thousandths, PDFium to whatever it read).
  *
- * Worker-side: pdf-lib and pdf-values.ts only. No prisma, env, crypto,
+ * Worker-side: pdf-lib, pdf-values.ts and work-budget.ts only. No prisma, env, crypto,
  * audit or logger imports, and no file reads.
  */
 
 import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRef, PDFStream, type PDFDocument, type PDFObject } from 'pdf-lib';
 import { decodedAsPdfjs, dictionaryOf, directNumbers, isPlainDict } from './pdf-values';
+import { WORK, spendWork } from './work-budget';
 
 const N = (name: string) => PDFName.of(name);
 const SUBTYPE = N('Subtype');
@@ -69,6 +70,7 @@ const SUBTYPE = N('Subtype');
  * or null (the same to both viewers), undefined for anything else.
  */
 function numbersOf(doc: PDFDocument, dict: PDFDict, key: string): number[] | 'absent' | undefined {
+  spendWork(WORK.entry);
   const raw = dict.get(N(key));
   if (raw === undefined) return 'absent';
   return directNumbers(raw instanceof PDFRef ? doc.context.lookup(raw) : raw);
@@ -82,12 +84,14 @@ function absentOrCount(doc: PDFDocument, dict: PDFDict, key: string, count: numb
 
 /** `dict`'s `key` as a direct number, or undefined. */
 function directNumber(dict: PDFDict, key: string): number | undefined {
+  spendWork(WORK.entry);
   const value = dict.get(N(key));
   return value instanceof PDFNumber ? value.asNumber() : undefined;
 }
 
 /** `dict`'s `key` as a number, direct or by one reference: for the keys that say what kind of object it is. */
 function kindNumber(doc: PDFDocument, dict: PDFDict, key: string): number | undefined {
+  spendWork(WORK.entry);
   const raw = dict.get(N(key));
   const value = raw instanceof PDFRef ? doc.context.lookup(raw) : raw;
   return value instanceof PDFNumber ? value.asNumber() : undefined;
@@ -157,18 +161,20 @@ const MAX_SAMPLED_COMPARISONS = 4_000_000;
  * The difference between the two readings is linear in each input, so its
  * largest value in a cell is at one of the cell's corners: each corner is
  * compared with what PDFium's sum comes to there, in the units of the
- * result (`decode`, a low and a high end for each output). `spend` is told
- * how many comparisons that is, before any is made.
+ * result (`decode`, a low and a high end for each output). `sampleCost`
+ * is what reading a sample takes, for the count of the work: 1 for a byte.
  */
 function readingsApart(
-  sample: (index: number) => number, size: readonly number[], outputs: number, decode: readonly number[], spend?: (comparisons: number) => void,
+  sample: (index: number) => number, size: readonly number[], outputs: number, decode: readonly number[], sampleCost: number,
 ): boolean | 'too_many' {
   const inputs = size.length;
   const block: number[] = [1];
   for (let i = 1; i < inputs; i++) block.push(block[i - 1]! * size[i - 1]!);
   const cells = size.reduce((product, n) => product * (n - 1), 1);
   if (inputs > 24 || cells * 2 ** inputs * outputs > MAX_SAMPLED_COMPARISONS) return 'too_many';
-  spend?.(cells * 2 ** inputs * outputs);
+  // Every corner of every cell that is no sample itself: its place worked
+  // out along each input, and for each result the samples summed to it.
+  spendWork(WORK.tableStep * cells * (2 ** inputs - inputs - 1) * (inputs + outputs * (inputs + 3) * sampleCost));
   const at = new Array<number>(inputs).fill(0);
   for (let cell = 0; cell < cells; cell++) {
     let first = 0;
@@ -271,11 +277,9 @@ function sampledFault(doc: PDFDocument, dict: PDFDict, stream: PDFStream | undef
  * not of every sampled function: the one of a function-based shading takes
  * two inputs as well, and pdf.js never evaluates it. Undefined, too, for a
  * function `sampledFault` refuses. Decodes the samples: run it under a
- * decode budget. `spend` is told how many corner comparisons the function
- * takes, before they are made, and may throw to stop the work
- * (colour-check.ts, COLOUR_STEPS_A_COPY).
+ * decode budget.
  */
-export function sampledReadingsFault(doc: PDFDocument, value: PDFObject | undefined, spend?: (comparisons: number) => void): string | undefined {
+export function sampledReadingsFault(doc: PDFDocument, value: PDFObject | undefined): string | undefined {
   const stream = value instanceof PDFRef ? doc.context.lookup(value) : value;
   if (!(stream instanceof PDFStream) || kindNumber(doc, stream.dict, 'FunctionType') !== 0) return undefined;
   const dict = stream.dict;
@@ -284,8 +288,9 @@ export function sampledReadingsFault(doc: PDFDocument, value: PDFObject | undefi
   if (size === 'absent' || !size || size.length < 2 || sampledFault(doc, dict, stream) !== undefined) return undefined;
   const decode = numbersOf(doc, dict, 'Decode');
   const samples = samplesOf(doc, stream)!;
+  const bits = directNumber(dict, 'BitsPerSample')!;
   const apart = readingsApart(
-    sampleReader(samples, directNumber(dict, 'BitsPerSample')!), size, (range as number[]).length / 2, decode === 'absent' ? (range as number[]) : decode!, spend,
+    sampleReader(samples, bits), size, (range as number[]).length / 2, decode === 'absent' ? (range as number[]) : decode!, bits === 8 ? 1 : 2 + bits / 2,
   );
   if (apart === 'too_many') return 'A sampled function of several inputs has more samples than can be compared';
   return apart ? 'A sampled function of several inputs is one viewers interpolate differently between its samples' : undefined;
@@ -419,12 +424,15 @@ function resultsAt(doc: PDFDocument, value: PDFObject | undefined, x: number, de
   const target = value instanceof PDFRef ? doc.context.lookup(value) : value;
   const fn = dictionaryOf(target);
   if (!fn || depth > MAX_FUNCTION_DEPTH || !Number.isFinite(x)) return undefined;
+  spendWork(WORK.call);
   const type = kindNumber(doc, fn, 'FunctionType');
   if (functionFault(doc, fn, target instanceof PDFStream ? target : undefined, depth) !== undefined) return undefined;
   const domain = numbersOf(doc, fn, 'Domain') as number[];
   const range = numbersOf(doc, fn, 'Range');
-  const held = (results: number[]) => (range === 'absent' || !range
-    ? results : results.map((result, i) => Math.min(Math.max(result, range[2 * i]!), range[2 * i + 1]!)));
+  const held = (results: number[]) => {
+    spendWork(WORK.result * (results.length + 1));
+    return range === 'absent' || !range ? results : results.map((result, i) => Math.min(Math.max(result, range[2 * i]!), range[2 * i + 1]!));
+  };
   if (type === 2) {
     const span = exponentialSpan(doc, fn);
     const first = numbersOf(doc, fn, 'C0');
@@ -432,6 +440,7 @@ function resultsAt(doc: PDFDocument, value: PDFObject | undefined, x: number, de
     const c0 = first === 'absent' ? [0] : first!;
     const c1 = second === 'absent' ? [1] : second!;
     const power = x ** directNumber(fn, 'N')!;
+    spendWork(WORK.result * (c0.length + 1));
     return span && Number.isFinite(power) ? c0.map((low, i) => low + power * (c1[i]! - low)) : undefined;
   }
   if (type === 0 && target instanceof PDFStream) {
@@ -443,7 +452,10 @@ function resultsAt(doc: PDFDocument, value: PDFObject | undefined, x: number, de
     const [e0, e1] = encode === 'absent' ? [0, size[0]! - 1] : (encode as number[]);
     const samples = samplesOf(doc, target);
     if (!samples) return undefined;
-    const read = sampleReader(samples, directNumber(fn, 'BitsPerSample')!);
+    const bits = directNumber(fn, 'BitsPerSample')!;
+    const read = sampleReader(samples, bits);
+    // Three samples read for each result, bit by bit unless they are bytes.
+    if (bits !== 8) spendWork(WORK.sampleBit * 3 * outputs * (bits + 4));
     const held0 = Math.min(Math.max(x, domain[0]!), domain[1]!);
     const at = Math.min(Math.max(e0! + ((held0 - domain[0]!) * (e1! - e0!)) / (domain[1]! - domain[0]!), 0), size[0]! - 1);
     const [below, above] = [Math.floor(at), Math.min(Math.floor(at) + 1, size[0]! - 1)];
@@ -485,16 +497,13 @@ const MAX_OUTPUT_POINTS = 200_000;
  * its `/N`. A sampled function is straight between its samples: each one
  * in reach is taken, with the points between it and the next. A stitching
  * function gives what its parts give over what `/Encode` makes of the
- * stretch each covers; a part of no width is never run. `spend` is told
- * how many points each run adds, before it adds them, and may throw to
- * stop the work (colour-check.ts, COLOUR_STEPS_A_COPY).
+ * stretch each covers; a part of no width is never run.
  */
-export function functionOutputs(
-  doc: PDFDocument, value: PDFObject | undefined, from: number, to: number, depth = 0, spend?: (points: number) => void,
-): number[][] | undefined {
+export function functionOutputs(doc: PDFDocument, value: PDFObject | undefined, from: number, to: number, depth = 0): number[][] | undefined {
   const target = value instanceof PDFRef ? doc.context.lookup(value) : value;
   const fn = dictionaryOf(target);
   if (!fn || depth > MAX_FUNCTION_DEPTH || !(from <= to)) return undefined;
+  spendWork(WORK.call);
   const type = kindNumber(doc, fn, 'FunctionType');
   if (functionFault(doc, fn, target instanceof PDFStream ? target : undefined, depth) !== undefined) return undefined;
   const points: number[][] = [];
@@ -502,7 +511,7 @@ export function functionOutputs(
   const run = (a: number, b: number, steps: number): boolean => {
     const [first, last] = [resultsAt(doc, value, a, depth), resultsAt(doc, value, b, depth)];
     if (!first || !last || first.length !== last.length || points.length + steps + 1 > MAX_OUTPUT_POINTS) return false;
-    spend?.(steps + 1);
+    spendWork(WORK.pointResult * (steps + 1) * (first.length + 1));
     for (let k = 0; k <= steps; k++) points.push(first.map((low, i) => low + (k / steps) * (last[i]! - low)));
     return true;
   };
@@ -545,7 +554,7 @@ export function functionOutputs(
       if (!(end > start) || end < low || start > high) continue;
       const through = (x: number) => encode[2 * i]! + ((x - start) * (encode[2 * i + 1]! - encode[2 * i]!)) / (end - start);
       const [a, b] = [through(Math.max(start, low)), through(Math.min(end, high))];
-      const part = functionOutputs(doc, functions.get(i), Math.min(a, b), Math.max(a, b), depth + 1, spend);
+      const part = functionOutputs(doc, functions.get(i), Math.min(a, b), Math.max(a, b), depth + 1);
       if (!part || points.length + part.length > MAX_OUTPUT_POINTS) return undefined;
       for (const point of part) points.push(point);
     }
@@ -759,6 +768,8 @@ export function stitchedEndsFault(doc: PDFDocument, value: PDFObject | undefined
   if (kindNumber(doc, fn, 'FunctionType') !== 3 || stitchingFault(doc, fn) !== undefined) return refusal;
   const raw = fn.get(N('Functions'));
   const functions = (raw instanceof PDFRef ? doc.context.lookup(raw) : raw) as PDFArray;
+  // Every part and every bound is looked at again for each shading that runs the function.
+  spendWork(WORK.number * 3 * functions.size());
   if (functions.asArray().some((part) => functionJumps(doc, part, 1))) return refusal;
   if (!(t1 - t0 >= MIN_STITCHED_DOMAIN * Math.max(1, Math.abs(t0), Math.abs(t1)))) return refusal;
   const bounds = numbersOf(doc, fn, 'Bounds') as number[];
@@ -887,6 +898,7 @@ function stitchingFault(doc: PDFDocument, dict: PDFDict, depth = 0): string | un
   if (count === 0 || bounds === 'absent' || encode === 'absent' || bounds?.length !== count - 1 || encode?.length !== 2 * count) {
     return 'A Type 3 function\'s /Bounds and /Encode do not fit its /Functions';
   }
+  spendWork(WORK.part * count);
   for (let i = 0; i < count; i++) {
     const inner = unclampedDomain(doc, functionDict(doc, (functions as PDFArray).get(i)));
     if (inner === 'unfit') return 'A Type 3 function runs a calculator function that does not take one input';

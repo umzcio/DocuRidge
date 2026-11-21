@@ -109,6 +109,7 @@ export type PdfComplexityLimit =
   | 'seal_image_bytes'
   /** An image stored on the envelope is not one the seal can embed (signing/png-decode-check.ts). */
   | 'seal_image_unreadable'
+  | 'colour_work'
   | 'form_fields'
   | 'form_widgets'
   | 'form_depth'

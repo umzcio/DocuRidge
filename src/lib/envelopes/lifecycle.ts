@@ -2161,6 +2161,7 @@ function sealLimitMessage(err: PdfComplexityError | PdfDecodeLimitError): string
     seal_image_pixels: () => `The envelope's images together declare more than ${getSealImagePixelLimit()} pixels`,
     seal_image_bytes: () => `The envelope's images together take more than ${getSealImageByteLimit()} bytes`,
     seal_image_unreadable: () => SEAL_IMAGE_UNREADABLE_MESSAGE,
+    colour_work: () => "A document's colour spaces and functions take more work to check than one document may",
     form_fields: () => `PDF form has more than ${doc.maxFormFields} fields`,
     form_widgets: () => `PDF form has more than ${doc.maxFormWidgets} widgets`,
     form_depth: () => `PDF form fields nest deeper than ${doc.maxFormDepth} levels`,
@@ -2346,6 +2347,10 @@ function sealFailureMessage(err: unknown, completed = false): string {
     // The images, not the PDF: re-saving the document would not help.
     const setting = err.limit === 'seal_image_bytes' ? 'SEAL_MAX_IMAGE_BYTES' : 'SEAL_MAX_IMAGE_PIXELS';
     return `The final document could not be sealed: ${sealLimitMessage(err)}. The signature, drawing and stamp images are too large together. Ask your administrator about ${setting}, or void the envelope and send it again with fewer or smaller stamp images.`;
+  }
+  if (err instanceof PdfComplexityError && err.limit === 'colour_work') {
+    // A fixed bound, which no setting moves: only another copy of the document helps.
+    return `The final document could not be sealed: ${sealLimitMessage(err)}. Void the envelope and send it again with a re-saved or printed-to-PDF copy of the document.`;
   }
   if (err instanceof PdfComplexityError || err instanceof PdfDecodeLimitError) {
     return `The final document could not be sealed: ${sealLimitMessage(err)}. Ask your administrator about the PDF limits, or void the envelope and send it again with a re-saved or printed-to-PDF copy of the document.`;

@@ -1644,6 +1644,20 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
     expect((err as Error).message).not.toMatch(/try again in a minute|administrator|child text/i);
   });
 
+  it('tells the sender a copy past the colour work a document may take is that, and names no setting', async () => {
+    vi.mocked(buildSealedEnvelope).mockRejectedValue(new PdfComplexityError('colour_work', 'child text'));
+    await completeRecipientSigning(submit());
+
+    expect(db.state.audit.find((e) => e.type === 'envelope.seal_failed')?.data).toMatchObject({
+      stage: 'build', limit: 'colour_work', message: "A document's colour spaces and functions take more work to check than one document may",
+    });
+    const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
+    expect((err as Error).message).toBe(
+      "The final document could not be sealed: A document's colour spaces and functions take more work to check than one document may. Void the envelope and send it again with a re-saved or printed-to-PDF copy of the document.",
+    );
+    expect((err as Error).message).not.toMatch(/objects|administrator|child text/i);
+  });
+
   it('refuses a retry from a sender who does not own the envelope', async () => {
     vi.mocked(persistSealedEnvelope).mockRejectedValueOnce(new Error('disk full'));
     await completeRecipientSigning(submit());

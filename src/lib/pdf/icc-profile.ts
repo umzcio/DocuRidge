@@ -123,9 +123,11 @@ const CUT_LATTICE_STEP = 3;
  * whoever bounds the work of many (colour-check.ts,
  * COLOUR_STEPS_A_COPY). A step is one colour `cutApart` takes back
  * through the matrix and the curves, which it does for each colour of its
- * lattice that is cut: 0.65 µs measured, and all 636,056 colours of the
+ * lattice that is cut: 0.6 µs measured, and all 636,056 colours of the
  * lattice at the most. Looking at the lattice at all, with the tone
  * curves' own check, takes the 10 ms of this many steps, whatever is cut.
+ * (The caller's own count is in steps of another length: work-budget.ts,
+ * `WORK.shaperStep`.)
  */
 export const SHAPER_WALK_STEPS = 16_000;
 /** What is told of the steps spent (see SHAPER_WALK_STEPS); it may throw to stop the work. */

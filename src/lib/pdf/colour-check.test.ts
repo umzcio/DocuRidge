@@ -10,12 +10,10 @@ import { describe, expect, it } from 'vitest';
 import { PDFBool, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber } from 'pdf-lib';
 import { canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import {
-  COLOUR_STEPS_A_COPY, assertColourResourcesDrawAlike, assertMeshFunctionsDrawAlike, colourSpaceShape, removeTransferFunctions,
-  rewriteIccBasedColourSpaces,
+  assertColourResourcesDrawAlike, assertMeshFunctionsDrawAlike, colourSpaceShape, removeTransferFunctions, rewriteIccBasedColourSpaces,
 } from './colour-check';
 import { colourOperandFault, colourProgram, type OperandSpace } from './content-lexer';
 import { assertColourOperandsAgree, assertShadingBackgroundsAgree, assertShadingCoordsInReach } from './page-content';
-import { SHAPER_WALK_STEPS } from './icc-profile';
 import { SealedContentStructureError } from './page-tree';
 import { PDFJS_COLOUR_SPACE_REPLACED, PDFJS_EXT_GSTATE_DROPPED, PdfjsContentError, assertPdfjsDrawsAllContent, pdfjsEvaluatorWarnings } from './pdfjs-content-check';
 import { everyContainer } from './pdf-values';
@@ -1267,7 +1265,7 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
 
     // A profile is measured as a /CalRGB space is, some 10 ms each, on
     // every such copy of an envelope at every seal, and counts against the
-    // same bound (COLOUR_STEPS_A_COPY).
+    // same bound (COLOUR_STEPS_A_COPY): 110 of them, the profile's bytes counted too.
     /** `count` images, each in the space of a profile stream of its own. */
     const pictures = (count: number, data: (i: number) => Uint8Array): ColourCase => (doc) => ({
       content: IMAGE_ON_SQUARE,
@@ -1285,11 +1283,12 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     it('refuses a copy whose profiles take more to measure than a copy may, as too complex', async () => {
       // Gammas from 1.9 up, a 256th apart: each profile passes, and is another to measure.
       const each = (i: number) => rgbProfile(1.9 + i / 256);
-      const within = Math.floor(COLOUR_STEPS_A_COPY / SHAPER_WALK_STEPS);
-      expect(await drawsAlike(pictures(within, each))).toBe('ok');
-      const doc = await colourDocument(pictures(within + 1, each));
+      expect(await drawsAlike(pictures(60, each))).toBe('ok');
+      const doc = await colourDocument(pictures(160, each));
       expect(() => assertResourcesDrawAlike(doc)).toThrow(PdfComplexityError);
-      expect(await sealOne(await olderCopy(await colourPdf(pictures(within + 1, each)))).catch((e: unknown) => e)).toBeInstanceOf(PdfComplexityError);
+      const refused = await sealOne(await olderCopy(await colourPdf(pictures(160, each)))).catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(PdfComplexityError);
+      expect((refused as PdfComplexityError).limit).toBe('colour_work');
     });
   });
 
@@ -1355,8 +1354,8 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
     // a copy, and a few such documents every seal of their envelope past
     // its time. What a copy's spaces may take to measure is bounded, and
     // the copy refused when it is made.
-    /** How many /CalRGB spaces of sRGB's primaries a copy may hold: each is measured twice, and nothing of it is cut. */
-    const SRGB_SPACES_A_COPY = Math.floor(COLOUR_STEPS_A_COPY / (2 * SHAPER_WALK_STEPS));
+    /** Fewer /CalRGB spaces of sRGB's primaries than a copy may hold (55: each is measured twice, and nothing of it is cut), and far more than a real one does. */
+    const SRGB_SPACES_A_COPY = 40;
     const calRgbMatrix = [0.4124, 0.2126, 0.0193, 0.3576, 0.7152, 0.1192, 0.1805, 0.0722, 0.9505];
     /** `count` /CalRGB spaces, each sRGB by numbers of its own and each accepted. */
     const spaces = (count: number, over: (i: number) => Record<string, unknown> = (i) => ({ Gamma: [2.2 + i * 1e-4, 2.2, 2.2] })): ColourCase => (doc) => ({
@@ -1662,6 +1661,53 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
       expect(() => assertResourcesDrawAlike(doc)).toThrow(/stretches to follow into \/Lab/);
     });
 
+    // What is counted is the work, wherever it is done: a charge for each
+    // point or each stretch missed what makes a point or a stretch dear,
+    // and that a function is followed again for every space that names it.
+    it.each<[string, ColourCase]>([
+      // 19.6 s a copy, for an eighth of what a copy could be charged: 33 points of 20,000 results for each ink.
+      ['one sampled tint transform of two samples and 20,000 results, shared by 1,000 /Lab inks', (doc) => {
+        const fn = stream(doc, new Uint8Array(2 * 20000).fill(128), {
+          FunctionType: 0, Domain: [0, 1], Range: [0, 100, -128, 127, -128, 127, ...Array.from({ length: 2 * 19997 }, (_unused, i) => i % 2)], Size: [2], BitsPerSample: 8,
+        });
+        return { content: `/CS0 cs 1 scn ${FILL_SQUARE}`, resources: { ColorSpace: Object.fromEntries(Array.from({ length: 1000 }, (_unused, i) => [`CS${i}`, separation(fn, LAB_D50, `Ink ${i}`)])) } };
+      }],
+      // 12.1 s a copy: every stretch runs the whole program.
+      ['one calculator tint transform of 19,000 tokens, shared by 8,000 /Lab inks', (doc) => {
+        const fn = calculator(doc, `{pop 50 ${'1 mul '.repeat(9497)}0 0}`, 3, 1, { Range: [0, 100, -128, 127, -128, 127] });
+        return { content: `/CS0 cs 1 scn ${FILL_SQUARE}`, resources: { ColorSpace: Object.fromEntries(Array.from({ length: 8000 }, (_unused, i) => [`CS${i}`, separation(fn, LAB_D50, `Ink ${i}`)])) } };
+      }],
+      ['that program, 4 MB of blanks in it, under 300 inks', (doc) => {
+        const fn = calculator(doc, `{pop 50 ${' '.repeat(4_000_000)}0 0}`, 3, 1, { Range: [0, 100, -128, 127, -128, 127] });
+        return { content: `/CS0 cs 1 scn ${FILL_SQUARE}`, resources: { ColorSpace: Object.fromEntries(Array.from({ length: 300 }, (_unused, i) => [`CS${i}`, separation(fn, LAB_D50, `Ink ${i}`)])) } };
+      }],
+      ['one stitching function of 2,000 parts, shared by 300 /Lab inks', (doc) => {
+        const fn = doc.context.register(doc.context.obj({
+          FunctionType: 3, Domain: [0, 1], Bounds: Array.from({ length: 1999 }, (_unused, k) => (k + 1) / 2000), Encode: Array.from({ length: 4000 }, (_unused, i) => i % 2),
+          Functions: Array.from({ length: 2000 }, () => ({ FunctionType: 2, Domain: [0, 1], C0: [60, 0, 0], C1: [60, 0, 0], N: 1 })),
+        }));
+        return { content: `/CS0 cs 1 scn ${FILL_SQUARE}`, resources: { ColorSpace: Object.fromEntries(Array.from({ length: 300 }, (_unused, i) => [`CS${i}`, separation(fn, LAB_D50, `Ink ${i}`)])) } };
+      }],
+    ])('refuses a copy of %s, as too complex and in little time', async (_name, build) => {
+      const doc = await colourDocument(build);
+      const started = performance.now();
+      expect(() => assertResourcesDrawAlike(doc)).toThrow(PdfComplexityError);
+      expect(performance.now() - started).toBeLessThan(4000);
+      expect(await upload(build)).toEqual({ ok: false, key: 'pdf_too_complex' });
+    });
+
+    it('still follows one such function under a few inks, and a long program once', async () => {
+      const wide: ColourCase = (doc) => {
+        const fn = stream(doc, new Uint8Array(2 * 2000).fill(128), {
+          FunctionType: 0, Domain: [0, 1], Range: [0, 100, -128, 127, -128, 127, ...Array.from({ length: 2 * 1997 }, (_unused, i) => i % 2)], Size: [2], BitsPerSample: 8,
+        });
+        return { content: `/CS0 cs 1 scn ${FILL_SQUARE}`, resources: { ColorSpace: { CS0: separation(fn, LAB_D50), CS1: separation(fn, LAB_D50, 'Other') } } };
+      };
+      expect(await drawsAlike(wide)).toBe('ok');
+      const long = spaceFill((doc) => separation(calculator(doc, `{pop 50 ${'1 mul '.repeat(9497)}0 0}`, 3, 1, { Range: [0, 100, -128, 127, -128, 127] }), LAB_D50), '/CS0 cs 1 scn');
+      expect((await upload(long)).ok).toBe(true);
+    });
+
     // The same holds for the inks whose tint transforms are followed point
     // by point, and for /Indexed tables of /Lab colours: 2,000 sampled
     // transforms took 4.3 s a copy, at every seal, with nothing to bound them.
@@ -1708,7 +1754,7 @@ describe('colour spaces pdf.js and PDFium convert differently', () => {
       ['30 tables of four inks, 17 samples each', fourInkTables(30)],
       ['2,000 sampled tint transforms into /Lab', sampledBook(2000)],
       ['a few sampled tint transforms of 60,000 samples each', sampledBook(4, 60000)],
-      ['6,000 /Indexed tables of /Lab colours', indexedBook(6000)],
+      ['8,000 /Indexed tables of /Lab colours', indexedBook(8000)],
     ])('refuses a copy of %s, as too complex', async (_name, build) => {
       const doc = await colourDocument(build);
       const started = performance.now();

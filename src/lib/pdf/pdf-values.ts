@@ -16,6 +16,7 @@ import {
 } from 'pdf-lib';
 import { PdfDecodeLimitError, usesPredictor } from './decode-limits';
 import { PdfComplexityError, getPdfSealLimits } from './seal-limits';
+import { WORK, spendWork } from './work-budget';
 
 /** A resource pdf.js would draw otherwise than other viewers (the caller refuses the copy as unreadable). */
 export class ResourceDrawError extends Error {
@@ -75,6 +76,7 @@ export const decodedName = (name: string): PDFName => PDFName.of(name.replace(/#
 /** The entries of `value` as numbers when it is an array of direct numbers, else undefined. */
 export function directNumbers(value: PDFObject | undefined): number[] | undefined {
   if (!(value instanceof PDFArray)) return undefined;
+  spendWork(WORK.numbers + WORK.number * value.size());
   const numbers: number[] = [];
   for (const entry of value.asArray()) {
     if (!(entry instanceof PDFNumber)) return undefined;
@@ -129,15 +131,20 @@ export function* everyDictionary(doc: PDFDocument): Generator<{ dict: PDFDict; s
  * throws on, or a stream pdf.js would read through a /Predictor, /F or /DP
  * (`usesPredictor`). A stream pdf-lib made itself is given as it holds it.
  * Decodes: run it under a decode budget, whose `PdfDecodeLimitError` it
- * lets through.
+ * lets through, as it does the error of a work budget (work-budget.ts),
+ * against which the bytes read and given count.
  */
 export function decodedAsPdfjs(doc: PDFDocument, stream: PDFStream): Uint8Array | undefined {
   try {
     if (stream instanceof PDFContentStream) return stream.getUnencodedContents();
     if (!(stream instanceof PDFRawStream) || usesPredictor(doc, stream)) return undefined;
-    return decodePDFRawStream(stream).decode();
+    spendWork(WORK.decode);
+    const data = decodePDFRawStream(stream).decode();
+    // Unfiltered data is handed over as it lies; a filter's is made anew at every call.
+    if (stream.dict.has(PDFName.of('Filter'))) spendWork(WORK.decodedByte * (stream.contents.length + data.length));
+    return data;
   } catch (err) {
-    if (err instanceof PdfDecodeLimitError) throw err;
+    if (err instanceof PdfDecodeLimitError || err instanceof PdfComplexityError) throw err;
     return undefined;
   }
 }
