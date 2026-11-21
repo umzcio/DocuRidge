@@ -28,8 +28,15 @@ vi.mock('node:dns/promises', () => {
   return { lookup: cares.systemLookup, Resolver, default: { lookup: cares.systemLookup, Resolver } };
 });
 
-import { caresLookup, saveTimeResolver, webhookResolver, _dnsGateStats } from './dns-gate';
-import { WEBHOOK_DNS_GATE_WAIT_MS, WEBHOOK_DNS_TIMEOUT_MS, WEBHOOK_DNS_TRIES } from './limits';
+import { caresLookup, saveTimeResolver, webhookResolver, _clearWebhookDnsCache, _dnsGateStats } from './dns-gate';
+import {
+  WEBHOOK_DNS_AAAA_GRACE_MS,
+  WEBHOOK_DNS_CACHE_ENTRIES,
+  WEBHOOK_DNS_CACHE_MS,
+  WEBHOOK_DNS_GATE_WAIT_MS,
+  WEBHOOK_DNS_TIMEOUT_MS,
+  WEBHOOK_DNS_TRIES,
+} from './limits';
 import type { ResolvedAddress } from '../net/outbound';
 
 const ANSWER: ResolvedAddress[] = [{ address: '93.184.215.14', family: 4 }];
@@ -49,6 +56,8 @@ beforeEach(() => {
   cares.instances.length = 0;
   cares.systemLookup.mockReset();
   process.env.WEBHOOK_ALLOWED_INTERNAL_HOSTS = 'internal.example.com,other.example.com';
+  _clearWebhookDnsCache();
+  vi.restoreAllMocks();
 });
 
 describe('caresLookup — names off the allowlist', () => {
@@ -69,6 +78,25 @@ describe('caresLookup — names off the allowlist', () => {
     cares.instances[0]!.settle4(['93.184.215.14']);
     cares.instances[0]!.fail6(NODATA());
     await expect(result).resolves.toEqual(ANSWER);
+  });
+
+  it('SECURITY: does not wait for a slow AAAA answer once the A answer is in', async () => {
+    const started = Date.now();
+    const result = caresLookup('slow-v6.example.com', never());
+    cares.instances[0]!.settle4(['93.184.215.14']);
+    // The AAAA query is never answered: was, the lookup lasted until its last retry timed out.
+    await expect(result).resolves.toEqual(ANSWER);
+    expect(Date.now() - started).toBeLessThan(WEBHOOK_DNS_AAAA_GRACE_MS + 400);
+    // And the query left behind is cancelled, not left to run out its retries.
+    expect(cares.instances[0]!.cancelled).toBe(true);
+  });
+
+  it('waits for AAAA when there is no A record', async () => {
+    const result = caresLookup('v6only.example.com', never());
+    cares.instances[0]!.fail4(NODATA());
+    await new Promise((r) => setTimeout(r, WEBHOOK_DNS_AAAA_GRACE_MS + 30));
+    cares.instances[0]!.settle6(['2606:2800:21f:cb07:6820:80da:af6b:8b2c']);
+    await expect(result).resolves.toEqual([{ address: '2606:2800:21f:cb07:6820:80da:af6b:8b2c', family: 6 }]);
   });
 
   it('fails when neither family resolves', async () => {
@@ -150,7 +178,7 @@ describe('webhookResolver', () => {
     void webhookResolver('org_b', never(), { systemLookup: lookup }).resolve('internal.example.com');
     await tick();
 
-    const clock = { pause: vi.fn(), resume: vi.fn() };
+    const clock = { pause: vi.fn(), resume: vi.fn(), resolved: vi.fn() };
     const waiting = webhookResolver('org_c', never(), { systemLookup: lookup, clock });
     const started = Date.now();
     await expect(waiting.resolve('internal.example.com')).rejects.toThrow(/resolver busy/);
@@ -158,6 +186,7 @@ describe('webhookResolver', () => {
     expect(waiting.starved()).toBe(true);
     expect(clock.pause).toHaveBeenCalledTimes(1);
     expect(clock.resume).toHaveBeenCalledTimes(1);
+    expect(clock.resolved).not.toHaveBeenCalled();
     // It never started a lookup of its own.
     expect(lookup).toHaveBeenCalledTimes(2);
     expect(_dnsGateStats()).toEqual({ active: 2, waiting: 0 });
@@ -176,6 +205,113 @@ describe('webhookResolver', () => {
     expect(gated.starved()).toBe(false);
     await tick();
     expect(_dnsGateStats()).toEqual({ active: 0, waiting: 0 });
+  });
+});
+
+describe('webhookResolver — the receiver\'s clock', () => {
+  it('is told when the name is resolved, on both paths, so the connection attempt is what gets timed', async () => {
+    const clock = { pause: vi.fn(), resume: vi.fn(), resolved: vi.fn() };
+    const publicLookup = vi.fn(async () => ANSWER);
+    await webhookResolver('org_a', never(), { publicLookup, clock }).resolve('hooks.example.com');
+    expect(clock.resolved).toHaveBeenCalledTimes(1);
+    expect(clock.pause).not.toHaveBeenCalled(); // nothing shared to wait for on the public path
+
+    const systemLookup = vi.fn(async () => ANSWER);
+    await webhookResolver('org_a', never(), { systemLookup, clock }).resolve('internal.example.com');
+    expect(clock.resolved).toHaveBeenCalledTimes(2);
+    expect(clock.pause).toHaveBeenCalledTimes(1);
+    expect(clock.resume).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not told so when the lookup fails', async () => {
+    const clock = { pause: vi.fn(), resume: vi.fn(), resolved: vi.fn() };
+    const publicLookup = vi.fn(async () => {
+      throw NODATA();
+    });
+    await expect(webhookResolver('org_a', never(), { publicLookup, clock }).resolve('nowhere.example.com')).rejects.toBeTruthy();
+    expect(clock.resolved).not.toHaveBeenCalled();
+  });
+});
+
+describe('webhookResolver — the cache of public answers', () => {
+  const INTERNAL: ResolvedAddress[] = [{ address: '10.0.0.5', family: 4 }];
+  const resolveWith = (publicLookup: (h: string, s: AbortSignal) => Promise<ResolvedAddress[]>, host: string) =>
+    webhookResolver('org_a', never(), { publicLookup }).resolve(host);
+
+  it('reuses an all-public answer for a minute, for every org, and then asks again', async () => {
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const publicLookup = vi.fn(async () => ANSWER);
+    await expect(resolveWith(publicLookup, 'hooks.example.com')).resolves.toEqual(ANSWER);
+    await expect(webhookResolver('org_b', never(), { publicLookup }).resolve('hooks.example.com')).resolves.toEqual(ANSWER);
+    now += WEBHOOK_DNS_CACHE_MS - 1;
+    await resolveWith(publicLookup, 'hooks.example.com');
+    expect(publicLookup).toHaveBeenCalledTimes(1);
+    now += 1;
+    await resolveWith(publicLookup, 'hooks.example.com');
+    expect(publicLookup).toHaveBeenCalledTimes(2);
+  });
+
+  it('SECURITY: never stores an answer with a non-public address, so a refused name is looked up afresh every time', async () => {
+    for (const answer of [INTERNAL, [...ANSWER, ...INTERNAL], [{ address: '::1', family: 6 as const }]]) {
+      _clearWebhookDnsCache();
+      const publicLookup = vi.fn(async () => answer);
+      await expect(resolveWith(publicLookup, 'rebind.example.com')).resolves.toEqual(answer);
+      await resolveWith(publicLookup, 'rebind.example.com');
+      expect(publicLookup).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it('SECURITY: a name rebound to an internal address is refused from the first lookup after its entry expires', async () => {
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    let answer = ANSWER;
+    const publicLookup = vi.fn(async () => answer);
+    await resolveWith(publicLookup, 'rebind.example.com');
+    answer = INTERNAL;
+    // While cached, what comes back is still the public address that was checked: the socket is pinned to that.
+    await expect(resolveWith(publicLookup, 'rebind.example.com')).resolves.toEqual(ANSWER);
+    now += WEBHOOK_DNS_CACHE_MS;
+    // After expiry the internal answer is what `guardedFetch` gets to refuse, and it is not kept.
+    await expect(resolveWith(publicLookup, 'rebind.example.com')).resolves.toEqual(INTERNAL);
+    await expect(resolveWith(publicLookup, 'rebind.example.com')).resolves.toEqual(INTERNAL);
+    expect(publicLookup).toHaveBeenCalledTimes(3);
+  });
+
+  it('a caller cannot alter what the next caller gets', async () => {
+    const publicLookup = vi.fn(async () => ANSWER.map((a) => ({ ...a })));
+    const first = await resolveWith(publicLookup, 'hooks.example.com');
+    first[0]!.address = '10.0.0.5';
+    first.push({ address: '127.0.0.1', family: 4 });
+    await expect(resolveWith(publicLookup, 'hooks.example.com')).resolves.toEqual(ANSWER);
+  });
+
+  it('does not store failures', async () => {
+    const publicLookup = vi.fn(async () => {
+      throw NODATA();
+    });
+    await expect(resolveWith(publicLookup, 'nowhere.example.com')).rejects.toBeTruthy();
+    await expect(resolveWith(publicLookup, 'nowhere.example.com')).rejects.toBeTruthy();
+    expect(publicLookup).toHaveBeenCalledTimes(2);
+  });
+
+  it('SECURITY: never caches an allowlisted name (it is exempt from the address check)', async () => {
+    const systemLookup = vi.fn(async () => ANSWER);
+    for (let i = 0; i < 3; i++) {
+      await webhookResolver('org_a', never(), { systemLookup }).resolve('internal.example.com');
+    }
+    expect(systemLookup).toHaveBeenCalledTimes(3);
+  });
+
+  it('holds a bounded number of names', async () => {
+    const publicLookup = vi.fn(async () => ANSWER);
+    for (let i = 0; i <= WEBHOOK_DNS_CACHE_ENTRIES; i++) await resolveWith(publicLookup, `h${i}.example.com`);
+    expect(publicLookup).toHaveBeenCalledTimes(WEBHOOK_DNS_CACHE_ENTRIES + 1);
+    // The oldest was dropped to make room; the newest is still there.
+    await resolveWith(publicLookup, `h${WEBHOOK_DNS_CACHE_ENTRIES}.example.com`);
+    expect(publicLookup).toHaveBeenCalledTimes(WEBHOOK_DNS_CACHE_ENTRIES + 1);
+    await resolveWith(publicLookup, 'h0.example.com');
+    expect(publicLookup).toHaveBeenCalledTimes(WEBHOOK_DNS_CACHE_ENTRIES + 2);
   });
 });
 

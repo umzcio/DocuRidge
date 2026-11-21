@@ -104,6 +104,7 @@ vi.mock('@/lib/logger', () => ({ childLogger: () => ({ info: vi.fn(), warn: vi.f
 
 import { createWebhookAction, toggleWebhookAction } from './webhook-actions';
 import { WEBHOOK_TARGET_REFUSED_MESSAGE } from '@/lib/webhooks/url-guard';
+import { _clearWebhookDnsCache } from '@/lib/webhooks/dns-gate';
 
 function form(url: string) {
   const data = new FormData();
@@ -121,6 +122,7 @@ beforeEach(() => {
   mocks.dnsLookup.mockReset();
   delete process.env.WEBHOOK_ALLOWED_INTERNAL_HOSTS;
   delete process.env.WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG;
+  _clearWebhookDnsCache();
 });
 
 /** Give `orgId` this many stored subscriptions, the first `enabled` of them enabled. */

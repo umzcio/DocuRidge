@@ -46,10 +46,10 @@ export function WebhooksClient({ subs, limit }: { subs: SubRow[]; limit: number 
           DocuRidge POSTs every audit event to the URLs below. Each delivery is signed with HMAC-SHA256 over the JSON body
           using the subscription&apos;s secret — verify with <code className="font-mono text-[12px]">X-DocuRidge-Signature: sha256=&lt;hex&gt;</code>.
           Receivers should respond <code className="font-mono">200</code> within 5 seconds and be idempotent.
-          An organisation can have up to {limit} webhooks. Delivery is best effort: events are sent once and never
-          retried, a webhook that keeps failing is suspended for a while, and events can be dropped when deliveries
-          back up. Each webhook&apos;s recent deliveries below show what was not delivered; use the API to check for
-          anything you missed.
+          An organisation can have up to {limit} webhooks. Delivery is best effort: events are not retried, a
+          webhook that keeps failing is suspended for a while, and events can be dropped when deliveries back up.
+          A request not answered within a second may be cut off and sent a second time. Each webhook&apos;s recent
+          deliveries below show what was not delivered; use the API to check for anything you missed.
         </p>
       </div>
 

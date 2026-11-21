@@ -38,6 +38,7 @@ vi.mock('../prisma', () => ({
 }));
 vi.mock('../logger', () => ({ childLogger: () => ({ warn: vi.fn(), error: vi.fn(), info: vi.fn() }) }));
 
+import { _clearWebhookDnsCache } from './dns-gate';
 import {
   deliverWebhookEvent,
   dispatchWebhooks,
@@ -102,6 +103,7 @@ beforeEach(() => {
   delete process.env.WEBHOOK_ALLOWED_INTERNAL_HOSTS;
   delete process.env.WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG;
   _resetWebhookHealth();
+  _clearWebhookDnsCache();
   inFlight = 0;
   maxInFlight = 0;
 });

@@ -40,10 +40,13 @@ export const WEBHOOK_DELIVERY_ORDER = [{ createdAt: 'asc' as const }, { id: 'asc
  * slot for seconds cannot take slots from receivers which answer at once,
  * however many orgs they are spread over:
  *
- *   - the quick lane, where no delivery holds a slot longer than
- *     `WEBHOOK_QUICK_MS`. Every subscription starts here.
- *   - the slow lane, for subscriptions that have overrun `WEBHOOK_QUICK_MS`,
- *     with the full `WEBHOOK_DELIVERY_TIMEOUT_MS`.
+ *   - the quick lane, where a delivery may hold a slot for
+ *     `WEBHOOK_QUICK_DNS_MS` while its receiver's name resolves and then for
+ *     `WEBHOOK_QUICK_MS` from the moment the connection attempt starts, and
+ *     no longer. Every subscription starts here.
+ *   - the slow lane, for deliveries that used up that time and for
+ *     subscriptions that keep doing so, with the full
+ *     `WEBHOOK_DELIVERY_TIMEOUT_MS`.
  */
 export const WEBHOOK_QUICK_CONCURRENCY = 8;
 export const WEBHOOK_SLOW_CONCURRENCY = 4;
@@ -54,31 +57,64 @@ export const WEBHOOK_ORG_QUICK_CONCURRENCY = 2;
 export const WEBHOOK_ORG_SLOW_CONCURRENCY = 1;
 
 /**
- * How long a delivery may hold a quick-lane slot. A delivery still running
- * then moves to a free slow-lane slot, or is ended if there is none, and
- * its subscription is delivered through the slow lane from then on.
+ * How long a delivery may hold a quick-lane slot once its connection attempt
+ * has started. One still running then ("an overrun") moves to a free
+ * slow-lane slot if its org may have one, or is cut off and sent again
+ * through the slow lane.
  */
 export const WEBHOOK_QUICK_MS = 1000;
 /**
+ * How long resolving the receiver's name may hold a quick-lane slot before
+ * that counts as an overrun too. Separate from `WEBHOOK_QUICK_MS`, and
+ * longer than a retried DNS query (`WEBHOOK_DNS_TIMEOUT_MS`), so a lost
+ * packet is not held against the receiver.
+ */
+export const WEBHOOK_QUICK_DNS_MS = 500;
+/**
+ * Overruns after which a subscription is delivered through the slow lane.
+ * More than one, so a single slow answer changes nothing for it. The count
+ * drops by one per `WEBHOOK_SUB_OVERRUN_DECAY_MS` without an overrun.
+ */
+export const WEBHOOK_SLOW_AFTER_OVERRUNS = 2;
+export const WEBHOOK_SUB_OVERRUN_DECAY_MS = 60 * 60_000;
+/**
  * A subscription in the slow lane returns to the quick lane after this many
- * deliveries in a row within `WEBHOOK_QUICK_MS`; the number doubles each
- * time it overruns again, up to the maximum.
+ * deliveries in a row answered within `WEBHOOK_QUICK_MS`; the number doubles
+ * for each overrun still counted beyond `WEBHOOK_SLOW_AFTER_OVERRUNS`, up to
+ * the maximum.
  */
 export const WEBHOOK_REQUICK_AFTER = 2;
 export const WEBHOOK_REQUICK_AFTER_MAX = 64;
 /**
- * An org is "struck" when one of its deliveries overruns the quick lane (or
- * loading its subscriptions times out). For this long afterwards, doubling
- * with each further strike up to the maximum, all struck orgs together
- * have `WEBHOOK_STRUCK_QUICK_SLOTS` of the quick lane's slots and no more,
- * whether or not the others are in use. The count starts again after a day
- * without one.
+ * An org's standing in the quick lane is its count of recent overruns (and
+ * subscription loads that timed out), which drops by one per
+ * `WEBHOOK_ORG_OVERRUN_DECAY_MS` and is capped at `WEBHOOK_ORG_OVERRUNS_MAX`:
+ *
+ *   - 0: good standing. Served before every org with a higher count.
+ *   - 1 to `WEBHOOK_STRUCK_AT - 1`: served before any struck org. One or
+ *     two slow answers cost a good org its place ahead of the orgs in good
+ *     standing for a few minutes and nothing else.
+ *   - `WEBHOOK_STRUCK_AT` or more: "struck".
+ *
+ * All orgs with a count above 0 are sure of `WEBHOOK_STRUCK_QUICK_SLOTS`
+ * of the lane's slots between them (slowed, never starved) and together
+ * never hold more than `WEBHOOK_OVERRUN_QUICK_SLOTS`; struck orgs never
+ * more than the first number. So at least
+ * `WEBHOOK_QUICK_CONCURRENCY - WEBHOOK_OVERRUN_QUICK_SLOTS` slots are only
+ * ever held by orgs in good standing, whose deliveries are over within
+ * `WEBHOOK_QUICK_DNS_MS + WEBHOOK_QUICK_MS`.
  */
-export const WEBHOOK_STRIKE_MEMORY_MS = 10 * 60_000;
-export const WEBHOOK_STRIKE_MEMORY_MAX_MS = 6 * 60 * 60_000;
-export const WEBHOOK_STRIKE_RESET_MS = 24 * 60 * 60_000;
-/** Quick-lane slots struck orgs have: sure of them (slowed, never starved), and held to them. */
+export const WEBHOOK_STRUCK_AT = 3;
+export const WEBHOOK_ORG_OVERRUN_DECAY_MS = 10 * 60_000;
+export const WEBHOOK_ORG_OVERRUNS_MAX = 36;
 export const WEBHOOK_STRUCK_QUICK_SLOTS = 2;
+export const WEBHOOK_OVERRUN_QUICK_SLOTS = 4;
+/**
+ * How far (seconds of lane time) an org's fair-queuing tag may run ahead of
+ * the lane's clock. Without it an org that was served for hours from the
+ * reserved slots would wait as long again once back in good standing.
+ */
+export const WEBHOOK_TAG_LEAD_MAX_S = 5;
 /**
  * Slow-lane deliveries one org may have waiting. Past it, an event is not
  * queued for the org's slow subscriptions (counted, and noted in their
@@ -88,21 +124,27 @@ export const WEBHOOK_ORG_SLOW_BACKLOG = 20;
 /** Orgs whose scheduling record (lane time used, overruns) is remembered; least recently used forgotten first. */
 export const WEBHOOK_TRACKED_ORGS = 10_000;
 
-/** Events one org may hold, waiting or being delivered; later events are dropped and counted. */
+/** Events one org may hold, in any form: waiting, queued as deliveries, or being delivered. */
 export const WEBHOOK_ORG_QUEUE_EVENTS = 200;
 /** Serialized bytes of the events one org holds. */
 export const WEBHOOK_ORG_QUEUE_BYTES = 1024 * 1024;
 /** One event's serialized size; a larger one is dropped and counted. */
 export const WEBHOOK_EVENT_MAX_BYTES = 64 * 1024;
 /**
- * Events held across all orgs. When an arrival would pass it, room is made
- * by dropping the newest waiting event of the org with the most waiting, so
- * a full queue costs the orgs that filled it, not the one arriving. Only an
- * org that itself has the most waiting has its arrival refused.
+ * Events held across all orgs, in any form. When an arrival would pass
+ * either total, room is made by dropping the newest queued work of the org
+ * that holds the most, so a full queue costs the orgs that filled it, not
+ * the one arriving. See `makeRoom` in `dispatch.ts` for the rule and the
+ * argument that an org holding less than the fullest always gets in.
  */
 export const WEBHOOK_GLOBAL_QUEUE_EVENTS = 8000;
 /** Serialized bytes held across all orgs. */
 export const WEBHOOK_GLOBAL_QUEUE_BYTES = 16 * 1024 * 1024;
+/**
+ * Counted notes (events dropped or skipped) are written to the history when
+ * the org's queue goes quiet, and at least this often while it does not.
+ */
+export const WEBHOOK_NOTE_INTERVAL_MS = 60_000;
 
 /**
  * A receiver's deadline for lookup, connect and response headers. The clock
@@ -116,10 +158,19 @@ export const WEBHOOK_LOAD_TIMEOUT_MS = 5000;
 
 /**
  * Receiver names are resolved with a c-ares resolver, which uses sockets
- * (no libuv pool thread), honours this timeout per try and can be cancelled.
+ * (no libuv pool thread), honours this timeout per try (doubling: 250, 500,
+ * 1000 ms, about 2 s in all) and can be cancelled.
  */
-export const WEBHOOK_DNS_TIMEOUT_MS = 1000;
-export const WEBHOOK_DNS_TRIES = 2;
+export const WEBHOOK_DNS_TIMEOUT_MS = 250;
+export const WEBHOOK_DNS_TRIES = 3;
+/** Once an A answer is in, how long to wait for the AAAA answer before going on without it. */
+export const WEBHOOK_DNS_AAAA_GRACE_MS = 50;
+/**
+ * How long a resolved, all-public answer is reused, and for how many names.
+ * See `dns-gate.ts` for why this does not weaken the rebinding protection.
+ */
+export const WEBHOOK_DNS_CACHE_MS = 60_000;
+export const WEBHOOK_DNS_CACHE_ENTRIES = 2000;
 /**
  * Only names on `WEBHOOK_ALLOWED_INTERNAL_HOSTS` (operator-chosen, and often
  * in /etc/hosts, which c-ares does not read) use the system resolver
