@@ -7,12 +7,12 @@ import { createHash } from 'node:crypto';
 import { getSession } from '@/lib/auth/session';
 import { can } from '@/lib/authz/can';
 import { checkRateLimit } from '@/lib/ratelimit';
-import { BULK_CSV_MAX_BYTES, BULK_CSV_TOO_LARGE_MESSAGE, parseBulkCsv } from '@/lib/bulk-send/csv';
+import { BULK_CSV_MAX_BYTES, BULK_CSV_TOO_LARGE_MESSAGE, bulkRowError, parseBulkCsv } from '@/lib/bulk-send/csv';
+import { beginBulkSend } from '@/lib/bulk-send/slots';
 import { prisma } from '@/lib/prisma';
 import { instantiateTemplate } from '@/lib/templates/service';
 import { sendEnvelope } from '@/lib/envelopes/lifecycle';
 import { mayMailRecipient } from '@/lib/mail';
-import { EMAIL_ADDRESS_MAX, isEmailAddress } from '@/lib/email-address';
 import { childLogger } from '@/lib/logger';
 
 const log = childLogger({ action: 'bulk_send' });
@@ -102,51 +102,59 @@ export async function startBulkSendAction(
   const targetRole = signerRecipients[0]!;
 
   // Quick row-level validation pass — fail the whole job rather than half-sending.
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i]!;
-    const { name, email } = r;
-    if (!name) return { ok: false, error: `Row ${i + 2}: missing name.` };
-    if (!email) return { ok: false, error: `Row ${i + 2}: missing email.` };
-    // Length before anything reads the cell, and an over-long one is not echoed back.
-    if (email.length > EMAIL_ADDRESS_MAX) {
-      return { ok: false, error: `Row ${i + 2}: email is longer than ${EMAIL_ADDRESS_MAX} characters.` };
-    }
-    if (!isEmailAddress(email)) {
-      return { ok: false, error: `Row ${i + 2}: "${email}" is not a valid email.` };
-    }
+  for (const row of rows) {
+    const error = bulkRowError(row);
+    if (error) return { ok: false, error };
+  }
+
+  // One job at a time per user and a few across the process (slots.ts),
+  // taken once nothing else can refuse the upload and before anything is
+  // written. The send loop gives the slot back when it ends.
+  const slot = beginBulkSend(ctx.userId);
+  if (!slot.ok) {
+    log.warn({ userId: ctx.userId }, 'bulk send refused: jobs in flight');
+    return { ok: false, error: slot.error };
   }
 
   // Create the job + row records in one transaction so the dashboard always
   // shows the full picture even if processing fails halfway.
   const csvSha256 = createHash('sha256').update(parsed.data.csv).digest('hex');
-  const job = await prisma.$transaction(async (tx) => {
-    const j = await tx.bulkSendJob.create({
-      data: {
-        orgId: session.orgId,
-        templateEnvelopeId: tpl.id,
-        createdById: session.user.id,
-        status: 'RUNNING',
-        totalRows: rows.length,
-        csvFilename: filename.slice(0, 200),
-        csvSha256,
-      },
+  let job: { id: string };
+  try {
+    job = await prisma.$transaction(async (tx) => {
+      const j = await tx.bulkSendJob.create({
+        data: {
+          orgId: session.orgId,
+          templateEnvelopeId: tpl.id,
+          createdById: session.user.id,
+          status: 'RUNNING',
+          totalRows: rows.length,
+          csvFilename: filename.slice(0, 200),
+          csvSha256,
+        },
+      });
+      await tx.bulkSendRow.createMany({
+        data: rows.map((r) => ({
+          jobId: j.id,
+          rowNumber: r.rowNumber, // 1-indexed with header offset; matches CSV line numbers
+          recipientMap: { name: r.name, email: r.email.toLowerCase() } as Prisma.InputJsonValue,
+        })),
+      });
+      return j;
     });
-    await tx.bulkSendRow.createMany({
-      data: rows.map((r) => ({
-        jobId: j.id,
-        rowNumber: r.rowNumber, // 1-indexed with header offset; matches CSV line numbers
-        recipientMap: { name: r.name, email: r.email.toLowerCase() } as Prisma.InputJsonValue,
-      })),
-    });
-    return j;
-  });
+  } catch (err) {
+    slot.release();
+    throw err;
+  }
 
   // Fire-and-forget the actual send loop. The job id is already returned to
   // the caller so the UI can redirect into the status page; rows update as
   // each send completes.
-  void processBulkSend(job.id, ctx, targetRole.id).catch((err) => {
-    log.error({ err: err instanceof Error ? err.message : String(err), jobId: job.id }, 'bulk send loop failed');
-  });
+  void processBulkSend(job.id, ctx, targetRole.id)
+    .catch((err) => {
+      log.error({ err: err instanceof Error ? err.message : String(err), jobId: job.id }, 'bulk send loop failed');
+    })
+    .finally(slot.release);
 
   log.info({ jobId: job.id, rowCount: rows.length, templateId: tpl.id }, 'bulk send started');
   redirect(`/dashboard/bulk-send/${job.id}`);

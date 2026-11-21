@@ -51,6 +51,7 @@ vi.mock('@/lib/prisma', () => {
 });
 
 import { startBulkSendAction } from './actions';
+import { BULK_SEND_MAX_RUNNING, _resetBulkSendSlots } from '@/lib/bulk-send/slots';
 
 function upload(csv: string, name = 'recipients.csv'): FormData {
   const data = new FormData();
@@ -82,8 +83,20 @@ function expectNothingWrittenOrSent() {
   expect(mocks.sendEnvelope).not.toHaveBeenCalled();
 }
 
+function actAs(userId: string, orgId = 'org_1') {
+  mocks.session = { user: { id: userId, name: userId, email: `${userId}@example.com` }, orgId, role: 'SENDER' };
+}
+
+/** Makes the next job's send loop wait where it reads its rows; the returned function lets it go on. */
+function holdNextJob(): () => void {
+  let resume!: () => void;
+  mocks.rowFindMany.mockImplementationOnce(() => new Promise((resolve) => { resume = () => resolve([]); }));
+  return () => resume();
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  _resetBulkSendSlots();
   mocks.session = {
     user: { id: 'u_sender', name: 'Sender', email: 'sender@example.com' },
     orgId: 'org_1',
@@ -242,6 +255,107 @@ describe('startBulkSendAction — the size of the upload', () => {
     const stored = mocks.rowCreateMany.mock.calls[0]![0].data;
     expect(stored).toHaveLength(200);
     expect(stored[199]).toEqual({ jobId: 'job_1', rowNumber: 201, recipientMap: { name: 'Signer 199', email: 'signer199@example.com' } });
+    await settle();
+  });
+});
+
+describe('startBulkSendAction — row values', () => {
+  it('accepts a name of 120 characters and refuses one of 121, with nothing written', async () => {
+    const ok = await start(upload(`name,email\n${'N'.repeat(120)},ada@example.com`));
+    expect(ok.redirect).toBe('/dashboard/bulk-send/job_1');
+    await settle();
+    vi.clearAllMocks();
+
+    const result = await start(upload(`name,email\nAda,ada@example.com\n${'N'.repeat(121)},grace@example.com`));
+    expect(result).toEqual({ ok: false, error: 'Row 3: name is longer than 120 characters.' });
+    expectNothingWrittenOrSent();
+  });
+
+  it.each([
+    ['a NUL', 'A\u0000da'],
+    ['a bell', 'A\u0007da'],
+    ['a tab', 'Ada\tLovelace'],
+    ['a C1 control', 'A\u0085da'],
+    ['a line separator', 'Ada\u2028Lovelace'],
+  ])('refuses a name holding %s, with nothing written', async (_what, name) => {
+    const result = await start(upload(`name,email\n${name},ada@example.com`));
+    expect(result).toEqual({ ok: false, error: 'Row 2: name contains unsupported characters.' });
+    expectNothingWrittenOrSent();
+  });
+
+  it('refuses an address holding a control character, without echoing it', async () => {
+    const result = await start(upload('name,email\nAda,a\u0000da@example.com'));
+    expect(result).toEqual({ ok: false, error: 'Row 2: email contains unsupported characters.' });
+    expectNothingWrittenOrSent();
+  });
+});
+
+describe('startBulkSendAction — jobs in flight', () => {
+  const csv = 'name,email\nAda,ada@example.com';
+
+  it('refuses a second job from a user whose first is still running, with nothing written', async () => {
+    const letFirstFinish = holdNextJob();
+    expect((await start(upload(csv))).redirect).toBe('/dashboard/bulk-send/job_1');
+    vi.clearAllMocks();
+    mocks.checkRateLimit.mockResolvedValue({ allowed: true, count: 2, limit: 5, retryAfterSeconds: 30 });
+
+    const second = await start(upload(csv));
+    expect(second).toEqual({
+      ok: false,
+      error: 'Another bulk send of yours is still running. Wait for it to finish, then start this one.',
+    });
+    expectNothingWrittenOrSent();
+
+    // Once the first job has finished, the same user can start another.
+    letFirstFinish();
+    await settle();
+    expect((await start(upload(csv))).redirect).toBe('/dashboard/bulk-send/job_1');
+    await settle();
+  });
+
+  it('runs only so many jobs across all users, and refuses the next with nothing written', async () => {
+    const finish: Array<() => void> = [];
+    for (let i = 0; i < BULK_SEND_MAX_RUNNING; i++) {
+      actAs(`u_busy_${i}`, `org_busy_${i}`);
+      finish.push(holdNextJob());
+      expect((await start(upload(csv))).redirect).toBe('/dashboard/bulk-send/job_1');
+    }
+    vi.clearAllMocks();
+    mocks.checkRateLimit.mockResolvedValue({ allowed: true, count: 1, limit: 5, retryAfterSeconds: 30 });
+
+    actAs('u_late', 'org_late');
+    const refused = await start(upload(csv));
+    expect(refused).toEqual({
+      ok: false,
+      error: 'The server is busy with other bulk sends. Try again in a few minutes.',
+    });
+    expectNothingWrittenOrSent();
+
+    finish[0]!();
+    await settle();
+    expect((await start(upload(csv))).redirect).toBe('/dashboard/bulk-send/job_1');
+    finish[1]?.();
+    await settle();
+  });
+
+  it('gives the slot back when the job could not be written', async () => {
+    mocks.jobCreate.mockRejectedValueOnce(new Error('database is down'));
+    await expect(start(upload(csv))).rejects.toThrow('database is down');
+    expect((await start(upload(csv))).redirect).toBe('/dashboard/bulk-send/job_1');
+    await settle();
+  });
+
+  it('gives the slot back when the send loop fails', async () => {
+    mocks.rowFindMany.mockRejectedValueOnce(new Error('connection lost'));
+    expect((await start(upload(csv))).redirect).toBe('/dashboard/bulk-send/job_1');
+    await settle();
+    expect((await start(upload(csv))).redirect).toBe('/dashboard/bulk-send/job_1');
+    await settle();
+  });
+
+  it('takes no slot for an upload it refuses', async () => {
+    expect((await start(upload('name,email\nAda,not-an-address'))).ok).toBe(false);
+    expect((await start(upload(csv))).redirect).toBe('/dashboard/bulk-send/job_1');
     await settle();
   });
 });

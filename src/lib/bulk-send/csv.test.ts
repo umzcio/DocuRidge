@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BULK_CSV_MAX_BYTES, BULK_CSV_MAX_COLUMNS, BULK_CSV_MAX_ROWS, parseBulkCsv } from './csv';
+import { BULK_CSV_MAX_BYTES, BULK_CSV_MAX_COLUMNS, BULK_CSV_MAX_ROWS, bulkRowError, parseBulkCsv } from './csv';
 
 function rowsOf(body: string) {
   const out = parseBulkCsv(body);
@@ -106,5 +106,36 @@ describe('parseBulkCsv — bounds', () => {
     expect(performance.now() - started).toBeLessThan(500);
     expect(rows).toHaveLength(BULK_CSV_MAX_ROWS);
     expect(rows[199]).toEqual({ rowNumber: 201, name: 'Ada', email: 'ada@example.com' });
+  });
+});
+
+describe('bulkRowError', () => {
+  const row = (name: string, email: string) => ({ rowNumber: 7, name, email });
+
+  it('passes an ordinary row, and names and addresses outside ASCII', () => {
+    expect(bulkRowError(row('Ada Lovelace', 'ada@example.com'))).toBeNull();
+    expect(bulkRowError(row('Zoë Müller-Łukasz 😀', 'zoë@exämple.com'))).toBeNull();
+    expect(bulkRowError(row('N'.repeat(120), `${'a'.repeat(308)}@example.com`))).toBeNull();
+  });
+
+  it.each([
+    ['', 'ada@example.com', 'Row 7: missing name.'],
+    ['Ada', '', 'Row 7: missing email.'],
+    ['N'.repeat(121), 'ada@example.com', 'Row 7: name is longer than 120 characters.'],
+    ['Ada\u0000', 'ada@example.com', 'Row 7: name contains unsupported characters.'],
+    ['Ada\rLovelace', 'ada@example.com', 'Row 7: name contains unsupported characters.'],
+    ['Ada', `${'a'.repeat(309)}@example.com`, 'Row 7: email is longer than 320 characters.'],
+    ['Ada', 'ada\u0007@example.com', 'Row 7: email contains unsupported characters.'],
+    ['Ada', 'ada@example', 'Row 7: "ada@example" is not a valid email.'],
+    ['Ada', 'ada @example.com', 'Row 7: "ada @example.com" is not a valid email.'],
+  ])('refuses name %j, email %j', (name, email, message) => {
+    expect(bulkRowError(row(name, email))).toBe(message);
+  });
+
+  it('checks a megabyte of name or address by its length alone', () => {
+    const started = performance.now();
+    expect(bulkRowError(row('N'.repeat(1_000_000), 'ada@example.com'))).toBe('Row 7: name is longer than 120 characters.');
+    expect(bulkRowError(row('Ada', `a@${'.'.repeat(1_000_000)} x`))).toBe('Row 7: email is longer than 320 characters.');
+    expect(performance.now() - started).toBeLessThan(100);
   });
 });

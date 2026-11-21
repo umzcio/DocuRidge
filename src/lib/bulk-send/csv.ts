@@ -1,3 +1,6 @@
+import { EMAIL_ADDRESS_MAX, isEmailAddress } from '../email-address';
+import { isSingleLineText } from '../storable-text';
+
 /**
  * The recipient list of a bulk send: a header row holding `name` and `email`
  * columns, then one recipient per line. Strict, no library: cells split on
@@ -15,6 +18,9 @@
  *
  * Kept free of prisma and Next imports so the bounds are unit-testable.
  */
+
+/** Longest recipient name, as in the builder and the public form (`nameSchema`). */
+export const BULK_NAME_MAX = 120;
 
 /** Largest upload read. 200 rows of 50 cells fit several times over; the caller checks the file's byte size first. */
 export const BULK_CSV_MAX_BYTES = 1024 * 1024;
@@ -90,4 +96,25 @@ export function parseBulkCsv(body: string): BulkCsvResult {
     };
   });
   return { ok: true, rows };
+}
+
+/**
+ * Why a parsed row cannot be sent, or null when it can. The row's name and
+ * address become a Recipient, an audit event and an email, and the name is
+ * drawn on the sealed pages, so they are held to what the builder and the
+ * public form accept: a name of at most BULK_NAME_MAX characters on one
+ * line with no control characters, and one address of at most
+ * EMAIL_ADDRESS_MAX. Lengths are checked before anything else reads a value,
+ * and a value refused for its length or its characters is not echoed back.
+ */
+export function bulkRowError(row: BulkCsvRow): string | null {
+  const at = `Row ${row.rowNumber}`;
+  if (!row.name) return `${at}: missing name.`;
+  if (!row.email) return `${at}: missing email.`;
+  if (row.name.length > BULK_NAME_MAX) return `${at}: name is longer than ${BULK_NAME_MAX} characters.`;
+  if (!isSingleLineText(row.name)) return `${at}: name contains unsupported characters.`;
+  if (row.email.length > EMAIL_ADDRESS_MAX) return `${at}: email is longer than ${EMAIL_ADDRESS_MAX} characters.`;
+  if (!isSingleLineText(row.email)) return `${at}: email contains unsupported characters.`;
+  if (!isEmailAddress(row.email)) return `${at}: "${row.email}" is not a valid email.`;
+  return null;
 }
