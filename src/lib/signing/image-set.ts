@@ -67,8 +67,8 @@ export type ImageSetCheck =
    * `stored[i]` is the value to store for image `i`: the base64, in normal
    * form (stored-image.ts), of the image the worker made from the pixels it
    * read (a plain RGBA PNG: png-decode-check.ts), which is what a seal will
-   * draw. `formats[i]` is what that stored image is. Both undefined for an
-   * empty one.
+   * draw. `formats[i]` is what the image that arrived was (the stored one is
+   * always a PNG). Both undefined for an empty one.
    */
   | { ok: true; formats: Array<EmbeddableImageFormat | undefined>; stored: Array<string | undefined> }
   /**
@@ -186,6 +186,7 @@ export async function checkImageSet(
     }
     pixels += check.width * check.height;
     if (pixels > pixelLimit) return { ok: false, reason: 'too_large' };
+    formatOf.set(digest, check.format);
     distinct.push({ index, digest, bytes: check.bytes, width: check.width, height: check.height });
   }
 
@@ -229,10 +230,9 @@ export async function checkImageSet(
     const bytes = verdict.bytes;
     if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > maxBytes) return unreadable(sent.index);
     const header = inspectEmbeddableImageHeader(bytes);
-    if (!header.ok || !allowed.includes(header.format) || header.width !== sent.width || header.height !== sent.height) {
+    if (!header.ok || header.format !== 'png' || header.width !== sent.width || header.height !== sent.height) {
       return unreadable(sent.index);
     }
-    formatOf.set(sent.digest, header.format);
     storedOf.set(sent.digest, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'));
   }
   // What will be stored, every copy counted, is held to the byte budget too.

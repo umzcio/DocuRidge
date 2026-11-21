@@ -65,7 +65,8 @@ export async function checkStampImages(
     if (format !== (fields[i]!.stampMimeType === 'image/jpeg' ? 'jpeg' : 'png')) return unreadable(i);
     const value = storedImageValue(base64, 'bare');
     if (value === null) return unreadable(i);
-    stamps[i] = { stampImageBase64: value, stampMimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png' };
+    // Stored as the PNG the check made of it, whatever arrived.
+    stamps[i] = { stampImageBase64: value, stampMimeType: 'image/png' };
   }
   return { ok: true, stamps };
 }

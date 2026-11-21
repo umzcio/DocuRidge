@@ -660,7 +660,7 @@ describe('the bundled worker under the permission model', () => {
     const out = await runPdfJob('inspectImages', { images });
     clearInterval(ticking);
     expect(out.results).toMatchObject([
-      ...Array.from({ length: 8 }, () => ({ ok: true, width: 4096, height: 2048, format: 'png' })),
+      ...Array.from({ length: 8 }, () => ({ ok: true, width: 4096, height: 2048 })),
       { ok: false },
     ]);
     // Each comes back as the image to store: a plain 8-bit RGBA PNG.
@@ -691,6 +691,14 @@ describe('the bundled worker under the permission model', () => {
     const out = await runPdfJob('inspectImages', { images }, { timeoutMs: 5000 });
     expect(Date.now() - started).toBeLessThan(4000);
     expect(out.results).toMatchObject([{ ok: false }, { ok: false }, { ok: false }, { ok: false }, { ok: true, width: 40, height: 20 }]);
+  }, 20_000);
+
+  it('decodes a JPEG in the sandbox and hands back a PNG of its pixels', async () => {
+    const { realJpeg } = await import('../signing/__fixtures__/images');
+    const out = await runPdfJob('inspectImages', { images: [new Uint8Array(realJpeg())] }, { timeoutMs: 8000 });
+    expect(out.results).toMatchObject([{ ok: true, width: 16, height: 12 }]);
+    const stored = out.results[0]!;
+    expect(stored.ok && Buffer.from(stored.bytes.subarray(1, 4)).toString('latin1')).toBe('PNG');
   }, 20_000);
 
   it('runs pdf.js\'s evaluator over a canonical copy in the sandbox, without reading files', async () => {

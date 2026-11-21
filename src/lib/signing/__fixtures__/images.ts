@@ -61,3 +61,15 @@ export function makeJpeg(width = 1, height = 1): Buffer {
     Buffer.from([0xff, 0xd9]),
   ]);
 }
+
+/**
+ * A real JPEG: 16 x 12, baseline, three components, no subsampling. (The
+ * skeleton above has a frame header and no image data: enough for a header
+ * check, and not a picture.)
+ */
+export function realJpeg(): Buffer {
+  return Buffer.from(
+    '/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAAMABADAREAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAAAQME/8QAJBAAAQQABQQDAAAAAAAAAAAAAQIDBBEABRIhMRMUIlFBUqH/xAAXAQADAQAAAAAAAAAAAAAAAAABAwQC/8QAKxEAAgECBAMHBQAAAAAAAAAAAQIRAyEEEjFRABMiBRRBUmFxgSQyNEKh/9oADAMBAAIRAxEAPwBaixzNbytpBEFpxMd3ToSst9WTGCjYANpcbA29bUMLfmYelAhq7ggbZuWZCmxAJpyZIvqZ0df83EAASSiQctmRoK+QrUJABv8AN4KkKnwzJQUMxGWu4JQANS+3jyBsCDZVHc392TzRpU92fk0+qoxJJ0OXmAkSfBFqWE+wvaPIBTFfE3kQok3EMoaRplZR0nX24cxfUyWWmxpQq3iNRPmTAcJ5+5J/OMDA3RsR+xdlJ9FquANrAn1341h/q68V7wjen20jl02yj3i/jxulRUS86YyhSlogl4RwhJukF2c1Xld+J+b35vENGq+F7JOLUy7pnM7ikNIjyj+/DcO3eK9XFVupk64IsSaig5hscxsI4//Z',
+    'base64',
+  );
+}

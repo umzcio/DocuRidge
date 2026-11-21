@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deflateSync } from 'node:zlib';
-import { makeJpeg, makePng, maximalPng } from '../signing/__fixtures__/images';
+import { makeJpeg, makePng, maximalPng, realJpeg } from '../signing/__fixtures__/images';
 
 /**
  * The stamp images of one Save/Send: bounded from cheap facts first, then
@@ -67,7 +67,7 @@ describe('checkStampImages', () => {
   it('accepts ordinary stamps, checking each distinct image once, in one worker job', async () => {
     const seal = makePng({ width: 300, height: 300 });
     const logo = makePng({ width: 120, height: 60, tag: 'logo' });
-    const photo = makeJpeg(640, 480);
+    const photo = realJpeg();
     // A company seal on every page: forty fields, two distinct PNGs, and a JPEG.
     const fields = [...Array.from({ length: 39 }, () => png(seal)), png(logo), jpeg(photo), {}];
 
@@ -78,10 +78,18 @@ describe('checkStampImages', () => {
     expect(track.inflates).toEqual([true, true]);
   });
 
-  it("a JPEG goes through the job too: the seal's own embedder must take it", async () => {
-    expect(await checkStampImages([jpeg(makeJpeg(800, 600))])).toMatchObject({ ok: true });
+  it('a JPEG stamp is decoded in the job and stored as a PNG of its pixels: no JPEG is kept or drawn', async () => {
+    const result = await checkStampImages([jpeg(realJpeg()), { ...jpeg(realJpeg()), stampImageBase64: `data:image/jpeg;base64,${realJpeg().toString('base64')}` }]);
     expect(runPdfJob).toHaveBeenCalledTimes(1);
-    // A file with a JPEG's first bytes and no frame the embedder can use is refused where it is uploaded.
+    if (!result.ok) throw new Error('refused');
+    for (const stamp of result.stamps) {
+      expect(stamp!.stampMimeType).toBe('image/png');
+      const stored = Buffer.from(stamp!.stampImageBase64, 'base64');
+      expect(stored.subarray(1, 4).toString('latin1')).toBe('PNG');
+      expect([stored.readUInt32BE(16), stored.readUInt32BE(20), stored[24], stored[25]]).toEqual([16, 12, 8, 6]);
+    }
+    // A file with a JPEG's first bytes and a frame header but no picture is refused where it is uploaded.
+    expect(await checkStampImages([jpeg(makeJpeg(8, 8))])).toEqual(unreadableAt(0));
     const headless = Buffer.concat([makeJpeg(8, 8).subarray(0, 20), Buffer.from([0xff, 0xd9])]);
     expect(await checkStampImages([jpeg(headless)])).toEqual(unreadableAt(0));
   });
@@ -230,7 +238,7 @@ describe('checkStampImages', () => {
       ['declares more than the per-image limits', png(makePng({ width: 5000, height: 10, idat: Buffer.alloc(1) }))],
       // The chunk after IHDR (33 bytes in: 4 of length, then the type) renamed to an animation chunk.
       ['is animated', png(makePng({ tag: 'x' }).fill('acTL', 37, 41))],
-      ['is a JPEG labelled image/png', { ...jpeg(makeJpeg()), stampMimeType: 'image/png' }],
+      ['is a JPEG labelled image/png', { ...jpeg(realJpeg()), stampMimeType: 'image/png' }],
       ['is a PNG labelled image/jpeg', { ...good, stampMimeType: 'image/jpeg' }],
       ['has corrupt image data', png(makePng({ width: 10, height: 10, idat: Buffer.from('not deflate data') }))],
       [

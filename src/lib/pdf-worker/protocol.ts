@@ -87,7 +87,7 @@ export interface PdfJobOutputMap {
    */
   inspectImages: {
     results: Array<
-      | { ok: true; width: number; height: number; format: 'png' | 'jpeg'; bytes: Uint8Array }
+      | { ok: true; width: number; height: number; bytes: Uint8Array }
       | { ok: false; tooLarge?: true }
     >;
   };

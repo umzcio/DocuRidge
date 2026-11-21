@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { makeJpeg, makePng } from './__fixtures__/images';
+import { makePng, realJpeg } from './__fixtures__/images';
 import { checkImageSet, storedImageValue } from './image-set';
 import { assertSealImagesEmbeddable } from './png-decode-check';
 import { decodeStoredImageForEmbedding, sealImageSet, sealImageUses } from './signature-image';
@@ -12,7 +12,7 @@ import { imageDataUrl, readImageValue } from './stored-image';
  */
 
 const png = makePng({ width: 30, height: 20 });
-const jpeg = makeJpeg(30, 20);
+const jpeg = realJpeg();
 const wrapped = (b64: string) => b64.replace(/(.{76})/g, '$1\r\n');
 
 /** Every form an image value is accepted in, by name. */
@@ -102,10 +102,14 @@ describe('the bytes checked are the bytes stored and the bytes a seal embeds', (
       expect(checked.ok).toBe(true);
       if (!checked.ok) return;
       const stored = storedImageValue(checked.stored[0]!, 'bare')!;
-      expect(stored).toBe(file.toString('base64'));
-      expect(sealed(stored, ['png', 'jpeg']).equals(file)).toBe(true);
-      const uses = sealImageUses([], [{ type: 'STAMP', value: null, meta: { stampImageBase64: stored } }]);
+      // A PNG stamp is stored as it is (this one is plain RGBA already); a JPEG as the PNG of its pixels.
+      if (file === png) expect(stored).toBe(file.toString('base64'));
+      expect(readImageValue(stored)).toMatchObject({ ok: true, format: 'png' });
+      expect(checked.formats[0]).toBe(file === png ? 'png' : 'jpeg');
+      const uses = [...sealImageUses([], [{ type: 'STAMP', value: null, meta: { stampImageBase64: stored } }])];
       await expect(assertSealImagesEmbeddable(uses)).resolves.toBeUndefined();
+      // What the seal reads from the stored value is the stored image, byte for byte.
+      expect(sealed(stored, ['png']).toString('base64')).toBe(stored);
     },
   );
 
