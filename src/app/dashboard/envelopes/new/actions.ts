@@ -23,11 +23,11 @@ import { can } from '@/lib/authz/can';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { getEnvelopeSealLimits, getPdfSealLimits } from '@/lib/pdf/seal-limits';
 import { emailSchema, nameSchema } from '@/lib/auth/passwords';
-import { checkEmbeddableImage } from '@/lib/signing/signature-image';
 import { ACCESS_CODE_PATTERN } from '@/lib/access-code';
 import { hashAccessCode } from '@/lib/access-code-server';
 import { checkFieldPattern } from '@/lib/fields/pattern';
-import { FieldCapError, assertFieldCaps, assertPatternFieldCap } from '@/lib/envelopes/field-caps';
+import { FieldCapError, assertFieldCaps, assertFieldCount, assertPatternFieldCap } from '@/lib/envelopes/field-caps';
+import { checkStampImages } from '@/lib/envelopes/stamp-images';
 import { DOCUMENT_WORK_BUSY_MESSAGE, beginDocumentWork } from '@/lib/envelopes/document-work';
 import { EnvelopeNotSealableError, assertEnvelopeCostsSealable } from '@/lib/pdf/envelope-seal-check';
 import type { PdfSealCost } from '@/lib/pdf/seal-limits';
@@ -69,6 +69,11 @@ const FieldItemSchema = z.object({
   options:         z.array(z.string().min(1).max(120)).max(50).optional(),
   formula:         z.string().max(2000).optional(),
   noteText:        z.string().max(2000).optional(),
+  // Only the string's length is checked here. What the image is, and what it
+  // costs to decode, is checked for all the fields' images together, after
+  // this parse and before anything is stored (checkStampImages): decoding
+  // each one as its field was parsed let one request hold the event loop for
+  // as long as it had fields.
   stampImageBase64: z.string().max(300_000).optional(),
   // pdf-lib can only embed PNG or JPEG (no embedWebp exists), so WebP is
   // rejected here at the boundary rather than accepted and silently
@@ -78,22 +83,7 @@ const FieldItemSchema = z.object({
     whenFieldId:   z.string().min(1),
     equals:        z.string().max(2000),
   }).optional(),
-}).refine(
-  (f) => {
-    if (!f.stampImageBase64) return true;
-    // The declared MIME comes from the browser's `File.type` and is not
-    // trustworthy — check it against the actual bytes so a JPEG labelled
-    // image/png (or vice versa) can't reach the sealer's mime-keyed branch.
-    const check = checkEmbeddableImage(f.stampImageBase64, ['png', 'jpeg']);
-    if (!check.ok) return false;
-    const expectedFormat = f.stampMimeType === 'image/jpeg' ? 'jpeg' : 'png';
-    return check.format === expectedFormat;
-  },
-  {
-    message: 'Stamp image could not be read, or does not match its declared file type.',
-    path: ['stampImageBase64'],
-  },
-);
+});
 // Approval-only envelopes need no fields; role-aware send checks run below.
 const FieldsSchemaSend = z.array(FieldItemSchema);
 const FieldsSchemaSave = z.array(FieldItemSchema);
@@ -226,6 +216,15 @@ export async function createAndSendEnvelopeAction(
 ): Promise<CreateEnvelopeState> {
   const session = await getSession();
   if (!session) return { ok: false, error: 'Sign in required.' };
+  // The role first: nothing of the request is parsed, and no worker job or
+  // rate-limit slot is spent, for a caller who may not create envelopes.
+  // (createDraft checks it again where the envelope is written.)
+  if (!can({ userId: session.user.id, orgId: session.orgId, role: session.role }, 'envelope:create', {
+    orgId: session.orgId,
+    createdById: session.user.id,
+  })) {
+    return { ok: false, error: 'You do not have permission to prepare envelopes.' };
+  }
   // One builder request per user at a time (with previews and clones), and
   // every canonical copy it prepared released however it ends: a refusal,
   // a thrown error or the redirect.
@@ -258,6 +257,18 @@ async function createAndSend(
   const log = childLogger({ action: 'envelope_create_and_send' });
   const headerStore = await headers();
   const { ipAddress } = captureClientContext(headerStore);
+  const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
+
+  // Counted before anything of the request is parsed, so a request that is
+  // refused further down, by validation or by a document, is throttled like
+  // one that goes through: parsing the fields, checking their stamp images
+  // and preparing the documents (one worker job each) all come after this.
+  // The per-user slot is already held (document-work.ts), so a request
+  // refused for running beside another spends none of it.
+  const limit = await checkRateLimit(`create:${ctx.orgId}:${ctx.userId}`, 'envelope_create');
+  if (!limit.allowed) {
+    return { ok: false, error: 'Too many envelopes saved or sent in a short time. Wait a minute, then try again.' };
+  }
 
   const files = formData.getAll('document').filter((v): v is File => v instanceof File && v.size > 0);
   if (files.length === 0) {
@@ -280,10 +291,22 @@ async function createAndSend(
     const fieldsSchema = intent === 'save' ? FieldsSchemaSave : FieldsSchemaSend;
     const recipientsSchema = intent === 'save' ? RecipientsSchemaSave : RecipientsSchemaSend;
     validationSection = 'Fields';
-    parsedFields = fieldsSchema.parse(JSON.parse(String(formData.get('fields') ?? '[]')));
+    const rawFields: unknown = JSON.parse(String(formData.get('fields') ?? '[]'));
+    // The cap on the array as it arrived, before any element is parsed.
+    if (Array.isArray(rawFields)) assertFieldCount(rawFields.length);
+    parsedFields = fieldsSchema.parse(rawFields);
+    // Stamp images: bounded together (count, stored bytes, declared pixels),
+    // then decoded in the worker, never here.
+    const stamps = await checkStampImages(parsedFields);
+    if (!stamps.ok) {
+      if (stamps.reason === 'busy') return { ok: false, error: BUSY_MESSAGE };
+      const at = stamps.reason === 'unreadable' && stamps.field !== null ? ` ${stamps.field + 1} · stampImageBase64` : '';
+      return { ok: false, error: `Fields${at}: ${stamps.message}` };
+    }
     validationSection = 'Recipients';
     parsedRecipients = recipientsSchema.parse(JSON.parse(String(formData.get('recipients') ?? '[]')));
   } catch (err) {
+    if (err instanceof FieldCapError) return { ok: false, error: err.message };
     if (err instanceof z.ZodError && err.issues[0]) {
       const issue = err.issues[0];
       const path = issue.path.map((part) => typeof part === 'number' ? part + 1 : part).join(' · ');
@@ -375,14 +398,6 @@ async function createAndSend(
         return { ok: false, error: `Recipient "${r.name || r.email}" has no fields assigned.` };
       }
     }
-  }
-
-  const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
-
-  // Each request prepares up to a full envelope of documents (one worker job each).
-  const limit = await checkRateLimit(`create:${ctx.orgId}:${ctx.userId}`, 'envelope_create');
-  if (!limit.allowed) {
-    return { ok: false, error: 'Too many envelopes saved or sent in a short time. Wait a minute, then try again.' };
   }
 
   // Make each document's canonical copy and compare it with the one the

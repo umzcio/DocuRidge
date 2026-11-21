@@ -60,6 +60,14 @@ function pageMessage(caps: FieldCaps): string {
 }
 
 /**
+ * Refuse `count` fields when that is over the per-envelope cap: the check to
+ * make on a submitted array's length before anything looks at its elements.
+ */
+export function assertFieldCount(count: number, caps: FieldCaps = getFieldCaps()): void {
+  if (count > caps.perEnvelope) throw new FieldCapError(envelopeMessage(caps));
+}
+
+/**
  * Refuse a field set over the per-envelope or per-page cap. A page is
  * identified by its document and page number together.
  */

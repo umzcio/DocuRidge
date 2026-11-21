@@ -23,7 +23,7 @@ import type { SealJobOutput, SealRenderInput } from '../pdf/seal-render';
 /** The one file a sandboxed child may write: its own OOM-kill priority. */
 export const OOM_SCORE_ADJ_PATH = '/proc/self/oom_score_adj';
 
-export type PdfJobKind = 'canonicalize' | 'checkCopy' | 'seal' | 'ping' | 'diagnostic';
+export type PdfJobKind = 'canonicalize' | 'checkCopy' | 'seal' | 'inspectImages' | 'ping' | 'diagnostic';
 
 /** The `'ping'` job's only answer: proof that a child started and ran a job. */
 export const PING_REPLY = 'pong';
@@ -64,6 +64,12 @@ export interface PdfJobInputMap {
   /** A stored canonical copy, to run the copy checks on (copy-checks.ts). */
   checkCopy: { bytes: Uint8Array };
   seal: SealRenderInput;
+  /**
+   * Image files (PNG or JPEG) to inspect in full, a PNG's image data
+   * decompressed included: the part of checking an uploaded image that must
+   * not run in the app process (envelopes/stamp-images.ts).
+   */
+  inspectImages: { images: Uint8Array[] };
   /** Smoke test (readyz): no input; reads nothing, so it runs under the sandbox. */
   ping: Record<string, never>;
   diagnostic: DiagnosticInput;
@@ -75,6 +81,8 @@ export interface PdfJobOutputMap {
   /** With the version of the checks this worker was built with, as `canonicalize` reports its own. */
   checkCopy: CopyCheckResult & { version: number };
   seal: SealJobOutput;
+  /** One verdict per image, in order: the size it decodes to, or that it cannot be embedded. */
+  inspectImages: { results: Array<{ ok: true; width: number; height: number } | { ok: false }> };
   ping: typeof PING_REPLY;
   diagnostic: DiagnosticOutput;
 }

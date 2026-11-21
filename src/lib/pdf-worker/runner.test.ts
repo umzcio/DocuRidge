@@ -540,6 +540,34 @@ describe('the bundled worker under the permission model', () => {
     expect(out.answer).toBe('hi!');
   }, 10_000);
 
+  it('inspects images in the sandbox: a maximal PNG is decompressed in the child while this process keeps turning', async () => {
+    const { deflateSync } = await import('node:zlib');
+    const { makePng, maximalPng } = await import('../signing/__fixtures__/images');
+    // Eight distinct images at the pixel cap (the seal's whole pixel budget) and one that inflates past its size.
+    const images = [
+      ...Array.from({ length: 8 }, (_, i) => new Uint8Array(maximalPng(`n${i}`))),
+      new Uint8Array(makePng({ width: 10, height: 10, idat: deflateSync(Buffer.alloc(4 * 1024 * 1024)) })),
+    ];
+    let turns = 0;
+    let longest = 0;
+    let last = performance.now();
+    const ticking = setInterval(() => {
+      const now = performance.now();
+      longest = Math.max(longest, now - last);
+      last = now;
+      turns++;
+    }, 1);
+    const out = await runPdfJob('inspectImages', { images });
+    clearInterval(ticking);
+    expect(out.results).toEqual([
+      ...Array.from({ length: 8 }, () => ({ ok: true, width: 4096, height: 2048 })),
+      { ok: false },
+    ]);
+    // Half a second of inflating, none of it here: run in this process it would be one gap of that length.
+    expect(turns).toBeGreaterThan(20);
+    expect(longest).toBeLessThan(200);
+  }, 20_000);
+
   it('runs pdf.js\'s evaluator over a canonical copy in the sandbox, without reading files', async () => {
     const { EVALUATOR_STOP, evaluatorStopPdf } = await import('../pdf/__fixtures__/divergence-pdf');
     const square = '0 g 100 100 200 200 re f';

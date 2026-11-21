@@ -17,7 +17,10 @@ export type Action =
   | 'ai_field_suggestions'
   /** A sender's look at the canonical copy of a PDF before saving it (one worker job each), per user. */
   | 'document_preview'
-  /** Builder Save/Send: one canonicalize job per document of the envelope, per user. */
+  /**
+   * Builder Save/Send, per user: counted before the request is parsed, so one that validation
+   * refuses counts too. Each may run a job for its stamp images and one per document.
+   */
   | 'envelope_create'
   | 'share_view'
   /** One stored PDF served (canonical copy, upload or sealed file), per signing recipient, user or share link. */
@@ -39,7 +42,8 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   document_preview: () => 30,
   // Each request may prepare a full envelope (PDF_MAX_ENVELOPE_ITEMS documents), but a user runs one
   // request at a time (document-work.ts), so this bounds sustained use while leaving room for a
-  // sender who saves or sends several small envelopes in a row.
+  // sender who saves or sends several small envelopes in a row, or corrects a refused one and
+  // tries again (refused requests count).
   envelope_create: () => 20,
   share_view: () => getEnv().RL_SHARE_VIEW_PER_MIN,
   document_read: () => getEnv().RL_DOCUMENT_READ_PER_MIN,

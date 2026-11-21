@@ -168,8 +168,17 @@ const PNG_CHANNELS: Record<number, { channels: number; depths: number[] }> = {
 // chunks UPNG.decode reads size or layout from; the rest are metadata tables.
 const ANIMATION_CHUNKS = new Set(['acTL', 'fcTL', 'fdAT']);
 
-function inspectPng(buf: Buffer, limits: ImageDimensionLimits): ImageInspection {
-  const unreadable = (detail: string): ImageInspection => ({ ok: false, reason: 'unreadable', detail });
+type PngLayout =
+  | { ok: true; width: number; height: number; idat: Buffer[]; maxRaw: number }
+  | Extract<ImageInspection, { ok: false }>;
+
+/**
+ * Everything about a PNG that can be read without decompressing it: the
+ * IHDR's declared size and layout, the chunk structure, and where the image
+ * data is. Linear in the file's own (encoded) size.
+ */
+function pngLayout(buf: Buffer, limits: ImageDimensionLimits): PngLayout {
+  const unreadable = (detail: string): PngLayout => ({ ok: false, reason: 'unreadable', detail });
   if (buf.length < 8 + 25 || buf.readUInt32BE(8) !== 13 || buf.toString('latin1', 12, 16) !== 'IHDR') {
     return unreadable('png has no IHDR chunk');
   }
@@ -179,7 +188,7 @@ function inspectPng(buf: Buffer, limits: ImageDimensionLimits): ImageInspection 
   const colorType = buf[25]!;
   const interlace = buf[28]!;
   const verdict = dimensionVerdict('png', width, height, limits);
-  if (verdict) return verdict;
+  if (verdict && !verdict.ok) return verdict;
   const layout = PNG_CHANNELS[colorType];
   if (!layout || !layout.depths.includes(bitDepth) || buf[26] !== 0 || buf[27] !== 0 || interlace > 1) {
     return unreadable('png IHDR has an invalid colour type, depth, or method');
@@ -202,16 +211,25 @@ function inspectPng(buf: Buffer, limits: ImageDimensionLimits): ImageInspection 
   }
   if (idat.length === 0) return unreadable('png has no image data');
 
-  // Inflate once with a hard output ceiling equal to the declared raw size,
-  // so image data that would expand past it is refused instead of decoded.
   const rowBytes = Math.ceil((width * layout.channels * bitDepth) / 8);
   const maxRaw = interlace === 1 ? 2 * (rowBytes + 2) * height + 64 : (rowBytes + 1) * height;
+  return { ok: true, width, height, idat, maxRaw };
+}
+
+function inspectPng(buf: Buffer, limits: ImageDimensionLimits): ImageInspection {
+  const layout = pngLayout(buf, limits);
+  if (!layout.ok) return layout;
+  // Inflate once with a hard output ceiling equal to the declared raw size,
+  // so image data that would expand past it is refused instead of decoded.
+  // This is the costly part (tens of MiB and tens of milliseconds for an
+  // image at the pixel cap): never on a request's own thread for input a
+  // caller chose the amount of; see `inspectEmbeddableImageHeader`.
   try {
-    inflateSync(Buffer.concat(idat), { maxOutputLength: maxRaw, finishFlush: zlibConstants.Z_SYNC_FLUSH });
+    inflateSync(Buffer.concat(layout.idat), { maxOutputLength: layout.maxRaw, finishFlush: zlibConstants.Z_SYNC_FLUSH });
   } catch {
-    return unreadable('png image data is corrupt or inflates past its declared size');
+    return { ok: false, reason: 'unreadable', detail: 'png image data is corrupt or inflates past its declared size' };
   }
-  return { ok: true, format: 'png', width, height };
+  return { ok: true, format: 'png', width: layout.width, height: layout.height };
 }
 
 /** Start-of-frame markers that carry dimensions (SOF0-15 minus DHT, JPG, DAC). */
@@ -261,6 +279,29 @@ export function inspectEmbeddableImageBytes(
 }
 
 /**
+ * `inspectEmbeddableImageBytes` without decompressing anything: the format,
+ * the declared dimensions against the limits, and the file's structure. It
+ * costs time in proportion to the encoded bytes only, so it is what bounds a
+ * set of images (their count, bytes and declared pixels) before any of them
+ * is decoded. It does not show that a PNG's image data is sound or stays
+ * within its declared size: the full inspection does, in the PDF worker
+ * (`inspectImages` job) or at the seal.
+ */
+export function inspectEmbeddableImageHeader(
+  bytes: Uint8Array,
+  limits: ImageDimensionLimits = getImageDimensionLimits(),
+): ImageInspection {
+  const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const format = detectEmbeddableFormat(buf);
+  if (format === 'png') {
+    const layout = pngLayout(buf, limits);
+    return layout.ok ? { ok: true, format: 'png', width: layout.width, height: layout.height } : layout;
+  }
+  if (format === 'jpeg') return inspectJpeg(buf, limits);
+  return { ok: false, reason: 'format_not_allowed', detail: 'not a png or jpeg' };
+}
+
+/**
  * Validate a bare base64 image payload (strip any `data:` prefix first).
  * `allowed` is the set of formats the PDF sealer can actually embed — pdf-lib
  * has `embedPng` and `embedJpg` and nothing else, so anything outside this set
@@ -270,6 +311,36 @@ export function checkEmbeddableImage(
   base64: string,
   allowed: readonly EmbeddableImageFormat[],
 ): SignatureImageCheck & { format?: EmbeddableImageFormat } {
+  const { bytes: _bytes, width: _width, height: _height, ...check } = checkImage(base64, allowed, inspectEmbeddableImageBytes);
+  return check;
+}
+
+export type EmbeddableImageHeaderCheck = SignatureImageCheck & {
+  format?: EmbeddableImageFormat;
+  /** The decoded file, and the size it declares, when `ok`. */
+  bytes?: Buffer;
+  width?: number;
+  height?: number;
+};
+
+/**
+ * `checkEmbeddableImage` up to, but not including, decompressing the image
+ * data (`inspectEmbeddableImageHeader`), returning the decoded file and its
+ * declared size for the caller's budgets. An image that passes still needs
+ * the full inspection before it is stored.
+ */
+export function checkEmbeddableImageHeader(
+  base64: string,
+  allowed: readonly EmbeddableImageFormat[],
+): EmbeddableImageHeaderCheck {
+  return checkImage(base64, allowed, inspectEmbeddableImageHeader);
+}
+
+function checkImage(
+  base64: string,
+  allowed: readonly EmbeddableImageFormat[],
+  inspect: (bytes: Uint8Array) => ImageInspection,
+): EmbeddableImageHeaderCheck {
   const cleaned = base64.replace(/\s+/g, '');
 
   if (cleaned.length === 0) {
@@ -313,7 +384,7 @@ export function checkEmbeddableImage(
     };
   }
 
-  const inspection = inspectEmbeddableImageBytes(decoded);
+  const inspection = inspect(decoded);
   if (!inspection.ok) {
     if (inspection.reason === 'dimensions_too_large') {
       const { maxDimension, maxPixels } = getImageDimensionLimits();
@@ -328,7 +399,7 @@ export function checkEmbeddableImage(
     return { ok: false, reason: 'unreadable', message: UNREADABLE_MESSAGE, byteLength: decoded.length };
   }
 
-  return { ok: true, byteLength: decoded.length, format };
+  return { ok: true, byteLength: decoded.length, format, bytes: decoded, width: inspection.width, height: inspection.height };
 }
 
 /**
@@ -396,9 +467,13 @@ export function getSealImagePixelLimit(): number {
 /**
  * Refuse a seal whose distinct images together declare more than `max`
  * pixels. Each distinct image is decoded once however many fields draw it
- * (`embedCachedImage`), so identical base64 strings count once. Images that
- * cannot be inspected are skipped here: embedding refuses them, per field,
- * the way it always has.
+ * (`embedCachedImage`), so identical base64 strings count once. Only the
+ * declared size is read (`inspectEmbeddableImageHeader`): this also runs in
+ * the app process when an envelope is sent and when a signer submits, where
+ * decompressing every image would hold the event loop. Images whose format
+ * or header cannot be read are skipped here: embedding refuses them, per
+ * field, the way it always has. One with a sound header and unsound image
+ * data counts, though it will not be embedded.
  */
 export function assertSealImagePixels(images: Iterable<string>, max: number = getSealImagePixelLimit()): void {
   const seen = new Set<string>();
@@ -408,7 +483,7 @@ export function assertSealImagePixels(images: Iterable<string>, max: number = ge
     const key = createHash('sha256').update(base64).digest('hex');
     if (seen.has(key)) continue;
     seen.add(key);
-    const inspection = inspectEmbeddableImageBytes(Buffer.from(base64, 'base64'));
+    const inspection = inspectEmbeddableImageHeader(Buffer.from(base64, 'base64'));
     if (!inspection.ok) continue;
     pixels += inspection.width * inspection.height;
     if (pixels > max) {

@@ -33,6 +33,7 @@ vi.mock('@/lib/logger', () => ({ childLogger: () => ({ warn: vi.fn(), error: vi.
 import { createAndSendEnvelopeAction, previewDocumentAction } from './actions';
 import { UploadValidationError } from '@/lib/storage';
 import { reserveResidentBytes, residentBytesHeld } from '@/lib/resident-bytes';
+import { makePng, maximalPng } from '@/lib/signing/__fixtures__/images';
 
 /** The sha256 of the canonical copy the builder reviewed. */
 const REVIEWED = 'c'.repeat(64);
@@ -572,5 +573,121 @@ describe('the room a Save/Send request reserves', () => {
     // One document: the per-document maximum (128 MiB by default).
     expect(during).toBe(128 * 1024 * 1024);
     expect(residentBytesHeld()).toBe(before);
+  });
+});
+
+describe('Save/Send: who may ask, how often, and what its stamp images may cost', () => {
+  const stamp = (bytes: Buffer, over: object = {}) => ({
+    ...field,
+    type: 'STAMP',
+    stampImageBase64: bytes.toString('base64'),
+    stampMimeType: 'image/png',
+    ...over,
+  });
+  /** A request whose `fields` part is not even JSON: whatever answers it before parsing never notices. */
+  const unparsed = () => {
+    const data = submission();
+    data.set('fields', '{ not json');
+    return data;
+  };
+
+  it('refuses a VIEWER before parsing anything, counting nothing and preparing nothing', async () => {
+    auth.session = { user: { id: 'user' }, orgId: 'org', role: 'VIEWER' };
+    const denied = { ok: false, error: 'You do not have permission to prepare envelopes.' };
+    expect(await createAndSendEnvelopeAction({ ok: false }, unparsed())).toEqual(denied);
+    // A well-formed request fares no better, and runs no worker job.
+    expect(await createAndSendEnvelopeAction({ ok: false }, submission({ fields: [stamp(makePng())] }))).toEqual(denied);
+    expect(auth.checkRateLimit).not.toHaveBeenCalled();
+    expect(auth.prepareUploadedPdf).not.toHaveBeenCalled();
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it('counts every request against the limiter before parsing it, the ones validation refuses included', async () => {
+    const result = await createAndSendEnvelopeAction({ ok: false }, unparsed());
+    expect(result.error).toMatch(/^Fields could not be read/);
+    expect(auth.checkRateLimit).toHaveBeenCalledTimes(1);
+    expect(auth.checkRateLimit).toHaveBeenCalledWith('create:org:user', 'envelope_create');
+
+    // Past the limit the request is refused unparsed.
+    auth.checkRateLimit.mockResolvedValue({ allowed: false, count: 21, limit: 20, retryAfterSeconds: 20 });
+    expect(await createAndSendEnvelopeAction({ ok: false }, unparsed())).toEqual({
+      ok: false,
+      error: 'Too many envelopes saved or sent in a short time. Wait a minute, then try again.',
+    });
+  });
+
+  it('a request refused for running beside another of the same user is not counted', async () => {
+    let finish!: () => void;
+    mocks.createDraft.mockImplementation(async () => { await new Promise<void>((r) => { finish = r; }); return { id: 'envelope' }; });
+    const first = createAndSendEnvelopeAction({ ok: false }, submission());
+    await new Promise((r) => setTimeout(r, 5));
+    auth.checkRateLimit.mockClear();
+    expect((await createAndSendEnvelopeAction({ ok: false }, submission())).error).toMatch(/still being prepared/);
+    expect(auth.checkRateLimit).not.toHaveBeenCalled();
+    finish();
+    await expect(first).rejects.toThrow('REDIRECT:');
+  });
+
+  it('refuses a fields array over the field cap by its length, before parsing an element', async () => {
+    // Elements no schema would accept: only the count is looked at.
+    const data = submission();
+    data.set('fields', JSON.stringify(Array.from({ length: 2001 }, () => 0)));
+    expect(await createAndSendEnvelopeAction({ ok: false }, data)).toEqual({
+      ok: false,
+      error: 'An envelope can have at most 2000 fields.',
+    });
+  });
+
+  it('refuses hundreds of maximal stamp images in bounded time, without decoding them or preparing a document', async () => {
+    // About what one 50 MB request body can carry.
+    const one = stamp(maximalPng());
+    const data = submission({ fields: Array.from({ length: 600 }, (_, i) => ({ ...one, id: `f${i}`, page: (i % 20) + 1 })) });
+    const started = performance.now();
+    const result = await createAndSendEnvelopeAction({ ok: false }, data);
+    // Decoded one by one this took over half a minute of the event loop.
+    expect(performance.now() - started).toBeLessThan(3000);
+    expect(result).toEqual({
+      ok: false,
+      error: 'Fields: The stamp images on this envelope are too large to seal together. Use fewer or smaller stamp images.',
+    });
+    expect(auth.prepareUploadedPdf).not.toHaveBeenCalled();
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it('refuses distinct maximal stamps past the pixel budget the same way', async () => {
+    const fields = Array.from({ length: 40 }, (_, i) => ({ ...stamp(maximalPng(`n${i}`)), id: `f${i}` }));
+    const started = performance.now();
+    const result = await createAndSendEnvelopeAction({ ok: false }, submission({ fields }));
+    expect(performance.now() - started).toBeLessThan(1500);
+    expect(result.error).toMatch(/^Fields: The stamp images on this envelope are too large/);
+    expect(auth.prepareUploadedPdf).not.toHaveBeenCalled();
+  });
+
+  it('names the field of a stamp that cannot be read or is mislabelled, as before', async () => {
+    const message = 'Stamp image could not be read, or does not match its declared file type.';
+    const good = stamp(makePng({ width: 20, height: 20 }));
+    for (const bad of [
+      stamp(Buffer.from('not an image')),
+      stamp(makePng({ width: 20, height: 20, idat: Buffer.from('corrupt') })),
+      { ...good, stampMimeType: 'image/jpeg' },
+    ]) {
+      const result = await createAndSendEnvelopeAction({ ok: false }, submission({ fields: [good, { ...bad, id: 'second' }] }));
+      expect(result).toEqual({ ok: false, error: `Fields 2 · stampImageBase64: ${message}` });
+    }
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it('saves an envelope with ordinary stamps, the same image on many fields included', async () => {
+    const seal = stamp(makePng({ width: 300, height: 300 }));
+    const fields = [field, ...Array.from({ length: 30 }, (_, i) => ({ ...seal, id: `s${i}`, y: 0.02 * i }))];
+    await expect(createAndSendEnvelopeAction({ ok: false }, submission({ fields }))).rejects.toThrow(
+      'REDIRECT:/dashboard/envelopes/envelope',
+    );
+    expect(mocks.addField).toHaveBeenCalledTimes(31);
+    expect(mocks.addField.mock.calls[1]![0].meta).toMatchObject({
+      stampImageBase64: seal.stampImageBase64,
+      stampMimeType: 'image/png',
+    });
+    expect(mocks.sendEnvelope).toHaveBeenCalledOnce();
   });
 });

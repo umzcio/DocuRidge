@@ -1,0 +1,63 @@
+import { crc32, deflateSync } from 'node:zlib';
+
+/** Assemble one PNG chunk (length, type, data, CRC). */
+export function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length);
+  const typeAndData = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(typeAndData));
+  return Buffer.concat([len, typeAndData, crc]);
+}
+
+/**
+ * Build a PNG with an arbitrary IHDR. `idat` defaults to a correctly sized
+ * all-zero scanline payload, so the image decodes for real; callers crafting
+ * hostile files pass their own. `tag` goes in a tEXt chunk, to make files
+ * that are otherwise the same distinct.
+ */
+export function makePng(
+  opts: { width?: number; height?: number; bitDepth?: number; colorType?: number; idat?: Buffer; tag?: string } = {},
+): Buffer {
+  const width = opts.width ?? 1;
+  const height = opts.height ?? 1;
+  const bitDepth = opts.bitDepth ?? 8;
+  const colorType = opts.colorType ?? 6;
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = bitDepth;
+  ihdr[9] = colorType;
+  const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[colorType] ?? 4;
+  const idat = opts.idat ?? deflateSync(Buffer.alloc((Math.ceil((width * channels * bitDepth) / 8) + 1) * height));
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    ...(opts.tag === undefined ? [] : [pngChunk('tEXt', Buffer.from(`t\0${opts.tag}`, 'latin1'))]),
+    pngChunk('IDAT', idat),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+/**
+ * The image data of a PNG at the default pixel cap with the most bytes per
+ * pixel (4096 x 2048, 16-bit RGBA: 64 MiB raw, about 65 KB compressed).
+ * Made once: deflating it is the slow part of building such a file.
+ */
+let maximalIdat: Buffer | undefined;
+export function maximalPng(tag?: string): Buffer {
+  maximalIdat ??= deflateSync(Buffer.alloc((4096 * 8 + 1) * 2048), { level: 9 });
+  return makePng({ width: 4096, height: 2048, bitDepth: 16, colorType: 6, idat: maximalIdat, tag });
+}
+
+/** A JPEG skeleton: SOI, APP0, and a SOF0 segment carrying the dimensions. */
+export function makeJpeg(width = 1, height = 1): Buffer {
+  const sof = Buffer.from([0xff, 0xc0, 0x00, 0x0b, 0x08, 0, 0, 0, 0, 0x01, 0x01, 0x11, 0x00]);
+  sof.writeUInt16BE(height, 5);
+  sof.writeUInt16BE(width, 7);
+  return Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]),
+    sof,
+    Buffer.from([0xff, 0xd9]),
+  ]);
+}
