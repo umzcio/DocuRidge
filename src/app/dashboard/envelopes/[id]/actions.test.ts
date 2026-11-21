@@ -25,6 +25,9 @@ const mocks = vi.hoisted(() => ({
   dispatchSigningInvite: vi.fn(),
   voidEnvelope: vi.fn(),
   sendReminderToNextSigner: vi.fn(),
+  retryEnvelopeSealing: vi.fn(),
+  rateLimit: { allowed: true, retryAfterSeconds: 60 },
+  rateLimitKeys: [] as string[],
 }));
 
 vi.mock('next/navigation', () => ({ redirect: (url: string) => { throw new Error(`REDIRECT:${url}`); } }));
@@ -44,6 +47,13 @@ vi.mock('@/lib/envelopes/lifecycle', () => ({
   dispatchSigningInvite: mocks.dispatchSigningInvite,
   rebindRecipient: mocks.rebindRecipient,
   removePendingRecipient: mocks.removePendingRecipient,
+  retryEnvelopeSealing: mocks.retryEnvelopeSealing,
+}));
+vi.mock('@/lib/ratelimit', () => ({
+  checkRateLimit: async (key: string, action: string) => {
+    mocks.rateLimitKeys.push(`${action} ${key}`);
+    return mocks.rateLimit;
+  },
 }));
 vi.mock('@/lib/audit/envelope', () => ({
   commitWithEnvelopeEvents: mocks.commitWithEnvelopeEvents,
@@ -64,6 +74,7 @@ import {
   bulkVoidAction,
   correctEnvelopeAction,
   forwardCompletedAction,
+  retrySealingAction,
   voidEnvelopeAction,
 } from './actions';
 import { VOID_REASON_MAX } from '@/lib/envelopes/void-reason';
@@ -121,6 +132,8 @@ function expectNoSideEffects() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.rateLimit = { allowed: true, retryAfterSeconds: 60 };
+  mocks.rateLimitKeys.length = 0;
   actAs('u_owner', 'SENDER');
   mocks.envelopeFindFirst.mockImplementation(async () => inFlightEnvelope());
   mocks.txRecipientCreate.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
@@ -333,5 +346,30 @@ describe('void reason — bounded on the single and the bulk path', () => {
     const result = await voidEnvelopeAction({ ok: false }, data);
     expect(result.ok).toBe(false);
     expect(mocks.voidEnvelope).not.toHaveBeenCalled();
+  });
+});
+
+describe('retrySealingAction — each attempt is a full seal build and may append envelope.seal_failed', () => {
+  const retry = () => {
+    const data = new FormData();
+    data.set('envelopeId', 'env_1');
+    return retrySealingAction({ ok: false }, data);
+  };
+
+  it('runs the retry under the per-user, per-envelope audit-event limit', async () => {
+    mocks.retryEnvelopeSealing.mockResolvedValue('sealed');
+
+    await expect(retry()).resolves.toMatchObject({ ok: true });
+
+    expect(mocks.rateLimitKeys).toEqual(['envelope_event u_owner:env_1']);
+    expect(mocks.retryEnvelopeSealing).toHaveBeenCalledOnce();
+  });
+
+  it('refuses once the limit is spent, without starting a seal', async () => {
+    mocks.rateLimit = { allowed: false, retryAfterSeconds: 42 };
+
+    await expect(retry()).resolves.toEqual({ ok: false, error: 'Too many attempts. Try again in 42 seconds.' });
+
+    expect(mocks.retryEnvelopeSealing).not.toHaveBeenCalled();
   });
 });

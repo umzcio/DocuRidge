@@ -4,8 +4,7 @@
  * audit chain entry alongside the comment row so the chain captures the
  * message body and the timestamp tamper-evidently.
  */
-import { prisma } from '../prisma';
-import { recordEnvelopeEvent } from '../audit/envelope';
+import { commitWithEnvelopeEvents } from '../audit/envelope';
 
 export interface AddCommentArgs {
   envelopeId: string;
@@ -27,25 +26,30 @@ export async function addComment(args: AddCommentArgs): Promise<{ id: string }> 
     throw new Error('Either authorUserId or authorRecipientId is required');
   }
 
-  const comment = await prisma.envelopeComment.create({
-    data: {
+  // One transaction: the chain may refuse the event (a recipient past their
+  // comment limit, or a chain at its ceiling; see audit/chain-budget.ts), and
+  // a refused comment must leave no row behind.
+  return commitWithEnvelopeEvents(args.envelopeId, async (tx, record) => {
+    const comment = await tx.envelopeComment.create({
+      data: {
+        envelopeId: args.envelopeId,
+        authorUserId: args.authorUserId ?? null,
+        authorRecipientId: args.authorRecipientId ?? null,
+        authorName: args.authorName.trim().slice(0, 120),
+        body,
+      },
+    });
+    await record({
       envelopeId: args.envelopeId,
-      authorUserId: args.authorUserId ?? null,
-      authorRecipientId: args.authorRecipientId ?? null,
-      authorName: args.authorName.trim().slice(0, 120),
-      body,
-    },
+      type: 'comment.added',
+      actorUserId: args.authorUserId,
+      actorRecipientId: args.authorRecipientId,
+      actorEmail: args.authorEmail,
+      actorName: args.authorName,
+      ipAddress: args.ipAddress,
+      userAgent: args.userAgent,
+      data: { commentId: comment.id, preview: body.slice(0, 200) },
+    });
+    return { id: comment.id };
   });
-  await recordEnvelopeEvent({
-    envelopeId: args.envelopeId,
-    type: 'comment.added',
-    actorUserId: args.authorUserId,
-    actorRecipientId: args.authorRecipientId,
-    actorEmail: args.authorEmail,
-    actorName: args.authorName,
-    ipAddress: args.ipAddress,
-    userAgent: args.userAgent,
-    data: { commentId: comment.id, preview: body.slice(0, 200) },
-  });
-  return { id: comment.id };
 }

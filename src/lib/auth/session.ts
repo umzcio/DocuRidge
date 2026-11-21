@@ -2,7 +2,7 @@ import { cache } from 'react';
 import { cookies } from 'next/headers';
 import { prisma } from '../prisma';
 import { getEnv, getBasePath } from '../env';
-import { randomBase64Url, getClientIp } from '../util';
+import { randomBase64Url, getClientIp, getUserAgent } from '../util';
 import { shouldWriteHeartbeat } from './heartbeat';
 import type { OrgRole, User } from '@prisma/client';
 
@@ -139,14 +139,18 @@ export async function revokeAllSessionsForUser(userId: string): Promise<void> {
   });
 }
 
-/** Convenience: pull IP + UA from request headers for session creation. */
+/**
+ * Convenience: pull IP + UA from request headers for session creation. The
+ * User-Agent is cut to a fixed length: it is stored on session and recipient
+ * rows and in audit events, and its length is the requester's to choose.
+ */
 export function captureClientContext(headers: Headers): {
   ipAddress: string;
   userAgent: string;
 } {
   return {
     ipAddress: getClientIp(headers),
-    userAgent: headers.get('user-agent') ?? 'unknown',
+    userAgent: getUserAgent(headers),
   };
 }
 

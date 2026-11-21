@@ -22,6 +22,7 @@ vi.mock('@/lib/ratelimit', () => ({
 }));
 
 import { addCommentSenderAction } from './comment-actions';
+import { EnvelopeChainFullError } from '@/lib/audit/chain-budget';
 
 function post() {
   const fd = new FormData();
@@ -60,5 +61,17 @@ describe('addCommentSenderAction', () => {
     const res = await post();
     expect(res).toEqual({ ok: false, error: expect.stringMatching(/too many comments/i) });
     expect(mocks.addComment).not.toHaveBeenCalled();
+  });
+
+  it('tells the sender when the audit chain is full, instead of failing the request', async () => {
+    as('SENDER');
+    mocks.addComment.mockRejectedValueOnce(new EnvelopeChainFullError('env1'));
+    expect(await post()).toEqual({ ok: false, error: expect.stringMatching(/audit trail is full/) });
+  });
+
+  it('still fails on any other error', async () => {
+    as('SENDER');
+    mocks.addComment.mockRejectedValueOnce(new Error('database is down'));
+    await expect(post()).rejects.toThrow('database is down');
   });
 });

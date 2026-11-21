@@ -6,6 +6,7 @@ import { readPdfFromStorage, readSealedPdf } from '@/lib/storage';
 import { prisma } from '@/lib/prisma';
 import { recordEnvelopeEvent } from '@/lib/audit/envelope';
 import { getClientIp } from '@/lib/util';
+import { checkRateLimit } from '@/lib/ratelimit';
 
 /**
  * Serve a PDF item of an envelope to the sender. If the envelope has been
@@ -14,7 +15,10 @@ import { getClientIp } from '@/lib/util';
  * ?original=1 to force the pre-seal document, which is the canonical copy
  * (what signers saw). Pass ?upload=1 for the bytes as uploaded, sealed or
  * not; that download is recorded as `envelope.downloaded` with
- * `variant: 'original'` (ordinary previews are not recorded).
+ * `variant: 'original'` (ordinary previews are not recorded), so it is
+ * rate-limited per user and envelope, and the chain records a fixed number
+ * of downloads per user (`REPEAT_BUDGETS`, audit/chain-budget.ts): the file
+ * is still served past that number, the event is not added.
  */
 export async function GET(
   req: NextRequest,
@@ -53,6 +57,15 @@ export async function GET(
 
   let body: Buffer;
   if (wantsUpload) {
+    // Every such download appends `envelope.downloaded` to the envelope's
+    // chain, and any member who can read the envelope can ask for it.
+    const rl = await checkRateLimit(`${session.user.id}:${env.id}`, 'envelope_event');
+    if (!rl.allowed) {
+      return new NextResponse('Too many requests', {
+        status: 429,
+        headers: { 'retry-after': String(rl.retryAfterSeconds) },
+      });
+    }
     body = await readPdfFromStorage(item.documentFile.storagePath);
     await recordEnvelopeEvent({
       envelopeId: env.id,

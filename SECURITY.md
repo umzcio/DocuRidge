@@ -158,6 +158,11 @@ Authenticated user sessions vs. unauthenticated signing-token sessions are *diff
 - Verify command re-hashes and re-verifies the chain end-to-end, plus the document hash, plus the embedded JSON manifest
 - Org private key never leaves its volume, never logged, never returned by any endpoint
 - Tests cover: edit a value → verify fails, delete an event → verify fails, swap two events → verify fails, forge a signature → verify fails
+- **Chain growth is bounded** (`src/lib/audit/chain-budget.ts`), because nothing appended can be removed and the seal reads the whole chain into the app process and copies it into the signed manifest:
+  - What a request puts into one event is cut to a fixed length before it is hashed and stored, on every route: the User-Agent to 512 characters, the address to 64, the actor's name and email to 320.
+  - Events a signing-link holder, a share-link holder or a reader can cause again and again are recorded a fixed number of times per actor and envelope, decided under the chain lock: `recipient.opened`, `recipient.access_code_unlocked` and `recipient.access_code_locked` 10 each per holder of a recipient row (a reassignment or a sender's replacement starts the next holder's count, so each person's first view is always recorded), `envelope.downloaded` and `envelope.verified` 100 each per dashboard user, `envelope.share_viewed` 200 and `envelope.seal_failed` 25 per envelope. Past the number the request still succeeds (the page is shown, the file is served, the lockout holds) and no event is added. `recipient.consent_given` is recorded once per holder. A recipient may reassign a row 5 times and post 50 comments; past that the request is refused with nothing written.
+  - Three ceilings on a chain's events and measured bytes, send < append < seal: a draft over 10,000 events or 8 MiB is not sent (clone it); once sent, corrections, comments, reassignments and attachment uploads are refused, with nothing written, at 15,000 events or 12 MiB; and a chain over 20,000 events or 16 MiB fails the seal at once, measured with one aggregate query before any of it is loaded, as `envelope.seal_failed` with `reason: 'audit_chain'` (the sender voids the envelope and sends a clone). What a signing, decline, void, expiry, completion or seal records is never refused or left out; the room between the append and seal ceilings is sized for a signing at the field cap (`ENVELOPE_MAX_FIELDS`).
+  - **Residual risk**: an envelope whose chain was grown past the seal ceiling before these bounds existed cannot be sealed, and its signatures must be collected again on a clone. A sender can still grow their own sent envelope's chain with reminders (one a minute per recipient), which are not counted against the append ceiling; the seal ceiling still bounds what a seal attempt costs.
 
 ### 3.7 PDF tampering (post-sealing)
 
@@ -314,6 +319,7 @@ Authenticated user sessions vs. unauthenticated signing-token sessions are *diff
 
 - Token bucket per IP on auth endpoints, per token on signing endpoints, per user on bulk-send job creation
 - Returns 429 with `Retry-After` header
+- Dashboard requests that append to an envelope's audit chain share one bucket per user and envelope (`envelope_event`, 10 a minute): the audit JSON download, sender comments, the `?upload=1` download of an uploaded original, and "Retry sealing" (each attempt is a full seal build). A rate limit only slows growth; the fixed bounds on the chain are in §3.6
 - Counted in audit log when an endpoint is throttled, so attack patterns are visible
 
 ### 3.12 Headers / framework defaults

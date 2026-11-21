@@ -45,6 +45,8 @@ vi.mock('../prisma', () => {
     envelope: { findUnique: async () => ({ orgId: 'org1' }) },
     auditEvent: {
       findFirst: async () => null,
+      // No earlier events count against a repeat budget (chain-budget.ts).
+      count: async () => 0,
       create: async ({ data }: { data: Record<string, unknown> }) => {
         h.created.push(data);
         return data;

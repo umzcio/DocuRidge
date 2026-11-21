@@ -24,6 +24,7 @@ import { isSingleLineText, isStorableText, UNSUPPORTED_TEXT_MESSAGE } from '@/li
 import { documentsUnavailableMessage } from '@/lib/documents/serve';
 import { CANONICAL_UNAVAILABLE_MESSAGE } from '@/lib/documents/messages';
 import { FOREIGN_FIELD_VALUES_MESSAGE, submittedKeysAreOwnFields } from '@/lib/envelopes/field-caps';
+import { chainRefusalMessage } from '@/lib/audit/chain-budget';
 
 const log = childLogger({ action: 'signing-ceremony' });
 
@@ -428,6 +429,9 @@ export async function uploadAttachmentAction(
   } catch (err) {
     // The field has had every upload it accepts (ATTACHMENT_MAX_UPLOADS_PER_FIELD).
     if (err instanceof AttachmentValidationError) return { ok: false, error: err.message };
+    // The envelope's audit chain is at its ceiling: nothing was written.
+    const refused = chainRefusalMessage(err);
+    if (refused) return { ok: false, error: refused };
     throw err;
   } finally {
     await stored.discard();
@@ -469,7 +473,10 @@ export interface CommentActionState {
 /**
  * Recipient posts a comment from inside the signing ceremony. Token-gated;
  * rate-limited per IP under the existing signing-token bucket. The comment
- * is recorded in the audit chain via the `comment.added` event.
+ * is recorded in the audit chain via the `comment.added` event, which the
+ * chain takes a fixed number of times per recipient (`REPEAT_BUDGETS`): the
+ * IP bucket alone bounds neither the events nor the comment rows a link
+ * holder can add over time.
  */
 export async function addCommentRecipientAction(
   _prev: CommentActionState,
@@ -492,15 +499,21 @@ export async function addCommentRecipientAction(
   if (!session.ok) return { ok: false, error: sessionError(session.reason) };
 
   const { addComment } = await import('@/lib/comments/service');
-  await addComment({
-    envelopeId: session.envelope.id,
-    body: parsed.data.body,
-    authorRecipientId: session.recipient.id,
-    authorName: session.recipient.name,
-    authorEmail: session.recipient.email,
-    ipAddress,
-    userAgent,
-  });
+  try {
+    await addComment({
+      envelopeId: session.envelope.id,
+      body: parsed.data.body,
+      authorRecipientId: session.recipient.id,
+      authorName: session.recipient.name,
+      authorEmail: session.recipient.email,
+      ipAddress,
+      userAgent,
+    });
+  } catch (err) {
+    const refused = chainRefusalMessage(err);
+    if (refused) return { ok: false, error: refused };
+    throw err;
+  }
   return { ok: true };
 }
 

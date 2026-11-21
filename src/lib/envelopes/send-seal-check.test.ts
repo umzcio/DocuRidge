@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   updateMany: vi.fn(),
   transaction: vi.fn(),
   commit: vi.fn(),
+  chain: { events: 0, bytes: 0 },
 }));
 
 vi.mock('../prisma', () => ({
@@ -33,6 +34,8 @@ vi.mock('../prisma', () => ({
       },
     },
     $transaction: mocks.transaction,
+    // The audit chain's footprint, which send checks against its ceiling (chain-budget.ts).
+    $queryRaw: async () => [mocks.chain],
   },
 }));
 vi.mock('../storage', async (importActual) => ({
@@ -52,6 +55,7 @@ import { sendEnvelope } from './lifecycle';
 import { instantiateTemplate } from '../templates/service';
 import { FieldCapError } from './field-caps';
 import { EnvelopeNotSealableError } from '../pdf/envelope-seal-check';
+import { CHAIN_SEND_MAX } from '../audit/chain-budget';
 import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 
 const ctx = { userId: 'u1', orgId: 'org1', role: 'ADMIN' as const };
@@ -65,6 +69,7 @@ async function pagesPdf(count: number): Promise<Buffer> {
 beforeEach(async () => {
   vi.unstubAllEnvs();
   vi.clearAllMocks();
+  mocks.chain = { events: 40, bytes: 20_000 };
   mocks.uploadsDir ||= mkdtempSync(join(tmpdir(), 'docuridge-send-seal-test-'));
   mocks.rows.clear();
   mocks.sources.set('org1/ok.pdf', await pagesPdf(1));
@@ -280,5 +285,42 @@ describe('send checks fields against the canonical page count, and records what 
       ],
     });
     expect(mocks.rows.get('df:org1/ok.pdf')!.canonicalSha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+});
+
+describe('SECURITY: send refuses a draft whose audit chain could not be sealed', () => {
+  it('refuses a draft whose chain is over the send ceiling, before anything changes', async () => {
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], {
+      fields: [{ id: 'f1', recipientId: 'r1', required: true, envelopeItemId: 'item0', page: 1 }],
+    });
+    mocks.chain = { events: CHAIN_SEND_MAX.events + 1, bytes: 0 };
+
+    const err = await sendEnvelope({ ctx, envelopeId: 'env1' }).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(EnvelopeNotSealableError);
+    expect((err as Error).message).toMatch(/audit trail would be too large to seal\. Clone it and send the copy/);
+    expect(mocks.commit).not.toHaveBeenCalled();
+    expect(mocks.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('refuses by bytes as well', async () => {
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], {
+      fields: [{ id: 'f1', recipientId: 'r1', required: true, envelopeItemId: 'item0', page: 1 }],
+    });
+    mocks.chain = { events: 10, bytes: CHAIN_SEND_MAX.bytes };
+
+    await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toBeInstanceOf(EnvelopeNotSealableError);
+    expect(mocks.commit).not.toHaveBeenCalled();
+  });
+
+  it('sends a draft with the chain of an envelope at the field cap', async () => {
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], {
+      fields: [{ id: 'f1', recipientId: 'r1', required: true, envelopeItemId: 'item0', page: 1 }],
+    });
+    // 2000 fields, each added, moved and removed once, and added again.
+    mocks.chain = { events: 8000, bytes: 8000 * 100 };
+    mocks.commit.mockRejectedValueOnce(new Error('stop at the commit'));
+
+    await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toThrow('stop at the commit');
   });
 });

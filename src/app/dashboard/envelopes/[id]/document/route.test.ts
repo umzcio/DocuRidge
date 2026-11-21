@@ -21,6 +21,8 @@ const state = vi.hoisted(() => ({
   env: null as Record<string, unknown> | null,
   sealed: null as Record<string, unknown> | null,
   audit: [] as unknown[],
+  rateLimit: { allowed: true, retryAfterSeconds: 60 },
+  rateLimitKeys: [] as string[],
 }));
 vi.mock('@/lib/prisma', async () => {
   const { fakeDocumentFileTable } = await import('@/lib/documents/__fixtures__/stored-documents');
@@ -31,6 +33,12 @@ vi.mock('@/lib/prisma', async () => {
     },
   };
 });
+vi.mock('@/lib/ratelimit', () => ({
+  checkRateLimit: async (key: string, action: string) => {
+    state.rateLimitKeys.push(`${action} ${key}`);
+    return state.rateLimit;
+  },
+}));
 vi.mock('@/lib/env', () => ({ getEnv: () => ({ UPLOADS_DIR: uploadsDir, SEALED_DIR: sealedDir }) }));
 vi.mock('@/lib/auth/session', () => ({
   getSession: async () => ({ user: { id: 'u1' }, orgId: 'orgr', role: 'OWNER' }),
@@ -56,6 +64,8 @@ beforeEach(() => {
   state.sealed = null;
   state.env = null;
   state.audit.length = 0;
+  state.rateLimit = { allowed: true, retryAfterSeconds: 60 };
+  state.rateLimitKeys.length = 0;
 });
 afterAll(() => {
   rmSync(uploadsDir, { recursive: true, force: true });
@@ -119,6 +129,27 @@ describe('GET /dashboard/envelopes/[id]/document', () => {
     const res = await get('?item=1');
     expect(res.status).toBe(409);
     expect(await res.text()).toBe(UNAVAILABLE);
+  });
+
+  it('SECURITY: rate-limits ?upload=1, which appends an audit event, per user and envelope; previews are not limited', async () => {
+    const original = await generatedTextFormPdf({ text: 'Alice' });
+    seedLegacyDocument(state.rows, uploadsDir, 'df1', original);
+    state.env = envelopeOf('df1');
+
+    expect((await get('?upload=1')).status).toBe(200);
+    expect(state.rateLimitKeys).toEqual(['envelope_event u1:e1']);
+
+    state.rateLimit = { allowed: false, retryAfterSeconds: 17 };
+    const refused = await get('?upload=1');
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get('retry-after')).toBe('17');
+    // Nothing more was recorded, and no file was served.
+    expect(state.audit).toHaveLength(1);
+    expect((await body(refused)).toString()).toBe('Too many requests');
+
+    // The canonical preview appends nothing, so it is not counted.
+    expect((await get()).status).toBe(200);
+    expect(state.rateLimitKeys).toHaveLength(2);
   });
 
   it('?item=N on a canonical file whose bytes changed answers 409', async () => {

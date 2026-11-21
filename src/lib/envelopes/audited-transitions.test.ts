@@ -31,6 +31,9 @@ const db = vi.hoisted(() => ({
     attachments?: Map<string, Record<string, unknown>>;
   },
   failAuditInsert: false,
+  // Added to the event count the chain's footprint query reports: a chain too
+  // long to build in a test.
+  extraChainEvents: 0,
   sendMail: vi.fn(),
   // Runs once when the next transaction opens, before it reads anything, so a
   // test can commit a competing request between another request's
@@ -232,6 +235,8 @@ vi.mock('../prisma', () => {
               && committed.sealFenceToken !== values[0],
           }];
         }
+        // The chain's footprint (chain-budget.ts): its length; these chains are far from any ceiling.
+        if (text.includes('FROM "audit_event"')) return [{ events: holder.audit.length + db.extraChainEvents, bytes: 0 }];
         throw new Error(`unexpected raw query: ${text}`);
       },
       $executeRaw: async (sql: TemplateStringsArray, ...values: unknown[]) => {
@@ -377,6 +382,8 @@ import { VOID_REASON_MAX } from './void-reason';
 import { AttachmentValidationError } from '../storage';
 import { dispatchWebhooks } from '../webhooks/dispatch';
 import { MAX_SEAL_FENCE_MS, SEAL_FENCE_WAIT_MS, prepareEnvelopeEvent, recordEnvelopeEvent } from '../audit/envelope';
+import { CHAIN_SEAL_MAX, REPEAT_BUDGETS } from '../audit/chain-budget';
+import { USER_AGENT_MAX_LENGTH } from '../util';
 
 /**
  * Stand-ins for the two halves of sealing. The build snapshots the recipients
@@ -425,6 +432,7 @@ let originalJti: string;
 
 beforeEach(async () => {
   db.failAuditInsert = false;
+  db.extraChainEvents = 0;
   db.onNextTransaction = null;
   db.onNextCommit = null;
   db.onNextUserLookup = null;
@@ -1972,5 +1980,114 @@ describe('a fully signed envelope whose seal failed is never stranded', () => {
     expect(db.state.envelope.status).toBe('IN_PROGRESS');
     expect(db.state.audit.at(-1)).toMatchObject({ type: 'envelope.seal_failed', data: { stage: 'claim', reason: 'error' } });
     await expect(retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' })).resolves.toBe('sealed');
+  });
+});
+
+describe('SECURITY: a signing link cannot grow the audit chain without bound', () => {
+  const opened = () => ({
+    envelopeId: 'env1', recipientId: 'r1', jti: originalJti, ipAddress: '198.51.100.7', userAgent: 'U'.repeat(8192),
+  });
+  const ofType = (type: string) => db.state.audit.filter((e) => e.type === type);
+
+  it('records a recipient\'s first views and nothing more, however often the signing page is reloaded', async () => {
+    for (let i = 0; i < 200; i++) await expect(recordRecipientOpened(opened())).resolves.toBe(true);
+
+    const events = ofType('recipient.opened');
+    expect(events).toHaveLength(REPEAT_BUDGETS['recipient.opened']!.max);
+    expect(events[0]).toMatchObject({ seq: 1, actorRecipientId: 'r1', actorEmail: 'alice@example.com' });
+    // The oversized header is cut before it is hashed and stored.
+    for (const e of events) expect(e.userAgent).toBe('U'.repeat(USER_AGENT_MAX_LENGTH));
+    // The page still loads for a signer past the number: the row is theirs.
+    expect(row().tokenJti).toBe(originalJti);
+  });
+
+  it('records the next holder\'s first view after a reassignment', async () => {
+    for (let i = 0; i < 50; i++) await recordRecipientOpened(opened());
+    await reassignRecipient(reassign);
+
+    await expect(recordRecipientOpened({ ...opened(), jti: row().tokenJti! })).resolves.toBe(true);
+
+    expect(db.state.audit.at(-1)).toMatchObject({ type: 'recipient.opened', actorEmail: 'mallory@example.com' });
+  });
+
+  it('records consent once per holder, and leaves the time it was given alone on a replay', async () => {
+    row().consentGivenAt = null;
+    const consent = () => recordConsent({ ...opened(), disclosureVersion: 'v1' });
+
+    await expect(consent()).resolves.toBe(true);
+    const givenAt = row().consentGivenAt!.getTime();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    for (let i = 0; i < 50; i++) await expect(consent()).resolves.toBe(true);
+
+    expect(ofType('recipient.consent_given')).toHaveLength(1);
+    expect(row().consentGivenAt!.getTime()).toBe(givenAt);
+  });
+
+  it('refuses a reassignment past the limit, leaving the recipient and its link as they were', async () => {
+    const max = REPEAT_BUDGETS['recipient.reassigned']!.max;
+    for (let i = 0; i < max; i++) {
+      await reassignRecipient({ ...reassign, jti: row().tokenJti!, newEmail: `m${i}@example.com` });
+    }
+    const before = { ...row() };
+
+    await expect(reassignRecipient({ ...reassign, jti: before.tokenJti!, newEmail: 'one-more@example.com' }))
+      .rejects.toThrow(/reassigned as often as it can be/);
+
+    expect(row()).toEqual(before);
+    expect(ofType('recipient.reassigned')).toHaveLength(max);
+  });
+});
+
+describe('SECURITY: a chain too large to seal fails the seal before any of it is loaded', () => {
+  const adminCtx = { userId: 'u1', orgId: 'org1', role: 'ADMIN' as const };
+  const submit = () => ({
+    envelopeId: 'env1', recipientId: 'r1', jti: originalJti,
+    ipAddress: '203.0.113.9', userAgent: 'vitest', fieldValues: {}, typedSignature: 'Alice Signer',
+  });
+
+  beforeEach(() => {
+    db.state.fields.push({
+      id: 'f1', envelopeId: 'env1', recipientId: 'r1', type: 'SIGNATURE', required: true,
+      value: null, defaultValue: null, meta: null,
+    });
+  });
+
+  it('keeps the signature, never starts the build, and tells the sender what to do', async () => {
+    // A chain grown before appends were bounded.
+    db.extraChainEvents = CHAIN_SEAL_MAX.events + 1;
+
+    const result = await completeRecipientSigning(submit());
+
+    expect(result).toEqual({ envelopeStatus: 'IN_PROGRESS', sealFailed: true });
+    expect(row().signingStatus).toBe('SIGNED');
+    expect(buildSealedEnvelope).not.toHaveBeenCalled();
+    expect(db.state.audit.find((e) => e.type === 'envelope.seal_failed')?.data).toEqual({
+      stage: 'build',
+      reason: 'audit_chain',
+      message: `The envelope's audit trail holds more than ${CHAIN_SEAL_MAX.events} events or ${CHAIN_SEAL_MAX.bytes} bytes`,
+    });
+
+    await expect(retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }))
+      .rejects.toThrow(/could not be sealed.*audit trail holds more than.*Void the envelope, clone it and send the copy/);
+    expect(buildSealedEnvelope).not.toHaveBeenCalled();
+    // The sender can still void it.
+    await voidEnvelope({ ctx: adminCtx, envelopeId: 'env1', reason: 'audit trail too large' });
+    expect(db.state.envelope.status).toBe('VOIDED');
+  });
+
+  it('stops recording failed retries at a fixed number', async () => {
+    db.extraChainEvents = CHAIN_SEAL_MAX.events + 1;
+    await completeRecipientSigning(submit());
+
+    for (let i = 0; i < 40; i++) await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch(() => undefined);
+
+    expect(db.state.audit.filter((e) => e.type === 'envelope.seal_failed')).toHaveLength(REPEAT_BUDGETS['envelope.seal_failed']!.max);
+  });
+
+  it('seals a chain just under the ceiling', async () => {
+    db.extraChainEvents = CHAIN_SEAL_MAX.events - 10;
+
+    await expect(completeRecipientSigning(submit())).resolves.toEqual({ envelopeStatus: 'COMPLETED' });
+    expect(buildSealedEnvelope).toHaveBeenCalledTimes(1);
   });
 });

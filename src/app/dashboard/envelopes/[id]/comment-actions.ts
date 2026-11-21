@@ -6,6 +6,7 @@ import { headers } from 'next/headers';
 import { getSession, captureClientContext } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { addComment } from '@/lib/comments/service';
+import { chainRefusalMessage } from '@/lib/audit/chain-budget';
 import { can } from '@/lib/authz/can';
 import { checkRateLimit } from '@/lib/ratelimit';
 
@@ -57,15 +58,22 @@ export async function addCommentSenderAction(
     return { ok: false, error: `Too many comments. Try again in ${rl.retryAfterSeconds} seconds.` };
   }
 
-  await addComment({
-    envelopeId: env.id,
-    body: parsed.data.body,
-    authorUserId: session.user.id,
-    authorName: session.user.name,
-    authorEmail: session.user.email,
-    ipAddress,
-    userAgent,
-  });
+  try {
+    await addComment({
+      envelopeId: env.id,
+      body: parsed.data.body,
+      authorUserId: session.user.id,
+      authorName: session.user.name,
+      authorEmail: session.user.email,
+      ipAddress,
+      userAgent,
+    });
+  } catch (err) {
+    // The envelope's audit chain is at its ceiling: no comment was stored.
+    const refused = chainRefusalMessage(err);
+    if (refused) return { ok: false, error: refused };
+    throw err;
+  }
   revalidatePath(`/dashboard/envelopes/${env.id}`);
   return { ok: true };
 }

@@ -9,6 +9,13 @@ import {
 } from '../crypto/org-key';
 import { toStorableJson, toStorableText } from '../storable-text';
 import {
+  AUDIT_ACTOR_TEXT_MAX_LENGTH,
+  AUDIT_IP_MAX_LENGTH,
+  USER_AGENT_MAX_LENGTH,
+  admitEnvelopeEvent,
+  clampAuditText,
+} from './chain-budget';
+import {
   GENESIS_PREV_HASH,
   hashAuditEventBody,
   sha256Hex,
@@ -109,10 +116,17 @@ export interface AppendedEnvelopeEvent {
  *    fence (`raiseSealFence`) refuses the append with `EnvelopeSealFencedError`;
  *    `commitWithEnvelopeEvents` then waits for the fence to lift, holding no
  *    connection, and runs the transaction again.
+ *  - Still under the lock, `admitEnvelopeEvent` (chain-budget.ts) decides
+ *    whether the chain takes the event. One its actor has already caused as
+ *    often as an envelope records (a link holder's repeated views, a
+ *    reader's repeated downloads) is left out, and this returns null. A
+ *    change that would grow a full chain, or that its actor has made too
+ *    often, throws, failing the caller's transaction with nothing written.
  *  - Computes prevHash from the latest existing event by `seq`.
  *  - eventHash is SHA-256 of canonical JSON of the event body + prevHash.
- *  - Every string is made storable first (see storable-text.ts) so input text
- *    can never make the insert fail, and the hash covers exactly what is
+ *  - Every string is cut to its fixed length and made storable first (see
+ *    `storableEventArgs`) so input text can never make the insert fail or
+ *    one event arbitrarily large, and the hash covers exactly what is
  *    stored.
  *  - Webhooks are not dispatched here; pass the result to
  *    `publishEnvelopeEvents` once the transaction has committed.
@@ -127,7 +141,7 @@ export async function appendEnvelopeEvent(
   rawArgs: RecordEnvelopeEventArgs,
   /** The token of a seal fence the caller raised itself: that fence does not refuse this append. */
   ownSealFence?: string,
-): Promise<AppendedEnvelopeEvent> {
+): Promise<AppendedEnvelopeEvent | null> {
   const args = storableEventArgs(rawArgs);
   const envelope = await tx.envelope.findUnique({
     where: { id: args.envelopeId },
@@ -144,6 +158,7 @@ export async function appendEnvelopeEvent(
   const orgKey = signer.key;
 
   await lockChainForAppend(tx, args.envelopeId, ownSealFence);
+  if (!(await admitEnvelopeEvent(tx, args))) return null;
 
   const prior = await tx.auditEvent.findFirst({
     where: { envelopeId: args.envelopeId },
@@ -354,7 +369,8 @@ export async function commitWithEnvelopeEvents<T>(
             tx,
             async (args) => {
               try {
-                appended.push(await appendEnvelopeEvent(tx, signer, args, options.ownSealFence));
+                const stored = await appendEnvelopeEvent(tx, signer, args, options.ownSealFence);
+                if (stored) appended.push(stored);
               } catch (err) {
                 noteRefusal(err);
                 throw err;
@@ -403,14 +419,25 @@ export async function recordEnvelopeEvent(
   await commitWithEnvelopeEvents(args.envelopeId, (_tx, record) => record(args));
 }
 
+/**
+ * The event as it is hashed, signed and stored. The request's own text (the
+ * User-Agent and address headers, the actor's name and email) is cut to a
+ * fixed length first, whichever route passed it: an event is kept for good
+ * and copied into the sealed manifest, so its size is not the requester's to
+ * choose. Cut before being made storable, so a surrogate pair cut in half is
+ * repaired, not stored.
+ */
 function storableEventArgs(args: RecordEnvelopeEventArgs): RecordEnvelopeEventArgs {
-  const text = (v: string | null | undefined) => (typeof v === 'string' ? toStorableText(v) : v);
+  const text = (v: string | null | undefined, max: number) => {
+    const cut = clampAuditText(v, max);
+    return typeof cut === 'string' ? toStorableText(cut) : cut;
+  };
   return {
     ...args,
-    actorEmail: text(args.actorEmail),
-    actorName: text(args.actorName),
-    ipAddress: text(args.ipAddress),
-    userAgent: text(args.userAgent),
+    actorEmail: text(args.actorEmail, AUDIT_ACTOR_TEXT_MAX_LENGTH),
+    actorName: text(args.actorName, AUDIT_ACTOR_TEXT_MAX_LENGTH),
+    ipAddress: text(args.ipAddress, AUDIT_IP_MAX_LENGTH),
+    userAgent: text(args.userAgent, USER_AGENT_MAX_LENGTH),
     data: args.data ? (toStorableJson(args.data) as Record<string, unknown>) : args.data,
   };
 }

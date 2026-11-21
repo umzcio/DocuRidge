@@ -33,6 +33,7 @@ import { readPdfFromStorage, UploadValidationError } from '@/lib/storage';
 import { prisma } from '@/lib/prisma';
 import { revalidatePath } from 'next/cache';
 import { childLogger } from '@/lib/logger';
+import { checkRateLimit } from '@/lib/ratelimit';
 
 export interface VoidActionState {
   ok: boolean;
@@ -104,6 +105,8 @@ export async function sendReminderAction(
 /**
  * Seal an envelope whose signers are all done but which has no sealed
  * document (see `retryEnvelopeSealing`). Owner or ADMIN, like corrections.
+ * Each attempt runs a full seal build and, when it fails, appends
+ * `envelope.seal_failed`, so attempts are rate-limited per user and envelope.
  */
 export async function retrySealingAction(
   _prev: ReminderActionState,
@@ -116,6 +119,11 @@ export async function retrySealingAction(
 
   const envelopeId = String(formData.get('envelopeId') ?? '').trim();
   if (!envelopeId) return { ok: false, error: 'Envelope ID is required.' };
+
+  const rl = await checkRateLimit(`${ctx.userId}:${envelopeId}`, 'envelope_event');
+  if (!rl.allowed) {
+    return { ok: false, error: `Too many attempts. Try again in ${rl.retryAfterSeconds} seconds.` };
+  }
 
   try {
     const outcome = await retryEnvelopeSealing({ ctx, envelopeId });

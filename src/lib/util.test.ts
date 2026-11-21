@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterAll } from 'vitest';
-import { getClientIp, timingSafeEqual, randomBase64Url, sha256Hex } from './util';
+import { USER_AGENT_MAX_LENGTH, getClientIp, getUserAgent, timingSafeEqual, randomBase64Url, sha256Hex } from './util';
 
 function makeHeaders(entries: Record<string, string>): Headers {
   return new Headers(entries);
@@ -146,5 +146,18 @@ describe('sha256Hex', () => {
     expect(await sha256Hex('')).toBe(
       'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
     );
+  });
+});
+
+describe('getUserAgent', () => {
+  it('returns an ordinary User-Agent as sent, and "unknown" for none', () => {
+    const ua = 'Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0';
+    expect(getUserAgent(new Headers({ 'user-agent': ua }))).toBe(ua);
+    expect(getUserAgent(new Headers())).toBe('unknown');
+  });
+
+  it('cuts a header-sized User-Agent to a fixed length: it is stored on rows and in audit events', () => {
+    const got = getUserAgent(new Headers({ 'user-agent': 'A'.repeat(16 * 1024) }));
+    expect(got).toBe('A'.repeat(USER_AGENT_MAX_LENGTH));
   });
 });

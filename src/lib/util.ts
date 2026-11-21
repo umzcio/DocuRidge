@@ -35,6 +35,18 @@ export function randomBase64Url(bytes: number): string {
 }
 
 /**
+ * Longest User-Agent kept anywhere (session and recipient rows, audit events).
+ * Real ones run to a few hundred characters; the header itself can be as long
+ * as the server's header limit, and audit events are stored for good.
+ */
+export const USER_AGENT_MAX_LENGTH = 512;
+
+/** The request's User-Agent, cut to USER_AGENT_MAX_LENGTH; `'unknown'` when absent. */
+export function getUserAgent(headers: Headers): string {
+  return (headers.get('user-agent') ?? 'unknown').slice(0, USER_AGENT_MAX_LENGTH);
+}
+
+/**
  * Resolve the client IP from the trusted proxy hop.
  *
  * The deployed nginx sets `X-Forwarded-For` with `$proxy_add_x_forwarded_for`,
