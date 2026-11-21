@@ -1084,6 +1084,7 @@ export async function completeRecipientSigning(args: {
     include: {
       envelope: {
         select: {
+          orgId: true,
           fields: {
             where: { recipientId: args.recipientId },
             select: { id: true, recipientId: true, type: true, page: true, required: true, value: true, defaultValue: true, meta: true },
@@ -1407,7 +1408,15 @@ export async function completeRecipientSigning(args: {
   // chosen to be slow. Nothing is stored and the link stays good. The signer
   // is told it is the sender's rule and, where one pattern is to blame, which
   // field; the log line names the envelope and field for the operator.
-  const patterns = await evaluateFieldPatterns(patternJobs.map(({ pattern, value }) => ({ pattern, value })));
+  //
+  // The check is counted against the sender (the envelope's organisation),
+  // whose patterns these are, and against this recipient: one sender's
+  // patterns hold one worker at a time, and a recipient whose submission ran
+  // out of time waits a few seconds before the next is run.
+  const patterns = await evaluateFieldPatterns(
+    patternJobs.map(({ pattern, value }) => ({ pattern, value })),
+    { sender: recipient.envelope.orgId ?? args.envelopeId, recipient: recipient.id },
+  );
   if (patterns.status === 'mismatch') {
     const job = patternJobs[patterns.index]!;
     throw new Error(job.message || `Field "${job.field.type}" does not match required format`);
@@ -1426,6 +1435,11 @@ export async function completeRecipientSigning(args: {
     );
     throw new Error(
       "Your entries could not be checked against the sender's format rules in the time allowed, so nothing was recorded. Ask the sender to simplify the format rules on this document's fields.",
+    );
+  }
+  if (patterns.status === 'cooldown') {
+    throw new Error(
+      "Your last submission could not be checked against the sender's format rules in the time allowed. Nothing was recorded. Wait a few seconds before trying again.",
     );
   }
   if (patterns.status === 'busy') {

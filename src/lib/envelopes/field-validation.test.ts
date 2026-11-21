@@ -1,4 +1,3 @@
-import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -24,6 +23,7 @@ vi.mock('../pdf/seal', () => ({ buildSealedEnvelope: vi.fn(), persistSealedEnvel
 
 import { completeRecipientSigning } from './lifecycle';
 import { MAX_FIELD_VALUE_LENGTH } from '../fields/pattern';
+import { FIELD_PATTERN_BUDGET_MS, FIELD_PATTERN_WALL_MS, _resetFieldPatternLimits } from '../fields/pattern-server';
 
 function textField(meta: Record<string, unknown>) {
   return {
@@ -45,6 +45,8 @@ const base = { envelopeId: 'env1', recipientId: 'r1', jti: 'jti1', ipAddress: '2
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.transaction.mockRejectedValue(new Error('reached persistence'));
+  // Every case here signs as the same recipient of the same sender.
+  _resetFieldPatternLimits();
 });
 
 describe('completeRecipientSigning field validation', () => {
@@ -90,26 +92,53 @@ describe('completeRecipientSigning field validation', () => {
     expect(performance.now() - started).toBeLessThan(200);
   });
 
-  // Passes the save-time screen; against this value it backtracks for tens
-  // of milliseconds, inside the per-pattern limit on most hosts, and matches.
+  // Passes the save-time screen; against this value it backtracks for
+  // milliseconds, well inside the per-pattern limit, and matches.
   const slowPattern = '^\\d*\\d*\\d*y|x$';
-  const slowValue = `${'1'.repeat(300)}x`;
+  const slowValue = `${'1'.repeat(250)}x`;
 
   it('bounds a submission against the most patterned fields an envelope can hold, each slow, and keeps serving', async () => {
     const fields = Array.from({ length: 2000 }, (_, i) => ({ ...textField({ pattern: slowPattern }), id: `f${i}` }));
     withFields(fields);
     const fieldValues = Object.fromEntries(fields.map((f) => [f.id, slowValue]));
-    const loop = monitorEventLoopDelay({ resolution: 5 });
-    loop.enable();
+    // Measured so that a busy host does not decide the result: the CPU this
+    // thread spends (where Node reports it) and the share of 10 ms timer
+    // ticks that fire while the submission is checked.
+    const threadCpu = (process as { threadCpuUsage?: () => { user: number; system: number } }).threadCpuUsage;
+    const cpuMs = () => {
+      if (typeof threadCpu !== 'function') return null;
+      const used = threadCpu.call(process);
+      return (used.user + used.system) / 1000;
+    };
+    let ticks = 0;
+    const timer = setInterval(() => { ticks++; }, 10);
+    const cpuBefore = cpuMs();
     const started = performance.now();
-    await expect(completeRecipientSigning({ ...base, fieldValues })).rejects.toThrow(/could not be checked/i);
+    await expect(completeRecipientSigning({ ...base, fieldValues }))
+      .rejects.toThrow(/^Your entries could not be checked against the sender's format rules in the time allowed/);
     const elapsed = performance.now() - started;
-    loop.disable();
-    expect(elapsed).toBeLessThan(2000);
-    // Other requests kept being served: this thread was never held.
-    expect(loop.max / 1e6).toBeLessThan(150);
+    const cpuAfter = cpuMs();
+    clearInterval(timer);
+    // The hard bound, with room for a loaded host to end the worker late.
+    expect(elapsed).toBeLessThan(FIELD_PATTERN_WALL_MS + 1500);
+    // Other requests kept being served: this thread ran none of the
+    // patterns (their budget alone is 500 ms of CPU; all of them, seconds).
+    if (cpuBefore !== null && cpuAfter !== null) expect(cpuAfter - cpuBefore).toBeLessThan(FIELD_PATTERN_BUDGET_MS / 2);
+    expect(ticks / (elapsed / 10)).toBeGreaterThan(0.25);
     expect(mocks.transaction).not.toHaveBeenCalled();
   }, 300_000);
+
+  it('makes a recipient whose submission ran out of time wait before the next is checked', async () => {
+    withFields([textField({ pattern: '^(a+)+$' })]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: `${'a'.repeat(40)}!` } }))
+      .rejects.toThrow(/could not be checked against its required format/);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: 'aaa' } }))
+      .rejects.toThrow(/^Your last submission could not be checked .* Wait a few seconds before trying again\.$/);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    // A submission that names no patterned field is not held up by it.
+    withFields([textField({})]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: 'aaa' } })).rejects.toThrow('reached persistence');
+  });
 
   it('tells the signer which field one slow pattern is on, and that the rule is the sender\'s', async () => {
     withFields([

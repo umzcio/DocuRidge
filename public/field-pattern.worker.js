@@ -12,3 +12,6 @@ self.onmessage = function (event) {
   }
   self.postMessage({ id: id, result: result });
 };
+// Fetched and running: the page times a check from here, not from when it
+// asked for this file.
+self.postMessage({ ready: true });
