@@ -14,7 +14,8 @@ import { captureClientContext, getSession } from '@/lib/auth/session';
 import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { stageRecipientAttachment, AttachmentValidationError } from '@/lib/storage';
-import { checkSignatureImage, checkEmbeddableImage } from '@/lib/signing/signature-image';
+import { signatureImageMessage } from '@/lib/signing/signature-image';
+import { SIGNING_IMAGES_TOO_LARGE_MESSAGE, checkImageSet } from '@/lib/signing/image-set';
 import {
   loadGatedSigningSession,
   unlockSigningSession,
@@ -22,7 +23,7 @@ import {
 } from '@/lib/signing/session-gate';
 import { isSingleLineText, isStorableText, UNSUPPORTED_TEXT_MESSAGE } from '@/lib/storable-text';
 import { documentsUnavailableMessage } from '@/lib/documents/serve';
-import { CANONICAL_UNAVAILABLE_MESSAGE } from '@/lib/documents/messages';
+import { CANONICAL_BUSY_MESSAGE, CANONICAL_UNAVAILABLE_MESSAGE } from '@/lib/documents/messages';
 import { FOREIGN_FIELD_VALUES_MESSAGE, submittedKeysAreOwnFields } from '@/lib/envelopes/field-caps';
 import { chainRefusalMessage } from '@/lib/audit/chain-budget';
 
@@ -129,16 +130,15 @@ const SubmitSchema = z.object({
   // Character checks need each field's type (ADDRESS keeps line breaks):
   // completeRecipientSigning makes them.
   fieldValues: z.record(z.string()),
-  signatureImagePngBase64: z.string()
-    .refine((v) => checkSignatureImage(v).ok,
-      (v) => ({ message: checkSignatureImage(v).message ?? 'Invalid signature image.' }))
-    .optional(),
+  // The images (these two and the DRAWING values) are strings here and no
+  // more: what they are is checked for all of them together, once the
+  // session says which values are drawings (checkImageSet, below). Checked
+  // one by one, each was decompressed on this thread, and a submission may
+  // carry as many drawings as the recipient has fields.
+  signatureImagePngBase64: z.string().optional(),
   typedSignature: z.string().max(120).refine(isSingleLineText, UNSUPPORTED_TEXT_MESSAGE).optional(),
   signatureFont: z.enum(['caveat', 'dancing', 'great-vibes', 'sacramento']).optional(),
-  initialsImagePngBase64: z.string()
-    .refine((v) => checkSignatureImage(v).ok,
-      (v) => ({ message: checkSignatureImage(v).message ?? 'Invalid signature image.' }))
-    .optional(),
+  initialsImagePngBase64: z.string().optional(),
   typedInitials: z.string().max(20).refine(isSingleLineText, UNSUPPORTED_TEXT_MESSAGE).optional(),
   initialsFont: z.enum(['caveat', 'dancing', 'great-vibes', 'sacramento']).optional(),
   // The browser's IANA zone (the longest is about 30 characters). It only
@@ -195,19 +195,33 @@ export async function submitSigningAction(
   // each field's type. The sealer only ever calls `embedPng` for DRAWING (the
   // ceremony always exports PNG), so only PNG is accepted here — accepting
   // JPEG would parse fine and then seal as a blank box.
+  //
+  // The submission's images are checked as one set (signing/image-set.ts):
+  // their stored bytes and declared pixels are held to the seal's budgets
+  // from lengths and headers, identical images are checked once, and the
+  // distinct ones are decompressed in the PDF worker, never on this thread.
+  // Their number is already bounded: two, plus one per field of the
+  // recipient's own (the check above).
+  const images: Array<{ base64: string; kind: 'signature' | 'drawing' }> = [];
+  if (parsed.signatureImagePngBase64) images.push({ base64: parsed.signatureImagePngBase64, kind: 'signature' });
+  if (parsed.initialsImagePngBase64) images.push({ base64: parsed.initialsImagePngBase64, kind: 'signature' });
+  const drawingFieldIds = new Set(session.envelope.fields.filter((f) => f.type === 'DRAWING').map((f) => f.id));
   for (const [fieldId, rawValue] of Object.entries(parsed.fieldValues)) {
-    const field = session.envelope.fields.find((f) => f.id === fieldId);
-    if (!field || field.type !== 'DRAWING') continue;
-    if (!rawValue) continue;
-
+    if (!rawValue || !drawingFieldIds.has(fieldId)) continue;
     const payload = stripDrawingDataUrl(rawValue);
     if (payload === undefined) {
       return { ok: false, error: 'Drawing on one field could not be read: unsupported image format.' };
     }
-
-    const check = checkEmbeddableImage(payload, ['png']);
-    if (!check.ok) {
-      return { ok: false, error: `Drawing on one field could not be read: ${check.message}` };
+    images.push({ base64: payload, kind: 'drawing' });
+  }
+  if (images.length > 0) {
+    const checked = await checkImageSet(images.map((image) => image.base64), ['png']);
+    if (!checked.ok) {
+      if (checked.reason === 'busy') return { ok: false, error: CANONICAL_BUSY_MESSAGE };
+      if (checked.reason === 'too_large') return { ok: false, error: SIGNING_IMAGES_TOO_LARGE_MESSAGE };
+      const image = checked.index === null ? undefined : images[checked.index];
+      if (image?.kind === 'signature') return { ok: false, error: signatureImageMessage(checked.check) };
+      return { ok: false, error: `Drawing on one field could not be read: ${checked.check.message}` };
     }
   }
 

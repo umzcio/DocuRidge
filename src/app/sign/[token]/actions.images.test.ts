@@ -1,0 +1,217 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { makeJpeg, makePng, maximalPng } from '@/lib/signing/__fixtures__/images';
+
+/**
+ * The images of a signing submission (signature, initials, DRAWING values):
+ * bounded together from cheap facts, then decompressed only inside the PDF
+ * worker job. Under unit tests the job runs in this process
+ * (PDF_WORKER_MODE=inline), so every inflate is recorded with whether a job
+ * was running.
+ */
+const track = vi.hoisted(() => ({ inJob: false, inflates: [] as boolean[] }));
+const mocks = vi.hoisted(() => ({ completeRecipientSigning: vi.fn(), loadSigningSession: vi.fn() }));
+vi.mock('node:zlib', async (orig) => {
+  const actual = await orig<typeof import('node:zlib')>();
+  return {
+    ...actual,
+    inflateSync: (...args: Parameters<typeof actual.inflateSync>) => {
+      track.inflates.push(track.inJob);
+      return actual.inflateSync(...args);
+    },
+  };
+});
+vi.mock('@/lib/pdf-worker/runner', async (orig) => {
+  const actual = await orig<typeof import('@/lib/pdf-worker/runner')>();
+  return {
+    ...actual,
+    runPdfJob: vi.fn(async (...args: Parameters<typeof actual.runPdfJob>) => {
+      track.inJob = true;
+      try {
+        return await actual.runPdfJob(...args);
+      } finally {
+        track.inJob = false;
+      }
+    }),
+  };
+});
+vi.mock('next/headers', () => ({
+  headers: async () => new Headers({ 'user-agent': 'vitest' }),
+  cookies: async () => ({ get: () => undefined, set: () => undefined }),
+}));
+vi.mock('@/lib/envelopes/lifecycle', () => ({
+  loadSigningSession: mocks.loadSigningSession,
+  recordConsent: vi.fn(),
+  recordAccessCodeUnlock: vi.fn(),
+  completeRecipientSigning: mocks.completeRecipientSigning,
+  attachRecipientFile: vi.fn(),
+  declineEnvelope: vi.fn(),
+  reassignRecipient: vi.fn(),
+  RecipientChangedError: class extends Error {},
+}));
+vi.mock('@/lib/auth/session', () => ({
+  captureClientContext: () => ({ ipAddress: '203.0.113.9', userAgent: 'vitest' }),
+  getSession: async () => null,
+}));
+vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: async () => ({ allowed: true, count: 1 }) }));
+vi.mock('@/lib/prisma', () => ({ prisma: {} }));
+vi.mock('@/lib/storage', () => ({
+  stageRecipientAttachment: vi.fn(),
+  AttachmentValidationError: class extends Error {},
+}));
+vi.mock('@/lib/documents/serve', () => ({ documentsUnavailableMessage: async () => null }));
+vi.mock('@/lib/mail', () => ({ mayMailRecipient: () => true }));
+vi.mock('@/lib/comments/service', () => ({ addComment: vi.fn() }));
+
+const { submitSigningAction } = await import('./actions');
+const { runPdfJob, PdfWorkerError } = await import('@/lib/pdf-worker/runner');
+
+const TOO_LARGE =
+  'Your drawings and signature images are too large for this document. Use smaller images or type your signature.';
+const dataUrl = (png: Buffer) => `data:image/png;base64,${png.toString('base64')}`;
+
+/** A session whose recipient has `count` DRAWING fields (d0, d1, …) and one TEXT field. */
+function sessionWithDrawings(count: number) {
+  mocks.loadSigningSession.mockResolvedValue({
+    ok: true,
+    envelope: {
+      id: 'env1',
+      fields: [
+        { id: 'text', type: 'TEXT', recipientId: 'r1' },
+        ...Array.from({ length: count }, (_, i) => ({ id: `d${i}`, type: 'DRAWING', recipientId: 'r1' })),
+      ],
+      items: [{ id: 'i1', documentFileId: 'df1' }],
+    },
+    recipient: { id: 'r1', email: 'alice@example.com', name: 'Alice', consentGivenAt: new Date() },
+    jti: 'j1',
+  });
+}
+
+function submit(fieldValues: Record<string, string>, more: Record<string, string> = {}) {
+  const fd = new FormData();
+  fd.set('token', 't');
+  fd.set('fieldValues', JSON.stringify(fieldValues));
+  for (const [k, v] of Object.entries(more)) fd.set(k, v);
+  return submitSigningAction({ ok: false }, fd);
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  track.inflates.length = 0;
+  mocks.completeRecipientSigning.mockResolvedValue({ envelopeStatus: 'IN_PROGRESS' });
+});
+afterEach(() => {
+  // Whatever the case did, nothing was decompressed outside a worker job.
+  expect(track.inflates.filter((inJob) => !inJob)).toEqual([]);
+});
+
+describe('submitSigningAction and the images of a submission', () => {
+  it('refuses a submission of hundreds of maximal drawings in bounded time, decoding none', async () => {
+    // What one 50 MB action body carries: about 570 copies of a 65 KB PNG that inflates to 64 MiB.
+    // Checked one by one on this thread, that was half a minute of the event loop.
+    const drawing = dataUrl(maximalPng());
+    const count = 570;
+    sessionWithDrawings(count);
+    const started = performance.now();
+    const result = await submit(Object.fromEntries(Array.from({ length: count }, (_, i) => [`d${i}`, drawing])));
+    expect(performance.now() - started).toBeLessThan(3000);
+    expect(result).toEqual({ ok: false, error: TOO_LARGE });
+    expect(runPdfJob).not.toHaveBeenCalled();
+    expect(track.inflates).toEqual([]);
+    expect(mocks.completeRecipientSigning).not.toHaveBeenCalled();
+  });
+
+  it('refuses distinct maximal drawings past the pixel budget from their headers, decompressing none', async () => {
+    sessionWithDrawings(40);
+    const started = performance.now();
+    const result = await submit(
+      Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`d${i}`, dataUrl(maximalPng(`n${i}`))])),
+    );
+    expect(performance.now() - started).toBeLessThan(1500);
+    expect(result).toEqual({ ok: false, error: TOO_LARGE });
+    expect(runPdfJob).not.toHaveBeenCalled();
+    expect(track.inflates).toEqual([]);
+  });
+
+  it('checks the same drawing on many fields once, in the worker', async () => {
+    const drawing = dataUrl(maximalPng());
+    sessionWithDrawings(200);
+    const started = performance.now();
+    const result = await submit(Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`d${i}`, drawing])));
+    expect(result).toMatchObject({ ok: true });
+    expect(performance.now() - started).toBeLessThan(3000);
+    // One inflate, inside the job: run per field on this thread it was 200.
+    expect(track.inflates).toEqual([true]);
+    expect(mocks.completeRecipientSigning).toHaveBeenCalledOnce();
+  });
+
+  it('signs with an ordinary signature, initials and drawing, passing them on as they came', async () => {
+    sessionWithDrawings(1);
+    const signature = makePng({ width: 600, height: 200 });
+    const initials = makePng({ width: 200, height: 200, tag: 'initials' });
+    const drawing = dataUrl(makePng({ width: 400, height: 300, tag: 'drawing' }));
+    const result = await submit(
+      { text: 'hello', d0: drawing },
+      { signatureImagePngBase64: dataUrl(signature), initialsImagePngBase64: initials.toString('base64') },
+    );
+    expect(result).toMatchObject({ ok: true });
+    expect(runPdfJob).toHaveBeenCalledTimes(1);
+    expect(track.inflates).toEqual([true, true, true]);
+    expect(mocks.completeRecipientSigning).toHaveBeenCalledWith(
+      expect.objectContaining({
+        fieldValues: { text: 'hello', d0: drawing },
+        signatureImagePngBase64: signature.toString('base64'),
+        initialsImagePngBase64: initials.toString('base64'),
+      }),
+    );
+  });
+
+  it('a submission without images runs no job', async () => {
+    sessionWithDrawings(1);
+    expect(await submit({ text: 'hello', d0: '' }, { typedSignature: 'Alice' })).toMatchObject({ ok: true });
+    expect(runPdfJob).not.toHaveBeenCalled();
+  });
+
+  it('words a refused signature, initials or drawing as before, recording nothing', async () => {
+    sessionWithDrawings(2);
+    const good = dataUrl(makePng({ width: 20, height: 20 }));
+    const corrupt = makePng({ width: 20, height: 20, idat: Buffer.from('corrupt') }).toString('base64');
+    const unreadableSignature = 'That signature image could not be read. Try drawing or typing your signature again.';
+    const unreadable = 'That image could not be read. Try drawing or uploading it again.';
+    const cases: Array<[string, Promise<unknown>, string]> = [
+      ['a signature that is not an image', submit({}, { signatureImagePngBase64: 'bm90IGFuIGltYWdl' }), unreadableSignature],
+      ['a signature that is not base64', submit({}, { signatureImagePngBase64: 'not base64!' }), unreadableSignature],
+      ['a JPEG as initials', submit({}, { initialsImagePngBase64: makeJpeg().toString('base64') }), unreadableSignature],
+      ['a signature with corrupt image data', submit({}, { signatureImagePngBase64: corrupt }), unreadable],
+      [
+        'a signature declaring too many pixels',
+        submit({}, { signatureImagePngBase64: makePng({ width: 5000, height: 10, idat: Buffer.alloc(1) }).toString('base64') }),
+        'That image is too large (limit 4096 pixels per side, 8.4 megapixels). Try drawing or uploading it again.',
+      ],
+      ['a drawing in another data: format', submit({ d0: 'data:image/gif;base64,AAAA' }), 'Drawing on one field could not be read: unsupported image format.'],
+      [
+        'a JPEG drawing',
+        submit({ d0: good, d1: `data:image/jpeg;base64,${makeJpeg().toString('base64')}` }),
+        'Drawing on one field could not be read: That image could not be read, or is not in a supported format.',
+      ],
+      ['a drawing with corrupt image data', submit({ d0: good, d1: corrupt }), `Drawing on one field could not be read: ${unreadable}`],
+    ];
+    for (const [what, pending, error] of cases) expect(await pending, what).toEqual({ ok: false, error });
+    expect(mocks.completeRecipientSigning).not.toHaveBeenCalled();
+  });
+
+  it('answers a worker with no free slot with the busy text, recording nothing', async () => {
+    sessionWithDrawings(1);
+    vi.mocked(runPdfJob).mockRejectedValueOnce(new PdfWorkerError('busy'));
+    expect(await submit({ d0: dataUrl(makePng({ width: 20, height: 20 })) })).toEqual({
+      ok: false,
+      error: 'DocuRidge is busy preparing this document. Try again shortly.',
+    });
+    expect(mocks.completeRecipientSigning).not.toHaveBeenCalled();
+  });
+
+  it('a value that only looks like a drawing, on a field that is not one, is not treated as an image', async () => {
+    sessionWithDrawings(0);
+    expect(await submit({ text: dataUrl(maximalPng()) })).toMatchObject({ ok: true });
+    expect(runPdfJob).not.toHaveBeenCalled();
+  });
+});

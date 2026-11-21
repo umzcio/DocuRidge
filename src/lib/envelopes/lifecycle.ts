@@ -42,6 +42,7 @@ import { SealedContentStructureError } from '../pdf/page-tree';
 import { COPY_FAULT_WORDS, CanonicalCopyFaultSealError, CanonicalSealSourceError, canonicalSealSourceMessage } from '../pdf/seal-errors';
 import { isCopyFault, type CopyFault } from '../pdf/copy-fault';
 import {
+  SIGNING_IMAGES_TOO_LARGE_MESSAGE,
   assertSealImageBudget,
   assertSealImageBytes,
   getSealImageByteLimit,
@@ -124,7 +125,7 @@ function isSealImageBudgetError(err: unknown): boolean {
 /** A signing submission whose images would take the envelope past the seal's image budget. */
 export class SigningImagesTooLargeError extends Error {
   constructor() {
-    super('Your drawings and signature images are too large for this document. Use smaller images or type your signature.');
+    super(SIGNING_IMAGES_TOO_LARGE_MESSAGE);
     this.name = 'SigningImagesTooLargeError';
   }
 }

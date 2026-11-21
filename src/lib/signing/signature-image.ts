@@ -470,6 +470,20 @@ export function checkSignatureImage(base64: string): SignatureImageCheck {
   return rest;
 }
 
+/**
+ * The text a signer is shown for a signature or initials image that failed
+ * a check, as `checkSignatureImage` words it: an image in another format
+ * reads as one that could not be read.
+ */
+export function signatureImageMessage(check: SignatureImageCheck): string {
+  if (check.reason === 'format_not_allowed') return NOT_PNG_RESULT.message!;
+  return check.message ?? 'Invalid signature image.';
+}
+
+/** What a signer is told when the images of a submission are over the seal's image budgets. */
+export const SIGNING_IMAGES_TOO_LARGE_MESSAGE =
+  'Your drawings and signature images are too large for this document. Use smaller images or type your signature.';
+
 /** Pixel budget for the distinct images one seal decodes. */
 export function getSealImagePixelLimit(): number {
   return positiveIntFromEnv('SEAL_MAX_IMAGE_PIXELS', DEFAULT_SEAL_MAX_IMAGE_PIXELS);

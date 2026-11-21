@@ -32,12 +32,15 @@ import { createHash } from 'node:crypto';
 import { PdfWorkerError, runPdfJob } from '../pdf-worker/runner';
 import {
   IMAGE_UNREADABLE_CHECK,
+  SIGNING_IMAGES_TOO_LARGE_MESSAGE,
   checkEmbeddableImageHeader,
   getSealImageByteLimit,
   getSealImagePixelLimit,
   type EmbeddableImageFormat,
   type SignatureImageCheck,
 } from './signature-image';
+
+export { SIGNING_IMAGES_TOO_LARGE_MESSAGE };
 
 export type ImageSetCheck =
   /** `formats[i]` is what image `i` is; undefined for an empty one. */
