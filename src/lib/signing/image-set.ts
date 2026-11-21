@@ -32,12 +32,20 @@
  * minute each: a signer with a drawn signature would wait behind them, and
  * anyone who kept two seals running would stop every such signer. It runs in
  * a lane of its own (pdf-worker/runner.ts), chosen by what the headers
- * declare: a set of at most IMAGE_SET_SMALL_PIXELS (any ordinary signature,
- * initials and a drawing or two) goes to the `images` lane, whose jobs are
- * short by construction and whose child is already started (tens of
- * milliseconds for a 600 x 200 signature); anything larger goes to
- * `images-large`, so a set that takes seconds cannot hold up the short
- * ones. In each lane one caller runs one job at a time.
+ * declare: a set of at most IMAGE_SET_SMALL_PIXELS and IMAGE_SET_SMALL_BYTES
+ * (any ordinary signature, initials and a drawing or two) goes to the
+ * `images` lane, whose jobs are short by construction and whose child is
+ * already started (tens of milliseconds for a 600 x 200 signature);
+ * anything larger goes to `images-large`, so a set that takes seconds cannot
+ * hold up the short ones, and reserves the bytes it will hold against the
+ * process's resident-bytes budget first, as the other worker jobs do. In
+ * each lane one caller runs one job at a time, and the lane serves the
+ * caller that has used it least.
+ *
+ * A verdict is remembered for a short while per caller and image
+ * (IMAGE_VERDICT_TTL_MS), so the same images posted again by the same
+ * caller (a submission repeated because something else in it was refused,
+ * or repeated on purpose) cost no job. It is never shared between callers.
  * Between steps that touch bytes it gives way to other requests about every
  * MiB. The caller has already capped the number of images.
  *
@@ -46,6 +54,7 @@
 
 import { createHash } from 'node:crypto';
 import { PdfWorkerError, runPdfJob } from '../pdf-worker/runner';
+import { ResidentBytesBusyError, reserveResidentBytes, type ResidentBytesLease } from '../resident-bytes';
 import {
   IMAGE_UNREADABLE_CHECK,
   inspectEmbeddableImageHeader,
@@ -88,6 +97,20 @@ export type ImageSetCheck =
  * 0.1 to 0.2 s a megapixel under half a second of work.
  */
 export const IMAGE_SET_SMALL_PIXELS = 2_000_000;
+/** And the most file bytes: what a job of that many pixels holds stays a few MiB, so it reserves nothing. */
+export const IMAGE_SET_SMALL_BYTES = 4 * 1024 * 1024;
+/**
+ * The most the images of one signing submission may declare together: a
+ * signature and initials are a tenth of a megapixel each and a drawing no
+ * more, so this is room for a hundred of them, and under two seconds of
+ * inspection for the costliest layout (measured 0.1 s a megapixel).
+ */
+export const SIGNING_SUBMISSION_MAX_PIXELS = 16_000_000;
+/** How long a verdict on one caller's image is remembered. */
+export const IMAGE_VERDICT_TTL_MS = 2 * 60_000;
+/** Verdicts remembered, and the most stored-image bytes they hold between them. */
+const IMAGE_VERDICTS_MAX = 512;
+const IMAGE_VERDICT_BYTES_MAX = 16 * 1024 * 1024;
 /** Longest wait for a slot in the lane for short jobs, and in the one for the rest. */
 export const IMAGE_SET_QUEUE_MS = 5_000;
 export const IMAGE_SET_LARGE_QUEUE_MS = 20_000;
@@ -96,6 +119,52 @@ export const IMAGE_SET_LARGE_QUEUE_MS = 20_000;
 const GIVE_WAY_BYTES = 1024 * 1024;
 
 const giveWay = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+type Verdict = { ok: true; stored: string } | { ok: false; tooLarge: boolean };
+
+// Shared through globalThis, like the worker's slots: Next can hold several
+// instances of this module.
+const VERDICTS = Symbol.for('docuridge.imageVerdicts');
+const verdicts: { entries: Map<string, { verdict: Verdict; at: number; bytes: number }>; bytes: number } = ((
+  globalThis as Record<symbol, unknown>
+)[VERDICTS] ??= { entries: new Map(), bytes: 0 }) as typeof verdicts;
+
+const verdictKey = (caller: string, allowed: readonly EmbeddableImageFormat[], digest: string) =>
+  `${caller.length}:${caller}:${allowed.join(',')}:${digest}`;
+
+function recallVerdict(key: string): Verdict | undefined {
+  const entry = verdicts.entries.get(key);
+  if (!entry) return undefined;
+  if (performance.now() - entry.at > IMAGE_VERDICT_TTL_MS) {
+    verdicts.entries.delete(key);
+    verdicts.bytes -= entry.bytes;
+    return undefined;
+  }
+  return entry.verdict;
+}
+
+function rememberVerdict(key: string, verdict: Verdict): void {
+  const bytes = verdict.ok ? verdict.stored.length : 0;
+  const old = verdicts.entries.get(key);
+  if (old) {
+    verdicts.entries.delete(key);
+    verdicts.bytes -= old.bytes;
+  }
+  verdicts.entries.set(key, { verdict, at: performance.now(), bytes });
+  verdicts.bytes += bytes;
+  // Oldest first, until both bounds hold.
+  for (const [oldest, entry] of verdicts.entries) {
+    if (verdicts.entries.size <= IMAGE_VERDICTS_MAX && verdicts.bytes <= IMAGE_VERDICT_BYTES_MAX) break;
+    verdicts.entries.delete(oldest);
+    verdicts.bytes -= entry.bytes;
+  }
+}
+
+/** Forget every remembered verdict (tests). */
+export function forgetImageVerdicts(): void {
+  verdicts.entries.clear();
+  verdicts.bytes = 0;
+}
 
 /**
  * The time limit on inspecting images that together declare `pixels`: the
@@ -119,6 +188,10 @@ export async function checkImageSet(
   allowed: readonly EmbeddableImageFormat[],
   /** Who the images are from (a signing recipient, a user): one caller runs one inspection at a time. */
   caller: string,
+  options: {
+    /** The most the set may declare together, if less than the envelope's budget (SEAL_MAX_IMAGE_PIXELS). */
+    maxPixels?: number;
+  } = {},
 ): Promise<ImageSetCheck> {
   // 1. Every copy's stored size, from the strings' lengths alone.
   const byteLimit = getSealImageByteLimit();
@@ -166,7 +239,7 @@ export async function checkImageSet(
   if (firstOf.size === 0) return { ok: true, formats, stored: normal };
 
   // 3. Headers only: format, declared size, structure, and the pixels declared in all.
-  const pixelLimit = getSealImagePixelLimit();
+  const pixelLimit = Math.min(getSealImagePixelLimit(), options.maxPixels ?? Infinity);
   let pixels = 0;
   const formatOf = new Map<string, EmbeddableImageFormat>();
   const storedOf = new Map<string, string>();
@@ -190,22 +263,63 @@ export async function checkImageSet(
     distinct.push({ index, digest, bytes: check.bytes, width: check.width, height: check.height });
   }
 
-  // The image data itself, decompressed in the worker. The child parses
-  // untrusted files, so its answer is checked, not taken on trust.
   const unreadable = (index: number | null): ImageSetCheck => ({
     ok: false,
     reason: 'unreadable',
     index,
     check: IMAGE_UNREADABLE_CHECK,
   });
+  // What this caller's same images were found to be a moment ago is not worked out again.
+  const all = distinct;
+  const fresh: typeof distinct = [];
+  for (const sent of all) {
+    const known = recallVerdict(verdictKey(caller, allowed, sent.digest));
+    if (!known) fresh.push(sent);
+    else if (!known.ok) return known.tooLarge ? { ok: false, reason: 'too_large' } : unreadable(sent.index);
+    else storedOf.set(sent.digest, known.stored);
+  }
+  const finish = (): ImageSetCheck => {
+    // What will be stored, every copy counted, is held to the byte budget too.
+    let toStore = 0;
+    for (let i = 0; i < images.length; i++) {
+      const digest = digestOf[i];
+      if (!digest) continue;
+      formats[i] = formatOf.get(digest);
+      normal[i] = storedOf.get(digest);
+      toStore += normal[i]?.length ?? 0;
+      if (toStore > byteLimit) return { ok: false, reason: 'too_large' };
+    }
+    return { ok: true, formats, stored: normal };
+  };
+  if (fresh.length === 0) return finish();
+  distinct.length = 0;
+  distinct.push(...fresh);
+  const freshPixels = distinct.reduce((sum, sent) => sum + sent.width * sent.height, 0);
+  const freshBytes = distinct.reduce((sum, sent) => sum + sent.bytes.byteLength, 0);
+  const maxBytes = maxImageBytes();
+
+  // The image data itself, decompressed in the worker. The child parses
+  // untrusted files, so its answer is checked, not taken on trust.
   let results: unknown;
+  const small = freshPixels <= IMAGE_SET_SMALL_PIXELS && freshBytes <= IMAGE_SET_SMALL_BYTES;
+  // A large set: the bytes this process holds for it (the files sent, and
+  // the images to store that come back) are reserved first.
+  let reserved: ResidentBytesLease | undefined;
+  if (!small) {
+    try {
+      reserved = await reserveResidentBytes(freshBytes + Math.min(distinct.length * maxBytes, byteLimit), IMAGE_SET_LARGE_QUEUE_MS);
+    } catch (err) {
+      if (err instanceof ResidentBytesBusyError) return { ok: false, reason: 'busy' };
+      throw err;
+    }
+  }
   try {
     const output: unknown = await runPdfJob(
       'inspectImages',
       { images: distinct.map((p) => p.bytes) },
-      pixels <= IMAGE_SET_SMALL_PIXELS
-        ? { lane: 'images', caller, queueMs: IMAGE_SET_QUEUE_MS, timeoutMs: inspectionTimeoutMs(pixels) }
-        : { lane: 'images-large', caller, queueMs: IMAGE_SET_LARGE_QUEUE_MS, timeoutMs: inspectionTimeoutMs(pixels) },
+      small
+        ? { lane: 'images', caller, queueMs: IMAGE_SET_QUEUE_MS, timeoutMs: inspectionTimeoutMs(freshPixels) }
+        : { lane: 'images-large', caller, queueMs: IMAGE_SET_LARGE_QUEUE_MS, timeoutMs: inspectionTimeoutMs(freshPixels) },
     );
     results = (typeof output === 'object' && output !== null ? (output as { results?: unknown }) : {}).results;
   } catch (err) {
@@ -214,18 +328,22 @@ export async function checkImageSet(
     }
     // Out of time or memory on these images, or a failed job: not images to store.
     return unreadable(null);
+  } finally {
+    reserved?.release();
   }
   if (!Array.isArray(results) || results.length !== distinct.length) return unreadable(null);
   // Each verdict carries the image to store in place of the one that arrived:
   // a PNG made from the pixels the worker read. It is held to the limits
   // again here, by its header, like anything else the child sends.
-  const maxBytes = maxImageBytes();
   for (let i = 0; i < distinct.length; i++) {
     const sent = distinct[i]!;
+    const key = verdictKey(caller, allowed, sent.digest);
     const verdict = results[i] as { ok?: unknown; tooLarge?: unknown; bytes?: unknown } | null;
     if (typeof verdict !== 'object' || verdict === null || verdict.ok !== true) {
-      if (typeof verdict === 'object' && verdict !== null && verdict.tooLarge === true) return { ok: false, reason: 'too_large' };
-      return unreadable(sent.index);
+      const tooLarge = typeof verdict === 'object' && verdict !== null && verdict.tooLarge === true;
+      // A verdict the worker gave is remembered; a malformed answer is not one.
+      if (typeof verdict === 'object' && verdict !== null && verdict.ok === false) rememberVerdict(key, { ok: false, tooLarge });
+      return tooLarge ? { ok: false, reason: 'too_large' } : unreadable(sent.index);
     }
     const bytes = verdict.bytes;
     if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > maxBytes) return unreadable(sent.index);
@@ -233,19 +351,11 @@ export async function checkImageSet(
     if (!header.ok || header.format !== 'png' || header.width !== sent.width || header.height !== sent.height) {
       return unreadable(sent.index);
     }
-    storedOf.set(sent.digest, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64'));
+    const stored = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+    storedOf.set(sent.digest, stored);
+    rememberVerdict(key, { ok: true, stored });
   }
-  // What will be stored, every copy counted, is held to the byte budget too.
-  let toStore = 0;
-  for (let i = 0; i < images.length; i++) {
-    const digest = digestOf[i];
-    if (!digest) continue;
-    formats[i] = formatOf.get(digest);
-    normal[i] = storedOf.get(digest);
-    toStore += normal[i]?.length ?? 0;
-    if (toStore > byteLimit) return { ok: false, reason: 'too_large' };
-  }
-  return { ok: true, formats, stored: normal };
+  return finish();
 }
 
 /**

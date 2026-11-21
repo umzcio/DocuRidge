@@ -48,8 +48,8 @@ export const DEFAULT_MAX_IMAGE_DIMENSION = 4096;
 /** Width x height ceiling (8 MP, about 70 MB of transient pdf-lib decode buffers). */
 export const DEFAULT_MAX_IMAGE_PIXELS = 8388608;
 
-/** Default ceiling on width x height summed over the distinct images one seal embeds (64 MP, eight maximum-size images). */
-export const DEFAULT_SEAL_MAX_IMAGE_PIXELS = 67108864;
+/** Default ceiling on width x height summed over the distinct images one seal embeds (32 MP, four maximum-size images). */
+export const DEFAULT_SEAL_MAX_IMAGE_PIXELS = 33554432;
 
 /**
  * Default ceiling on the stored (base64) size of every image one envelope

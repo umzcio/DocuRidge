@@ -52,7 +52,13 @@ vi.mock('@/lib/auth/session', () => ({
   captureClientContext: () => ({ ipAddress: '203.0.113.9', userAgent: 'vitest' }),
   getSession: async () => null,
 }));
-vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: async () => ({ allowed: true, count: 1 }) }));
+const limiter = vi.hoisted(() => ({ calls: [] as string[], refuse: '' }));
+vi.mock('@/lib/ratelimit', () => ({
+  checkRateLimit: async (key: string, action: string) => {
+    limiter.calls.push(`${action} ${key}`);
+    return { allowed: !limiter.refuse || !key.startsWith(limiter.refuse), count: 1 };
+  },
+}));
 vi.mock('@/lib/prisma', () => ({ prisma: {} }));
 vi.mock('@/lib/storage', () => ({
   stageRecipientAttachment: vi.fn(),
@@ -64,6 +70,7 @@ vi.mock('@/lib/comments/service', () => ({ addComment: vi.fn() }));
 
 const { submitSigningAction } = await import('./actions');
 const { runPdfJob, PdfWorkerError } = await import('@/lib/pdf-worker/runner');
+const { forgetImageVerdicts } = await import('@/lib/signing/image-set');
 
 const TOO_LARGE =
   'Your drawings and signature images are too large for this document. Use smaller images or type your signature.';
@@ -96,6 +103,9 @@ function submit(fieldValues: Record<string, string>, more: Record<string, string
 
 beforeEach(() => {
   vi.clearAllMocks();
+  forgetImageVerdicts();
+  limiter.calls.length = 0;
+  limiter.refuse = '';
   track.inflates.length = 0;
   mocks.completeRecipientSigning.mockResolvedValue({ envelopeStatus: 'IN_PROGRESS' });
 });
@@ -269,5 +279,43 @@ describe('submitSigningAction and the images of a submission', () => {
     } finally {
       track.inJob = false;
     }
+  });
+
+  it('a submission repeated with the same images costs one job, however often it is sent', async () => {
+    // A submission whose images pass can be refused further on (a missing required field)
+    // without using the link up. Each repeat used to cost an image job.
+    sessionWithDrawings(1);
+    mocks.completeRecipientSigning.mockRejectedValue(new Error('A required field is missing.'));
+    const drawing = dataUrl(makePng({ width: 200, height: 80 }));
+    for (let i = 0; i < 10; i++) {
+      expect(await submit({ d0: drawing }, { signatureImagePngBase64: drawing })).toEqual({ ok: false, error: 'A required field is missing.' });
+    }
+    expect(runPdfJob).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts submissions with images per recipient as well as per address, before any job', async () => {
+    sessionWithDrawings(1);
+    const drawing = dataUrl(makePng({ width: 200, height: 80 }));
+    await submit({ d0: drawing });
+    expect(limiter.calls).toEqual(['signing_token ip:203.0.113.9', 'signing_token rcpt:r1']);
+    // Past the recipient's limit (from however many addresses): refused with no job.
+    forgetImageVerdicts();
+    vi.mocked(runPdfJob).mockClear();
+    limiter.refuse = 'rcpt:';
+    expect(await submit({ d0: drawing })).toEqual({ ok: false, error: 'Too many requests. Try again shortly.' });
+    expect(runPdfJob).not.toHaveBeenCalled();
+    // A submission without images is not counted twice.
+    limiter.refuse = '';
+    limiter.calls.length = 0;
+    await submit({ text: 'hello' }, { typedSignature: 'Alice' });
+    expect(limiter.calls).toEqual(['signing_token ip:203.0.113.9']);
+  });
+
+  it("holds one submission's images to fewer pixels than an envelope's", async () => {
+    sessionWithDrawings(3);
+    // Three images at the 8 MP cap: 24 MP, under the envelope's 32 and over a submission's 16.
+    const result = await submit(Object.fromEntries([0, 1, 2].map((i) => [`d${i}`, dataUrl(maximalPng(`s${i}`))])));
+    expect(result).toEqual({ ok: false, error: TOO_LARGE });
+    expect(runPdfJob).not.toHaveBeenCalled();
   });
 });

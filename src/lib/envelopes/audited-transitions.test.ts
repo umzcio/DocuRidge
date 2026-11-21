@@ -1563,10 +1563,10 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
     await completeRecipientSigning(submit());
 
     expect(db.state.audit.find((e) => e.type === 'envelope.seal_failed')?.data).toMatchObject({
-      stage: 'build', limit: 'seal_image_pixels', message: "The envelope's images together declare more than 67108864 pixels",
+      stage: 'build', limit: 'seal_image_pixels', message: "The envelope's images together declare more than 33554432 pixels",
     });
     const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
-    expect((err as Error).message).toMatch(/could not be sealed: The envelope's images together declare more than 67108864 pixels\. The signature, drawing and stamp images are too large together/);
+    expect((err as Error).message).toMatch(/could not be sealed: The envelope's images together declare more than 33554432 pixels\. The signature, drawing and stamp images are too large together/);
     expect((err as Error).message).not.toMatch(/re-saved|printed-to-PDF|child text/i);
   });
 

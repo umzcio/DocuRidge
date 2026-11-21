@@ -14,7 +14,15 @@ vi.mock('../logger', () => ({
 
 import { PdfWorkerError, reviveError } from './errors';
 import { serializeError } from './protocol';
-import { PDF_WORKER_LANES, pdfWorkerChildEnv, pdfWorkerExecArgv, pdfWorkerLaneState, runPdfJob } from './runner';
+import {
+  PDF_WORKER_LANES,
+  forgetPdfWorkerLaneUse,
+  pdfWorkerChildEnv,
+  pdfWorkerExecArgv,
+  pdfWorkerLaneState,
+  retirePdfWorkerStandby,
+  runPdfJob,
+} from './runner';
 
 const SAVED_ENV = { ...process.env };
 
@@ -421,6 +429,58 @@ describe('runPdfJob lanes', () => {
     await second;
     await third;
     expect(pdfWorkerLaneState('images')).toMatchObject({ active: 0, waiting: 0 });
+  }, 30_000);
+
+  it('a caller that has used the lane waits behind one that has not, however early it asked', async () => {
+    forgetPdfWorkerLaneUse();
+    // `busy` has just had 300 ms of the lane; both slots are then taken by others.
+    await spin({ lane: 'images', caller: 'sign:busy', timeoutMs: 300 });
+    const holders = [spin({ lane: 'images', caller: 'sign:h1', timeoutMs: 1200 }), spin({ lane: 'images', caller: 'sign:h2', timeoutMs: 1200 })];
+    await new Promise((r) => setTimeout(r, 150));
+    const order: string[] = [];
+    const again = pid({ lane: 'images', caller: 'sign:busy' }).then(() => order.push('busy'));
+    await new Promise((r) => setTimeout(r, 30));
+    const fresh = pid({ lane: 'images', caller: 'sign:fresh' }).then(() => order.push('fresh'));
+    await Promise.all([again, fresh, ...holders]);
+    expect(order[0]).toBe('fresh');
+  }, 30_000);
+
+  it('a full lane makes room for a newcomer by putting out the newest job of the caller with the most waiting', async () => {
+    forgetPdfWorkerLaneUse();
+    const { maxWaiting, waitingPerCaller } = PDF_WORKER_LANES.images;
+    // Both slots held, and enough callers queued at their own cap to fill the lane's wait.
+    const holders = [spin({ lane: 'images', caller: 'sign:h1', timeoutMs: 1500 }), spin({ lane: 'images', caller: 'sign:h2', timeoutMs: 1500 })];
+    await new Promise((r) => setTimeout(r, 150));
+    const outcomes: Array<Promise<string>> = [];
+    for (let k = 0; k < maxWaiting / waitingPerCaller; k++) {
+      for (let i = 0; i < waitingPerCaller; i++) {
+        outcomes.push(pid({ lane: 'images', caller: `sign:a${k}`, queueMs: 8000 }).then(() => 'ran', (e: PdfWorkerError) => e.reason));
+      }
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    expect(pdfWorkerLaneState('images').waiting).toBe(maxWaiting);
+    // A signer who has nothing waiting is not refused: one of the queued callers' newest jobs is.
+    const started = Date.now();
+    const signer = pid({ lane: 'images', caller: 'sign:signer', queueMs: 8000 });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(pdfWorkerLaneState('images').waiting).toBe(maxWaiting);
+    await signer;
+    // And it runs as soon as a slot frees, ahead of everything queued before it by callers no fresher than it.
+    expect(Date.now() - started).toBeLessThan(4000);
+    const results = await Promise.all(outcomes);
+    expect(results.filter((r) => r === 'busy')).toHaveLength(1);
+    await Promise.all(holders);
+    // A caller that is itself the one with the most waiting is the one refused.
+  }, 60_000);
+
+  it('a child ended for idling is not handed to a job that arrives before its exit is reported', async () => {
+    await pid({ lane: 'images', caller: 'sign:r1' });
+    const waiting = await standbyReady();
+    // The idle timer fires: the child is told to die, and in the same turn, before its
+    // exit or disconnect is reported, a job arrives.
+    retirePdfWorkerStandby('images');
+    expect(pdfWorkerLaneState('images').standbyPid).toBeNull();
+    expect(await pid({ lane: 'images', caller: 'sign:r1' })).not.toBe(waiting);
   }, 30_000);
 
   it('a job in the lane for large image sets does not hold up the lane for short ones', async () => {

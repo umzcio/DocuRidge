@@ -37,6 +37,8 @@ vi.mock('../pdf-worker/runner', async (orig) => {
 const { STAMPS_TOO_LARGE_MESSAGE, STAMP_UNREADABLE_MESSAGE, checkStampImages: checkStampImagesFor } = await import('./stamp-images');
 const checkStampImages = (fields: Parameters<typeof checkStampImagesFor>[0]) => checkStampImagesFor(fields, 'user:u1');
 const { runPdfJob, PdfWorkerError } = await import('../pdf-worker/runner');
+const { IMAGE_VERDICT_TTL_MS, checkImageSet, forgetImageVerdicts } = await import('../signing/image-set');
+const { reserveResidentBytes, residentBytesHeld } = await import('../resident-bytes');
 const { assertSealImagePixels, checkEmbeddableImage, inspectEmbeddableImageHeader } = await import(
   '../signing/signature-image'
 );
@@ -48,6 +50,7 @@ const tooLarge = { ok: false, reason: 'too_large', message: STAMPS_TOO_LARGE_MES
 const jobImages = () => vi.mocked(runPdfJob).mock.calls.map(([, input]) => (input as { images: Uint8Array[] }).images);
 
 beforeEach(() => {
+  forgetImageVerdicts();
   track.inflates.length = 0;
   vi.mocked(runPdfJob).mockClear();
 });
@@ -141,7 +144,7 @@ describe('checkStampImages', () => {
   });
 
   it('refuses distinct maximal stamps past the pixel budget from their headers, decompressing none', async () => {
-    // Under the byte budget (200 x 87 KB), far over the 64 MP the seal allows: stopped at the ninth header.
+    // Under the byte budget (200 x 87 KB), far over the 32 MP the seal allows: stopped at the fifth header.
     const fields = Array.from({ length: 200 }, (_, i) => png(maximalPng(`n${i}`)));
     const started = performance.now();
     expect(await checkStampImages(fields)).toEqual(tooLarge);
@@ -293,14 +296,18 @@ describe('checkStampImages', () => {
       { results: [good(first), good(Buffer.concat([first, Buffer.alloc(3 * 1024 * 1024)]))] },
     ];
     for (const answer of answers) {
+      forgetImageVerdicts();
       vi.mocked(runPdfJob).mockResolvedValueOnce(answer as never);
       expect((await checkStampImages(fields)).ok, JSON.stringify(answer).slice(0, 80)).toBe(false);
     }
+    forgetImageVerdicts();
     vi.mocked(runPdfJob).mockResolvedValueOnce({ results: [good(first), { ok: false }] } as never);
     expect(await checkStampImages(fields)).toEqual(unreadableAt(1));
+    forgetImageVerdicts();
     vi.mocked(runPdfJob).mockResolvedValueOnce({ results: [good(first), { ok: false, tooLarge: true }] } as never);
     expect(await checkStampImages(fields)).toEqual(tooLarge);
     // What is stored is what the worker handed back, not what arrived.
+    forgetImageVerdicts();
     vi.mocked(runPdfJob).mockResolvedValueOnce({ results: [good(second), good(first)] } as never);
     expect(await checkStampImages(fields)).toEqual({
       ok: true,
@@ -337,6 +344,109 @@ describe('checkStampImages', () => {
   });
 });
 
+describe('the cost of a set of images', () => {
+  const small = () => png(makePng({ width: 300, height: 300 }));
+
+  it('the same images from the same caller again cost no job; another caller has its own', async () => {
+    const fields = [small(), png(makePng({ width: 120, height: 60, tag: 'logo' }))];
+    const first = await checkStampImagesFor(fields, 'user:u1');
+    expect(first).toMatchObject({ ok: true });
+    expect(runPdfJob).toHaveBeenCalledTimes(1);
+    // Posted again (a Save refused for something else and sent again, or sent again on purpose).
+    for (let i = 0; i < 5; i++) expect(await checkStampImagesFor(fields, 'user:u1')).toEqual(first);
+    expect(runPdfJob).toHaveBeenCalledTimes(1);
+    // One new image among them: only it goes to the worker.
+    await checkStampImagesFor([...fields, png(makePng({ width: 50, height: 50, tag: 'new' }))], 'user:u1');
+    expect(jobImages()[1]).toHaveLength(1);
+    // Nothing one caller's images were found to be is taken on trust for another's.
+    await checkStampImagesFor(fields, 'user:u2');
+    expect(runPdfJob).toHaveBeenCalledTimes(3);
+    expect(jobImages()[2]).toHaveLength(2);
+  });
+
+  it('a refusal is remembered too, and a verdict is forgotten after a while', async () => {
+    const bad = png(makePng({ width: 20, height: 20, idat: Buffer.from('corrupt') }));
+    expect(await checkStampImages([bad])).toEqual(unreadableAt(0));
+    expect(await checkStampImages([bad])).toEqual(unreadableAt(0));
+    expect(runPdfJob).toHaveBeenCalledTimes(1);
+    // A worker that was busy, or failed, decided nothing: nothing is remembered.
+    const other = png(makePng({ width: 21, height: 20 }));
+    vi.mocked(runPdfJob).mockRejectedValueOnce(new PdfWorkerError('busy'));
+    expect(await checkStampImages([other])).toEqual({ ok: false, reason: 'busy' });
+    expect(await checkStampImages([other])).toMatchObject({ ok: true });
+    expect(runPdfJob).toHaveBeenCalledTimes(3);
+
+    vi.useFakeTimers({ toFake: ['performance'] });
+    try {
+      // (The faked clock starts from zero, the real one it replaces did not.)
+      vi.advanceTimersByTime(performance.now() + 100 * IMAGE_VERDICT_TTL_MS);
+      expect(await checkStampImages([other])).toMatchObject({ ok: true });
+      expect(runPdfJob).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a set that is large in bytes, not only in pixels, goes to the lane for large sets', async () => {
+    // Twenty small images padded to 300 KB each: few pixels, 6 MB of files.
+    const padded = Array.from({ length: 20 }, (_, i) => {
+      const file = makePng({ width: 10, height: 10 });
+      const text = Buffer.concat([Buffer.from(`pad${i}\0`), Buffer.alloc(220_000, 0x41)]);
+      const head = Buffer.alloc(8);
+      head.writeUInt32BE(text.length, 0);
+      head.write('tEXt', 4, 'latin1');
+      return png(Buffer.concat([file.subarray(0, 33), head, text, Buffer.alloc(4), file.subarray(33)]));
+    });
+    expect(await checkStampImages(padded)).toMatchObject({ ok: true });
+    expect(vi.mocked(runPdfJob).mock.calls[0]![2]).toMatchObject({ lane: 'images-large' });
+  });
+
+  it('a large set holds its bytes against the resident-bytes budget while its job runs, and a small one holds nothing', async () => {
+    const before = residentBytesHeld();
+    let during = -1;
+    const real = vi.mocked(runPdfJob).getMockImplementation()!;
+    vi.mocked(runPdfJob).mockImplementationOnce(async (...args) => {
+      during = residentBytesHeld() - before;
+      return real(...args);
+    });
+    expect(await checkStampImages([png(maximalPng())])).toMatchObject({ ok: true });
+    // The file sent, and room for the image to store that comes back.
+    expect(during).toBeGreaterThanOrEqual(maximalPng().length + 2 * 1024 * 1024);
+    expect(residentBytesHeld()).toBe(before);
+
+    vi.mocked(runPdfJob).mockImplementationOnce(async (...args) => {
+      during = residentBytesHeld() - before;
+      return real(...args);
+    });
+    expect(await checkStampImages([small()])).toMatchObject({ ok: true });
+    expect(during).toBe(0);
+  }, 20_000);
+
+  it('answers busy for a large set when the budget has no room for it, running no job', async () => {
+    process.env.PDF_RESIDENT_BYTES = String(8 * 1024 * 1024);
+    const hold = await reserveResidentBytes(8 * 1024 * 1024, 100);
+    const { IMAGE_SET_LARGE_QUEUE_MS } = await import('../signing/image-set');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const pending = checkStampImages([png(maximalPng('held'))]);
+      await vi.advanceTimersByTimeAsync(IMAGE_SET_LARGE_QUEUE_MS + 1);
+      expect(await pending).toEqual({ ok: false, reason: 'busy' });
+      expect(runPdfJob).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      hold.release();
+      delete process.env.PDF_RESIDENT_BYTES;
+    }
+  });
+
+  it('a caller may hold a set to fewer pixels than the envelope budget (a signing submission does)', async () => {
+    const two = [maximalPng('a'), maximalPng('b')].map((b) => b.toString('base64'));
+    expect(await checkImageSet(two, ['png'], 'sign:r1', { maxPixels: 16_000_000 })).toEqual({ ok: false, reason: 'too_large' });
+    expect(runPdfJob).not.toHaveBeenCalled();
+    expect(await checkImageSet(two, ['png'], 'sign:r1')).toMatchObject({ ok: true });
+  }, 20_000);
+});
+
 describe('reading an image without decompressing it', () => {
   it('inspectEmbeddableImageHeader reports what the full inspection reports for sound images', () => {
     expect(inspectEmbeddableImageHeader(makePng({ width: 30, height: 20 }))).toEqual({
@@ -356,7 +466,7 @@ describe('reading an image without decompressing it', () => {
   });
 
   it('the seal pixel budget is counted from headers, so sending an envelope decompresses nothing', () => {
-    const images = Array.from({ length: 8 }, (_, i) => maximalPng(`n${i}`).toString('base64'));
+    const images = Array.from({ length: 4 }, (_, i) => maximalPng(`n${i}`).toString('base64'));
     expect(() => assertSealImagePixels(images)).not.toThrow();
     expect(() => assertSealImagePixels([...images, maximalPng('one more').toString('base64')])).toThrow(/pixels/);
     expect(track.inflates).toEqual([]);

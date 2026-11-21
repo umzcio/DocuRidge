@@ -15,7 +15,12 @@ import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { stageRecipientAttachment, AttachmentValidationError } from '@/lib/storage';
 import { signatureImageMessage } from '@/lib/signing/signature-image';
-import { SIGNING_IMAGES_TOO_LARGE_MESSAGE, checkImageSet, storedImageValue } from '@/lib/signing/image-set';
+import {
+  SIGNING_IMAGES_TOO_LARGE_MESSAGE,
+  SIGNING_SUBMISSION_MAX_PIXELS,
+  checkImageSet,
+  storedImageValue,
+} from '@/lib/signing/image-set';
 import {
   loadGatedSigningSession,
   unlockSigningSession,
@@ -218,7 +223,15 @@ export async function submitSigningAction(
   }
   const accepted = { ...parsed, fieldValues: { ...parsed.fieldValues } };
   if (images.length > 0) {
-    const checked = await checkImageSet(images.map((image) => image.value), ['png'], `sign:${session.recipient.id}`);
+    // Per recipient as well as per address (above): a submission whose images
+    // pass can still be refused further on, without using the link up, and
+    // would otherwise be repeatable from many addresses at the image check's
+    // expense. (The same images again cost no job: their verdict is kept.)
+    const perRecipient = await checkRateLimit(`rcpt:${session.recipient.id}`, 'signing_token');
+    if (!perRecipient.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
+    const checked = await checkImageSet(images.map((image) => image.value), ['png'], `sign:${session.recipient.id}`, {
+      maxPixels: SIGNING_SUBMISSION_MAX_PIXELS,
+    });
     if (!checked.ok) {
       if (checked.reason === 'busy') return { ok: false, error: CANONICAL_BUSY_MESSAGE };
       if (checked.reason === 'too_large') return { ok: false, error: SIGNING_IMAGES_TOO_LARGE_MESSAGE };
