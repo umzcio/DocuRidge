@@ -44,7 +44,7 @@ vi.mock('@/lib/pdf-worker/runner', async (orig) => {
   return { ...actual, runPdfJob: vi.fn(actual.runPdfJob) };
 });
 
-const { GET } = await import('./route');
+const { GET, HEAD } = await import('./route');
 const { runPdfJob, PdfWorkerError } = await import('@/lib/pdf-worker/runner');
 const { documentReadsInFlight } = await import('@/lib/documents/read-gate');
 
@@ -142,6 +142,29 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
       const next = await get(query);
       expect(next.status).toBe(200);
       await next.arrayBuffer();
+    },
+  );
+
+  it.each(['', '?original=1'])(
+    "HEAD for '%s' answers with the headers alone: no slot, no file read or made, no download recorded",
+    async (query) => {
+      seedLegacyDocument(state.rows, uploadsDir, 'dfh', await generatedTextFormPdf({ text: 'Head' }));
+      state.env = envelopeOf('dfh');
+      const head = () =>
+        HEAD(new NextRequest(`http://localhost/api/v1/envelopes/e1/documents/item1${query}`, { method: 'HEAD' }), {
+          params: Promise.resolve({ id: 'e1', documentId: 'item1' }),
+        });
+      const responses = await Promise.all(Array.from({ length: 40 }, head));
+      for (const res of responses) {
+        expect(res.status).toBe(200);
+        expect(res.headers.get('content-type')).toBe('application/pdf');
+        expect(res.headers.get('content-disposition')).toBe('attachment; filename="Doc.pdf"');
+        expect(res.body).toBeNull();
+      }
+      expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 });
+      expect(state.audit).toEqual([]);
+      expect(runPdfJob).not.toHaveBeenCalled();
+      expect(state.rows.get('dfh')!.canonicalSha256).toBeNull();
     },
   );
 });

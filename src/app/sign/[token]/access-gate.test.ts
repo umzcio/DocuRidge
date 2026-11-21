@@ -57,6 +57,8 @@ vi.mock('@/lib/documents/serve', () => ({
   serveCanonicalDocument: mocks.serveCanonicalDocument,
   documentRefusalResponse: () => new Response('unavailable', { status: 409 }),
   storedPdfResponse: (body: { stream: ReadableStream<Uint8Array> }) => new Response(body.stream, { status: 200 }),
+  storedPdfHeadResponse: () => new Response(null, { status: 200 }),
+  isHeadRequest: (req: Request) => req.method === 'HEAD',
   documentsUnavailableMessage: async () => null,
 }));
 vi.mock('@/lib/mail', () => ({ mayMailRecipient: () => true }));
@@ -254,12 +256,12 @@ describe('document route', () => {
 
     it('serves the document named by ?item', async () => {
       expect((await get('?item=item-b')).status).toBe(200);
-      expect(mocks.serveCanonicalDocument).toHaveBeenCalledWith('file-b', { key: 'sign:r1' });
+      expect(mocks.serveCanonicalDocument).toHaveBeenCalledWith('file-b', expect.objectContaining({ key: 'sign:r1' }));
     });
 
     it('serves the first document without ?item', async () => {
       expect((await get()).status).toBe(200);
-      expect(mocks.serveCanonicalDocument).toHaveBeenCalledWith('file-a', { key: 'sign:r1' });
+      expect(mocks.serveCanonicalDocument).toHaveBeenCalledWith('file-a', expect.objectContaining({ key: 'sign:r1' }));
     });
 
     it('answers 404 for an item outside the envelope', async () => {

@@ -3,14 +3,35 @@ import { redirectTo } from '@/lib/request-origin';
 import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { authorize } from '@/lib/authz/can';
-import { documentRefusalResponse, serveStoredPdf, storedPdfResponse } from '@/lib/documents/serve';
+import {
+  documentRefusalResponse,
+  isHeadRequest,
+  serveStoredPdf,
+  storedPdfHeadResponse,
+  storedPdfResponse,
+} from '@/lib/documents/serve';
 import { recordEnvelopeEvent } from '@/lib/audit/envelope';
 import { childLogger } from '@/lib/logger';
 import { getClientIp } from '@/lib/util';
 
-export async function GET(
+export function GET(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  return respond(req, ctx, isHeadRequest(req));
+}
+
+/**
+ * HEAD: the same checks and headers, no file opened, no read slot taken and
+ * no download recorded. Without this export Next answers HEAD by running GET
+ * and dropping the body unread, which held a slot until the stream gave up
+ * waiting to be read (and recorded a download that never happened).
+ */
+export function HEAD(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  return respond(req, ctx, true);
+}
+
+async function respond(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
+  head: boolean,
 ) {
   const session = await getSession();
   if (!session) return redirectTo(req, '/DocuRidge/login');
@@ -26,9 +47,19 @@ export async function GET(
   }
   authorize(ctx, 'envelope:download_sealed', { orgId: env.orgId, createdById: env.createdById });
 
+  const headers = {
+    'content-type': 'application/pdf',
+    'content-disposition': `attachment; filename="${escapeFilename(env.title)}.signed.pdf"`,
+    'cache-control': 'private, no-cache, no-store, must-revalidate',
+  };
+  if (head) return storedPdfHeadResponse(headers);
+
   // Counted against the user's `document_read` limit and the process-wide
   // limit on reads in flight, and streamed (documents/serve.ts).
-  const served = await serveStoredPdf('sealed', env.sealed.documentFile.storagePath, { key: `user:${ctx.userId}` });
+  const served = await serveStoredPdf('sealed', env.sealed.documentFile.storagePath, {
+    key: `user:${ctx.userId}`,
+    signal: req.signal,
+  });
   if (!served.ok) return documentRefusalResponse(served);
   try {
     await recordEnvelopeEvent({
@@ -48,11 +79,7 @@ export async function GET(
     'sealed PDF downloaded',
   );
 
-  return storedPdfResponse(served.body, {
-    'content-type': 'application/pdf',
-    'content-disposition': `attachment; filename="${escapeFilename(env.title)}.signed.pdf"`,
-    'cache-control': 'private, no-cache, no-store, must-revalidate',
-  });
+  return storedPdfResponse(served.body, headers);
 }
 
 function escapeFilename(s: string): string {

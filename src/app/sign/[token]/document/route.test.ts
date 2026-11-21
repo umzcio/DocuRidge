@@ -46,7 +46,7 @@ vi.mock('@/lib/pdf-worker/runner', async (orig) => {
   return { ...actual, runPdfJob: vi.fn(actual.runPdfJob) };
 });
 
-const { GET } = await import('./route');
+const { GET, HEAD } = await import('./route');
 const { runPdfJob, PdfWorkerError } = await import('@/lib/pdf-worker/runner');
 const { documentReadsInFlight } = await import('@/lib/documents/read-gate');
 
@@ -72,8 +72,10 @@ function sessionFor(...documentFileIds: string[]) {
   };
 }
 
-const get = (query = '') =>
-  GET(new NextRequest(`http://localhost/sign/tok/document${query}`), { params: Promise.resolve({ token: 'tok' }) });
+const get = (query = '', init: { signal?: AbortSignal } = {}) =>
+  GET(new NextRequest(`http://localhost/sign/tok/document${query}`, init), { params: Promise.resolve({ token: 'tok' }) });
+const headRequest = () => new NextRequest('http://localhost/sign/tok/document', { method: 'HEAD' });
+const routeParams = { params: Promise.resolve({ token: 'tok' }) };
 
 /**
  * A stored document whose canonical copy is `bytes` as they are (no PDF is
@@ -287,5 +289,58 @@ describe('GET /sign/[token]/document', () => {
       }),
     );
     expect(hashes).toEqual(rows.map((r) => r.canonicalSha256));
+  });
+
+  it.each([
+    ['the HEAD handler', () => HEAD(headRequest(), routeParams)],
+    ['GET handed a HEAD request', () => GET(headRequest(), routeParams)],
+  ])('HEAD (%s) answers with the headers alone: no file opened, no slot, nothing counted or made', async (_how, head) => {
+    // A document with no canonical copy yet: a GET would run a worker job to make it.
+    seedLegacyDocument(state.rows, uploadsDir, 'df1', await pdf('x'));
+    state.session = sessionFor('df1');
+
+    // More of them than there are read slots, none ever read or cancelled (as Next treats a HEAD's body).
+    const responses = await Promise.all(Array.from({ length: 40 }, () => head()));
+    for (const res of responses) {
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe('application/pdf');
+      expect(res.body).toBeNull();
+    }
+    expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 });
+    expect(state.limited).toEqual([]);
+    expect(runPdfJob).not.toHaveBeenCalled();
+    expect(state.rows.get('df1')!.canonicalSha256).toBeNull();
+
+    // A reader is served at once.
+    const res = await get();
+    expect(res.status).toBe(200);
+    await res.arrayBuffer();
+  });
+
+  it('HEAD is gated like GET', async () => {
+    state.session = { ok: false };
+    expect((await HEAD(headRequest(), routeParams)).status).toBe(403);
+    seedCanonicalBytes('df1', randomBytes(100));
+    state.session = sessionFor('df1');
+    const other = new NextRequest('http://localhost/sign/tok/document?item=nope', { method: 'HEAD' });
+    expect((await HEAD(other, routeParams)).status).toBe(404);
+  });
+
+  it('a client that goes away gives its slot back at once, read or not', async () => {
+    seedCanonicalBytes('df1', randomBytes(300_000));
+    state.session = sessionFor('df1');
+    const gone = new AbortController();
+    const res = await get('', { signal: gone.signal });
+    expect(res.status).toBe(200);
+    expect(documentReadsInFlight().active).toBe(1);
+    gone.abort();
+    expect(documentReadsInFlight().active).toBe(0);
+    await expect(res.arrayBuffer()).rejects.toThrow();
+
+    // Gone before the route answered: nothing is held either.
+    const early = new AbortController();
+    early.abort();
+    await get('', { signal: early.signal });
+    expect(documentReadsInFlight().active).toBe(0);
   });
 });

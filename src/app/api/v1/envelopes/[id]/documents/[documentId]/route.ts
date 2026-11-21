@@ -5,8 +5,10 @@ import { resolveApiActor } from '@/lib/api/auth';
 import { authorize, AuthorizationError } from '@/lib/authz/can';
 import {
   CANONICAL_UNAVAILABLE_MESSAGE,
+  isHeadRequest,
   serveCanonicalDocument,
   serveStoredPdf,
+  storedPdfHeadResponse,
   storedPdfResponse,
 } from '@/lib/documents/serve';
 import { recordEnvelopeEvent } from '@/lib/audit/envelope';
@@ -38,10 +40,24 @@ const MIME_EXT: Record<string, string> = {
  * with Retry-After when none comes free), and the file is streamed
  * (documents/serve.ts).
  */
-export async function GET(
-  req: NextRequest,
-  { params }: { params: Promise<{ id: string; documentId: string }> },
-) {
+type RouteContext = { params: Promise<{ id: string; documentId: string }> };
+
+export function GET(req: NextRequest, ctx: RouteContext) {
+  return respond(req, ctx, isHeadRequest(req));
+}
+
+/**
+ * HEAD: the same checks (the token's read limit included) and headers, no
+ * file opened, no read slot taken and no download recorded. Without this
+ * export Next answers HEAD by running GET and dropping the body unread, which
+ * held a slot until the stream gave up waiting to be read (and recorded a
+ * download that never happened).
+ */
+export function HEAD(req: NextRequest, ctx: RouteContext) {
+  return respond(req, ctx, true);
+}
+
+async function respond(req: NextRequest, { params }: RouteContext, head: boolean) {
   const guard = await guardApiRequest(req, 'read');
   if (!guard.ok) return guard.response;
 
@@ -68,8 +84,16 @@ export async function GET(
     throw err;
   }
 
+  const ext = MIME_EXT[item.documentFile.mimeType] ?? '';
+  const headers = {
+    'content-type': item.documentFile.mimeType,
+    'content-disposition': `attachment; filename="${escapeFilename(item.title)}${ext}"`,
+    'cache-control': 'private, no-cache, no-store, must-revalidate',
+  };
+  if (head) return storedPdfHeadResponse(headers);
+
   const variant = req.nextUrl.searchParams.get('original') === '1' ? 'original' : 'canonical';
-  const reader = { key: `api:${guard.auth.token.id}`, limited: true };
+  const reader = { key: `api:${guard.auth.token.id}`, limited: true, signal: req.signal };
   const served =
     variant === 'original'
       ? await serveStoredPdf('upload', item.documentFile.storagePath, reader)
@@ -102,12 +126,7 @@ export async function GET(
     'document downloaded via API',
   );
 
-  const ext = MIME_EXT[item.documentFile.mimeType] ?? '';
-  return storedPdfResponse(served.body, {
-    'content-type': item.documentFile.mimeType,
-    'content-disposition': `attachment; filename="${escapeFilename(item.title)}${ext}"`,
-    'cache-control': 'private, no-cache, no-store, must-revalidate',
-  });
+  return storedPdfResponse(served.body, headers);
 }
 
 function escapeFilename(s: string): string {

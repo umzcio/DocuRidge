@@ -1,6 +1,12 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { documentRefusalResponse, serveStoredPdf, storedPdfResponse } from '@/lib/documents/serve';
+import {
+  documentRefusalResponse,
+  isHeadRequest,
+  serveStoredPdf,
+  storedPdfHeadResponse,
+  storedPdfResponse,
+} from '@/lib/documents/serve';
 
 export const dynamic = 'force-dynamic';
 
@@ -11,9 +17,23 @@ export const dynamic = 'force-dynamic';
  * download counts against the link's `document_read` limit and the
  * process-wide limit on reads in flight (documents/serve.ts).
  */
-export async function GET(
-  _req: Request,
+export function GET(req: Request, ctx: { params: Promise<{ token: string }> }) {
+  return respond(req, ctx, isHeadRequest(req));
+}
+
+/**
+ * HEAD: the same checks and headers, no file opened and no read slot taken.
+ * Without this export Next answers HEAD by running GET and dropping the body
+ * unread, which held a slot until the stream gave up waiting to be read.
+ */
+export function HEAD(req: Request, ctx: { params: Promise<{ token: string }> }) {
+  return respond(req, ctx, true);
+}
+
+async function respond(
+  req: Request,
   { params }: { params: Promise<{ token: string }> },
+  head: boolean,
 ) {
   const { token } = await params;
   const share = await prisma.envelopeShare.findUnique({
@@ -33,13 +53,18 @@ export async function GET(
   const sealed = share.envelope.sealed;
   if (!sealed) return new NextResponse('Not sealed', { status: 404 });
 
-  const served = await serveStoredPdf('sealed', sealed.documentFile.storagePath, { key: `share:${share.id}` });
-  if (!served.ok) return documentRefusalResponse(served);
   // Suggest a friendly filename to clients without leaking the envelope id.
   const filename = `${share.envelope.title.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 80) || 'document'}.pdf`;
-  return storedPdfResponse(served.body, {
+  const headers = {
     'content-type': 'application/pdf',
     'content-disposition': `attachment; filename="${filename}"`,
     'cache-control': 'private, max-age=30',
+  };
+  if (head) return storedPdfHeadResponse(headers);
+  const served = await serveStoredPdf('sealed', sealed.documentFile.storagePath, {
+    key: `share:${share.id}`,
+    signal: req.signal,
   });
+  if (!served.ok) return documentRefusalResponse(served);
+  return storedPdfResponse(served.body, headers);
 }

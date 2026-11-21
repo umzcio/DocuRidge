@@ -11,9 +11,10 @@
  * response (the stream fails, and the declared content-length is not met).
  *
  * The body holds its read slot (read-gate.ts) until it has been read to the
- * end, cancelled or discarded. A consumer that stops reading for
- * STORED_PDF_STALL_MS loses it, as does one still reading when the slot's
- * own limit runs out.
+ * end, cancelled or discarded. A consumer that never starts reading loses
+ * it after STORED_PDF_FIRST_READ_MS, one that stops reading after
+ * STORED_PDF_STALL_MS, and one still reading when the slot's own limit runs
+ * out.
  */
 
 import { createHash } from 'node:crypto';
@@ -26,6 +27,16 @@ const VERIFY_CHUNK_BYTES = 256 * 1024;
 export const STORED_PDF_CHUNK_BYTES = 64 * 1024;
 /** Longest wait for the consumer to ask for the next chunk. */
 export const STORED_PDF_STALL_MS = 30_000;
+/**
+ * Longest wait for the consumer to ask for the first chunk. The server asks
+ * for it as soon as the route has answered, whatever the client's speed and
+ * whether or not a proxy buffers the response (a slow client only slows the
+ * chunks after it), so a body still unread after this is one nobody will
+ * read: a response that was dropped, or a client gone before it was sent.
+ * Seconds, not milliseconds, to allow for a route's own work between opening
+ * the body and answering (recording the download) on a busy host.
+ */
+export const STORED_PDF_FIRST_READ_MS = 5_000;
 
 /** The file is not the bytes its row names (before or while it was sent). */
 export class StoredPdfIntegrityError extends Error {
@@ -110,9 +121,9 @@ export async function openStoredPdf(
     void file.close().catch(() => undefined);
     slot.release();
   };
-  const watch = () => {
+  const watch = (ms: number) => {
     clearTimeout(stall);
-    stall = setTimeout(() => end(new Error('The document was not read in time')), STORED_PDF_STALL_MS);
+    stall = setTimeout(() => end(new Error('The document was not read in time')), ms);
     stall.unref?.();
   };
 
@@ -123,7 +134,7 @@ export async function openStoredPdf(
       },
       async pull() {
         if (ended) return;
-        watch();
+        watch(STORED_PDF_STALL_MS);
         try {
           const want = Math.min(STORED_PDF_CHUNK_BYTES, size - at);
           const buffer = Buffer.allocUnsafe(want);
@@ -154,6 +165,6 @@ export async function openStoredPdf(
   );
   // Out of time (read-gate.ts) or released by the caller: the stream ends with it.
   slot.onRelease(() => end(new Error('The document was not read in time')));
-  watch();
+  watch(STORED_PDF_FIRST_READ_MS);
   return { size, stream, discard: () => end(new Error('The document was not sent')) };
 }

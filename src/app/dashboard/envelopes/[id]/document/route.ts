@@ -3,8 +3,10 @@ import { getSession } from '@/lib/auth/session';
 import { getEnvelopeForOwner } from '@/lib/envelopes/service';
 import {
   documentRefusalResponse,
+  isHeadRequest,
   serveCanonicalDocument,
   serveStoredPdf,
+  storedPdfHeadResponse,
   storedPdfResponse,
 } from '@/lib/documents/serve';
 import { prisma } from '@/lib/prisma';
@@ -27,9 +29,24 @@ import { checkRateLimit } from '@/lib/ratelimit';
  * and the process-wide limit on reads in flight, and the file is streamed
  * (documents/serve.ts).
  */
-export async function GET(
+export function GET(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  return respond(req, ctx, isHeadRequest(req));
+}
+
+/**
+ * HEAD: the same checks and headers, no file opened and no read slot taken,
+ * and for ?upload=1 nothing counted or recorded (nothing is downloaded).
+ * Without this export Next answers HEAD by running GET and dropping the body
+ * unread, which held a slot until the stream gave up waiting to be read.
+ */
+export function HEAD(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  return respond(req, ctx, true);
+}
+
+async function respond(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
+  head: boolean,
 ) {
   const session = await getSession();
   if (!session) return new NextResponse('Sign in required', { status: 401 });
@@ -37,7 +54,7 @@ export async function GET(
   const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
   const env = await getEnvelopeForOwner(ctx, id);
   if (!env) return new NextResponse('Not found', { status: 404 });
-  const reader = { key: `user:${session.user.id}` };
+  const reader = { key: `user:${session.user.id}`, signal: req.signal };
   const headers = { 'content-type': 'application/pdf', 'cache-control': 'private, max-age=60' };
 
   const wantsOriginal = req.nextUrl.searchParams.get('original') === '1';
@@ -48,6 +65,7 @@ export async function GET(
       include: { documentFile: true },
     });
     if (sealed) {
+      if (head) return storedPdfHeadResponse(headers);
       const served = await serveStoredPdf('sealed', sealed.documentFile.storagePath, reader);
       return served.ok ? storedPdfResponse(served.body, headers) : documentRefusalResponse(served);
     }
@@ -57,6 +75,7 @@ export async function GET(
   const itemIdx = Math.max(0, parseInt(req.nextUrl.searchParams.get('item') ?? '0', 10));
   const item = env.items[itemIdx] ?? env.items[0];
   if (!item) return new NextResponse('No document', { status: 404 });
+  if (head) return storedPdfHeadResponse(headers);
 
   if (!wantsUpload) {
     const served = await serveCanonicalDocument(item.documentFileId, reader);

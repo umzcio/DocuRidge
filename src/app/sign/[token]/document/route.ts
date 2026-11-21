@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { loadGatedSigningSession } from '@/lib/signing/session-gate';
-import { documentRefusalResponse, serveCanonicalDocument, storedPdfResponse } from '@/lib/documents/serve';
+import {
+  documentRefusalResponse,
+  isHeadRequest,
+  serveCanonicalDocument,
+  storedPdfHeadResponse,
+  storedPdfResponse,
+} from '@/lib/documents/serve';
 
 /**
  * Serve one of the envelope's PDFs for a signing session. Auth: signing token,
@@ -13,9 +19,23 @@ import { documentRefusalResponse, serveCanonicalDocument, storedPdfResponse } fr
  * held whole (documents/serve.ts).
  * Intentionally separate from the sender-facing sealed-PDF download route.
  */
-export async function GET(
+export function GET(req: NextRequest, ctx: { params: Promise<{ token: string }> }) {
+  return respond(req, ctx, isHeadRequest(req));
+}
+
+/**
+ * HEAD: the same checks and headers, no file opened and no read slot taken.
+ * Without this export Next answers HEAD by running GET and dropping the body
+ * unread, which held a slot until the stream gave up waiting to be read.
+ */
+export function HEAD(req: NextRequest, ctx: { params: Promise<{ token: string }> }) {
+  return respond(req, ctx, true);
+}
+
+async function respond(
   req: NextRequest,
   { params }: { params: Promise<{ token: string }> },
+  head: boolean,
 ) {
   const { token } = await params;
   const session = await loadGatedSigningSession(token);
@@ -27,10 +47,12 @@ export async function GET(
     ? session.envelope.items.find((i) => i.id === itemId)
     : session.envelope.items[0];
   if (!item) return new NextResponse('No document', { status: 404 });
-  const served = await serveCanonicalDocument(item.documentFileId, { key: `sign:${session.recipient.id}` });
-  if (!served.ok) return documentRefusalResponse(served);
-  return storedPdfResponse(served.body, {
-    'content-type': 'application/pdf',
-    'cache-control': 'private, max-age=60',
+  const headers = { 'content-type': 'application/pdf', 'cache-control': 'private, max-age=60' };
+  if (head) return storedPdfHeadResponse(headers);
+  const served = await serveCanonicalDocument(item.documentFileId, {
+    key: `sign:${session.recipient.id}`,
+    signal: req.signal,
   });
+  if (!served.ok) return documentRefusalResponse(served);
+  return storedPdfResponse(served.body, headers);
 }

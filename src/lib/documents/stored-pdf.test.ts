@@ -4,7 +4,13 @@ import { mkdtempSync, openSync, rmSync, writeFileSync, writeSync, closeSync, app
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { admitDocumentRead, documentReadsInFlight } from './read-gate';
-import { STORED_PDF_CHUNK_BYTES, STORED_PDF_STALL_MS, StoredPdfIntegrityError, openStoredPdf } from './stored-pdf';
+import {
+  STORED_PDF_CHUNK_BYTES,
+  STORED_PDF_FIRST_READ_MS,
+  STORED_PDF_STALL_MS,
+  StoredPdfIntegrityError,
+  openStoredPdf,
+} from './stored-pdf';
 
 const dir = mkdtempSync(join(tmpdir(), 'docuridge-stored-pdf-'));
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
@@ -155,6 +161,34 @@ describe('openStoredPdf', () => {
     b.discard();
     expect(discarded.released).toBe(true);
     expect((await readAll(b.stream)).error).toBeInstanceOf(Error);
+  });
+
+  it('a body nobody starts reading gives its slot back after the short first-read wait, not the mid-stream one', async () => {
+    const bytes = randomBytes(300_000);
+    const slot = await admitDocumentRead('k');
+    vi.useFakeTimers();
+    // What a dropped response is: a body that is never read and never cancelled.
+    const body = await openStoredPdf(fileOf(bytes), slot, { sha256: sha256(bytes) });
+    expect(STORED_PDF_FIRST_READ_MS).toBeLessThanOrEqual(STORED_PDF_STALL_MS / 4);
+    vi.advanceTimersByTime(STORED_PDF_FIRST_READ_MS - 1);
+    expect(slot.released).toBe(false);
+    vi.advanceTimersByTime(1);
+    vi.useRealTimers();
+    expect(slot.released).toBe(true);
+    await expect(body.stream.getReader().read()).rejects.toThrow('not read in time');
+  });
+
+  it('a consumer that started reading has the longer wait between chunks', async () => {
+    const bytes = randomBytes(300_000);
+    const slot = await admitDocumentRead('k');
+    vi.useFakeTimers();
+    const body = await openStoredPdf(fileOf(bytes), slot, { sha256: sha256(bytes) });
+    const reader = body.stream.getReader();
+    await reader.read();
+    vi.advanceTimersByTime(STORED_PDF_STALL_MS - 1);
+    expect(slot.released).toBe(false);
+    vi.useRealTimers();
+    await reader.cancel();
   });
 
   it('a consumer that stops reading loses the stream and its slot', async () => {

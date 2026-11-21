@@ -1,0 +1,82 @@
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { NextRequest } from 'next/server';
+
+/** The sender's sealed download: streamed through the read limits and recorded; HEAD does neither. */
+
+const sealedDir = mkdtempSync(join(tmpdir(), 'docuridge-sealed-download-'));
+const state = vi.hoisted(() => ({
+  env: null as Record<string, unknown> | null,
+  audit: [] as unknown[],
+  limited: [] as Array<[string, string]>,
+}));
+vi.mock('@/lib/prisma', () => ({ prisma: { envelope: { findFirst: async () => state.env } } }));
+vi.mock('@/lib/env', () => ({ getEnv: () => ({ SEALED_DIR: sealedDir, UPLOADS_DIR: sealedDir }) }));
+vi.mock('@/lib/auth/session', () => ({
+  getSession: async () => ({ user: { id: 'u1' }, orgId: 'orgr', role: 'ADMIN' }),
+}));
+vi.mock('@/lib/request-origin', () => ({ redirectTo: () => new Response(null, { status: 307 }) }));
+vi.mock('@/lib/ratelimit', () => ({
+  checkRateLimit: async (key: string, action: string) => {
+    state.limited.push([key, action]);
+    return { allowed: true, count: 1, limit: 0, retryAfterSeconds: 60 };
+  },
+}));
+vi.mock('@/lib/audit/envelope', () => ({
+  recordEnvelopeEvent: async (e: unknown) => {
+    state.audit.push(e);
+  },
+}));
+vi.mock('@/lib/logger', () => ({ childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) }));
+
+const { GET, HEAD } = await import('./route');
+const { documentReadsInFlight } = await import('@/lib/documents/read-gate');
+
+const sealed = randomBytes(200_000);
+writeFileSync(join(sealedDir, 'e1.pdf'), sealed);
+const params = { params: Promise.resolve({ id: 'e1' }) };
+const request = (method = 'GET') => new NextRequest('http://localhost/dashboard/envelopes/e1/sealed', { method });
+
+beforeEach(() => {
+  state.env = { id: 'e1', orgId: 'orgr', createdById: 'u1', title: 'Lease 2026', sealed: { documentFile: { storagePath: 'e1.pdf' } } };
+  state.audit.length = 0;
+  state.limited.length = 0;
+});
+afterEach(() => expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 }));
+afterAll(() => rmSync(sealedDir, { recursive: true, force: true }));
+
+describe('GET /dashboard/envelopes/[id]/sealed', () => {
+  it('streams the sealed file, counted per user, and records the download', async () => {
+    const res = await GET(request(), params);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-length')).toBe(String(sealed.byteLength));
+    expect(res.headers.get('content-disposition')).toBe('attachment; filename="Lease_2026.signed.pdf"');
+    expect(Buffer.from(await res.arrayBuffer()).equals(sealed)).toBe(true);
+    expect(state.limited).toEqual([['doc:user:u1', 'document_read']]);
+    expect(state.audit).toEqual([expect.objectContaining({ envelopeId: 'e1', type: 'envelope.downloaded' })]);
+  });
+
+  it('HEAD answers with the headers alone: no file opened, no slot, nothing counted, no download recorded', async () => {
+    const responses = await Promise.all(Array.from({ length: 40 }, () => HEAD(request('HEAD'), params)));
+    for (const res of responses) {
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-disposition')).toBe('attachment; filename="Lease_2026.signed.pdf"');
+      expect(res.body).toBeNull();
+    }
+    expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 });
+    expect(state.limited).toEqual([]);
+    expect(state.audit).toEqual([]);
+    // GET handed a HEAD request does the same.
+    expect((await GET(request('HEAD'), params)).body).toBeNull();
+    expect(state.audit).toEqual([]);
+  });
+
+  it('HEAD and GET answer 404 alike for an envelope with no sealed file', async () => {
+    state.env = null;
+    expect((await GET(request(), params)).status).toBe(404);
+    expect((await HEAD(request('HEAD'), params)).status).toBe(404);
+  });
+});

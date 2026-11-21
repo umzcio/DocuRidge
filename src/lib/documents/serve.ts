@@ -46,6 +46,12 @@ const log = childLogger({ module: 'documents-serve' });
 export interface DocumentReader {
   key: string;
   limited?: boolean;
+  /**
+   * The request's abort signal: when the client goes away, before or while
+   * the response is sent, the open file and its read slot are given back at
+   * once rather than when the stream gives up waiting to be read.
+   */
+  signal?: AbortSignal;
 }
 
 /** Why a stored PDF is not served: 409 cannot be shown, 429 over the caller's limit, 503 busy. */
@@ -99,12 +105,23 @@ async function admitted<T extends { body: StoredPdfBody }>(
     if (!(err instanceof DocumentReadBusyError)) throw err;
     return { ok: false, status: 503, retryAfterSeconds: CANONICAL_RETRY_AFTER_SECONDS };
   }
+  let opened: T;
   try {
-    return { ok: true, ...(await open(slot)) };
+    opened = await open(slot);
   } catch (err) {
     slot.release();
     throw err;
   }
+  const signal = reader.signal;
+  if (signal) {
+    const gone = () => opened.body.discard();
+    if (signal.aborted) gone();
+    else {
+      signal.addEventListener('abort', gone, { once: true });
+      slot.onRelease(() => signal.removeEventListener('abort', gone));
+    }
+  }
+  return { ok: true, ...opened };
 }
 
 /**
@@ -189,6 +206,24 @@ export async function documentsUnavailableMessage(documentFileIds: readonly stri
     }
   }
   return null;
+}
+
+/**
+ * Whether the request is a HEAD. Each route exports its own HEAD handler;
+ * this also covers a GET handler that is handed one.
+ */
+export function isHeadRequest(req: Request): boolean {
+  return req.method.toUpperCase() === 'HEAD';
+}
+
+/**
+ * The answer to a HEAD for a stored PDF the caller may read: the headers a
+ * GET would carry, without its length. Nothing is opened, hashed or made for
+ * it, and it takes no read slot and counts against no read limit, so it does
+ * not say whether the file can be served right now.
+ */
+export function storedPdfHeadResponse(headers: Record<string, string>): Response {
+  return new Response(null, { status: 200, headers });
 }
 
 /** The 200 response that streams `body`, with its length declared. */

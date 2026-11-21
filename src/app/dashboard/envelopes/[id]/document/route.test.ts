@@ -60,7 +60,7 @@ vi.mock('@/lib/audit/envelope', () => ({
   },
 }));
 
-const { GET } = await import('./route');
+const { GET, HEAD } = await import('./route');
 const { documentReadsInFlight } = await import('@/lib/documents/read-gate');
 
 const UNAVAILABLE = "This document can't be shown right now. Contact the sender.";
@@ -219,5 +219,40 @@ describe('GET /dashboard/envelopes/[id]/document', () => {
     state.env = envelopeOf('df1');
     state.auditFails = true;
     await expect(get('?upload=1')).rejects.toThrow('audit chain unavailable');
+  });
+
+  it.each(['', '?original=1', '?upload=1'])(
+    "HEAD for '%s' answers with the headers alone: no slot, no limit counted, no download recorded",
+    async (query) => {
+      const drawn = await PDFDocument.create();
+      drawn.addPage([200, 200]).drawText('head');
+      seedLegacyDocument(state.rows, uploadsDir, 'df1', await drawn.save());
+      state.env = envelopeOf('df1');
+      writeFileSync(join(sealedDir, 'sealed.pdf'), 'sealed');
+      state.sealed = { documentFile: { storagePath: 'sealed.pdf' } };
+
+      const head = () =>
+        HEAD(new NextRequest(`http://localhost/dashboard/envelopes/e1/document${query}`, { method: 'HEAD' }), {
+          params: Promise.resolve({ id: 'e1' }),
+        });
+      const responses = await Promise.all(Array.from({ length: 40 }, head));
+      for (const res of responses) {
+        expect(res.status).toBe(200);
+        expect(res.headers.get('content-type')).toBe('application/pdf');
+        expect(res.body).toBeNull();
+      }
+      expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 });
+      expect(state.limited).toEqual([]);
+      expect(state.rateLimitKeys).toEqual([]);
+      expect(state.audit).toEqual([]);
+      expect(state.rows.get('df1')!.canonicalSha256).toBeNull();
+    },
+  );
+
+  it('HEAD for an envelope that is not the user\'s answers 404', async () => {
+    const res = await HEAD(new NextRequest('http://localhost/dashboard/envelopes/e1/document', { method: 'HEAD' }), {
+      params: Promise.resolve({ id: 'e1' }),
+    });
+    expect(res.status).toBe(404);
   });
 });
