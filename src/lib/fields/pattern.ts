@@ -1,16 +1,19 @@
 /**
  * Sender-written field validation patterns run against recipient input, so a
  * pattern that backtracks catastrophically (`^(a+)+$`) could stall the single
- * Node process. Patterns are screened when a sender saves them, and every
- * evaluation is time-bounded on the server (see pattern-server.ts) because
- * patterns stored before this check existed are never re-screened.
+ * Node process. Patterns are screened when a sender saves them, and none is
+ * ever run on a thread that serves anything else: the server runs a
+ * submission's patterns in a worker inside one time budget (see
+ * pattern-server.ts) and the signing page in a Web Worker it can end (see
+ * pattern-client.ts), because patterns stored before this check existed are
+ * never re-screened and the screen itself passes slow ones.
  *
  * The screen is a conservative star-height check: a group repeated by `*`,
  * `+` or `{n,m}` may not itself contain a repeat or an alternation, and
  * backreferences are refused. It has false positives (`([a-z]+\.)+` is
  * refused) but no false negatives for exponential backtracking. Polynomial
- * blow-ups such as `\d*\d*\d*x` pass it; the server-side time bound and the
- * value length cap handle those.
+ * blow-ups such as `\d*\d*\d*x` pass it; the time bounds where patterns run
+ * and the value length cap handle those.
  *
  * Client-safe: no Node imports.
  */

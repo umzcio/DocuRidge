@@ -23,6 +23,7 @@ import {
 import { isSingleLineText, isStorableText, UNSUPPORTED_TEXT_MESSAGE } from '@/lib/storable-text';
 import { documentsUnavailableMessage } from '@/lib/documents/serve';
 import { CANONICAL_UNAVAILABLE_MESSAGE } from '@/lib/documents/messages';
+import { FOREIGN_FIELD_VALUES_MESSAGE, submittedKeysAreOwnFields } from '@/lib/envelopes/field-caps';
 
 const log = childLogger({ action: 'signing-ceremony' });
 
@@ -177,6 +178,15 @@ export async function submitSigningAction(
   if (!session.ok) return { ok: false, error: sessionError(session.reason) };
   if (!session.recipient.consentGivenAt) {
     return { ok: false, error: 'Please give consent before signing.' };
+  }
+
+  // The record's keys are the client's: before any work per key, hold them to
+  // this recipient's own fields (completeRecipientSigning checks again).
+  const ownFieldIds = new Set(
+    session.envelope.fields.filter((f) => f.recipientId === session.recipient.id).map((f) => f.id),
+  );
+  if (!submittedKeysAreOwnFields(parsed.fieldValues, ownFieldIds)) {
+    return { ok: false, error: FOREIGN_FIELD_VALUES_MESSAGE };
   }
 
   // DRAWING values ride in the untyped `fieldValues` record, so per-field

@@ -115,6 +115,24 @@ describe('create-and-send validation before persistence', () => {
     expect(mocks.createDraft).not.toHaveBeenCalled();
   });
 
+  it('rejects more than 200 patterned fields for one recipient before creating a draft', async () => {
+    const patterned = (n: number) => Array.from({ length: n }, (_, i) => ({
+      ...field, id: `f${i}`, type: 'TEXT', page: (i % 2) + 1, pattern: '^\\d{5}$',
+    }));
+    const documents = JSON.stringify([{ clientId: 'document', filename: 'test.pdf', pageCount: 2, order: 1, canonicalSha256: REVIEWED }]);
+    const over = submission({ fields: patterned(201) });
+    over.set('documents', documents);
+    await expect(createAndSendEnvelopeAction({ ok: false }, over)).resolves.toEqual({
+      ok: false,
+      error: 'A recipient can have at most 200 fields with a validation pattern.',
+    });
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+
+    const atCap = submission({ fields: patterned(200).map((f) => ({ ...f, page: 1 })) });
+    await expect(createAndSendEnvelopeAction({ ok: false }, atCap)).rejects.toThrow('REDIRECT:');
+    expect(mocks.createDraft).toHaveBeenCalledOnce();
+  });
+
   it('rejects an off-page field before uploading any document', async () => {
     const result = await createAndSendEnvelopeAction({ ok: false }, submission({ fields: [{ ...field, x: 0.95 }] }));
     expect(result.error).toMatch(/page bounds/i);

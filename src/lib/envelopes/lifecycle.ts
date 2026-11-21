@@ -43,9 +43,16 @@ import {
 } from '../signing/signature-image';
 import { PdfWorkerError, pdfSealJobTimeoutMs, pdfWorkerQueueMs } from '../pdf-worker/runner';
 import { EnvelopeNotSealableError, assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
-import { FieldCapError, assertFieldCaps } from './field-caps';
+import {
+  FOREIGN_FIELD_VALUES_MESSAGE,
+  FieldCapError,
+  assertFieldCaps,
+  assertPatternFieldCap,
+  fieldMetaPattern,
+  submittedKeysAreOwnFields,
+} from './field-caps';
 import { MAX_FIELD_VALUE_LENGTH } from '../fields/pattern';
-import { testFieldPattern } from '../fields/pattern-server';
+import { evaluateFieldPatterns, type FieldPatternJob } from '../fields/pattern-server';
 import { UNSUPPORTED_TEXT_MESSAGE, isSingleLineText, toDrawableText } from '../storable-text';
 import { VOID_REASON_MAX, VOID_REASON_TOO_LONG_MESSAGE } from './void-reason';
 import { AttachmentValidationError, getAttachmentUploadCap, removeAttachmentFile } from '../storage';
@@ -189,6 +196,7 @@ export async function sendEnvelope(args: {
   });
   // Fields can also arrive by template or API instance, which skip `addField`.
   assertFieldCaps(env.fields.map((f) => ({ document: f.envelopeItemId, page: f.page })));
+  assertPatternFieldCap(env.fields.map((f) => ({ recipient: f.recipientId, pattern: fieldMetaPattern(f.meta) })));
 
   const initialRecipients =
     env.routingMode === 'PARALLEL'
@@ -1042,7 +1050,7 @@ export async function completeRecipientSigning(args: {
         select: {
           fields: {
             where: { recipientId: args.recipientId },
-            select: { id: true, recipientId: true, type: true, required: true, value: true, defaultValue: true, meta: true },
+            select: { id: true, recipientId: true, type: true, page: true, required: true, value: true, defaultValue: true, meta: true },
           },
         },
       },
@@ -1055,9 +1063,16 @@ export async function completeRecipientSigning(args: {
   // Persist field values and the signature.
   const fields = recipient.envelope.fields.filter((f) => f.recipientId === recipient.id);
 
+  // Values only for this recipient's own fields, and so no more of them than
+  // it has fields: refused before any work is done per submitted key.
+  const typeById = new Map(fields.map((f) => [f.id, f.type]));
+  if (!submittedKeysAreOwnFields(args.fieldValues, new Set(typeById.keys()))) {
+    throw new Error(FOREIGN_FIELD_VALUES_MESSAGE);
+  }
+
   // DRAWING values are image data URLs, size-checked by the submit action.
   for (const [fieldId, v] of Object.entries(args.fieldValues)) {
-    if (fields.some((f) => f.id === fieldId && f.type === 'DRAWING')) continue;
+    if (typeById.get(fieldId) === 'DRAWING') continue;
     if (v.length > MAX_FIELD_VALUE_LENGTH) throw new Error('A field value is too long.');
   }
 
@@ -1066,7 +1081,7 @@ export async function completeRecipientSigning(args: {
   // keeps its line breaks, as LF; any other control character is refused
   // here, before anything is stored, rather than failing the seal later.
   for (const [fieldId, v] of Object.entries(args.fieldValues)) {
-    const type = fields.find((f) => f.id === fieldId)?.type;
+    const type = typeById.get(fieldId);
     if (type === 'DRAWING') continue;
     const text = toDrawableText(v, { multiline: type === 'ADDRESS' });
     if (text === null) throw new Error(UNSUPPORTED_TEXT_MESSAGE);
@@ -1295,12 +1310,19 @@ export async function completeRecipientSigning(args: {
   // Reject sender-locked read-only fields whose value differs from the
   // configured default. Reject values that exceed charLimit / fail pattern /
   // exceed numeric min/max. These mirror the ValueModal client checks.
-  for (const f of fields) {
-    if (!isVisible(f)) continue; // hidden → enforcement irrelevant
+  //
+  // A sender's pattern is never run on this thread. Each field's pattern is
+  // queued where it used to run, and the queue is checked afterwards in a
+  // worker, inside one time budget for the submission (pattern-server.ts).
+  // The first failure in field order is still the one reported: the queue
+  // stops at the first field another check refuses.
+  const patternJobs: Array<FieldPatternJob & { field: (typeof fields)[number]; message?: string }> = [];
+  const checkFieldProperties = (f: (typeof fields)[number]): void => {
+    if (!isVisible(f)) return; // hidden → enforcement irrelevant
     const v = args.fieldValues[f.id];
-    if (v === undefined || v === '') continue;
+    if (v === undefined || v === '') return;
     const meta = (f.meta && typeof f.meta === 'object' ? f.meta : {}) as {
-      readOnly?: boolean; charLimit?: number; pattern?: string;
+      readOnly?: boolean; charLimit?: number;
       patternMessage?: string; min?: number; max?: number;
       options?: string[];
     };
@@ -1328,19 +1350,56 @@ export async function completeRecipientSigning(args: {
         throw new Error(`Field "${f.type}" exceeds maximum ${meta.max}`);
       }
     }
-    if (meta.pattern && f.type !== 'DRAWING') {
-      // An uncompilable sender pattern is accepted rather than blocking the
-      // recipient; one that exhausts its time budget is a validation failure.
-      const result = testFieldPattern(meta.pattern, v);
-      if (result === 'mismatch') {
-        throw new Error(meta.patternMessage || `Field "${f.type}" does not match required format`);
-      }
-      if (result === 'timeout') {
-        log.warn({ envelopeId: args.envelopeId, fieldId: f.id }, 'field pattern evaluation timed out');
-        throw new Error(`Field "${f.type}" could not be checked against its required format`);
-      }
+    const pattern = fieldMetaPattern(f.meta);
+    if (pattern && f.type !== 'DRAWING') {
+      patternJobs.push({
+        pattern,
+        value: v,
+        field: f,
+        message: typeof meta.patternMessage === 'string' ? meta.patternMessage : undefined,
+      });
     }
+  };
+  let propertyError: unknown;
+  try {
+    for (const f of fields) checkFieldProperties(f);
+  } catch (err) {
+    propertyError = err;
   }
+  // A pattern that cannot be checked refuses the submission; it is not waved
+  // through, or a signer could dodge a sender's format rule with a value
+  // chosen to be slow. Nothing is stored and the link stays good. The signer
+  // is told it is the sender's rule and, where one pattern is to blame, which
+  // field; the log line names the envelope and field for the operator.
+  const patterns = await evaluateFieldPatterns(patternJobs.map(({ pattern, value }) => ({ pattern, value })));
+  if (patterns.status === 'mismatch') {
+    const job = patternJobs[patterns.index]!;
+    throw new Error(job.message || `Field "${job.field.type}" does not match required format`);
+  }
+  if (patterns.status === 'timeout') {
+    const { field } = patternJobs[patterns.index]!;
+    log.warn({ envelopeId: args.envelopeId, fieldId: field.id }, 'field pattern evaluation timed out');
+    throw new Error(
+      `Field "${field.type}" on page ${field.page} could not be checked against its required format: the sender's format rule takes too long on this value. Try a different value, or ask the sender to correct the rule.`,
+    );
+  }
+  if (patterns.status === 'budget') {
+    log.warn(
+      { envelopeId: args.envelopeId, recipientId: recipient.id, patternedFields: patternJobs.length },
+      'field pattern evaluation ran out of its budget for the submission',
+    );
+    throw new Error(
+      "Your entries could not be checked against the sender's format rules in the time allowed, so nothing was recorded. Ask the sender to simplify the format rules on this document's fields.",
+    );
+  }
+  if (patterns.status === 'busy') {
+    throw new Error('The server is busy checking other submissions. Nothing was recorded. Try again shortly.');
+  }
+  if (patterns.status === 'unavailable') {
+    log.error({ envelopeId: args.envelopeId, recipientId: recipient.id }, 'field pattern worker failed');
+    throw new Error("Your entries could not be checked against the sender's format rules. Nothing was recorded. Try again shortly.");
+  }
+  if (propertyError) throw propertyError;
 
   // The images this submission adds. On their own they can already be over
   // the byte budget; refuse that before reading what the envelope stores.

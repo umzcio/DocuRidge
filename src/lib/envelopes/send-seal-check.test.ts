@@ -204,6 +204,42 @@ describe('send refuses envelopes whose images would exceed the seal image budget
   });
 });
 
+describe('send and template use refuse a recipient with too many patterned fields', () => {
+  /** As a clone, a template or an older version could hold them: no save-time check ran. */
+  const patterned = (n: number) => Array.from({ length: n }, (_, i) => ({
+    id: `f${i}`, recipientId: 'r1', required: true, envelopeItemId: 'item0', page: (i % 2) + 1,
+    meta: { pattern: '^\\d{5}$' },
+  }));
+
+  it('refuses to send 201 patterned fields for one recipient, and sends nothing', async () => {
+    vi.stubEnv('PDF_MAX_PAGES', '2000');
+    mocks.envelope = envelopeWith(['org1/eleven.pdf'], { fields: patterned(201) });
+
+    const err = await sendEnvelope({ ctx, envelopeId: 'env1' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(FieldCapError);
+    expect((err as Error).message).toBe('A recipient can have at most 200 fields with a validation pattern.');
+    expect(mocks.commit).not.toHaveBeenCalled();
+    expect(mocks.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('does not refuse 200 of them for that reason', async () => {
+    vi.stubEnv('PDF_MAX_PAGES', '2000');
+    mocks.envelope = envelopeWith(['org1/eleven.pdf'], { fields: patterned(200) });
+
+    const err = await sendEnvelope({ ctx, envelopeId: 'env1' }).catch((e: unknown) => e);
+    expect(err).not.toBeInstanceOf(FieldCapError);
+  });
+
+  it('refuses to instantiate such a template, before creating the envelope', async () => {
+    vi.stubEnv('PDF_MAX_PAGES', '2000');
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], { type: 'TEMPLATE', recipients: [], fields: patterned(201) });
+
+    await expect(instantiateTemplate({ ctx, templateId: 'env1', roleMappings: {} }))
+      .rejects.toThrow('A recipient can have at most 200 fields with a validation pattern.');
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+});
+
 describe('send checks fields against the canonical page count, and records what was sent', () => {
   it('refuses a field on a page the document does not have, though the item row claims it', async () => {
     // A clone or template instance whose item row says 5 pages; the document has 1.

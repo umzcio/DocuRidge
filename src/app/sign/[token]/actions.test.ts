@@ -283,3 +283,48 @@ describe('submitSigningAction refuses while a document cannot be shown', () => {
     expect(mocks.completeRecipientSigning).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("submitSigningAction holds the posted values to the recipient's own fields", () => {
+  const submit = (fieldValues: Record<string, string>) =>
+    submitSigningAction({ ok: false }, form({ token: 't', fieldValues: JSON.stringify(fieldValues), typedSignature: 'Alice' }));
+  const refusal = {
+    ok: false,
+    error: 'This submission holds values for fields that are not yours to fill. Reload the page and try again.',
+  };
+
+  beforeEach(() => {
+    mocks.loadSigningSession.mockResolvedValue({
+      ok: true,
+      envelope: {
+        id: 'env1',
+        fields: [
+          { id: 'mine', type: 'TEXT', recipientId: 'r1' },
+          { id: 'theirs', type: 'DRAWING', recipientId: 'r2' },
+        ],
+        items: [{ id: 'i1', documentFileId: 'df1' }],
+      },
+      recipient: { id: 'r1', email: 'alice@example.com', name: 'Alice', consentGivenAt: new Date() },
+      jti: 'j1',
+    });
+    mocks.ensureCanonicalDocument.mockImplementation(async (id: string) => ({ documentFileId: id }));
+    mocks.completeRecipientSigning.mockResolvedValue({ envelopeStatus: 'IN_PROGRESS' });
+  });
+
+  it("refuses a value for another recipient's field or for no field, before anything else", async () => {
+    expect(await submit({ mine: 'x', theirs: 'data:image/png;base64,AAAA' })).toEqual(refusal);
+    expect(await submit({ nothing: 'x' })).toEqual(refusal);
+    expect(mocks.ensureCanonicalDocument).not.toHaveBeenCalled();
+    expect(mocks.completeRecipientSigning).not.toHaveBeenCalled();
+  });
+
+  it('refuses more keys than the recipient has fields', async () => {
+    const many = Object.fromEntries(Array.from({ length: 100_000 }, (_, i) => [`k${i}`, '']));
+    expect(await submit(many)).toEqual(refusal);
+    expect(mocks.completeRecipientSigning).not.toHaveBeenCalled();
+  });
+
+  it("passes the recipient's own values on", async () => {
+    expect(await submit({ mine: 'x' })).toMatchObject({ ok: true });
+    expect(mocks.completeRecipientSigning).toHaveBeenCalledWith(expect.objectContaining({ fieldValues: { mine: 'x' } }));
+  });
+});

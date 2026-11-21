@@ -1,3 +1,4 @@
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -26,7 +27,7 @@ import { MAX_FIELD_VALUE_LENGTH } from '../fields/pattern';
 
 function textField(meta: Record<string, unknown>) {
   return {
-    id: 'f1', recipientId: 'r1', type: 'TEXT', required: false, value: null,
+    id: 'f1', recipientId: 'r1', type: 'TEXT', page: 1, required: false, value: null,
     defaultValue: null, meta,
   };
 }
@@ -71,12 +72,76 @@ describe('completeRecipientSigning field validation', () => {
     expect(mocks.transaction).not.toHaveBeenCalled();
   });
 
-  it('caps values posted for fields the recipient does not own', async () => {
+  it('refuses values posted for fields the recipient does not own', async () => {
     withFields([textField({})]);
-    await expect(completeRecipientSigning({
-      ...base,
-      fieldValues: { other: 'a'.repeat(MAX_FIELD_VALUE_LENGTH + 1) },
-    })).rejects.toThrow(/too long/i);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { other: 'x' } }))
+      .rejects.toThrow(/not yours to fill/i);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: 'x', other: 'x' } }))
+      .rejects.toThrow(/not yours to fill/i);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it('refuses a huge set of foreign keys without doing work per key', async () => {
+    withFields(Array.from({ length: 2000 }, (_, i) => ({ ...textField({}), id: `f${i}` })));
+    const fieldValues = Object.fromEntries(Array.from({ length: 200_000 }, (_, i) => [`k${i}`, 'x']));
+    const started = performance.now();
+    await expect(completeRecipientSigning({ ...base, fieldValues })).rejects.toThrow(/not yours to fill/i);
+    // 200,000 keys against 2,000 fields was 400 million comparisons, twice.
+    expect(performance.now() - started).toBeLessThan(200);
+  });
+
+  // Passes the save-time screen; against this value it backtracks for tens
+  // of milliseconds, inside the per-pattern limit on most hosts, and matches.
+  const slowPattern = '^\\d*\\d*\\d*y|x$';
+  const slowValue = `${'1'.repeat(300)}x`;
+
+  it('bounds a submission against the most patterned fields an envelope can hold, each slow, and keeps serving', async () => {
+    const fields = Array.from({ length: 2000 }, (_, i) => ({ ...textField({ pattern: slowPattern }), id: `f${i}` }));
+    withFields(fields);
+    const fieldValues = Object.fromEntries(fields.map((f) => [f.id, slowValue]));
+    const loop = monitorEventLoopDelay({ resolution: 5 });
+    loop.enable();
+    const started = performance.now();
+    await expect(completeRecipientSigning({ ...base, fieldValues })).rejects.toThrow(/could not be checked/i);
+    const elapsed = performance.now() - started;
+    loop.disable();
+    expect(elapsed).toBeLessThan(2000);
+    // Other requests kept being served: this thread was never held.
+    expect(loop.max / 1e6).toBeLessThan(150);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  }, 300_000);
+
+  it('tells the signer which field one slow pattern is on, and that the rule is the sender\'s', async () => {
+    withFields([
+      { ...textField({ pattern: '^a+$' }), id: 'f0' },
+      { ...textField({ pattern: '^(a+)+$' }), id: 'f1', page: 3 },
+    ]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f0: 'aaa', f1: `${'a'.repeat(40)}!` } }))
+      .rejects.toThrow(/^Field "TEXT" on page 3 could not be checked against its required format: the sender's format rule/);
+  });
+
+  it('accepts 2,000 fields with ordinary patterns', async () => {
+    const fields = Array.from({ length: 2000 }, (_, i) => ({ ...textField({ pattern: '^\\d{5}(-\\d{4})?$' }), id: `f${i}` }));
+    withFields(fields);
+    await expect(completeRecipientSigning({ ...base, fieldValues: Object.fromEntries(fields.map((f) => [f.id, '59812-0001'])) }))
+      .rejects.toThrow('reached persistence');
+  });
+
+  it('still reports the first failing field in field order, pattern or not', async () => {
+    const zip = { ...textField({ pattern: '^\\d{5}$', patternMessage: 'Enter a ZIP code.' }), id: 'f0' };
+    const short = { ...textField({ charLimit: 3 }), id: 'f1' };
+    withFields([zip, short]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f0: 'abc', f1: 'toolong' } }))
+      .rejects.toThrow('Enter a ZIP code.');
+    withFields([{ ...short, id: 'f0' }, { ...zip, id: 'f1' }]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f0: 'toolong', f1: 'abc' } }))
+      .rejects.toThrow(/exceeds character limit/);
+  });
+
+  it('accepts a pattern that does not compile rather than blocking the recipient', async () => {
+    withFields([textField({ pattern: '^(a' })]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: 'anything' } }))
+      .rejects.toThrow('reached persistence');
   });
 
   it('lets a valid value through to persistence', async () => {

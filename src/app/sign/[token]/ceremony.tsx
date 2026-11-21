@@ -24,6 +24,7 @@ import {
 } from '@/components/ui/dialog';
 import { SIGNATURE_FONTS, DEFAULT_SIGNATURE_FONT, fontByKey, type SignatureFontKey } from '@/lib/signature-fonts';
 import { isSafeFieldPattern, MAX_FIELD_VALUE_LENGTH } from '@/lib/fields/pattern';
+import { checkPatternOffThread, type ClientPatternResult } from '@/lib/fields/pattern-client';
 
 interface FieldDef {
   id: string;
@@ -1682,6 +1683,24 @@ function ValueModal({
     field.type === 'EMAIL'  ? 'email'  : 'text';
   const isMultiline = field.type === 'ADDRESS';
   const limit = field.charLimit;
+  // The sender's pattern is checked in a worker with a time limit, never on
+  // this thread: one that backtracks badly would freeze the page as the
+  // signer types. The answer belongs to the value it was asked for; until it
+  // arrives Save waits, and a check that cannot answer leaves the value to
+  // the server, which checks every value again at submission.
+  const pattern = field.pattern;
+  const patternChecked =
+    !!pattern && !!v.trim() && isSafeFieldPattern(pattern) && v.length <= MAX_FIELD_VALUE_LENGTH;
+  const [patternAnswer, setPatternAnswer] = useState<{ value: string; result: ClientPatternResult } | null>(null);
+  useEffect(() => {
+    if (!pattern || !patternChecked) return;
+    let current = true;
+    const check = checkPatternOffThread(pattern, v);
+    void check.result.then((result) => { if (current) setPatternAnswer({ value: v, result }); });
+    return () => { current = false; check.cancel(); };
+  }, [pattern, patternChecked, v]);
+  const patternResult = patternChecked && patternAnswer?.value === v ? patternAnswer.result : null;
+  const patternPending = patternChecked && patternResult === null;
   const validationError = (() => {
     if (!v.trim()) return null; // emptiness handled by required gate, not here
     if (field.type === 'NUMBER') {
@@ -1690,22 +1709,19 @@ function ValueModal({
       if (field.min !== undefined && n < field.min) return `Must be at least ${field.min}.`;
       if (field.max !== undefined && n > field.max) return `Must be at most ${field.max}.`;
     }
-    if (field.pattern && isSafeFieldPattern(field.pattern) && v.length <= MAX_FIELD_VALUE_LENGTH) {
-      try {
-        if (!new RegExp(field.pattern).test(v)) {
-          return field.patternMessage || 'Value does not match the required format.';
-        }
-      } catch {
-        // sender-supplied bad regex — surface a generic message instead of crashing
-        return 'Field validation is misconfigured. Contact the sender.';
-      }
+    if (patternResult === 'mismatch') {
+      return field.patternMessage || 'Value does not match the required format.';
+    }
+    if (patternResult === 'invalid') {
+      // sender-supplied bad regex — surface a generic message instead of crashing
+      return 'Field validation is misconfigured. Contact the sender.';
     }
     return null;
   })();
   function onChange(next: string) {
     setV(limit ? next.slice(0, limit) : next);
   }
-  const canSave = (!field.required || v.trim().length > 0) && !validationError;
+  const canSave = (!field.required || v.trim().length > 0) && !validationError && !patternPending;
   return (
     <DialogContent className="max-w-[420px]" aria-describedby={undefined}>
       <DialogHeader>

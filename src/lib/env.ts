@@ -239,6 +239,8 @@ const Schema = z.object({
   SEAL_MAX_IMAGE_BYTES: z.coerce.number().int().positive().default(33554432),
   ENVELOPE_MAX_FIELDS: z.coerce.number().int().positive().default(2000),
   ENVELOPE_MAX_FIELDS_PER_PAGE: z.coerce.number().int().positive().default(200),
+  /** One recipient's fields with a validation pattern. Read directly by `src/lib/envelopes/field-caps.ts`. */
+  ENVELOPE_MAX_PATTERN_FIELDS_PER_RECIPIENT: z.coerce.number().int().positive().default(200),
   /**
    * The PDF worker (src/lib/pdf-worker/runner.ts): each PDF job runs in a
    * fresh child process with this V8 heap cap and wall-clock limit; at most

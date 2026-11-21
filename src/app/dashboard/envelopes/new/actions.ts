@@ -27,7 +27,7 @@ import { checkEmbeddableImage } from '@/lib/signing/signature-image';
 import { ACCESS_CODE_PATTERN } from '@/lib/access-code';
 import { hashAccessCode } from '@/lib/access-code-server';
 import { checkFieldPattern } from '@/lib/fields/pattern';
-import { FieldCapError, assertFieldCaps } from '@/lib/envelopes/field-caps';
+import { FieldCapError, assertFieldCaps, assertPatternFieldCap } from '@/lib/envelopes/field-caps';
 import { DOCUMENT_WORK_BUSY_MESSAGE, beginDocumentWork } from '@/lib/envelopes/document-work';
 import { EnvelopeNotSealableError, assertEnvelopeCostsSealable } from '@/lib/pdf/envelope-seal-check';
 import type { PdfSealCost } from '@/lib/pdf/seal-limits';
@@ -336,6 +336,7 @@ async function createAndSend(
   // Refuse an oversized field set before anything is created.
   try {
     assertFieldCaps(parsedFields.map((f) => ({ document: f.documentClientId, page: f.page })));
+    assertPatternFieldCap(parsedFields.map((f) => ({ recipient: f.recipientClientId, pattern: f.pattern })));
   } catch (err) {
     if (err instanceof FieldCapError) return { ok: false, error: err.message };
     throw err;

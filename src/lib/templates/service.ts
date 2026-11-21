@@ -4,7 +4,7 @@ import { authorize, type AuthnContext } from '../authz/can';
 import { recordEnvelopeEvent } from '../audit/envelope';
 import { childLogger } from '../logger';
 import { assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
-import { assertFieldCaps } from '../envelopes/field-caps';
+import { assertFieldCaps, assertPatternFieldCap, fieldMetaPattern } from '../envelopes/field-caps';
 
 const log = childLogger({ module: 'templates' });
 
@@ -150,6 +150,7 @@ export async function instantiateTemplate(args: {
   // (sendEnvelope checks again, from the stored costs).
   await assertEnvelopeItemsSealable(tpl.items);
   assertFieldCaps(tpl.fields.map((f) => ({ document: f.envelopeItemId, page: f.page })));
+  assertPatternFieldCap(tpl.fields.map((f) => ({ recipient: f.recipientId, pattern: fieldMetaPattern(f.meta) })));
 
   // Validate every role has a mapping.
   for (const r of tpl.recipients) {
