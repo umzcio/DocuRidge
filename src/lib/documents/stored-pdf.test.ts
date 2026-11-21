@@ -169,10 +169,44 @@ describe('openStoredPdf', () => {
     vi.useFakeTimers();
     // What a dropped response is: a body that is never read and never cancelled.
     const body = await openStoredPdf(fileOf(bytes), slot, { sha256: sha256(bytes) });
+    body.arm();
     expect(STORED_PDF_FIRST_READ_MS).toBeLessThanOrEqual(STORED_PDF_STALL_MS / 4);
     vi.advanceTimersByTime(STORED_PDF_FIRST_READ_MS - 1);
     expect(slot.released).toBe(false);
     vi.advanceTimersByTime(1);
+    vi.useRealTimers();
+    expect(slot.released).toBe(true);
+    await expect(body.stream.getReader().read()).rejects.toThrow('not read in time');
+  });
+
+  it.each([0, 6_000, 20_000])(
+    'the wait for the first read starts when the body is handed over, not when it was opened: %d ms of route work first',
+    async (routeWorkMs) => {
+      const bytes = randomBytes(300_000);
+      const slot = await admitDocumentRead('k');
+      vi.useFakeTimers();
+      const body = await openStoredPdf(fileOf(bytes), slot, { sha256: sha256(bytes) });
+      // The route's own work between opening the body and answering (once, an audit record
+      // waiting on the chain's lock): 5.2 s of it used to end the download with nothing sent.
+      vi.advanceTimersByTime(routeWorkMs);
+      expect(slot.released).toBe(false);
+      body.arm();
+      body.arm();
+      vi.advanceTimersByTime(STORED_PDF_FIRST_READ_MS - 1);
+      expect(slot.released).toBe(false);
+      vi.useRealTimers();
+      const { chunks, error } = await readAll(body.stream);
+      expect(error).toBeNull();
+      expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
+    },
+  );
+
+  it('a body never handed over is still ended, by its slot\'s own limit', async () => {
+    const bytes = randomBytes(300_000);
+    vi.useFakeTimers();
+    const slot = await admitDocumentRead('k');
+    const body = await openStoredPdf(fileOf(bytes), slot, { sha256: sha256(bytes) });
+    vi.advanceTimersByTime(2 * 60_000);
     vi.useRealTimers();
     expect(slot.released).toBe(true);
     await expect(body.stream.getReader().read()).rejects.toThrow('not read in time');

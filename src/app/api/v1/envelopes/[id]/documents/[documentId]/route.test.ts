@@ -36,8 +36,11 @@ vi.mock('@/lib/authz/can', () => ({
 }));
 /** What recording the download throws, if anything. */
 const auditFailure = vi.hoisted(() => ({ error: null as Error | null }));
+/** Work the audit record does before it returns (a wait on the chain's lock, say), run inside the mock. */
+const slowAudit = vi.hoisted(() => ({ run: null as null | (() => Promise<void>) }));
 vi.mock('@/lib/audit/envelope', () => ({
   recordEnvelopeEvent: async (e: unknown) => {
+    if (slowAudit.run) await slowAudit.run();
     if (auditFailure.error) throw auditFailure.error;
     state.audit.push(e);
   },
@@ -126,7 +129,7 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
   });
 
   it.each(['', '?original=1'])(
-    "a download of '%s' past the process-wide limit answers 503 with Retry-After and records nothing",
+    "a download of '%s' past the process-wide limit answers 503 with Retry-After, holding nothing",
     async (query) => {
       process.env.DOCUMENT_READ_CONCURRENCY = '1';
       process.env.DOCUMENT_READ_QUEUE_MS = '30';
@@ -139,7 +142,9 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
       expect(res.status).toBe(503);
       expect(res.headers.get('retry-after')).toBe('30');
       expect(await res.json()).toEqual({ error: UNAVAILABLE });
-      expect(state.audit).toHaveLength(1);
+      // The download is recorded before a slot is asked for (so that no slot waits on the audit
+      // chain): the refused attempt is on record, as an attempt cut off partway would be.
+      expect(state.audit).toHaveLength(2);
 
       // The first download's stream holds the slot until it has been read.
       expect(held.headers.get('content-length')).toBe(String((await held.arrayBuffer()).byteLength));
@@ -186,4 +191,34 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
     auditFailure.error = new Error('audit chain unavailable');
     await expect(get()).rejects.toThrow('audit chain unavailable');
   });
+
+  it.each([0, 6_000, 20_000])(
+    'holds no read slot and no open file while the download is recorded: %d ms of audit work, then the whole file',
+    async (auditMs) => {
+      const original = await generatedTextFormPdf({ text: 'Slow' });
+      seedLegacyDocument(state.rows, uploadsDir, 'dfs', original);
+      state.env = envelopeOf('dfs');
+      const download = () => get('?original=1');
+      // setTimeout only: the file reads behind the response stay real.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const during: Array<{ active: number; waiting: number }> = [];
+      slowAudit.run = async () => {
+        during.push(documentReadsInFlight());
+        // Every timer due in that time fires, a first-read timer on an open body among them.
+        await vi.advanceTimersByTimeAsync(auditMs);
+        during.push(documentReadsInFlight());
+      };
+      try {
+        const res = await download();
+        expect(res.status).toBe(200);
+        expect(during).toEqual([{ active: 0, waiting: 0 }, { active: 0, waiting: 0 }]);
+        // Recorded, and delivered whole: 5.2 s of this work used to end it with nothing sent.
+        expect((await res.arrayBuffer()).byteLength).toBe(original.byteLength);
+        expect(state.audit).toHaveLength(1);
+      } finally {
+        slowAudit.run = null;
+        vi.useRealTimers();
+      }
+    },
+  );
 });

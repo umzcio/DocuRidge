@@ -12,7 +12,7 @@
  *
  * The body holds its read slot (read-gate.ts) until it has been read to the
  * end, cancelled or discarded. A consumer that never starts reading loses
- * it after STORED_PDF_FIRST_READ_MS, one that stops reading after
+ * it STORED_PDF_FIRST_READ_MS after the body was handed over, one that stops reading after
  * STORED_PDF_STALL_MS, and one still reading when the slot's own limit runs
  * out.
  */
@@ -28,13 +28,16 @@ export const STORED_PDF_CHUNK_BYTES = 64 * 1024;
 /** Longest wait for the consumer to ask for the next chunk. */
 export const STORED_PDF_STALL_MS = 30_000;
 /**
- * Longest wait for the consumer to ask for the first chunk. The server asks
- * for it as soon as the route has answered, whatever the client's speed and
+ * Longest wait for the consumer to ask for the first chunk, counted from
+ * when the route hands the body to its response (`arm`). The server asks for
+ * it as soon as the route has answered, whatever the client's speed and
  * whether or not a proxy buffers the response (a slow client only slows the
- * chunks after it), so a body still unread after this is one nobody will
- * read: a response that was dropped, or a client gone before it was sent.
- * Seconds, not milliseconds, to allow for a route's own work between opening
- * the body and answering (recording the download) on a busy host.
+ * chunks after it), so a body still unread this long after that is one
+ * nobody will read: a response that was dropped, or a client gone before it
+ * was sent. It is not counted from when the body was opened: whatever a
+ * route does in between is the route's time, not the reader's (a download
+ * whose audit record waited 5.2 s for the chain's lock was once cut off
+ * with nothing sent, though recorded).
  */
 export const STORED_PDF_FIRST_READ_MS = 5_000;
 
@@ -50,6 +53,13 @@ export interface StoredPdfBody {
   /** The file's length, for content-length. */
   size: number;
   stream: ReadableStream<Uint8Array>;
+  /**
+   * Start the wait for the first read: call it when the body is handed to
+   * the response (`storedPdfResponse` does). Until then only the slot's own
+   * limit (read-gate.ts) and the request's abort end an unread body.
+   * Idempotent, and a no-op once the body is being read.
+   */
+  arm(): void;
   /** Drop the body unsent: close the file and give the slot back. Idempotent. */
   discard(): void;
 }
@@ -107,6 +117,7 @@ export async function openStoredPdf(
   const hash = expect ? createHash('sha256') : null;
   let at = 0;
   let ended = false;
+  let pulled = false;
   let stall: ReturnType<typeof setTimeout> | undefined;
   let controller!: ReadableStreamDefaultController<Uint8Array>;
 
@@ -138,6 +149,7 @@ export async function openStoredPdf(
       },
       async pull() {
         if (ended) return;
+        pulled = true;
         watch(STORED_PDF_STALL_MS);
         try {
           const want = Math.min(STORED_PDF_CHUNK_BYTES, size - at);
@@ -169,6 +181,11 @@ export async function openStoredPdf(
   );
   // Out of time (read-gate.ts) or released by the caller: the stream ends with it.
   slot.onRelease(() => end(new Error('The document was not read in time')));
-  watch(STORED_PDF_FIRST_READ_MS);
-  return { size, stream, discard: () => end(new Error('The document was not sent')) };
+  let armed = false;
+  const arm = () => {
+    if (armed || ended || pulled) return;
+    armed = true;
+    watch(STORED_PDF_FIRST_READ_MS);
+  };
+  return { size, stream, arm, discard: () => end(new Error('The document was not sent')) };
 }

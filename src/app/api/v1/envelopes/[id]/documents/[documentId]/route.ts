@@ -5,6 +5,7 @@ import { resolveApiActor } from '@/lib/api/auth';
 import { authorize, AuthorizationError } from '@/lib/authz/can';
 import {
   CANONICAL_UNAVAILABLE_MESSAGE,
+  canonicalRefusal,
   downloadNotRecordedStatus,
   isHeadRequest,
   serveCanonicalDocument,
@@ -95,19 +96,23 @@ async function respond(req: NextRequest, { params }: RouteContext, head: boolean
 
   const variant = req.nextUrl.searchParams.get('original') === '1' ? 'original' : 'canonical';
   const reader = { key: `api:${guard.auth.token.id}`, limited: true, signal: req.signal };
-  const served =
-    variant === 'original'
-      ? await serveStoredPdf('upload', item.documentFile.storagePath, reader)
-      : await serveCanonicalDocument(item.documentFileId, reader);
-  if (!served.ok) {
-    return NextResponse.json(
+  const refusal = (refused: { status: number; retryAfterSeconds?: number }) =>
+    NextResponse.json(
       { error: CANONICAL_UNAVAILABLE_MESSAGE },
       {
-        status: served.status,
-        headers: served.retryAfterSeconds ? { 'retry-after': String(served.retryAfterSeconds) } : undefined,
+        status: refused.status,
+        headers: refused.retryAfterSeconds ? { 'retry-after': String(refused.retryAfterSeconds) } : undefined,
       },
     );
+  // A document that cannot be shown is refused before anything is recorded.
+  if (variant === 'canonical') {
+    const unavailable = await canonicalRefusal(item.documentFileId);
+    if (unavailable) return refusal(unavailable);
   }
+  // The record first, then the slot and the file: nothing is held while the
+  // record waits on the chain (its lock, or a seal's fence). A download that
+  // cannot be recorded is not served; one recorded whose file then cannot be
+  // served (409, 503) stays recorded, as one cut off partway does.
   try {
     await recordEnvelopeEvent({
       envelopeId: env.id,
@@ -118,12 +123,15 @@ async function respond(req: NextRequest, { params }: RouteContext, head: boolean
       userAgent: req.headers.get('user-agent') ?? 'unknown',
     });
   } catch (err) {
-    // Not recorded, so not served; the open file and its slot are given back.
-    served.body.discard();
     const refused = downloadNotRecordedStatus(err);
     if (refused) return NextResponse.json({ error: refused.message }, { status: refused.status });
     throw err;
   }
+  const served =
+    variant === 'original'
+      ? await serveStoredPdf('upload', item.documentFile.storagePath, reader)
+      : await serveCanonicalDocument(item.documentFileId, reader);
+  if (!served.ok) return refusal(served);
   childLogger({ route: 'api-document-download' }).info(
     { envelopeId: env.id, documentId: item.id, userId: ctx.userId },
     'document downloaded via API',

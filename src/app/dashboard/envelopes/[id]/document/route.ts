@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth/session';
 import { getEnvelopeForOwner } from '@/lib/envelopes/service';
 import {
+  documentReadLimit,
   documentRefusalResponse,
   downloadNotRecordedStatus,
   isHeadRequest,
@@ -98,8 +99,11 @@ async function respond(
       headers: { 'retry-after': String(rl.retryAfterSeconds) },
     });
   }
-  const served = await serveStoredPdf('upload', item.documentFile.storagePath, reader);
-  if (!served.ok) return documentRefusalResponse(served);
+  // Then the read's own limit, then the record, and only then the slot and
+  // the file: nothing is held while the record waits on the chain (its lock,
+  // or a seal's fence). A download that cannot be recorded is not served.
+  const over = await documentReadLimit(reader);
+  if (over) return documentRefusalResponse(over);
   try {
     await recordEnvelopeEvent({
       envelopeId: env.id,
@@ -110,11 +114,11 @@ async function respond(
       userAgent: req.headers.get('user-agent') ?? 'unknown',
     });
   } catch (err) {
-    // Not recorded, so not served; the open file and its slot are given back.
-    served.body.discard();
     const refused = downloadNotRecordedStatus(err);
     if (refused) return new Response(refused.message, { status: refused.status });
     throw err;
   }
+  const served = await serveStoredPdf('upload', item.documentFile.storagePath, { ...reader, limited: true });
+  if (!served.ok) return documentRefusalResponse(served);
   return storedPdfResponse(served.body, headers);
 }

@@ -55,8 +55,11 @@ vi.mock('@/lib/auth/session', () => ({
   getSession: async () => ({ user: { id: 'u1' }, orgId: 'orgr', role: 'OWNER' }),
 }));
 vi.mock('@/lib/envelopes/service', () => ({ getEnvelopeForOwner: async () => state.env }));
+/** Work the audit record does before it returns (a wait on the chain's lock, say), run inside the mock. */
+const slowAudit = vi.hoisted(() => ({ run: null as null | (() => Promise<void>) }));
 vi.mock('@/lib/audit/envelope', () => ({
   recordEnvelopeEvent: async (e: unknown) => {
+    if (slowAudit.run) await slowAudit.run();
     if (state.auditError) throw state.auditError;
     if (state.auditFails) throw new Error('audit chain unavailable');
     state.audit.push(e);
@@ -270,4 +273,36 @@ describe('GET /dashboard/envelopes/[id]/document', () => {
     });
     expect(res.status).toBe(404);
   });
+
+  it.each([0, 6_000, 20_000])(
+    'holds no read slot and no open file while the download is recorded: %d ms of audit work, then the whole file',
+    async (auditMs) => {
+      const drawn = await PDFDocument.create();
+      drawn.addPage([200, 200]).drawText('slow audit');
+      const original = await drawn.save();
+      seedLegacyDocument(state.rows, uploadsDir, 'df1', original);
+      state.env = envelopeOf('df1');
+      const download = () => get('?upload=1');
+      // setTimeout only: the file reads behind the response stay real.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const during: Array<{ active: number; waiting: number }> = [];
+      slowAudit.run = async () => {
+        during.push(documentReadsInFlight());
+        // Every timer due in that time fires, a first-read timer on an open body among them.
+        await vi.advanceTimersByTimeAsync(auditMs);
+        during.push(documentReadsInFlight());
+      };
+      try {
+        const res = await download();
+        expect(res.status).toBe(200);
+        expect(during).toEqual([{ active: 0, waiting: 0 }, { active: 0, waiting: 0 }]);
+        // Recorded, and delivered whole: 5.2 s of this work used to end it with nothing sent.
+        expect((await res.arrayBuffer()).byteLength).toBe(original.byteLength);
+        expect(state.audit).toHaveLength(1);
+      } finally {
+        slowAudit.run = null;
+        vi.useRealTimers();
+      }
+    },
+  );
 });

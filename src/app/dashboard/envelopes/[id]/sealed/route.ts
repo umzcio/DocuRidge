@@ -4,6 +4,7 @@ import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { authorize } from '@/lib/authz/can';
 import {
+  documentReadLimit,
   documentRefusalResponse,
   downloadNotRecordedStatus,
   isHeadRequest,
@@ -55,13 +56,15 @@ async function respond(
   };
   if (head) return storedPdfHeadResponse(headers);
 
-  // Counted against the user's `document_read` limit and the process-wide
-  // limit on reads in flight, and streamed (documents/serve.ts).
-  const served = await serveStoredPdf('sealed', env.sealed.documentFile.storagePath, {
-    key: `user:${ctx.userId}`,
-    signal: req.signal,
-  });
-  if (!served.ok) return documentRefusalResponse(served);
+  // In this order, so that no read slot and no open file waits on the audit
+  // chain (its lock, or a seal's fence, can hold a record for seconds to
+  // minutes): the user's `document_read` limit, then the record, then the
+  // slot and the file, streamed (documents/serve.ts). A download that cannot
+  // be recorded is not served; one recorded whose file then cannot be opened
+  // stays recorded, as one cut off partway does.
+  const reader = { key: `user:${ctx.userId}`, signal: req.signal };
+  const over = await documentReadLimit(reader);
+  if (over) return documentRefusalResponse(over);
   try {
     await recordEnvelopeEvent({
       envelopeId: env.id,
@@ -71,12 +74,12 @@ async function respond(
       userAgent: req.headers.get('user-agent') ?? 'unknown',
     });
   } catch (err) {
-    // Not recorded, so not served; the open file and its slot are given back.
-    served.body.discard();
     const refused = downloadNotRecordedStatus(err);
     if (refused) return new Response(refused.message, { status: refused.status });
     throw err;
   }
+  const served = await serveStoredPdf('sealed', env.sealed.documentFile.storagePath, { ...reader, limited: true });
+  if (!served.ok) return documentRefusalResponse(served);
   childLogger({ route: 'envelope-sealed-download' }).info(
     { envelopeId: env.id, userId: ctx.userId },
     'sealed PDF downloaded',

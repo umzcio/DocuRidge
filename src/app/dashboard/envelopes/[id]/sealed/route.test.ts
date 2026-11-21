@@ -26,8 +26,11 @@ vi.mock('@/lib/ratelimit', () => ({
     return { allowed: true, count: 1, limit: 0, retryAfterSeconds: 60 };
   },
 }));
+/** Work the audit record does before it returns (a wait on the chain's lock, say), run inside the mock. */
+const slowAudit = vi.hoisted(() => ({ run: null as null | (() => Promise<void>) }));
 vi.mock('@/lib/audit/envelope', () => ({
   recordEnvelopeEvent: async (e: unknown) => {
+    if (slowAudit.run) await slowAudit.run();
     if (state.auditError) throw state.auditError;
     state.audit.push(e);
   },
@@ -96,4 +99,31 @@ describe('GET /dashboard/envelopes/[id]/sealed', () => {
     await expect(GET(request(), params)).rejects.toThrow('audit chain unavailable');
     expect((await HEAD(request('HEAD'), params)).status).toBe(200);
   });
+
+  it.each([0, 6_000, 20_000])(
+    'holds no read slot and no open file while the download is recorded: %d ms of audit work, then the whole file',
+    async (auditMs) => {
+      const download = () => GET(request(), params);
+      // setTimeout only: the file reads behind the response stay real.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const during: Array<{ active: number; waiting: number }> = [];
+      slowAudit.run = async () => {
+        during.push(documentReadsInFlight());
+        // Every timer due in that time fires, a first-read timer on an open body among them.
+        await vi.advanceTimersByTimeAsync(auditMs);
+        during.push(documentReadsInFlight());
+      };
+      try {
+        const res = await download();
+        expect(res.status).toBe(200);
+        expect(during).toEqual([{ active: 0, waiting: 0 }, { active: 0, waiting: 0 }]);
+        // Recorded, and delivered whole: 5.2 s of this work used to end it with nothing sent.
+        expect((await res.arrayBuffer()).byteLength).toBe(sealed.byteLength);
+        expect(state.audit).toHaveLength(1);
+      } finally {
+        slowAudit.run = null;
+        vi.useRealTimers();
+      }
+    },
+  );
 });

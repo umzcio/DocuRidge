@@ -93,6 +93,18 @@ export function canonicalFailureStatus(err: unknown, documentFileId: string): 40
 }
 
 /**
+ * Count one read against its caller's `document_read` limit: the refusal to
+ * answer with when it is over, else null. For a route that has work of its
+ * own to do between the limit and the read (recording the download): it
+ * counts here, does that work holding nothing, and then serves with
+ * `limited: true`, so no read slot or open file waits on the audit chain.
+ */
+export async function documentReadLimit(reader: DocumentReader): Promise<DocumentRefusal | null> {
+  const limit = await checkRateLimit(`doc:${reader.key}`, 'document_read');
+  return limit.allowed ? null : { ok: false, status: 429, retryAfterSeconds: limit.retryAfterSeconds };
+}
+
+/**
  * Count the read against its caller and wait for a slot, then run `open`
  * holding it. The slot passes to the body `open` returns; when `open` throws
  * it is given back here.
@@ -102,8 +114,8 @@ async function admitted<T extends { body: StoredPdfBody }>(
   open: (slot: DocumentReadSlot) => Promise<T>,
 ): Promise<({ ok: true } & T) | DocumentRefusal> {
   if (!reader.limited) {
-    const limit = await checkRateLimit(`doc:${reader.key}`, 'document_read');
-    if (!limit.allowed) return { ok: false, status: 429, retryAfterSeconds: limit.retryAfterSeconds };
+    const over = await documentReadLimit(reader);
+    if (over) return over;
   }
   // Nobody is listening for the answer to an aborted request; it is given one all the same.
   const aborted: DocumentRefusal = { ok: false, status: 503, retryAfterSeconds: CANONICAL_RETRY_AFTER_SECONDS };
@@ -176,6 +188,24 @@ export async function serveCanonicalDocument(documentFileId: string, reader: Doc
 }
 
 /**
+ * Whether a document has a canonical copy to serve (made now if its row has
+ * none), without taking a read slot or opening the file: null, or the
+ * refusal `serveCanonicalDocument` would answer with. For a route that
+ * records the download before it serves: a document that cannot be shown is
+ * refused before anything is recorded.
+ */
+export async function canonicalRefusal(documentFileId: string): Promise<DocumentRefusal | null> {
+  try {
+    await canonicalOf(documentFileId);
+    return null;
+  } catch (err) {
+    const status = canonicalFailureStatus(err, documentFileId);
+    if (status === null) throw err;
+    return status === 503 ? { ok: false, status, retryAfterSeconds: CANONICAL_RETRY_AFTER_SECONDS } : { ok: false, status };
+  }
+}
+
+/**
  * A sealed file (`sealed`, under SEALED_DIR) or an upload as it was stored
  * (`upload`, under UPLOADS_DIR) as a response body, admitted and streamed
  * like a canonical copy. A missing file or a path outside its root throws,
@@ -231,6 +261,8 @@ export function storedPdfHeadResponse(headers: Record<string, string>): Response
 
 /** The 200 response that streams `body`, with its length declared. */
 export function storedPdfResponse(body: StoredPdfBody, headers: Record<string, string>): Response {
+  // From here the body is the response's to read: the wait for its first read starts now.
+  body.arm();
   return new Response(body.stream, { status: 200, headers: { ...headers, 'content-length': String(body.size) } });
 }
 
