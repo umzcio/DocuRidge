@@ -3,7 +3,15 @@ import { redirectTo } from '@/lib/request-origin';
 import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { authorize } from '@/lib/authz/can';
-import { ChainVerifyBusyError, recordEnvelopeEvent, verifyEnvelopeChain } from '@/lib/audit/envelope';
+import {
+  ChainVerifyAbortedError,
+  auditEventPages,
+  recordEnvelopeEvent,
+  verifyEnvelopeChainPaged,
+  type VerifiedChain,
+} from '@/lib/audit/envelope';
+import { exportStream } from '@/lib/audit/export';
+import { ChainVerifyAbandonedError, ChainVerifyBusyError, withChainVerification } from '@/lib/audit/verify-gate';
 import { childLogger } from '@/lib/logger';
 import { getClientIp } from '@/lib/util';
 import { checkRateLimit } from '@/lib/ratelimit';
@@ -17,6 +25,23 @@ const AUDIT_EXPORT_TOO_LARGE_MESSAGE =
  * Download the per-envelope audit trail as JSON. Includes the chain head,
  * every event with its prevHash + eventHash + signature placeholders, and
  * the chain-verification result computed at request time.
+ *
+ * What it costs is bounded before anything of the chain is read:
+ *
+ *  - the chain is measured (one aggregate query), and one over the seal
+ *    ceiling is not exported from here;
+ *  - the verification runs inside `withChainVerification`: a few at a time
+ *    process-wide, one per organisation, a bounded line with a deadline that
+ *    a request leaves when its client goes away (503 when there is no
+ *    place);
+ *  - the chain is verified a page at a time and then streamed a page at a
+ *    time, so the request holds one page of events and their JSON whatever
+ *    the chain's length. At the ceiling of 10,000 full-size events that is
+ *    11 to 12 s of CPU (nearly all signature checks) for 26 MiB of output.
+ *
+ * The verification's verdict comes before the events in the output, so the
+ * chain is read twice: once to verify, once to write. Both reads stop at the
+ * head the verification began with, so they are of the same events.
  */
 export async function GET(
   req: NextRequest,
@@ -41,35 +66,34 @@ export async function GET(
     });
   }
 
-  // The export reads the whole chain into this process, verifies every event
-  // and serializes it all, so the chain is measured first (one aggregate
-  // query): one over the seal ceiling is not exported from here. At the
-  // ceiling the request costs about 11 s of CPU, nearly all of it signature
-  // checks, and some 150 MB while it runs (the rows, the payload, 27 MiB of
-  // JSON); `verifyEnvelopeChain` runs one at a time, process-wide.
   const ceiling = getChainSealMax();
   const footprint = await envelopeChainFootprint(prisma, env.id);
   if (footprint.events > ceiling.events || footprint.bytes > ceiling.bytes) {
     return new NextResponse(AUDIT_EXPORT_TOO_LARGE_MESSAGE, { status: 409 });
   }
 
-  const events = await prisma.auditEvent.findMany({
-    where: { envelopeId: env.id },
-    orderBy: { seq: 'asc' },
-  });
+  let verified: VerifiedChain;
+  try {
+    // The place is taken before any event is read; a request turned away has read none.
+    verified = await withChainVerification({ orgId: ctx.orgId, userId: ctx.userId }, req.signal, () =>
+      verifyEnvelopeChainPaged(env.id, { signal: req.signal }),
+    );
+  } catch (err) {
+    if (err instanceof ChainVerifyBusyError) {
+      return new NextResponse(err.message, { status: 503, headers: { 'retry-after': '30' } });
+    }
+    // The client is gone; nobody reads this answer.
+    if (err instanceof ChainVerifyAbandonedError || err instanceof ChainVerifyAbortedError) {
+      return new NextResponse(null, { status: 499 });
+    }
+    throw err;
+  }
+  const { verification } = verified;
+
   const recipients = await prisma.recipient.findMany({
     where: { envelopeId: env.id },
     orderBy: { signingOrder: 'asc' },
   });
-  let verification: Awaited<ReturnType<typeof verifyEnvelopeChain>>;
-  try {
-    // The rows just read, so they are held once.
-    verification = await verifyEnvelopeChain(env.id, events);
-  } catch (err) {
-    if (!(err instanceof ChainVerifyBusyError)) throw err;
-    return new NextResponse(err.message, { status: 503, headers: { 'retry-after': '30' } });
-  }
-
   const payload = {
     version: 1,
     envelope: {
@@ -96,22 +120,10 @@ export async function GET(
       userAgent: r.userAgent,
     })),
     chain: {
-      length: events.length,
-      head: events[events.length - 1]?.eventHash ?? null,
+      length: verified.length,
+      head: verified.head?.eventHash ?? null,
       verification,
-      events: events.map((e) => ({
-        seq: e.seq,
-        type: e.type,
-        createdAt: e.createdAt.toISOString(),
-        actor: { userId: e.actorUserId, recipientId: e.actorRecipientId, email: e.actorEmail, name: e.actorName },
-        ipAddress: e.ipAddress,
-        userAgent: e.userAgent,
-        data: e.data,
-        prevHash: e.prevHash,
-        eventHash: e.eventHash,
-        signature: e.signature,
-        signedByKeyId: e.signedByKeyId,
-      })),
+      events: [] as never[],
     },
   };
 
@@ -135,7 +147,9 @@ export async function GET(
     'audit JSON downloaded',
   );
 
-  return new NextResponse(JSON.stringify(payload, null, 2), {
+  // The events the verification covered: through its head, not the event just recorded.
+  const body = exportStream(payload, auditEventPages(env.id, verified.head?.seq ?? 0));
+  return new NextResponse(body, {
     status: 200,
     headers: {
       'content-type': 'application/json; charset=utf-8',

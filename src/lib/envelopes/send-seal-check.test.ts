@@ -336,4 +336,15 @@ describe('SECURITY: send refuses a draft whose audit chain could not be sealed',
     await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toThrow(/at most 100 recipients/);
     expect(mocks.commit).not.toHaveBeenCalled();
   });
+
+  it('refuses to use a template with more recipients than an envelope may have, with the same text', async () => {
+    const recipients = Array.from({ length: 101 }, (_, i) => ({
+      id: `r${i}`, email: `role-${i}@template.invalid`, name: `Role ${i}`, roleLabel: `Role ${i}`, recipientRole: 'SIGNER', signingOrder: i + 1,
+    }));
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], { type: 'TEMPLATE', recipients, fields: [] });
+
+    await expect(instantiateTemplate({ ctx, templateId: 'env1', roleMappings: {} }))
+      .rejects.toThrow('An envelope can have at most 100 recipients.');
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
 });

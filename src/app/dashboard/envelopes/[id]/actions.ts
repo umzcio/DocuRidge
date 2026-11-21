@@ -34,7 +34,7 @@ import { prisma } from '@/lib/prisma';
 import { revalidatePath } from 'next/cache';
 import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
-import { assertForwardAllowed, chainRefusalMessage } from '@/lib/audit/chain-budget';
+import { chainRefusalMessage } from '@/lib/audit/chain-budget';
 import { EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE, isEmailAddress } from '@/lib/email-address';
 
 export interface VoidActionState {
@@ -433,7 +433,6 @@ export async function forwardCompletedAction(
 
   const { sendMail, mayMailRecipient } = await import('@/lib/mail');
   const { envelopeForwardTemplate } = await import('@/lib/email/templates');
-  const { recordEnvelopeEvent } = await import('@/lib/audit/envelope');
   const { getEnv } = await import('@/lib/env');
   const cryptoNode = await import('node:crypto');
 
@@ -446,29 +445,37 @@ export async function forwardCompletedAction(
     }
   }
 
-  // The forward is recorded after its mails went out, so what bounds
-  // `envelope.forwarded` is checked now, before the share exists.
+  const token = cryptoNode.randomBytes(32).toString('base64url');
+  const expiresAt = new Date(Date.now() + parsed.data.expiresInDays * 24 * 60 * 60 * 1000);
+
+  // The share and its `envelope.forwarded` in one transaction, before any
+  // mail: the chain decides under its lock whether it takes the event (so
+  // concurrent forwards cannot pass the day's number together), and a
+  // refused forward leaves no share behind.
   try {
-    await assertForwardAllowed(env.id);
+    await commitWithEnvelopeEvents(env.id, async (tx, record) => {
+      await tx.envelopeShare.create({
+        data: {
+          envelopeId: env.id,
+          token,
+          recipientEmails: valid.join(', '),
+          note: parsed.data.note ?? null,
+          createdById: session.user.id,
+          expiresAt,
+        },
+      });
+      await record({
+        envelopeId: env.id,
+        type: 'envelope.forwarded',
+        actorUserId: session.user.id,
+        data: { recipientCount: valid.length, expiresAt: expiresAt.toISOString() },
+      });
+    });
   } catch (err) {
     const refused = chainRefusalMessage(err);
     if (refused) return { ok: false, error: refused };
     throw err;
   }
-
-  const token = cryptoNode.randomBytes(32).toString('base64url');
-  const expiresAt = new Date(Date.now() + parsed.data.expiresInDays * 24 * 60 * 60 * 1000);
-
-  await prisma.envelopeShare.create({
-    data: {
-      envelopeId: env.id,
-      token,
-      recipientEmails: valid.join(', '),
-      note: parsed.data.note ?? null,
-      createdById: session.user.id,
-      expiresAt,
-    },
-  });
 
   const viewUrl = `${getEnv().PUBLIC_URL}/share/${encodeURIComponent(token)}`;
   const forwarderName = env.createdBy?.name ?? session.user.name ?? 'A DocuRidge user';
@@ -493,13 +500,6 @@ export async function forwardCompletedAction(
       envelopeId: env.id,
     });
   }
-
-  await recordEnvelopeEvent({
-    envelopeId: env.id,
-    type: 'envelope.forwarded',
-    actorUserId: session.user.id,
-    data: { recipientCount: valid.length, expiresAt: expiresAt.toISOString() },
-  });
 
   log.info({ envelopeId: env.id, recipients: valid.length }, 'envelope forwarded');
   revalidatePath(`/dashboard/envelopes/${env.id}`);

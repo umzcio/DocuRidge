@@ -1,0 +1,215 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import * as ed from '@noble/ed25519';
+
+/**
+ * A chain is verified, and exported, a page at a time: what is held in
+ * memory is one page of events (and, for the export, their JSON), whatever
+ * the chain's length. The output is byte for byte what serializing the whole
+ * chain at once would give.
+ */
+const mocks = vi.hoisted(() => ({
+  rows: [] as Array<Record<string, unknown> & { seq: number }>,
+  /** The largest number of rows any one read returned, and how many reads there were. */
+  largestRead: 0,
+  reads: 0,
+  key: null as null | { publicKey: Uint8Array },
+}));
+
+vi.mock('../prisma', () => ({
+  prisma: {
+    envelope: { findUnique: async ({ where }: { where: { id: string } }) => (where.id === 'missing' ? null : { orgId: 'org1' }) },
+    auditEvent: {
+      findMany: async ({ where, take }: { where: { seq: { gt: number; lte: number } }; take: number }) => {
+        const page = mocks.rows.filter((r) => r.seq > where.seq.gt && r.seq <= where.seq.lte).slice(0, take);
+        mocks.reads += 1;
+        mocks.largestRead = Math.max(mocks.largestRead, page.length);
+        return page.map((r) => ({ ...r }));
+      },
+      findFirst: async () => {
+        const head = mocks.rows.at(-1);
+        return head ? { seq: head.seq, eventHash: head.eventHash } : null;
+      },
+      count: async ({ where }: { where: { seq: { lte: number } } }) => mocks.rows.filter((r) => r.seq <= where.seq.lte).length,
+    },
+  },
+}));
+vi.mock('../crypto/org-key', async (actual) => ({
+  ...(await actual<typeof import('../crypto/org-key')>()),
+  getOrgKeyForVerify: async () => (mocks.key ? { keyId: 'k', fingerprint: 'f', publicKey: mocks.key.publicKey, publicKeyPem: '' } : null),
+}));
+vi.mock('../env', () => ({ getEnv: () => ({}) }));
+
+import {
+  CHAIN_PAGE_EVENTS,
+  ChainVerifyAbortedError,
+  auditEventPages,
+  verifyEnvelopeChain,
+  verifyEnvelopeChainPaged,
+  type StoredAuditEvent,
+} from './envelope';
+import { exportStream } from './export';
+import { GENESIS_PREV_HASH, hashAuditEventBody, hexToBytes } from './canonical';
+
+const privateKey = ed.utils.randomPrivateKey();
+
+async function seed(length: number, sign = false) {
+  mocks.rows.length = 0;
+  let prev = GENESIS_PREV_HASH;
+  for (let seq = 1; seq <= length; seq++) {
+    const body = {
+      envelopeId: 'env1', seq, type: seq % 7 ? 'envelope.field_added' : 'recipient.opened',
+      actorUserId: seq % 7 ? 'u1' : null, actorRecipientId: seq % 7 ? null : 'r1',
+      actorEmail: seq % 7 ? null : 'alice@example.com', actorName: seq % 3 ? null : 'Alice "A" \\ Ünïcode\n😀',
+      ipAddress: '203.0.113.9', userAgent: 'Mozilla/5.0',
+      data: seq % 5 ? { fieldId: `f${seq}`, nested: { list: [1, 'two', null], empty: {} } } : null, prevHash: prev,
+    };
+    const eventHash = await hashAuditEventBody(body);
+    const signature = sign ? Buffer.from(await ed.signAsync(hexToBytes(eventHash), privateKey)).toString('hex') : '';
+    mocks.rows.push({ ...body, id: `e${seq}`, eventHash, signature, signedByKeyId: 'k', createdAt: new Date(1_700_000_000_000 + seq * 1000) });
+    prev = eventHash;
+  }
+}
+async function text(stream: ReadableStream<Uint8Array>): Promise<{ text: string; largestChunk: number }> {
+  const decoder = new TextDecoder();
+  let out = '';
+  let largestChunk = 0;
+  for (const reader = stream.getReader(); ; ) {
+    const { done, value } = await reader.read();
+    if (done) return { text: out + decoder.decode(), largestChunk };
+    largestChunk = Math.max(largestChunk, value.byteLength);
+    out += decoder.decode(value, { stream: true });
+  }
+}
+/** The export as it was made before: everything in memory, serialized at once. */
+function wholeExport(head: Record<string, unknown>, chain: Record<string, unknown>) {
+  const events = mocks.rows.map((e) => ({
+    seq: e.seq, type: e.type, createdAt: (e.createdAt as Date).toISOString(),
+    actor: { userId: e.actorUserId, recipientId: e.actorRecipientId, email: e.actorEmail, name: e.actorName },
+    ipAddress: e.ipAddress, userAgent: e.userAgent, data: e.data, prevHash: e.prevHash, eventHash: e.eventHash,
+    signature: e.signature, signedByKeyId: e.signedByKeyId,
+  }));
+  return JSON.stringify({ ...head, chain: { ...chain, events } }, null, 2);
+}
+
+beforeEach(() => {
+  mocks.rows.length = 0;
+  mocks.largestRead = 0;
+  mocks.reads = 0;
+  mocks.key = null;
+});
+
+describe('verifyEnvelopeChainPaged', () => {
+  it('SECURITY: reads a long chain a page at a time, never whole', async () => {
+    await seed(3 * CHAIN_PAGE_EVENTS + 17);
+    const verified = await verifyEnvelopeChainPaged('env1');
+    expect(verified).toEqual({
+      verification: { ok: true },
+      length: mocks.rows.length,
+      head: { seq: mocks.rows.length, eventHash: mocks.rows.at(-1)!.eventHash },
+    });
+    expect(mocks.largestRead).toBe(CHAIN_PAGE_EVENTS);
+    expect(mocks.reads).toBe(4);
+  });
+
+  it('verifies signatures when the org has a key, and reports where a chain breaks, in the words it always used', async () => {
+    mocks.key = { publicKey: await ed.getPublicKeyAsync(privateKey) };
+    await seed(40, true);
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: true });
+
+    mocks.rows[29] = { ...mocks.rows[29]!, signature: 'ab'.repeat(64) };
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: false, brokenAtSeq: 30, reason: 'event signature invalid' });
+    mocks.rows[19] = { ...mocks.rows[19]!, signature: '' };
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: false, brokenAtSeq: 20, reason: 'event signature missing' });
+    mocks.rows[9] = { ...mocks.rows[9]!, userAgent: 'forged' };
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: false, brokenAtSeq: 10, reason: 'eventHash mismatch' });
+    mocks.rows.splice(4, 1);
+    const broken = await verifyEnvelopeChainPaged('env1');
+    expect(broken.verification).toEqual({ ok: false, brokenAtSeq: 6, reason: 'prevHash mismatch' });
+    // The length and head are the chain's, wherever it broke.
+    expect(broken).toMatchObject({ length: 39, head: { seq: 40 } });
+  });
+
+  it('verifies hashes alone, saying so, while the org has no key', async () => {
+    await seed(12);
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: true });
+    mocks.rows[5] = { ...mocks.rows[5]!, data: { fieldId: 'forged' } };
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: false, brokenAtSeq: 6, reason: 'eventHash mismatch (no key registered)' });
+  });
+
+  it('answers for an empty chain and an unknown envelope', async () => {
+    await expect(verifyEnvelopeChainPaged('env1')).resolves.toEqual({ verification: { ok: true }, length: 0, head: null });
+    await expect(verifyEnvelopeChain('missing')).resolves.toEqual({ ok: false, reason: 'envelope not found' });
+  });
+
+  it('stops when the request goes away', async () => {
+    await seed(400);
+    const gone = new AbortController();
+    const verifying = verifyEnvelopeChainPaged('env1', { signal: gone.signal });
+    gone.abort();
+    await expect(verifying).rejects.toBeInstanceOf(ChainVerifyAbortedError);
+    expect(mocks.reads).toBeLessThanOrEqual(1);
+  });
+
+  it('gives the event loop turns while it verifies', async () => {
+    await seed(600);
+    let turns = 0;
+    let counting = true;
+    const turn = () => {
+      turns += 1;
+      if (counting) setImmediate(turn);
+    };
+    setImmediate(turn);
+    await verifyEnvelopeChainPaged('env1');
+    counting = false;
+    expect(turns).toBeGreaterThanOrEqual(10);
+  });
+
+  it('reads through the head it was given, not what was appended since', async () => {
+    await seed(30);
+    const pages: StoredAuditEvent[][] = [];
+    for await (const page of auditEventPages('env1', 20, 8)) pages.push(page);
+    expect(pages.map((p) => p.length)).toEqual([8, 8, 4]);
+    expect(pages.flat().map((e) => e.seq)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+  });
+});
+
+describe('exportStream', () => {
+  const head = { version: 1, envelope: { id: 'env1', title: 'Lease "2026"\n', sentAt: null }, recipients: [{ id: 'r1', name: 'Alice' }] };
+  const chain = (length: number) => ({ length, head: mocks.rows.at(-1)?.eventHash ?? null, verification: { ok: true } });
+
+  it.each([0, 1, 2, CHAIN_PAGE_EVENTS, CHAIN_PAGE_EVENTS + 1, 3 * CHAIN_PAGE_EVENTS + 17])(
+    'SECURITY: writes %i events byte for byte as the whole export was serialized',
+    async (length) => {
+      await seed(length);
+      const stream = exportStream({ ...head, chain: { ...chain(length), events: [] } }, auditEventPages('env1', length));
+      const out = await text(stream);
+      expect(out.text).toBe(wholeExport(head, chain(length)));
+      expect(JSON.parse(out.text).chain.events).toHaveLength(length);
+    },
+  );
+
+  it('holds a page of output at a time: no chunk grows with the chain', async () => {
+    await seed(8 * CHAIN_PAGE_EVENTS);
+    const whole = wholeExport(head, chain(mocks.rows.length));
+    const out = await text(exportStream({ ...head, chain: { ...chain(mocks.rows.length), events: [] } }, auditEventPages('env1', mocks.rows.length)));
+    expect(out.text).toBe(whole);
+    expect(out.largestChunk).toBeLessThan(whole.length / 6);
+    expect(mocks.largestRead).toBe(CHAIN_PAGE_EVENTS);
+  });
+
+  it('refuses a payload whose events are not last and empty, rather than writing something else', () => {
+    const empty = (async function* () {})();
+    expect(() => exportStream({ chain: { events: [] }, later: true }, empty)).toThrow(/no longer ends with its events/);
+  });
+
+  it('stops reading when the client stops', async () => {
+    await seed(4 * CHAIN_PAGE_EVENTS);
+    const reader = exportStream({ ...head, chain: { ...chain(mocks.rows.length), events: [] } }, auditEventPages('env1', mocks.rows.length)).getReader();
+    await reader.read();
+    await reader.cancel();
+    const readsAtCancel = mocks.reads;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(mocks.reads).toBe(readsAtCancel);
+    expect(readsAtCancel).toBeLessThan(4);
+  });
+});

@@ -4,7 +4,6 @@ import { prisma } from '@/lib/prisma';
 import { recordEnvelopeEvent } from '@/lib/audit/envelope';
 import { captureClientContext } from '@/lib/auth/session';
 import { checkRateLimit } from '@/lib/ratelimit';
-import { shouldRecordShareView } from '@/lib/share/view-policy';
 
 export const dynamic = 'force-dynamic';
 
@@ -52,23 +51,23 @@ export default async function SharePage({
   if (!rl.allowed) return <ShareError reason="rate_limited" />;
 
   // The counter always advances — it is cheap and it is what the sender reads.
-  // The audit event does not: the chain is append-only and signed per event,
-  // and this page is unauthenticated, so one event per window is enough to
-  // record "this link was viewed" without letting a refresh loop flood it.
-  const recordEvent = shouldRecordShareView(share.lastViewedAt);
   await prisma.envelopeShare.update({
     where: { id: share.id },
     data: { lastViewedAt: new Date(), viewCount: { increment: 1 } },
   }).catch(() => null);
-  if (recordEvent) {
-    await recordEnvelopeEvent({
-      envelopeId: share.envelope.id,
-      type: 'envelope.share_viewed',
-      ipAddress,
-      userAgent,
-      data: { shareId: share.id, viewCount: share.viewCount + 1 },
-    }).catch(() => null);
-  }
+  // Every view is offered to the audit chain, which alone decides whether
+  // it is a repeat to leave out (`envelope.share_viewed` in EVENT_POLICY,
+  // audit/chain-budget.ts): by the link's and this address's last RECORDED
+  // view. Never by the row's `lastViewedAt`, which every view moves: a
+  // viewer who came back just inside the window each time would then keep
+  // every later view, their own and everyone else's, off the chain.
+  await recordEnvelopeEvent({
+    envelopeId: share.envelope.id,
+    type: 'envelope.share_viewed',
+    ipAddress,
+    userAgent,
+    data: { shareId: share.id, viewCount: share.viewCount + 1 },
+  }).catch(() => null);
 
   const sender = share.envelope.createdBy;
   const completedAt = share.envelope.completedAt;

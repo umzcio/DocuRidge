@@ -26,7 +26,6 @@ const mocks = vi.hoisted(() => ({
   voidEnvelope: vi.fn(),
   sendReminderToNextSigner: vi.fn(),
   retryEnvelopeSealing: vi.fn(),
-  forwardsToday: 0,
   rateLimit: { allowed: true, retryAfterSeconds: 60 },
   rateLimitKeys: [] as string[],
   shareCreate: vi.fn(),
@@ -70,10 +69,6 @@ vi.mock('@/lib/prisma', () => ({
       findMany: mocks.envelopeFindMany,
       updateMany: mocks.envelopeUpdateMany,
     },
-    envelopeShare: { create: mocks.shareCreate },
-    // What bounds a forward (chain-budget.ts): the forwards of the last day, and a sealed envelope.
-    auditEvent: { count: async () => mocks.forwardsToday, findFirst: async () => null },
-    sealedDocument: { findUnique: async () => ({ id: 'sealed_1' }) },
   },
 }));
 vi.mock('@/lib/mail', () => ({ sendMail: mocks.sendMail, mayMailRecipient: mocks.mayMailRecipient }));
@@ -91,6 +86,7 @@ import {
   voidEnvelopeAction,
 } from './actions';
 import { VOID_REASON_MAX } from '@/lib/envelopes/void-reason';
+import { EnvelopeEventBudgetError } from '@/lib/audit/chain-budget';
 
 type Role = 'ADMIN' | 'SENDER' | 'VIEWER';
 function actAs(userId: string, role: Role) {
@@ -147,7 +143,6 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.rateLimit = { allowed: true, retryAfterSeconds: 60 };
   mocks.rateLimitKeys.length = 0;
-  mocks.forwardsToday = 0;
   actAs('u_owner', 'SENDER');
   mocks.envelopeFindFirst.mockImplementation(async () => inFlightEnvelope());
   mocks.txRecipientCreate.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
@@ -160,6 +155,7 @@ beforeEach(() => {
         {
           envelope: { update: mocks.txEnvelopeUpdate, updateMany: mocks.txEnvelopeUpdateMany },
           recipient: { create: mocks.txRecipientCreate },
+          envelopeShare: { create: mocks.shareCreate },
         },
         mocks.record,
       ),
@@ -352,11 +348,25 @@ describe('forwardCompletedAction — recipient list', () => {
     ]);
   });
 
-  it('refuses the 21st forward of a day before a share exists or a mail goes out', async () => {
-    mocks.forwardsToday = 20;
+  it('creates the share and records the forward in one transaction, before any mail', async () => {
+    const order: string[] = [];
+    mocks.shareCreate.mockImplementation(async () => { order.push('share'); });
+    mocks.record.mockImplementation(async (e: { type: string }) => { order.push(e.type); });
+    mocks.sendMail.mockImplementation(async () => { order.push('mail'); });
+    await forwardCompletedAction({ ok: false }, forwardForm('finance@example.com, hr@example.com'));
+    expect(order).toEqual(['share', 'envelope.forwarded', 'mail', 'mail']);
+    expect(mocks.commitWithEnvelopeEvents).toHaveBeenCalledTimes(1);
+    // Nothing is recorded outside that transaction.
+    expect(mocks.recordEnvelopeEvent).not.toHaveBeenCalled();
+  });
+
+  it('mails nobody when the chain refuses the forward (the 21st of a day, decided under its lock)', async () => {
+    mocks.record.mockRejectedValueOnce(
+      new EnvelopeEventBudgetError('env_1', 'envelope.forwarded', 'This document has been forwarded 20 times in the last 24 hours. Try again tomorrow.'),
+    );
     const result = await forwardCompletedAction({ ok: false }, forwardForm('finance@example.com'));
     expect(result).toEqual({ ok: false, error: expect.stringMatching(/forwarded 20 times in the last 24 hours/) });
-    expectNothingSharedOrMailed();
+    expect(mocks.sendMail).not.toHaveBeenCalled();
   });
 
   it('names an address that is not one', async () => {

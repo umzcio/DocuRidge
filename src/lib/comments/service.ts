@@ -5,6 +5,7 @@
  * message body and the timestamp tamper-evidently.
  */
 import { commitWithEnvelopeEvents } from '../audit/envelope';
+import { cutOnCodePoint } from '../storable-text';
 
 export interface AddCommentArgs {
   envelopeId: string;
@@ -35,7 +36,7 @@ export async function addComment(args: AddCommentArgs): Promise<{ id: string }> 
         envelopeId: args.envelopeId,
         authorUserId: args.authorUserId ?? null,
         authorRecipientId: args.authorRecipientId ?? null,
-        authorName: args.authorName.trim().slice(0, 120),
+        authorName: cutOnCodePoint(args.authorName.trim(), 120),
         body,
       },
     });
@@ -48,7 +49,7 @@ export async function addComment(args: AddCommentArgs): Promise<{ id: string }> 
       actorName: args.authorName,
       ipAddress: args.ipAddress,
       userAgent: args.userAgent,
-      data: { commentId: comment.id, preview: body.slice(0, 200) },
+      data: { commentId: comment.id, preview: cutOnCodePoint(body, 200) },
     });
     return { id: comment.id };
   });

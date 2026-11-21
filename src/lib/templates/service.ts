@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
 import { authorize, type AuthnContext } from '../authz/can';
 import { recordEnvelopeEvent } from '../audit/envelope';
+import { assertRecipientCount } from '../audit/chain-budget';
 import { childLogger } from '../logger';
 import { assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
 import { assertFieldCaps, assertPatternFieldCap, fieldMetaPattern } from '../envelopes/field-caps';
@@ -41,6 +42,7 @@ export async function saveEnvelopeAsTemplate(args: {
 
   if (source.items.length === 0) throw new Error('Cannot template an envelope with no documents');
   if (source.recipients.length === 0) throw new Error('Cannot template an envelope with no recipients');
+  assertRecipientCount(source.recipients.length);
 
   const tpl = await prisma.$transaction(async (tx) => {
     const tplEnvelope = await tx.envelope.create({
@@ -150,6 +152,8 @@ export async function instantiateTemplate(args: {
   // (sendEnvelope checks again, from the stored costs).
   await assertEnvelopeItemsSealable(tpl.items);
   assertFieldCaps(tpl.fields.map((f) => ({ document: f.envelopeItemId, page: f.page })));
+  // A template from before the cap: refused here, not at send.
+  assertRecipientCount(tpl.recipients.length);
   assertPatternFieldCap(tpl.fields.map((f) => ({ recipient: f.recipientId, pattern: fieldMetaPattern(f.meta) })));
 
   // Validate every role has a mapping.

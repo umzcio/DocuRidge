@@ -641,56 +641,42 @@ async function advisoryLockKey(s: string): Promise<bigint> {
   return BigInt(`0x${hex}`) - (1n << 63n);
 }
 
-/** Verifications in flight and waiting, process-wide. */
-const verifying = { active: 0, waiting: [] as Array<() => void> };
-/** Chain verifications that run at once, and how many more may wait their turn. */
-export const CHAIN_VERIFY_CONCURRENCY = 1;
-export const CHAIN_VERIFY_MAX_WAITING = 8;
-/** Events verified between two turns of the event loop. */
-const VERIFY_YIELD_EVERY = 100;
+/** A stored audit event, as verification and the export read it. */
+export type StoredAuditEvent = Awaited<ReturnType<typeof prisma.auditEvent.findMany>>[number];
 
-/** Too many chain verifications are already waiting: answer 503 and let the caller retry. */
-export class ChainVerifyBusyError extends Error {
+/** Events read and verified at a time: what a verification or an export holds in memory, whatever the chain's length. */
+export const CHAIN_PAGE_EVENTS = 250;
+/** Events verified between two turns of the event loop. */
+const VERIFY_YIELD_EVERY = 50;
+
+/** The request a verification ran for went away (its abort signal fired). */
+export class ChainVerifyAbortedError extends Error {
   constructor() {
-    super('The audit trail is being verified for other requests. Try again shortly.');
-    this.name = 'ChainVerifyBusyError';
+    super('The request was abandoned before the audit trail was verified.');
+    this.name = 'ChainVerifyAbortedError';
   }
 }
 
-/** A stored audit event, as verification reads it. */
-type StoredAuditEvent = Awaited<ReturnType<typeof prisma.auditEvent.findMany>>[number];
-
 /**
- * Verify the chain end-to-end for a single envelope. Returns true iff every
- * event's eventHash matches its body and prevHash, AND the chain is unbroken
- * by sequential prevHash references. Phase 4 also checks signatures.
- *
- * The cost is one hash and one Ed25519 verification per event, about a
- * millisecond each in this process: some 11 s for a chain at the seal
- * ceiling of 10,000 events, against 0.06 s for the 41 events of the longest
- * real chain. So verifications run one at a time (CHAIN_VERIFY_CONCURRENCY),
- * at most CHAIN_VERIFY_MAX_WAITING more wait (past that:
- * `ChainVerifyBusyError`), and a long one gives the event loop a turn every
- * VERIFY_YIELD_EVERY events. Pass `events` (the envelope's, in `seq` order)
- * when the caller has read them already, so they are held in memory once.
+ * An envelope's events from `seq` 1 through `throughSeq`, in order, a page
+ * (CHAIN_PAGE_EVENTS) at a time: each page is one indexed range read, and
+ * the caller holds one page. The chain is append-only, so bounding the read
+ * by a `seq` read beforehand gives the chain as it was at that moment.
  */
-export async function verifyEnvelopeChain(
+export async function* auditEventPages(
   envelopeId: string,
-  events?: readonly StoredAuditEvent[],
-): Promise<{ ok: boolean; brokenAtSeq?: number; reason?: string }> {
-  if (verifying.active >= CHAIN_VERIFY_CONCURRENCY) {
-    if (verifying.waiting.length >= CHAIN_VERIFY_MAX_WAITING) throw new ChainVerifyBusyError();
-    await new Promise<void>((resolve) => verifying.waiting.push(resolve));
-  } else {
-    verifying.active++;
-  }
-  try {
-    return await verifyChain(envelopeId, events);
-  } finally {
-    // Hand the place straight to the next in line, or give it back.
-    const next = verifying.waiting.shift();
-    if (next) next();
-    else verifying.active--;
+  throughSeq: number,
+  pageSize: number = CHAIN_PAGE_EVENTS,
+): AsyncGenerator<StoredAuditEvent[]> {
+  for (let after = 0; after < throughSeq; ) {
+    const page = await prisma.auditEvent.findMany({
+      where: { envelopeId, seq: { gt: after, lte: throughSeq } },
+      orderBy: { seq: 'asc' },
+      take: pageSize,
+    });
+    if (page.length === 0) return;
+    yield page;
+    after = page[page.length - 1]!.seq;
   }
 }
 
@@ -698,100 +684,101 @@ function eventLoopTurn(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-async function verifyChain(
+export interface ChainVerification {
+  ok: boolean;
+  brokenAtSeq?: number;
+  reason?: string;
+}
+
+/** A verification, with the chain it was made of: its length and head when it began, which later appends do not change. */
+export interface VerifiedChain {
+  verification: ChainVerification;
+  length: number;
+  head: { seq: number; eventHash: string } | null;
+}
+
+/**
+ * Verify the chain end-to-end for a single envelope: every event's
+ * eventHash matches its body and prevHash, the chain is unbroken by
+ * sequential prevHash references, and every event carries a valid signature
+ * by the org's key (hashes only, with a softer reason text, while the org
+ * has no key registered).
+ *
+ * The cost is one hash and one Ed25519 verification per event, about a
+ * millisecond each in this process: some 11 s for a chain at the seal
+ * ceiling of 10,000 events, against 0.06 s for the 41 events of the longest
+ * real chain. The chain is read a page at a time, so memory is one page
+ * whatever its length, and the event loop gets a turn every
+ * VERIFY_YIELD_EVERY events. Callers that serve requests run it inside
+ * `withChainVerification` (verify-gate.ts), which bounds how many run at
+ * once and for whom. `signal`: stop, with `ChainVerifyAbortedError`, when
+ * the request went away.
+ */
+export async function verifyEnvelopeChainPaged(
   envelopeId: string,
-  given?: readonly StoredAuditEvent[],
-): Promise<{ ok: boolean; brokenAtSeq?: number; reason?: string }> {
+  options: { signal?: AbortSignal; pageSize?: number } = {},
+): Promise<VerifiedChain> {
   const envelope = await prisma.envelope.findUnique({
     where: { id: envelopeId },
     select: { orgId: true },
   });
-  if (!envelope) return { ok: false, reason: 'envelope not found' };
+  if (!envelope) return { verification: { ok: false, reason: 'envelope not found' }, length: 0, head: null };
 
+  // No key registered yet: chain integrity can still be verified, just no
+  // signature check. Surface a softer status.
   const verifier = await getOrgKeyForVerify(envelope.orgId);
-  if (!verifier) {
-    // No key registered yet — chain integrity can still be verified, just no
-    // signature check. Surface a softer status.
-    return verifyChainHashesOnly(envelopeId, given);
-  }
+  const suffix = verifier ? '' : ' (no key registered)';
 
-  const events = given ?? await prisma.auditEvent.findMany({
+  const head = await prisma.auditEvent.findFirst({
     where: { envelopeId },
-    orderBy: { seq: 'asc' },
+    orderBy: { seq: 'desc' },
+    select: { seq: true, eventHash: true },
   });
+  if (!head) return { verification: { ok: true }, length: 0, head: null };
+  const length = await prisma.auditEvent.count({ where: { envelopeId, seq: { lte: head.seq } } });
+  const broken = (e: StoredAuditEvent, reason: string): VerifiedChain => ({
+    verification: { ok: false, brokenAtSeq: e.seq, reason: `${reason}${suffix}` },
+    length,
+    head,
+  });
+
   let prev = GENESIS_PREV_HASH;
   let done = 0;
-  for (const e of events) {
-    if (++done % VERIFY_YIELD_EVERY === 0) await eventLoopTurn();
-    if (e.prevHash !== prev) {
-      return { ok: false, brokenAtSeq: e.seq, reason: 'prevHash mismatch' };
-    }
-    const expectedHash = await hashAuditEventBody({
-      envelopeId: e.envelopeId,
-      seq: e.seq,
-      type: e.type,
-      actorUserId: e.actorUserId,
-      actorRecipientId: e.actorRecipientId,
-      actorEmail: e.actorEmail,
-      actorName: e.actorName,
-      ipAddress: e.ipAddress,
-      userAgent: e.userAgent,
-      data: e.data ?? null,
-      prevHash: e.prevHash,
-    });
-    if (expectedHash !== e.eventHash) {
-      return { ok: false, brokenAtSeq: e.seq, reason: 'eventHash mismatch' };
-    }
-    if (e.signature) {
-      const sigOk = await verifyHexSignature({
-        publicKey: verifier.publicKey,
-        hexHash: e.eventHash,
-        hexSignature: e.signature,
+  for await (const page of auditEventPages(envelopeId, head.seq, options.pageSize)) {
+    for (const e of page) {
+      if (++done % VERIFY_YIELD_EVERY === 0) await eventLoopTurn();
+      if (options.signal?.aborted) throw new ChainVerifyAbortedError();
+      if (e.prevHash !== prev) return broken(e, 'prevHash mismatch');
+      const expectedHash = await hashAuditEventBody({
+        envelopeId: e.envelopeId,
+        seq: e.seq,
+        type: e.type,
+        actorUserId: e.actorUserId,
+        actorRecipientId: e.actorRecipientId,
+        actorEmail: e.actorEmail,
+        actorName: e.actorName,
+        ipAddress: e.ipAddress,
+        userAgent: e.userAgent,
+        data: e.data ?? null,
+        prevHash: e.prevHash,
       });
-      if (!sigOk) {
-        return { ok: false, brokenAtSeq: e.seq, reason: 'event signature invalid' };
+      if (expectedHash !== e.eventHash) return broken(e, 'eventHash mismatch');
+      if (verifier) {
+        if (!e.signature) return broken(e, 'event signature missing');
+        const sigOk = await verifyHexSignature({
+          publicKey: verifier.publicKey,
+          hexHash: e.eventHash,
+          hexSignature: e.signature,
+        });
+        if (!sigOk) return broken(e, 'event signature invalid');
       }
-    } else {
-      return { ok: false, brokenAtSeq: e.seq, reason: 'event signature missing' };
+      prev = e.eventHash;
     }
-    prev = e.eventHash;
   }
-  return { ok: true };
+  return { verification: { ok: true }, length, head };
 }
 
-async function verifyChainHashesOnly(envelopeId: string, given?: readonly StoredAuditEvent[]): Promise<{
-  ok: boolean;
-  brokenAtSeq?: number;
-  reason?: string;
-}> {
-  const events = given ?? await prisma.auditEvent.findMany({
-    where: { envelopeId },
-    orderBy: { seq: 'asc' },
-  });
-  let prev = GENESIS_PREV_HASH;
-  let done = 0;
-  for (const e of events) {
-    if (++done % VERIFY_YIELD_EVERY === 0) await eventLoopTurn();
-    if (e.prevHash !== prev) {
-      return { ok: false, brokenAtSeq: e.seq, reason: 'prevHash mismatch (no key registered)' };
-    }
-    const expectedHash = await hashAuditEventBody({
-      envelopeId: e.envelopeId,
-      seq: e.seq,
-      type: e.type,
-      actorUserId: e.actorUserId,
-      actorRecipientId: e.actorRecipientId,
-      actorEmail: e.actorEmail,
-      actorName: e.actorName,
-      ipAddress: e.ipAddress,
-      userAgent: e.userAgent,
-      data: e.data ?? null,
-      prevHash: e.prevHash,
-    });
-    if (expectedHash !== e.eventHash) {
-      return { ok: false, brokenAtSeq: e.seq, reason: 'eventHash mismatch (no key registered)' };
-    }
-    prev = e.eventHash;
-  }
-  return { ok: true };
+/** `verifyEnvelopeChainPaged`, for a caller that wants the verdict alone. */
+export async function verifyEnvelopeChain(envelopeId: string): Promise<ChainVerification> {
+  return (await verifyEnvelopeChainPaged(envelopeId)).verification;
 }

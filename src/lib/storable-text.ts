@@ -47,6 +47,20 @@ export function toSingleLineText(value: string, replacement: string): string {
   return value.replace(new RegExp(ANY_CONTROL.source, 'g'), replacement);
 }
 
+/**
+ * The first `maxUnits` UTF-16 units of `value`, less a trailing half of a
+ * surrogate pair: the longest prefix of whole code points that fits. Use it
+ * wherever text is cut to a length; `slice` alone can end on half a pair.
+ */
+export function cutOnCodePoint(value: string, maxUnits: number): string {
+  if (value.length <= maxUnits) return value;
+  const cut = value.slice(0, Math.max(0, maxUnits));
+  const last = cut.charCodeAt(cut.length - 1);
+  const next = value.charCodeAt(cut.length);
+  // A high surrogate whose low half was cut off.
+  return last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? cut.slice(0, -1) : cut;
+}
+
 export function toStorableText(value: string): string {
   return value.replace(NUL, '').replace(LONE_SURROGATE, '\uFFFD');
 }

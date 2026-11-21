@@ -31,6 +31,8 @@ const db = vi.hoisted(() => ({
     attachments?: Map<string, Record<string, unknown>>;
   },
   failAuditInsert: false,
+  // Settings a test changes, as getEnv() returns them.
+  env: {} as Record<string, unknown>,
   // Added to the event count the chain's footprint query reports: a chain too
   // long to build in a test.
   extraChainEvents: 0,
@@ -346,6 +348,7 @@ vi.mock('../env', () => ({
   getEnv: () => ({
     PUBLIC_URL: 'https://docs.example.edu',
     JWS_SIGNING_TOKEN_SECRET: 'test-signing-secret-test-signing-secret',
+    ...db.env,
   }),
 }));
 vi.mock('../pdf/seal', () => ({ buildSealedEnvelope: vi.fn(), persistSealedEnvelope: vi.fn() }));
@@ -387,7 +390,7 @@ import { VOID_REASON_MAX } from './void-reason';
 import { AttachmentValidationError } from '../storage';
 import { dispatchWebhooks } from '../webhooks/dispatch';
 import { MAX_SEAL_FENCE_MS, SEAL_FENCE_WAIT_MS, prepareEnvelopeEvent, recordEnvelopeEvent } from '../audit/envelope';
-import { CHAIN_APPEND_MAX, getChainSealMax } from '../audit/chain-budget';
+import { CHAIN_APPEND_MAX, MAILS_RESERVED_PER_RECIPIENT, getChainSealMax } from '../audit/chain-budget';
 import { USER_AGENT_MAX_LENGTH } from '../util';
 
 /**
@@ -437,6 +440,7 @@ let originalJti: string;
 
 beforeEach(async () => {
   db.failAuditInsert = false;
+  db.env = {};
   db.extraChainEvents = 0;
   db.onNextTransaction = null;
   db.onNextCommit = null;
@@ -2070,15 +2074,33 @@ describe('SECURITY: a sent envelope\'s chain cannot be pushed into the room kept
     });
   };
 
-  it('refuses a reminder before it is mailed, and mails it on an ordinary chain', async () => {
+  it('still sends a pending signer a new link on a full chain, a fixed number of times, then refuses before mailing', async () => {
     fillChain();
-    await expect(sendReminderToNextSigner({ ctx: adminCtx, envelopeId: 'env1' })).rejects.toThrow(/audit trail is full/);
-    expect(db.sendMail).not.toHaveBeenCalled();
-    expect(row().tokenJti).toBe(originalJti);
+    const remind = async () => {
+      // Past the one-minute throttle between reminders.
+      (row() as RecipientRow & { lastReminderSentAt?: Date }).lastReminderSentAt = new Date(Date.now() - 61_000);
+      return sendReminderToNextSigner({ ctx: adminCtx, envelopeId: 'env1' });
+    };
+    for (let i = 1; i <= MAILS_RESERVED_PER_RECIPIENT; i++) {
+      const before = row().tokenJti;
+      await expect(remind()).resolves.toMatchObject({ recipientId: 'r1' });
+      expect(db.sendMail).toHaveBeenCalledTimes(i);
+      // A new link each time: that is what a signer with a dead one needs.
+      expect(row().tokenJti).not.toBe(before);
+    }
+    const jti = row().tokenJti;
+    await expect(remind()).rejects.toThrow(/sent again as often as it can still record/);
+    expect(db.sendMail).toHaveBeenCalledTimes(MAILS_RESERVED_PER_RECIPIENT);
+    expect(row().tokenJti).toBe(jti);
+    expect(db.state.audit.filter((e) => e.type === 'email.sent')).toHaveLength(MAILS_RESERVED_PER_RECIPIENT);
+  });
 
-    db.state.audit.length = 0;
-    await expect(sendReminderToNextSigner({ ctx: adminCtx, envelopeId: 'env1' })).resolves.toMatchObject({ recipientId: 'r1' });
-    expect(db.sendMail).toHaveBeenCalledTimes(1);
+  it('sends reminders without that limit on an ordinary chain', async () => {
+    for (let i = 1; i <= MAILS_RESERVED_PER_RECIPIENT + 3; i++) {
+      (row() as RecipientRow & { lastReminderSentAt?: Date }).lastReminderSentAt = new Date(Date.now() - 61_000);
+      await sendReminderToNextSigner({ ctx: adminCtx, envelopeId: 'env1' });
+    }
+    expect(db.sendMail).toHaveBeenCalledTimes(MAILS_RESERVED_PER_RECIPIENT + 3);
   });
 
   it('lets the signer finish on a full chain: first view, consent and signature are recorded, and it seals', async () => {
@@ -2145,12 +2167,8 @@ describe('SECURITY: a chain too large to seal fails the seal before any of it is
   it('seals it without new signatures once the operator raises the ceiling', async () => {
     db.extraChainEvents = seal.events + 1;
     await completeRecipientSigning(submit());
-    vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_EVENTS', String(seal.events * 2));
-    try {
-      await expect(retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' })).resolves.toBe('sealed');
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    db.env = { AUDIT_CHAIN_SEAL_MAX_EVENTS: seal.events * 2 };
+    await expect(retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' })).resolves.toBe('sealed');
     expect(db.state.envelope.status).toBe('COMPLETED');
     expect(db.state.sealed).toBeTruthy();
   });
@@ -2198,12 +2216,8 @@ describe('SECURITY: a chain too large to seal fails the seal before any of it is
       await expect(voidEnvelope({ ctx: adminCtx, envelopeId: 'env1', reason: 'x' })).rejects.toThrow();
 
       // The path it names works: with the ceiling raised, the retry seals it.
-      vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_EVENTS', String(seal.events * 2));
-      try {
-        await expect(retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' })).resolves.toBe('sealed');
-      } finally {
-        vi.unstubAllEnvs();
-      }
+      db.env = { AUDIT_CHAIN_SEAL_MAX_EVENTS: seal.events * 2 };
+      await expect(retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' })).resolves.toBe('sealed');
     });
 
     it.each([

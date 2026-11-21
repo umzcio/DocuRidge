@@ -1,3 +1,4 @@
+import { cutOnCodePoint } from './storable-text';
 import { describe, it, expect, beforeEach, afterAll } from 'vitest';
 import { USER_AGENT_MAX_LENGTH, getClientIp, getUserAgent, timingSafeEqual, randomBase64Url, sha256Hex } from './util';
 
@@ -159,5 +160,21 @@ describe('getUserAgent', () => {
   it('cuts a header-sized User-Agent to a fixed length: it is stored on rows and in audit events', () => {
     const got = getUserAgent(new Headers({ 'user-agent': 'A'.repeat(16 * 1024) }));
     expect(got).toBe('A'.repeat(USER_AGENT_MAX_LENGTH));
+  });
+});
+
+describe('cutOnCodePoint', () => {
+  it('cuts to a length without ever ending on half a surrogate pair', () => {
+    expect(cutOnCodePoint('a\uD83D\uDE00b', 2)).toBe('a');
+    expect(cutOnCodePoint('a\uD83D\uDE00b', 3)).toBe('a\uD83D\uDE00');
+    expect(cutOnCodePoint('\uD83D\uDE00', 1)).toBe('');
+    expect(cutOnCodePoint('plain', 3)).toBe('pla');
+    expect(cutOnCodePoint('short', 10)).toBe('short');
+    expect(cutOnCodePoint('anything', 0)).toBe('');
+    for (let max = 0; max <= 12; max++) {
+      const cut = cutOnCodePoint('\uD83D\uDE00x\uD83D\uDE00\uD83D\uDE00yz\uD83D\uDE00', max);
+      expect(cut.length).toBeLessThanOrEqual(max);
+      expect(/[\uD800-\uDBFF]$/.test(cut), `at ${max}`).toBe(false);
+    }
   });
 });

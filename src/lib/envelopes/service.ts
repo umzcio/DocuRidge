@@ -1,4 +1,5 @@
 import { Prisma, EnvelopeStatus, FieldType, RecipientRole } from '@prisma/client';
+import { assertRecipientCount } from '../audit/chain-budget';
 import { prisma } from '../prisma';
 import { authorize, type AuthnContext } from '../authz/can';
 import { recordEnvelopeEvent } from '../audit/envelope';
@@ -203,6 +204,9 @@ export async function addRecipient(args: AddRecipientArgs) {
     _max: { signingOrder: true },
   });
   const signingOrder = args.signingOrder ?? (lastOrder._max.signingOrder ?? 0) + 1;
+  // The same cap, with the same text, as send: a draft is refused the
+  // recipient it could not be sent with.
+  assertRecipientCount((await prisma.recipient.count({ where: { envelopeId: env.id } })) + 1);
 
   const recipient = await prisma.recipient.create({
     data: {

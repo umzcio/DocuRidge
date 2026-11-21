@@ -14,7 +14,7 @@ import {
 import {
   AuditChainTooLargeError,
   SignerReserveError,
-  assertChainOpenForChange,
+  assertReinviteAllowed,
   assertSignerReserve,
   getChainSealMax,
   assertChainSealable,
@@ -323,11 +323,12 @@ export async function sendReminderToNextSigner(args: {
     throw new Error('No pending signer to remind.');
   }
 
-  // The reminder's mail is recorded after it is sent (`email.sent`), so the
-  // chain's append ceiling is checked now: a reminder that could not be
-  // recorded is not mailed, and reminders cannot grow a sent envelope's
-  // chain into the room kept for its signers.
-  await assertChainOpenForChange(env.id);
+  // The reminder's mail is recorded after it is sent (`email.sent`), so
+  // whether the chain can record it is checked now: a reminder that could
+  // not be recorded is not mailed. Past the chain's append ceiling each
+  // signer has a few such mails in the room kept for signers, so one whose
+  // invite failed or whose link expired can still be sent a new link.
+  await assertReinviteAllowed(env.id, nextSigner.id);
 
   // 1-minute throttle.
   const last = nextSigner.lastReminderSentAt;

@@ -1,5 +1,6 @@
 import { type ClassValue, clsx } from 'clsx';
 import { twMerge } from 'tailwind-merge';
+import { cutOnCodePoint } from './storable-text';
 
 export function cn(...inputs: ClassValue[]): string {
   return twMerge(clsx(inputs));
@@ -43,7 +44,7 @@ export const USER_AGENT_MAX_LENGTH = 512;
 
 /** The request's User-Agent, cut to USER_AGENT_MAX_LENGTH; `'unknown'` when absent. */
 export function getUserAgent(headers: Headers): string {
-  return (headers.get('user-agent') ?? 'unknown').slice(0, USER_AGENT_MAX_LENGTH);
+  return cutOnCodePoint(headers.get('user-agent') ?? 'unknown', USER_AGENT_MAX_LENGTH);
 }
 
 /**

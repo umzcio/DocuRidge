@@ -22,6 +22,8 @@ const mocks = vi.hoisted(() => ({
   footprintQueries: 0,
   recipients: 1,
   sealed: false,
+  /** What getEnv() returns: the settings the budget reads through it. */
+  env: {} as Record<string, unknown>,
 }));
 
 function matchesData(data: unknown, cond: { path?: string[]; equals: unknown }): boolean {
@@ -37,6 +39,8 @@ function matches(row: Row, where: Record<string, unknown>): boolean {
       if (!(want as Array<Record<string, unknown>>).every((w) => matches(row, w))) return false;
     } else if (key === 'data') {
       if (!matchesData(row.data, want as { path?: string[]; equals: unknown })) return false;
+    } else if (want && typeof want === 'object' && 'in' in want) {
+      if (!(want as { in: unknown[] }).in.includes(row[key])) return false;
     } else if (want && typeof want === 'object' && 'gt' in want) {
       const gt = (want as { gt: number | Date }).gt;
       const have = row[key] as number | Date;
@@ -71,6 +75,11 @@ vi.mock('../prisma', () => {
     auditEvent: {
       findFirst: async ({ where }: { where: Record<string, unknown> }) => select(where).at(-1) ?? null,
       count: async ({ where }: { where: Record<string, unknown> }) => select(where).length,
+      groupBy: async ({ where }: { where: Record<string, unknown> }) => {
+        const byRow = new Map<unknown, number>();
+        for (const r of select(where)) byRow.set(r.actorRecipientId, (byRow.get(r.actorRecipientId) ?? 0) + 1);
+        return [...byRow].map(([actorRecipientId, n]) => ({ actorRecipientId, _count: { _all: n } }));
+      },
       aggregate: async ({ where }: { where: Record<string, unknown> }) => {
         const found = select(where);
         return { _count: { _all: found.length }, _max: { createdAt: found.at(-1)?.createdAt ?? null } };
@@ -89,6 +98,7 @@ vi.mock('../crypto/org-key', () => ({
   signHexWithKey: async () => 'sig',
 }));
 vi.mock('../webhooks/dispatch', () => ({ dispatchWebhooks: vi.fn() }));
+vi.mock('../env', () => ({ getEnv: () => mocks.env }));
 
 import { ENVELOPE_EVENT_TYPES, recordEnvelopeEvent, type EnvelopeEventType, type RecordEnvelopeEventArgs } from './envelope';
 import { GENESIS_PREV_HASH, hashAuditEventBody } from './canonical';
@@ -105,16 +115,20 @@ import {
   EVENT_POLICY,
   EnvelopeChainFullError,
   EnvelopeEventBudgetError,
+  BULK_RESENDS_PER_DAY,
   FORWARDS_PER_DAY,
+  MAILS_RESERVED_PER_RECIPIENT,
+  SHARE_VIEWER_FIRSTS_PER_DAY,
   ONCE_EVENT_MAX_BYTES,
   OTHER_EVENT_MAX_BYTES,
   SEAL_FAILED_MAX,
   THIN_STEP,
   SignerReserveError,
-  assertChainOpenForChange,
+  assertBulkResendAllowed,
+  assertRecipientCount,
+  assertReinviteAllowed,
   assertChainSealable,
   assertChainSendable,
-  assertForwardAllowed,
   assertSignerReserve,
   boundEventData,
   clampAuditText,
@@ -159,6 +173,7 @@ beforeEach(() => {
   mocks.footprintQueries = 0;
   mocks.recipients = 1;
   mocks.sealed = false;
+  mocks.env = {};
   vi.unstubAllEnvs();
 });
 afterEach(() => {
@@ -177,7 +192,6 @@ describe('every event type has a decision', () => {
     'envelope.recipient_updated': 'always',
     'envelope.sent': 'always',
     'envelope.deleted': 'always',
-    'envelope.forwarded': 'always',
     'template.public_form_changed': 'always',
     'envelope.completed': 'reserved',
     'envelope.sealed': 'reserved',
@@ -193,6 +207,7 @@ describe('every event type has a decision', () => {
     'recipient.declined': 'reserved',
     'recipient.skipped_by_condition': 'reserved',
     'envelope.corrected': 'change',
+    'envelope.forwarded': 'change',
     'comment.added': 'change',
     'recipient.reassigned': 'change',
     'recipient.attachment_uploaded': 'change',
@@ -482,9 +497,23 @@ describe('an unsealed chain at the append ceiling', () => {
     expect(mocks.rows.slice(1).map((r) => r.type)).toEqual(['recipient.opened', 'envelope.downloaded', 'envelope.share_viewed']);
   });
 
-  it('refuses a reminder and a forward before they are mailed', async () => {
-    await expect(assertChainOpenForChange('env1')).rejects.toBeInstanceOf(EnvelopeChainFullError);
-    await expect(assertForwardAllowed('env1')).rejects.toBeInstanceOf(EnvelopeChainFullError);
+  it('refuses a forward, writing nothing', async () => {
+    await expect(record('envelope.forwarded', { actorUserId: 'u1' })).rejects.toBeInstanceOf(EnvelopeChainFullError);
+    expect(mocks.rows).toHaveLength(1);
+  });
+
+  it('SECURITY: still lets each pending signer be sent a link again, a fixed number of times', async () => {
+    const mail = async (row: string, type: 'email.sent' | 'email.failed' = 'email.sent') => {
+      await assertReinviteAllowed('env1', row);
+      await record(type, { actorUserId: 'u1', actorRecipientId: row, data: { reminder: true } });
+    };
+    // An invite that failed, then reminders: MAILS_RESERVED_PER_RECIPIENT mails in all.
+    await mail('r1', 'email.failed');
+    for (let i = 1; i < MAILS_RESERVED_PER_RECIPIENT; i++) await mail('r1');
+    await expect(assertReinviteAllowed('env1', 'r1')).rejects.toThrow(/sent again as often as it can still record/);
+    // Another signer's are their own.
+    await expect(mail('r2')).resolves.toBeUndefined();
+    expect(ofType('email.sent').length + ofType('email.failed').length).toBe(MAILS_RESERVED_PER_RECIPIENT + 1);
   });
 });
 
@@ -526,7 +555,8 @@ describe('an unsealed chain at the signer floor', () => {
     await record('envelope.share_viewed', { data: { shareId: 's1' } });
     expect(mocks.rows).toHaveLength(5);
     // A forward is held to its daily number only.
-    await expect(assertForwardAllowed('env1')).resolves.toBeUndefined();
+    await record('envelope.forwarded', { actorUserId: 'u1' });
+    expect(ofType('envelope.forwarded')).toHaveLength(1);
   });
 });
 
@@ -589,7 +619,12 @@ describe('SECURITY: the room kept for signers is enough, by the caps on fields a
     const before = mocks.rows.length;
     for (let r = 0; r < recipients; r++) {
       const who = { actorRecipientId: `r${r}`, actorEmail: `signer${r}@example.com` };
-      await record('email.sent', who);
+      // The invite, which fails, and every reminder the reserve allows.
+      for (let m = 0; m < MAILS_RESERVED_PER_RECIPIENT; m++) {
+        await assertReinviteAllowed('env1', who.actorRecipientId);
+        await record(m === 0 ? 'email.failed' : 'email.sent', who);
+      }
+      await expect(assertReinviteAllowed('env1', who.actorRecipientId)).rejects.toBeInstanceOf(EnvelopeChainFullError);
       await record('recipient.access_code_locked', who);
       await record('recipient.access_code_unlocked', who);
       await record('recipient.opened', who);
@@ -607,7 +642,7 @@ describe('SECURITY: the room kept for signers is enough, by the caps on fields a
 
     const appended = mocks.rows.length - before;
     // Nothing a signer did was refused or left out.
-    expect(appended).toBe(2 * fields + 7 * recipients + SEAL_FAILED_MAX + 2);
+    expect(appended).toBe(2 * fields + (6 + MAILS_RESERVED_PER_RECIPIENT) * recipients + SEAL_FAILED_MAX + 2);
     expect(appended).toBeLessThanOrEqual(signerReserveEvents(fields, recipients));
     expect(mocks.rows.at(-1)!.seq).toBeLessThanOrEqual(getChainSealMax().events);
     await expect(assertChainSealable('env1')).resolves.toBeUndefined();
@@ -618,7 +653,7 @@ describe('SECURITY: the room kept for signers is enough, by the caps on fields a
     expect(() => assertSignerReserve(10, ENVELOPE_MAX_RECIPIENTS + 1)).toThrow(/at most 100 recipients/);
     // An operator who raised ENVELOPE_MAX_FIELDS alone: refused until the seal ceiling is raised with it.
     expect(() => assertSignerReserve(5000, 10)).toThrow(SignerReserveError);
-    vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_EVENTS', '20000');
+    mocks.env = { AUDIT_CHAIN_SEAL_MAX_EVENTS: 20_000 };
     expect(() => assertSignerReserve(5000, 10)).not.toThrow();
   });
 
@@ -633,17 +668,177 @@ describe('SECURITY: the room kept for signers is enough, by the caps on fields a
 });
 
 describe('forwards', () => {
-  it('allows FORWARDS_PER_DAY in any 24 hours, checked before the share is made', async () => {
-    mocks.sealed = true;
-    for (let i = 0; i < FORWARDS_PER_DAY; i++) {
-      await assertForwardAllowed('env1');
-      await record('envelope.forwarded', { actorUserId: 'u1' });
-    }
-    await expect(assertForwardAllowed('env1')).rejects.toThrow(/forwarded 20 times in the last 24 hours/);
+  it('takes FORWARDS_PER_DAY in any 24 hours, decided where the event is appended', async () => {
+    const forward = () => record('envelope.forwarded', { actorUserId: 'u1', data: { recipientCount: 1 } });
+    for (let i = 0; i < FORWARDS_PER_DAY; i++) await forward();
+    await expect(forward()).rejects.toThrow(/forwarded 20 times in the last 24 hours/);
+    expect(ofType('envelope.forwarded')).toHaveLength(FORWARDS_PER_DAY);
     advance(DAY + MINUTE);
-    await expect(assertForwardAllowed('env1')).resolves.toBeUndefined();
+    await forward();
+    expect(ofType('envelope.forwarded')).toHaveLength(FORWARDS_PER_DAY + 1);
   });
 });
+
+describe('a resend of the signing links of all pending signers', () => {
+  const pending = ['r1', 'r2', 'r3'];
+  /** One use, as the action makes it: the check, then one mail event per row it returned. */
+  async function resend(rows: string[] = pending) {
+    const grant = await assertBulkResendAllowed('env1', rows);
+    for (const row of grant.recipientIds) {
+      await record('email.sent', { actorUserId: 'u1', actorRecipientId: row, data: { ...grant.eventData, messageId: 'm' } });
+    }
+    return grant.recipientIds;
+  }
+
+  it('mails every pending row, BULK_RESENDS_PER_DAY times in any 24 hours', async () => {
+    for (let i = 0; i < BULK_RESENDS_PER_DAY; i++) await expect(resend()).resolves.toEqual(pending);
+    await expect(resend()).rejects.toThrow(/sent again 3 times in the last 24 hours/);
+    expect(ofType('email.sent')).toHaveLength(BULK_RESENDS_PER_DAY * pending.length);
+    // Single reminders are not uses of it, and are not held back by it.
+    await expect(assertReinviteAllowed('env1', 'r1')).resolves.toBeUndefined();
+    advance(DAY + MINUTE);
+    await expect(resend()).resolves.toEqual(pending);
+  });
+
+  it('asks for nothing, and counts a row once', async () => {
+    await expect(assertBulkResendAllowed('env1', [])).resolves.toEqual({ recipientIds: [], eventData: { bulkResend: true } });
+    await expect(resend(['r1', 'r1', 'r2'])).resolves.toEqual(['r1', 'r2']);
+  });
+
+  it('SECURITY: past the append ceiling mails only the rows with a reserved mail left, and none when there is none', async () => {
+    seedChain(CHAIN_APPEND_MAX.events);
+    // r1 has used its reserve on reminders already.
+    for (let i = 0; i < MAILS_RESERVED_PER_RECIPIENT; i++) await record('email.sent', { actorRecipientId: 'r1', data: { reminder: true } });
+    await expect(resend()).resolves.toEqual(['r2', 'r3']);
+    await expect(resend(['r1'])).rejects.toBeInstanceOf(EnvelopeChainFullError);
+    // The daily number still holds up here.
+    await resend();
+    await resend();
+    await expect(resend()).rejects.toBeInstanceOf(EnvelopeEventBudgetError);
+    // And no row is ever mailed past its reserve, whatever mix of resends and reminders got it there.
+    advance(2 * DAY);
+    await resend();
+    await expect(resend()).rejects.toBeInstanceOf(EnvelopeChainFullError);
+    for (const row of pending) {
+      expect(mocks.rows.filter((r) => r.actorRecipientId === row && r.seq > CHAIN_APPEND_MAX.events)).toHaveLength(MAILS_RESERVED_PER_RECIPIENT);
+    }
+  });
+});
+
+describe('SECURITY: one viewer of a share link cannot keep its views off the chain', () => {
+  const view = (ipAddress: string, shareId = 'share-a') =>
+    record('envelope.share_viewed', { ipAddress, userAgent: 'Mozilla/5.0', data: { shareId, viewCount: 1 } });
+
+  it('records a view in every window in which the link is viewed, however the views are spaced', async () => {
+    // The spacing that silenced the old gate for good: back every 59 minutes.
+    for (let i = 0; i < 30 * 24; i++) {
+      await view('198.51.100.7');
+      advance(59 * MINUTE);
+    }
+    const recorded = ofType('envelope.share_viewed').length;
+    expect(recorded).toBeGreaterThan(30);
+    expect(longestSilence('envelope.share_viewed')).toBeLessThanOrEqual(DAY + 59 * MINUTE);
+  });
+
+  it('records each address\'s first view at once, and thins each address by its own last recorded view', async () => {
+    await view('198.51.100.7');
+    await view('203.0.113.9');
+    await view('198.51.100.7');
+    advance(30 * MINUTE);
+    await view('2001:db8::1');
+    await view('203.0.113.9');
+    expect(ofType('envelope.share_viewed').map((r) => r.ipAddress)).toEqual(['198.51.100.7', '203.0.113.9', '2001:db8::1']);
+    advance(31 * MINUTE);
+    await view('198.51.100.7'); // 61 minutes after its last recorded view
+    await view('2001:db8::1'); // 31 minutes after its own
+    expect(ofType('envelope.share_viewed')).toHaveLength(4);
+  });
+
+  it('does not let rotating addresses mint events without bound, nor silence the link', async () => {
+    // A thousand addresses in ten minutes.
+    for (let i = 0; i < 1000; i++) {
+      await view(`2001:db8::${i.toString(16)}`);
+      if (i % 100 === 99) advance(MINUTE);
+    }
+    expect(ofType('envelope.share_viewed')).toHaveLength(SHARE_VIEWER_FIRSTS_PER_DAY);
+    // A genuine viewer after that: thinned by the link's window, not silenced.
+    await view('203.0.113.9');
+    expect(ofType('envelope.share_viewed')).toHaveLength(SHARE_VIEWER_FIRSTS_PER_DAY);
+    advance(HOUR);
+    await view('203.0.113.9');
+    expect(ofType('envelope.share_viewed').at(-1)!.ipAddress).toBe('203.0.113.9');
+    // Another link on the envelope is untouched by all of it.
+    await view('203.0.113.9', 'share-b');
+    expect(ofType('envelope.share_viewed')).toHaveLength(SHARE_VIEWER_FIRSTS_PER_DAY + 2);
+    // A day of the attack, every minute a new address: one a window, no more.
+    const before = ofType('envelope.share_viewed').length;
+    for (let i = 0; i < 24 * 60; i++) {
+      await view(`198.51.100.${i % 250}-${i}`);
+      advance(MINUTE);
+    }
+    expect(ofType('envelope.share_viewed').length - before).toBeLessThanOrEqual(SHARE_VIEWER_FIRSTS_PER_DAY + 24);
+  });
+
+  it('follows SHARE_VIEW_AUDIT_WINDOW_MINUTES for its base window', async () => {
+    vi.stubEnv('SHARE_VIEW_AUDIT_WINDOW_MINUTES', '5');
+    await view('198.51.100.7');
+    advance(4 * MINUTE);
+    await view('198.51.100.7');
+    advance(2 * MINUTE);
+    await view('198.51.100.7');
+    expect(ofType('envelope.share_viewed')).toHaveLength(2);
+  });
+});
+
+describe('text is cut on code points, wherever it is cut', () => {
+  const wellFormed = (text: string) => !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text);
+  const samples = ['a\uD83D\uDE00b', '\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00', 'é\uD83D\uDE00日\uD83D\uDE00', 'ab\uD83D\uDE00', '\uD83D\uDE00'];
+
+  it('SECURITY: never leaves half a surrogate pair, at any byte limit', () => {
+    expect(clampAuditText('a\uD83D\uDE00b', 4)).toBe('a');
+    expect(clampAuditText('a\uD83D\uDE00b', 5)).toBe('a\uD83D\uDE00');
+    for (const text of samples) {
+      for (let max = 0; max <= Buffer.byteLength(text) + 1; max++) {
+        const cut = clampAuditText(text, max);
+        expect(wellFormed(cut), `${JSON.stringify(text)} at ${max}`).toBe(true);
+        expect(Buffer.byteLength(cut)).toBeLessThanOrEqual(max);
+        expect(text.startsWith(cut)).toBe(true);
+        // Nothing more would have fitted: the next code point is too long.
+        const next = Array.from(text.slice(cut.length))[0];
+        if (next) expect(Buffer.byteLength(cut + next)).toBeGreaterThan(max);
+      }
+    }
+  });
+
+  it('stores data cut to its size with no half pair in it, so the insert cannot fail', async () => {
+    for (let pad = 0; pad < 8; pad++) {
+      mocks.rows.length = 0;
+      await record('recipient.field_filled', { ...alice, data: { fieldId: 'f1', note: 'x'.repeat(pad) + '\uD83D\uDE00'.repeat(2000) } });
+      const data = mocks.rows[0]!.data as { note: string; truncated: boolean };
+      expect(data.truncated).toBe(true);
+      expect(wellFormed(data.note), `pad ${pad}`).toBe(true);
+      expect(eventTextBytes(mocks.rows[0] as never) + EVENT_FIXED_BYTES).toBeLessThanOrEqual(OTHER_EVENT_MAX_BYTES);
+    }
+  });
+
+  it('cuts the header texts of an event the same way', async () => {
+    for (let pad = 0; pad < 4; pad++) {
+      mocks.rows.length = 0;
+      await opened({ userAgent: 'u'.repeat(509 + pad) + '\uD83D\uDE00', actorName: 'n'.repeat(317 + pad) + '\uD83D\uDE00' });
+      const row = mocks.rows[0]!;
+      expect(wellFormed(row.userAgent as string) && wellFormed(row.actorName as string)).toBe(true);
+      expect(row.userAgent as string).not.toContain('\uFFFD');
+    }
+  });
+});
+
+describe('the recipient cap, wherever recipients are added', () => {
+  it('has one text', () => {
+    expect(() => assertRecipientCount(ENVELOPE_MAX_RECIPIENTS)).not.toThrow();
+    expect(() => assertRecipientCount(ENVELOPE_MAX_RECIPIENTS + 1)).toThrow('An envelope can have at most 100 recipients.');
+  });
+});
+
 
 describe('measuring a chain before sending or sealing it', () => {
   it('accepts an ordinary chain for both', async () => {
@@ -667,14 +862,14 @@ describe('measuring a chain before sending or sealing it', () => {
     await expect(assertChainSealable('env1')).rejects.toBeInstanceOf(AuditChainTooLargeError);
   });
 
-  it('lets an operator raise the seal ceiling, never lower it', async () => {
+  it('lets an operator raise the seal ceiling (the env loader refuses a lower or malformed one: env.audit-chain.test.ts)', async () => {
     const standard = getChainSealMax();
     seedChain(standard.events + 500);
     await expect(assertChainSealable('env1')).rejects.toBeInstanceOf(AuditChainTooLargeError);
-    vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_EVENTS', String(standard.events + 1000));
+    mocks.env = { AUDIT_CHAIN_SEAL_MAX_EVENTS: standard.events + 1000 };
     await expect(assertChainSealable('env1')).resolves.toBeUndefined();
-    vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_EVENTS', '10');
-    vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_BYTES', 'nonsense');
+    // Never below the default, whatever reaches it.
+    mocks.env = { AUDIT_CHAIN_SEAL_MAX_EVENTS: 10, AUDIT_CHAIN_SEAL_MAX_BYTES: undefined };
     expect(getChainSealMax()).toEqual(standard);
   });
 
@@ -742,10 +937,4 @@ describe('SECURITY: the size the byte arithmetic gives each event is enforced wh
     expect(() => boundEventData({ envelopeId: 'env1', type: 'recipient.signed', data: { numbers } })).toThrow(/too large to record/);
   });
 
-  it('reads an empty seal-ceiling setting as unset', () => {
-    const standard = getChainSealMax();
-    vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_EVENTS', '');
-    vi.stubEnv('AUDIT_CHAIN_SEAL_MAX_BYTES', '');
-    expect(getChainSealMax()).toEqual(standard);
-  });
 });

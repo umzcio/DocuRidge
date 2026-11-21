@@ -4,6 +4,8 @@ const mocks = vi.hoisted(() => ({
   fieldCount: vi.fn(),
   fieldCreate: vi.fn(),
   event: vi.fn(),
+  recipients: 0,
+  recipientCreate: vi.fn(),
 }));
 
 vi.mock('../prisma', () => ({
@@ -14,13 +16,18 @@ vi.mock('../prisma', () => ({
     envelope: {
       findFirst: async () => ({ id: 'env1', orgId: 'org1', createdById: 'u1', status: 'DRAFT' }),
     },
-    recipient: { findUnique: async () => ({ id: 'r1', envelopeId: 'env1' }) },
+    recipient: {
+      findUnique: async () => ({ id: 'r1', envelopeId: 'env1' }),
+      aggregate: async () => ({ _max: { signingOrder: mocks.recipients } }),
+      count: async () => mocks.recipients,
+      create: mocks.recipientCreate,
+    },
     field: { count: mocks.fieldCount, create: mocks.fieldCreate },
   },
 }));
 vi.mock('../audit/envelope', () => ({ recordEnvelopeEvent: mocks.event }));
 
-import { addField } from './service';
+import { addField, addRecipient } from './service';
 import { FieldCapError } from './field-caps';
 
 const ctx = { userId: 'u1', orgId: 'org1', role: 'ADMIN' as const };
@@ -54,5 +61,21 @@ describe('addField caps', () => {
     counts(300, 200);
     await expect(add()).rejects.toThrow('A page can have at most 200 fields.');
     expect(mocks.fieldCreate).not.toHaveBeenCalled();
+  });
+});
+
+describe('addRecipient cap', () => {
+  const add = () => addRecipient({ ctx, envelopeId: 'env1', email: 'New@Example.com', name: 'New' });
+
+  it('adds the 100th recipient and refuses the 101st, with the text send uses, writing nothing', async () => {
+    mocks.recipientCreate.mockResolvedValue({ id: 'r-new', email: 'new@example.com', name: 'New' });
+    mocks.recipients = 99;
+    await expect(add()).resolves.toMatchObject({ id: 'r-new' });
+    mocks.recipientCreate.mockClear();
+    mocks.event.mockClear();
+    mocks.recipients = 100;
+    await expect(add()).rejects.toThrow('An envelope can have at most 100 recipients.');
+    expect(mocks.recipientCreate).not.toHaveBeenCalled();
+    expect(mocks.event).not.toHaveBeenCalled();
   });
 });

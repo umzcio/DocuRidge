@@ -1,6 +1,9 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
 import { USER_AGENT_MAX_LENGTH } from '../util';
+import { getEnv } from '../env';
+import { resolveShareViewWindowMs } from '../share/view-policy';
+import { cutOnCodePoint } from '../storable-text';
 import { DEFAULT_ENVELOPE_MAX_FIELDS } from '../envelopes/field-caps';
 import { canonicalJson } from './canonical';
 import type { EnvelopeEventType, RecordEnvelopeEventArgs } from './envelope';
@@ -83,8 +86,16 @@ export const ENVELOPE_MAX_RECIPIENTS = 100;
 
 /** Reserved events that belong to the envelope, not a field or recipient: `envelope.seal_failed` (SEAL_FAILED_MAX), completion, seal, void or expiry, and slack for appends racing a check made outside the lock. */
 const ENVELOPE_LEVEL_RESERVE = 250;
-/** Reserved events per recipient row: first view, first unlock, first lockout, consent, signed or declined, skipped, advanced, the invite's mail. */
-const RESERVE_PER_RECIPIENT = 8;
+/**
+ * Mails to one recipient row that are recorded once the chain is past the
+ * append ceiling: the invite when the envelope advances to it, and three
+ * more to issue its signing link again (a reminder, or a resend to every
+ * pending signer). A signer whose invite failed, or whose link has expired,
+ * needs a new one to finish, so these are part of the reserve.
+ */
+export const MAILS_RESERVED_PER_RECIPIENT = 4;
+/** Reserved events per recipient row: first view, first unlock, first lockout, consent, signed or declined, skipped, advanced, and its reserved mails. */
+const RESERVE_PER_RECIPIENT = 7 + MAILS_RESERVED_PER_RECIPIENT;
 /** Reserved events per field: its `recipient.field_filled`, and the first upload if it is an ATTACHMENT field. */
 const RESERVE_PER_FIELD = 2;
 
@@ -107,17 +118,24 @@ const DEFAULT_SEAL_MAX: ChainFootprint = { events: 10_000, bytes: 32 * MIB };
  * AUDIT_CHAIN_SEAL_MAX_EVENTS / AUDIT_CHAIN_SEAL_MAX_BYTES, which is the way
  * to seal an envelope whose chain is over it without collecting its
  * signatures again: the cost is the app process's memory during that seal,
- * several times the chain's size. Read from `process.env` directly, like the
- * field caps, so it works without a fully validated app env.
+ * several times the chain's size.
+ *
+ * Read through `getEnv`, the one parser of settings: it refuses, at boot, a
+ * value that is not a whole number or is below the default, so a setting is
+ * never silently ignored. Where no app env is loaded at all (a script, a
+ * unit test) the default applies.
  */
 export function getChainSealMax(): ChainFootprint {
-  const raised = (name: string, floor: number) => {
-    const parsed = Number.parseInt(process.env[name] ?? '', 10);
-    return Number.isFinite(parsed) && parsed > floor ? parsed : floor;
-  };
+  let env: Partial<Record<'AUDIT_CHAIN_SEAL_MAX_EVENTS' | 'AUDIT_CHAIN_SEAL_MAX_BYTES', unknown>>;
+  try {
+    env = getEnv();
+  } catch {
+    env = {};
+  }
+  const raised = (value: unknown, floor: number) => (typeof value === 'number' && value > floor ? value : floor);
   return {
-    events: raised('AUDIT_CHAIN_SEAL_MAX_EVENTS', DEFAULT_SEAL_MAX.events),
-    bytes: raised('AUDIT_CHAIN_SEAL_MAX_BYTES', DEFAULT_SEAL_MAX.bytes),
+    events: raised(env.AUDIT_CHAIN_SEAL_MAX_EVENTS, DEFAULT_SEAL_MAX.events),
+    bytes: raised(env.AUDIT_CHAIN_SEAL_MAX_BYTES, DEFAULT_SEAL_MAX.bytes),
   };
 }
 
@@ -287,6 +305,18 @@ export function assertChainSealable(envelopeId: string): Promise<void> {
   return assertChainWithin('seal', envelopeId, getChainSealMax());
 }
 
+/** The one text for an envelope over ENVELOPE_MAX_RECIPIENTS, wherever recipients are added. */
+export const TOO_MANY_RECIPIENTS_MESSAGE = `An envelope can have at most ${ENVELOPE_MAX_RECIPIENTS} recipients.`;
+
+/**
+ * Refuse a recipient count over ENVELOPE_MAX_RECIPIENTS. Checked wherever
+ * recipients enter an envelope (the builder's `addRecipient`, saving and
+ * using a template, a correction that adds one) and again at send.
+ */
+export function assertRecipientCount(recipients: number): void {
+  if (recipients > ENVELOPE_MAX_RECIPIENTS) throw new SignerReserveError(TOO_MANY_RECIPIENTS_MESSAGE);
+}
+
 /** An envelope has more fields and recipients than the seal ceiling leaves room for (send). */
 export class SignerReserveError extends Error {
   readonly code = 'signer_reserve_exceeded';
@@ -304,9 +334,7 @@ export class SignerReserveError extends Error {
  * AUDIT_CHAIN_SEAL_MAX_EVENTS with it).
  */
 export function assertSignerReserve(fields: number, recipients: number): void {
-  if (recipients > ENVELOPE_MAX_RECIPIENTS) {
-    throw new SignerReserveError(`An envelope can have at most ${ENVELOPE_MAX_RECIPIENTS} recipients.`);
-  }
+  assertRecipientCount(recipients);
   if (signerReserveEvents(fields, recipients) > getChainSealMax().events - CHAIN_SIGNER_FLOOR) {
     throw new SignerReserveError(
       'This envelope has more fields and recipients than its audit trail can record the signing of. Use fewer fields, or ask your administrator to raise AUDIT_CHAIN_SEAL_MAX_EVENTS.',
@@ -363,13 +391,24 @@ export type EventPolicy =
       kind: 'change';
       /** A limit of the actor's own, besides the append ceiling. */
       limit?: { max: number; per: 'holder' | 'row'; message: string };
+      /** How many of the type one envelope takes in any 24 hours. */
+      perDay?: { max: number; message: string };
+      /** Not held to the append ceiling once the envelope is sealed: nothing depends on the chain's length any more. */
+      sealedExempt?: true;
       bound: string;
     }
   | {
       kind: 'thinned';
       key: ThinKey;
-      baseMs: number;
+      baseMs: number | (() => number);
       maxMs: number;
+      /**
+       * For a key that includes something its actor chooses (an address): once
+       * `scope` (the key without it) has `perDay` events in the last 24
+       * hours, a first for a new key is thinned by the scope's own base
+       * window instead, so new keys cannot be minted without bound.
+       */
+      crowd?: { scope: ThinKey; perDay: number };
       /** Who causes it: a recipient's first per holder is reserved; a user's first is refused or left out from the signer floor on. */
       actor: 'recipient' | 'user' | 'anyone';
       /** A first that cannot be recorded (unsealed chain at the signer floor): refuse the request, or let it go on unrecorded. */
@@ -383,6 +422,10 @@ export const THIN_STEP = 6;
 export const SEAL_FAILED_MAX = 200;
 /** Forwards of one envelope in any 24 hours. */
 export const FORWARDS_PER_DAY = 20;
+/** Times in any 24 hours a sender may resend the signing links of all pending signers of one envelope. */
+export const BULK_RESENDS_PER_DAY = 3;
+/** Share-link views from new addresses that one link records in any 24 hours before they are thinned by the link alone. */
+export const SHARE_VIEWER_FIRSTS_PER_DAY = 25;
 
 const once = (what: string) => `once per ${what}`;
 const draftOnly = 'only on a DRAFT, whose chain the send ceiling bounds';
@@ -393,6 +436,7 @@ const holderKey: ThinKey = (a) =>
     ? { actorRecipientId: a.actorRecipientId, ...(a.actorEmail ? { actorEmail: a.actorEmail } : {}) }
     : null;
 const userKey: ThinKey = (a) => (a.actorUserId ? { actorUserId: a.actorUserId } : null);
+const shareKey: ThinKey = (a) => (typeof a.data?.shareId === 'string' ? dataIs('shareId', a.data.shareId) : {});
 const dataIs = (key: string, value: unknown): EventWhere =>
   ({ data: { path: [key], equals: value as Prisma.InputJsonValue } });
 
@@ -446,7 +490,7 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     kind: 'always',
     reserve: true,
     precheck: true,
-    bound: 'one per mail: the invite at send or advance (recipient rows); a reassignment\'s or correction\'s invite (behind that change); a reminder (refused at the append ceiling before it is mailed)',
+    bound: `one per mail: the invite at send or advance (recipient rows); a reassignment's or correction's invite (behind that change); a reminder or a resend to all pending signers, checked before it is mailed (assertReinviteAllowed, assertBulkResendAllowed): any number below the append ceiling, ${MAILS_RESERVED_PER_RECIPIENT} per recipient row above it (reserved), and ${BULK_RESENDS_PER_DAY} resends to all a day`,
   },
   'email.failed': { kind: 'always', reserve: true, precheck: true, bound: 'as email.sent: one or the other per mail' },
 
@@ -467,9 +511,10 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     bound: 'the first upload per ATTACHMENT field and holder is always recorded (reserved: a required attachment); replacements stop at the append ceiling and at ATTACHMENT_MAX_UPLOADS_PER_FIELD',
   },
   'envelope.forwarded': {
-    kind: 'always',
-    precheck: true,
-    bound: `checked before the share is made and mailed (assertForwardAllowed): ${FORWARDS_PER_DAY} in any 24 hours, and the append ceiling while unsealed`,
+    kind: 'change',
+    perDay: { max: FORWARDS_PER_DAY, message: `This document has been forwarded ${FORWARDS_PER_DAY} times in the last 24 hours. Try again tomorrow.` },
+    sealedExempt: true,
+    bound: `recorded with the share it creates, before the share is mailed: ${FORWARDS_PER_DAY} in any 24 hours, counted under the chain lock, and the append ceiling while unsealed`,
   },
 
   // Records of something that happens anyway: first per key always, repeats by widening window.
@@ -505,10 +550,21 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     bound: 'first per user; repeats one per hour, widening to one per day',
   },
   'envelope.share_viewed': {
+    // One link is mailed to up to 25 people, and nothing identifies an
+    // unauthenticated viewer but the address, which the event stores anyway.
+    // So the key is the link and the address: people at different addresses
+    // do not thin each other's views (people behind one address do, within
+    // a window, as one person reloading does). An address is the viewer's
+    // to choose, so a link takes SHARE_VIEWER_FIRSTS_PER_DAY views a day
+    // before a new address is thinned by the link alone (`crowd`): rotating
+    // addresses cannot mint events without bound, and cannot silence the
+    // link either, which still records a view in every base window in which
+    // it is viewed. This is the only rule: the page asks on every view.
     kind: 'thinned',
-    key: (a) => (typeof a.data?.shareId === 'string' ? dataIs('shareId', a.data.shareId) : {}),
-    baseMs: HOUR, maxMs: DAY, actor: 'anyone', unrecordable: 'skip',
-    bound: 'first per share link; repeats one per hour, widening to one per day, until the link expires',
+    key: (a) => ({ ...shareKey(a), ipAddress: a.ipAddress ?? null }),
+    crowd: { scope: shareKey, perDay: SHARE_VIEWER_FIRSTS_PER_DAY },
+    baseMs: resolveShareViewWindowMs, maxMs: DAY, actor: 'anyone', unrecordable: 'skip',
+    bound: `first per share link and address; repeats one per SHARE_VIEW_AUDIT_WINDOW_MINUTES (an hour), widening to one per day; past ${SHARE_VIEWER_FIRSTS_PER_DAY} views of a link in 24 hours a new address is thinned by the link's own window; until the link expires`,
   },
   'envelope.seal_failed': {
     kind: 'always',
@@ -556,8 +612,13 @@ async function admitChange(
   policy: Extract<EventPolicy, { kind: 'change' }>,
   args: RecordEnvelopeEventArgs,
   chainEvents: number,
+  now: Date,
 ): Promise<boolean> {
   const { envelopeId, type } = args;
+  if (policy.perDay) {
+    const today = await tx.auditEvent.count({ where: { envelopeId, type, createdAt: { gt: new Date(now.getTime() - DAY) } } });
+    if (today >= policy.perDay.max) throw new EnvelopeEventBudgetError(envelopeId, type, policy.perDay.message);
+  }
   if (policy.limit && args.actorRecipientId) {
     const { limit } = policy;
     const whose: EventWhere = limit.per === 'holder' && args.actorEmail
@@ -569,7 +630,7 @@ async function admitChange(
   if (type === 'envelope.corrected' && args.data?.operation === 'addRecipient') {
     // The row is created in this transaction, before its event.
     if ((await tx.recipient.count({ where: { envelopeId } })) > ENVELOPE_MAX_RECIPIENTS) {
-      throw new EnvelopeEventBudgetError(envelopeId, type, `An envelope can have at most ${ENVELOPE_MAX_RECIPIENTS} recipients.`);
+      throw new EnvelopeEventBudgetError(envelopeId, type, TOO_MANY_RECIPIENTS_MESSAGE);
     }
   }
   // What lets a short chain go unmeasured: no single change is larger than this.
@@ -577,6 +638,7 @@ async function admitChange(
     throw new EnvelopeChainFullError(envelopeId, 'This change is too large to record in the document\'s audit trail. Shorten the text and try again.');
   }
   if (!(await atAppendCeiling(tx, envelopeId, chainEvents, eventTextBytes(args)))) return true;
+  if (policy.sealedExempt && (await isSealed(tx, envelopeId))) return true;
   // A signer with a required ATTACHMENT field must be able to finish: the
   // holder's first upload to a field is recorded whatever the chain's size.
   if (type === 'recipient.attachment_uploaded' && args.actorRecipientId && typeof args.data?.fieldId === 'string') {
@@ -609,17 +671,24 @@ async function admitThinned(
   const key = policy.key(args);
   if (!key) return true;
   const where: EventWhere = { envelopeId, type, ...key };
+  const baseMs = typeof policy.baseMs === 'function' ? policy.baseMs() : policy.baseMs;
+  const maxMs = Math.max(policy.maxMs, baseMs);
+  const lastBase = { createdAt: { gt: new Date(now.getTime() - baseMs) } };
   // Most repeats end here, on the rows of the last base window alone.
-  const justNow = await tx.auditEvent.findFirst({
-    where: { ...where, createdAt: { gt: new Date(now.getTime() - policy.baseMs) } },
-    select: { id: true },
-  });
+  const justNow = await tx.auditEvent.findFirst({ where: { ...where, ...lastBase }, select: { id: true } });
   if (justNow) return false;
   const earlier = await tx.auditEvent.aggregate({ where, _count: { _all: true }, _max: { createdAt: true } });
   const recorded = earlier._count._all;
   const last = earlier._max.createdAt;
   const first = recorded === 0 || !last;
-  if (!first && now.getTime() - last.getTime() < thinWindowMs(recorded, policy.baseMs, policy.maxMs)) return false;
+  if (!first && now.getTime() - last.getTime() < thinWindowMs(recorded, baseMs, maxMs)) return false;
+  if (first && policy.crowd) {
+    const scope: EventWhere = { envelopeId, type, ...policy.crowd.scope(args) };
+    const today = await tx.auditEvent.count({ where: { ...scope, createdAt: { gt: new Date(now.getTime() - DAY) } } });
+    if (today >= policy.crowd.perDay && (await tx.auditEvent.findFirst({ where: { ...scope, ...lastBase }, select: { id: true } }))) {
+      return false;
+    }
+  }
 
   // Below the append ceiling, and after the seal, the window is the only bound.
   if (chainEvents < CHAIN_APPEND_MAX.events || (await isSealed(tx, envelopeId))) return true;
@@ -668,7 +737,7 @@ export async function admitEnvelopeEvent(
   if (args.type === 'envelope.seal_failed') return admitSealFailure(tx, args, now);
   const policy = EVENT_POLICY[args.type];
   if (policy.kind === 'always') return true;
-  if (policy.kind === 'change') return admitChange(tx, policy, args, chainEvents);
+  if (policy.kind === 'change') return admitChange(tx, policy, args, chainEvents, now);
   return admitThinned(tx, policy, args, chainEvents, now);
 }
 
@@ -677,48 +746,108 @@ async function chainLength(envelopeId: string): Promise<number> {
   return head?.seq ?? 0;
 }
 
+const MAIL_TYPES: EventWhere = { type: { in: ['email.sent', 'email.failed'] } };
+
+/** Mails to the recipient row recorded past the append ceiling: what its reserve is spent on. */
+function reservedMailsUsed(envelopeId: string, recipientId: string): Promise<number> {
+  return prisma.auditEvent.count({
+    where: { envelopeId, actorRecipientId: recipientId, ...MAIL_TYPES, seq: { gt: CHAIN_APPEND_MAX.events } },
+  });
+}
+
+const REINVITES_SPENT_MESSAGE =
+  "This document's audit trail is full, and this signer's link has been sent again as often as it can still record. The signer can use the latest link; otherwise void the document and send a new copy.";
+
 /**
- * Refuse, before it is done, an act whose event is recorded only afterwards
- * (a reminder is mailed first): `EnvelopeChainFullError` when the chain is at
- * the append ceiling. Outside the chain lock, so a few racing requests can
- * each pass; the reserve's slack covers them.
+ * Refuse, before it is mailed, a signing link issued again to one pending
+ * recipient (a reminder): its `email.sent` or `email.failed` is recorded
+ * only afterwards, and a mail that could not be recorded is not sent.
+ *
+ * Below the append ceiling (in events: a mail's event is small, so the byte
+ * ceiling, which is for changes, does not apply) it is always allowed. From
+ * the ceiling on, each recipient row has MAILS_RESERVED_PER_RECIPIENT mails
+ * in the signer reserve, so a signer whose invite failed or whose link
+ * expired can still be sent one; past those: `EnvelopeChainFullError`.
+ *
+ * Outside the chain lock, so a few racing requests can each pass; the
+ * reserve's slack covers them.
  */
-export async function assertChainOpenForChange(envelopeId: string): Promise<void> {
-  if (await atAppendCeiling(prisma, envelopeId, await chainLength(envelopeId), OTHER_EVENT_MAX_BYTES)) {
-    throw new EnvelopeChainFullError(envelopeId);
+export async function assertReinviteAllowed(envelopeId: string, recipientId: string): Promise<void> {
+  if ((await chainLength(envelopeId)) < CHAIN_APPEND_MAX.events) return;
+  if ((await reservedMailsUsed(envelopeId, recipientId)) >= MAILS_RESERVED_PER_RECIPIENT) {
+    throw new EnvelopeChainFullError(envelopeId, REINVITES_SPENT_MESSAGE);
   }
 }
 
+/** What a caller of `assertBulkResendAllowed` may do. */
+export interface BulkResendGrant {
+  /** The pending recipients that may be mailed: all of those asked for below the append ceiling; above it, those with a reserved mail left. */
+  recipientIds: string[];
+  /** To spread into the `data` of every `email.sent` / `email.failed` the resend records: how its uses are counted. */
+  eventData: { bulkResend: true };
+}
+
 /**
- * Refuse a forward before its share is created and mailed: at most
- * FORWARDS_PER_DAY in any 24 hours, and, while the envelope has no sealed
- * document yet, none on a chain at the append ceiling.
+ * Check, before anyone is mailed, a resend of the signing links of all
+ * pending signers of one envelope (`recipientIds`: the pending recipient
+ * rows it would mail). Each mail is recorded as one `email.sent` or
+ * `email.failed` naming its row as `actorRecipientId`, with `eventData`
+ * spread into its `data`.
+ *
+ *  - At most BULK_RESENDS_PER_DAY uses per envelope in any 24 hours, counted
+ *    from the mails that carry `eventData`: `EnvelopeEventBudgetError`.
+ *  - From the append ceiling on, only rows with a reserved mail left
+ *    (`assertReinviteAllowed`'s rule) are returned; when none is,
+ *    `EnvelopeChainFullError`.
+ *
+ * The bound that keeps the chain sealable (the per-row reserve) does not
+ * depend on the caller passing `eventData` on; only the daily count does.
  */
-export async function assertForwardAllowed(envelopeId: string, now: Date = new Date()): Promise<void> {
-  const today = await prisma.auditEvent.count({
-    where: { envelopeId, type: 'envelope.forwarded', createdAt: { gt: new Date(now.getTime() - DAY) } },
+export async function assertBulkResendAllowed(
+  envelopeId: string,
+  recipientIds: readonly string[],
+  now: Date = new Date(),
+): Promise<BulkResendGrant> {
+  const eventData = { bulkResend: true } as const;
+  const rows = [...new Set(recipientIds)];
+  if (rows.length === 0) return { recipientIds: [], eventData };
+  // A use mails a row at most once, so the day's uses are the most such mails any one row has had.
+  const mailedToday = await prisma.auditEvent.groupBy({
+    by: ['actorRecipientId'],
+    where: { envelopeId, ...MAIL_TYPES, ...dataIs('bulkResend', true), createdAt: { gt: new Date(now.getTime() - DAY) } },
+    _count: { _all: true },
   });
-  if (today >= FORWARDS_PER_DAY) {
+  if (Math.max(0, ...mailedToday.map((row) => row._count._all)) >= BULK_RESENDS_PER_DAY) {
     throw new EnvelopeEventBudgetError(
       envelopeId,
-      'envelope.forwarded',
-      `This document has been forwarded ${FORWARDS_PER_DAY} times in the last 24 hours. Try again tomorrow.`,
+      'email.sent',
+      `The signing links of this document have been sent again ${BULK_RESENDS_PER_DAY} times in the last 24 hours. Try again tomorrow.`,
     );
   }
-  if (!(await isSealed(prisma, envelopeId))) await assertChainOpenForChange(envelopeId);
+  if ((await chainLength(envelopeId)) < CHAIN_APPEND_MAX.events) return { recipientIds: rows, eventData };
+  const used = await prisma.auditEvent.groupBy({
+    by: ['actorRecipientId'],
+    where: { envelopeId, actorRecipientId: { in: rows }, ...MAIL_TYPES, seq: { gt: CHAIN_APPEND_MAX.events } },
+    _count: { _all: true },
+  });
+  const spent = new Set(used.filter((u) => u._count._all >= MAILS_RESERVED_PER_RECIPIENT).map((u) => u.actorRecipientId));
+  const allowed = rows.filter((id) => !spent.has(id));
+  if (allowed.length === 0) throw new EnvelopeChainFullError(envelopeId, REINVITES_SPENT_MESSAGE);
+  return { recipientIds: allowed, eventData };
 }
 
 /**
- * `value` cut to at most `maxBytes` of UTF-8, on a character boundary. Cut
- * before the text is made storable (which repairs a surrogate pair cut in
- * half, at the same byte length).
+ * `value` cut to at most `maxBytes` of UTF-8, on a code point: a surrogate
+ * pair is kept whole or dropped whole, never cut in half (half a pair is not
+ * text Postgres stores, and repairing it afterwards would change the bytes
+ * that were measured).
  */
 export function clampAuditText<T extends string | null | undefined>(value: T, maxBytes: number): T {
   if (typeof value !== 'string') return value;
   // A UTF-16 unit is at most 3 bytes of UTF-8, so no more units than bytes fit.
-  let text: string = value.length > maxBytes ? value.slice(0, maxBytes) : value;
+  let text = cutOnCodePoint(value, Math.max(0, maxBytes));
   for (let bytes = Buffer.byteLength(text, 'utf8'); bytes > maxBytes; bytes = Buffer.byteLength(text, 'utf8')) {
-    text = text.slice(0, text.length - Math.max(1, Math.ceil((bytes - maxBytes) / 3)));
+    text = cutOnCodePoint(text, text.length - Math.max(1, Math.ceil((bytes - maxBytes) / 3)));
   }
   return text as T;
 }
