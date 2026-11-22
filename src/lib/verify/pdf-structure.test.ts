@@ -1386,6 +1386,116 @@ describe('verifySealedPdf — a reference the digest read as missing cannot be b
   });
 });
 
+/**
+ * The header region. pdf-lib reads `%PDF-x.y`, skips the rest of that line
+ * as a comment, and skips comments up to the first object. pdf.js's
+ * checkHeader takes at most seven bytes above space after `%PDF-` as the
+ * version, and `Linearization.create` lexes on from there: a comment glued
+ * to the version is tokens to it. A linearization dictionary there makes
+ * pdf.js take its page count from /N and its cross-reference data from after
+ * the first `endobj`, while pdf-lib, the digest and the end-of-file rule read
+ * the genuine file.
+ */
+describe('verifySealedPdf — the header region', () => {
+  const FIXTURES = join(__dirname, '__fixtures__', 'released');
+  const fingerprint = readFileSync(join(FIXTURES, 'fingerprint.txt'), 'utf8').trim();
+  const verify = (bytes: Uint8Array) =>
+    verifySealedPdf(bytes, { trust: { publicKeys: [], fingerprints: [fingerprint], source: '--fingerprint' }, strict: false });
+  const classic = new Uint8Array(readFileSync(join(FIXTURES, 'digest-v3-classic.pdf')));
+  let lin: string;
+  let objects: ObjectBody[];
+  let trailer: string;
+
+  beforeAll(async () => {
+    const parsed = await objectBodies(classic);
+    ({ objects, trailer } = parsed);
+    // As pdf.js accepts one for this file: /L its length, /O its first page, /N one page of its three.
+    lin = `999 0 obj <</Linearized 1 /L {L} /H [1 1] /O ${parsed.doc.getPage(0).ref.objectNumber} /E 1 /N 1 /T 1>> endobj`;
+  });
+
+  /**
+   * The released seal with its `%PDF-1.7` replaced by `header` (`{L}`: the
+   * new file's length, in ten digits), every offset in its table and its
+   * startxref moved to match: what anyone holding the seal can write.
+   */
+  const withHeader = (header: string): Uint8Array => {
+    const rest = Buffer.from(classic).toString('latin1').slice('%PDF-1.7'.length);
+    const head = (length: number) => header.replace('{L}', String(length).padStart(10, '0'));
+    const shift = head(0).length - '%PDF-1.7'.length;
+    const body = rest
+      .replace(/^(\d{10}) (\d{5}) n /gm, (_m, offset: string, gen: string) => `${String(Number(offset) + shift).padStart(10, '0')} ${gen} n `)
+      .replace(/startxref\n(\d+)\n%%EOF$/, (_m, offset: string) => `startxref\n${Number(offset) + shift}\n%%EOF`);
+    return Buffer.from(head(head(0).length + body.length) + body, 'latin1');
+  };
+  const pdfJsPageCount = async (bytes: Uint8Array): Promise<number> => {
+    const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise;
+    try {
+      return pdf.numPages;
+    } finally {
+      await pdf.destroy();
+    }
+  };
+  const expectRefusedBeforeDigest = async (bytes: Uint8Array, code: string) => {
+    expect(await sealedContentDigestFromBytes(bytes)).toEqual(await sealedContentDigestFromBytes(classic));
+    const result = await verify(bytes);
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe(code);
+    expect(result.checks).toEqual([]);
+  };
+
+  it('the control: the seal moved by this helper verifies, with an ordinary comment after the header too', async () => {
+    expect(withHeader('%PDF-1.7')).toEqual(Buffer.from(classic));
+    for (const header of ['%PDF-1.7', '%PDF-1.7\n% written by a tool', '%PDF-1.7\r\n%%']) {
+      const result = await verify(withHeader(header));
+      expect(result.reason).toBeUndefined();
+      expect(result.ok).toBe(true);
+    }
+  });
+
+  it('pdf.js honours a linearization dictionary in a comment glued to the version, and the verifier refuses it', async () => {
+    const forged = withHeader(`%PDF-1.7%%%% ${lin}`);
+    // pdf.js reports one page of the three (the second document and the
+    // audit page are gone); pdf-lib and the digest read the genuine file.
+    expect(await pdfJsPageCount(classic)).toBe(3);
+    expect(await pdfJsPageCount(forged)).toBe(1);
+    await expectRefusedBeforeDigest(forged, 'object_framing');
+    await expect(checkPdfStructure(forged)).rejects.toMatchObject({ code: 'object_framing' });
+  });
+
+  it.each([
+    ['followed by cross-reference syntax', (l: string) => `%PDF-1.7%%%% ${l} xref 0 1 0000000000 65535 f trailer << /Size 1000 /Root 2 0 R >>`],
+    ['followed by an object nothing references', (l: string) => `%PDF-1.7%%%% ${l} 998 0 obj (x) endobj`],
+    ['after a single %', (l: string) => `%PDF-1.7% ${l}`],
+    ['with no linearization dictionary at all', () => '%PDF-1.7%abc'],
+  ])('refuses a comment glued to the version %s', async (_name, header) => {
+    await expectRefusedBeforeDigest(withHeader(header(lin)), 'object_framing');
+  });
+
+  it.each([
+    ['a cross-reference table and trailer', '% xref 0 1 0000000000 65535 f trailer << /Size 1000 /Root 2 0 R >>'],
+    ['a startxref', '% startxref 116'],
+    ['an object definition', '% 5 0 obj << /Type /Page >>'],
+    ['an endobj', '% endobj'],
+    ['a linearization dictionary', '% {LIN}'],
+  ])('refuses a comment line after the header holding %s', async (_name, comment) => {
+    await expectRefusedBeforeDigest(withHeader(`%PDF-1.7\n${comment.replace('{LIN}', lin)}`), 'object_framing');
+  });
+
+  it.each([
+    ['as a value', '<< /Kind /Linearized >>'],
+    ['as the key of a nested dictionary', '<< /A << /Linearized 1 >> >>'],
+    ['as its own key', '<< /Linearized 1 /L 1 /N 1 /O 1 /E 0 /T 0 /H [1 1] >>'],
+  ])('refuses a first object that names /Linearized %s, read as the upload check reads it', async (_name, body) => {
+    const first = { num: Math.max(...objects.map((o) => o.num)) + 1, body: Buffer.from(body, 'latin1') };
+    const result = await verify(writeClassic([first, ...objects], trailer));
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('xref_malformed');
+    expect(result.reason).toMatch(/Linearized/);
+    // The same objects with that one last are the control.
+    expect((await verify(writeClassic([...objects, first], trailer))).ok).toBe(true);
+  });
+});
+
 /** How many pages pdf.js opens: of the /Count it reports, those it can load. */
 async function pdfJsPagesShown(bytes: Uint8Array): Promise<number> {
   const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise;

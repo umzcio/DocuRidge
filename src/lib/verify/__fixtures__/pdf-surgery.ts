@@ -167,14 +167,15 @@ function indirect(o: WrittenObject): Buffer {
  * consecutive numbers). `xrefHeader` writes one subsection under that header
  * instead, listing every number up to the highest (an unused one as a free
  * entry); `objectZero` replaces the object-0 entry line; `size` overrides
- * the trailer /Size (a string is written as it is).
+ * the trailer /Size (a string is written as it is); `header` replaces the
+ * `%PDF-1.7` line and the binary comment after it.
  */
 export function writeClassic(
   objects: WrittenObject[],
   trailer: string,
-  opts: { xrefHeader?: string; objectZero?: string; size?: number | string } = {},
+  opts: { xrefHeader?: string; objectZero?: string; size?: number | string; header?: string } = {},
 ): Uint8Array {
-  const parts: Buffer[] = [Buffer.from(HEADER, 'latin1')];
+  const parts: Buffer[] = [Buffer.from(opts.header ?? HEADER, 'latin1')];
   let length = parts[0]!.length;
   const offsets = new Map<number, [number, number]>();
   for (const o of objects) {

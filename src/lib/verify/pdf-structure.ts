@@ -73,8 +73,12 @@
  *                         than pdf-lib writes (1, 4 and 2 bytes: the bytes
  *                         above a field's low four are shifted out unread)
  *                         or no type field, an entry type
- *                         other than 0, 1 or 2; a first object carrying
- *                         /Linearized (pdf.js then reads the xref after it);
+ *                         other than 0, 1 or 2; a first object naming
+ *                         /Linearized anywhere, as pdf.js lexes it from where
+ *                         its header check stopped (pdf.js then reads the xref
+ *                         after it and the page count from it; read by the
+ *                         upload check's code, so the end-of-file rule below
+ *                         is about the offset pdf.js really uses);
  *                         or an end of file not spelled as pdf-lib writes it
  *                         (`startxref`, LF, the offset, LF, `%%EOF`, then at
  *                         most line ends): pdf.js skips only space, tab, CR
@@ -118,7 +122,13 @@
  *                         section and `startxref` (comments only between the
  *                         header and the first object): pdf-lib skips such
  *                         bytes, while pdf.js reads one token past `endobj`,
- *                         fails the fetch on them, and repairs
+ *                         fails the fetch on them, and repairs. The header
+ *                         line must end with its version (pdf.js reads up to
+ *                         seven bytes as the version and lexes the rest of
+ *                         the line as objects, pdf-lib skips it as a
+ *                         comment), and no comment before the first object
+ *                         may hold `N G obj`, `endobj`, `xref`, `startxref` or
+ *                         `trailer`
  *   object_generation     an object defined or referenced with a generation
  *                         other than 0: pdf.js fetches an object stream only
  *                         as generation 0 (pdf-lib takes it at any), and the
@@ -202,7 +212,7 @@ import {
 } from 'pdf-lib';
 import { inflateSync } from 'node:zlib';
 import { PdfDecodeLimitError, withPdfDecodeBudget } from '../pdf/decode-limits';
-import { pdfJsClassicTable, pdfJsStartXrefValue } from '../pdf/upload-xref';
+import { firstObjectAt, pdfJsClassicTable, pdfJsFirstObject, pdfJsStartXrefValue } from '../pdf/upload-xref';
 import { assertParseObjectCeiling, withParseObjectCeiling } from '../pdf/object-ceiling';
 import { sealedMaxParseObjects } from '../pdf/page-tree';
 import { PdfComplexityError } from '../pdf/seal-limits';
@@ -317,8 +327,6 @@ interface ParsedLayout {
   trailerDicts: PDFDict[];
   startxrefs: number[];
   objectStreams: ObjectStreamLayout[];
-  /** The first top-level object in the file (pdf.js looks there for /Linearized). */
-  firstObject?: PDFObject;
   /** Each top-level object's extent, from its `N G obj` to just past its `endobj`, in file order. */
   objectExtents: { num: number; start: number; end: number; data?: Extent }[];
   /** Where each trailer dictionary ends (just past its `>>`). */
@@ -722,7 +730,6 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
   // framing, and (for an object stream) what that stream's parser read.
   let current: ObjectRecord | undefined;
   let inTrailer = false;
-  let first = true;
   watchObjectSyntax(parser, {
     // From an object's `N G obj` to its `endobj`, and in the trailer dictionary.
     inBody: () => current !== undefined || inTrailer,
@@ -791,8 +798,6 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
       problem('object_framing', `Object ${ref.objectNumber} is not closed by endobj right after its body; pdf-lib reads on past it, viewers do not.`);
     }
     layout.objectExtents.push({ num: ref.objectNumber, start: offset, end, data: record.data });
-    if (first) layout.firstObject = record.object;
-    first = false;
     if (record.framing) {
       problem(
         'stream_framing',
@@ -974,12 +979,12 @@ function xrefStreamProblem(dict: PDFDict, data: Uint8Array): string | undefined 
 
 /**
  * The shape both readers agree on, for either kind of section: object 0 is
- * the free-list head (`0 65535 f`, as pdf-lib writes it), /Size is a direct
- * integer above every listed object, and the first object in the file is not
- * a linearization dictionary (pdf.js would then read the cross-reference
- * data that follows that object instead of this section).
+ * the free-list head (`0 65535 f`, as pdf-lib writes it), and /Size is a
+ * direct integer above every listed object. (A first object pdf.js would
+ * take for a linearization dictionary is refused before this, as pdf.js
+ * reads the header: `pdfJsFirstObject`.)
  */
-function xrefShapeProblem(bytes: Uint8Array, layout: ParsedLayout, xref: XRefSection): string | undefined {
+function xrefShapeProblem(bytes: Uint8Array, xref: XRefSection): string | undefined {
   const problem = xref.streamData
     ? xrefStreamProblem(xref.dict, xref.streamData)
     : classicXrefProblem(bytes, xref.offset, xref.entries);
@@ -1002,10 +1007,6 @@ function xrefShapeProblem(bytes: Uint8Array, layout: ParsedLayout, xref: XRefSec
   // bytes, line feeds included, and this text goes to a terminal.
   if (size === undefined) return `/Size is missing or is not a direct integer above every listed object (up to ${highest})`;
   if (size <= highest) return `/Size (${size}) is not above every listed object (up to ${highest})`;
-  const first = layout.firstObject instanceof PDFRawStream ? layout.firstObject.dict : layout.firstObject;
-  if (first instanceof PDFDict && first.has(PDFName.of('Linearized'))) {
-    return 'the first object is a linearization dictionary, which points viewers at other cross-reference data';
-  }
   return undefined;
 }
 
@@ -1100,12 +1101,7 @@ function storedDataProblem(dict: PDFDict, stored: Uint8Array, decoded: Uint8Arra
  * fetch on a token it cannot read. Returns what is wrong, or undefined.
  */
 function interObjectProblem(bytes: Uint8Array, layout: ParsedLayout, tailStart: number): string | undefined {
-  const extents: { start: number; end: number }[] = [...layout.objectExtents];
-  const [section] = layout.classicSections;
-  const [trailerEnd] = layout.trailerEnds;
-  if (section && trailerEnd !== undefined) extents.push({ start: section.offset, end: trailerEnd });
-  extents.push({ start: tailStart, end: bytes.length });
-  extents.sort((a, b) => a.start - b.start);
+  const extents = fileExtents(bytes, layout, tailStart);
   const version = /^%PDF-\d+\.\d+/.exec(latin1(bytes, 0, Math.min(extents[0]!.start, 32)));
   let at = version ? version[0].length : 0;
   while (version && at < extents[0]!.start) {
@@ -1119,6 +1115,54 @@ function interObjectProblem(bytes: Uint8Array, layout: ParsedLayout, tailStart: 
     if (gapEnd <= gapStart) return `nothing separates the data ending at byte ${gapStart} from what follows`;
     const stray = firstNonWhitespace(bytes, gapStart, gapEnd);
     if (stray !== undefined) return `byte ${stray} (${shownName(latin1(bytes, stray, Math.min(gapEnd, stray + 8)))}) lies between objects`;
+  }
+  return undefined;
+}
+
+/** The objects, the classic table with its trailer, and the final `startxref`/`%%EOF`, as byte extents in file order. */
+function fileExtents(bytes: Uint8Array, layout: ParsedLayout, tailStart: number): Extent[] {
+  const extents: Extent[] = [...layout.objectExtents];
+  const [section] = layout.classicSections;
+  const [trailerEnd] = layout.trailerEnds;
+  if (section && trailerEnd !== undefined) extents.push({ start: section.offset, end: trailerEnd });
+  extents.push({ start: tailStart, end: bytes.length });
+  return extents.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * The header region, from `%PDF-` to the first object, read as pdf.js reads
+ * it and not only as pdf-lib does. pdf-lib writes `%PDF-x.y`, a line feed and
+ * one comment of four binary bytes, and skips the rest of the header line and
+ * every comment before the first object. pdf.js's checkHeader takes up to
+ * seven bytes above space after `%PDF-` as the version and lexes on from the
+ * byte after them (`firstObjectAt`, the upload check's own reading), so a
+ * comment glued to the version is tokens to pdf.js: a linearization
+ * dictionary there sends it to cross-reference data and a page count of the
+ * writer's choosing, while pdf-lib and the digest read the genuine file. So
+ * the header line must end where pdf.js's version ends, and no comment before
+ * the first object may hold the object or cross-reference syntax a viewer
+ * acts on (`RECOVERY_TOKEN`, as for every other byte outside the signed
+ * document). Called after `interObjectProblem`, which has checked that the
+ * region holds only the header line, whitespace and comments. Returns what is
+ * wrong, or undefined.
+ */
+function headerRegionProblem(bytes: Uint8Array, layout: ParsedLayout, tailStart: number): string | undefined {
+  const firstStart = fileExtents(bytes, layout, tailStart)[0]!.start;
+  let at = /^%PDF-\d+\.\d+/.exec(latin1(bytes, 0, Math.min(firstStart, 32)))![0].length;
+  // pdf.js consumes the byte that ends its version: it must be this line end, with no byte of the line before it.
+  if (!((bytes[at] === CR || bytes[at] === LF) && firstObjectAt(bytes, 0) === at + 1)) {
+    return 'the header line holds more than its version: pdf-lib skips the rest of the line as a comment, pdf.js reads it as objects';
+  }
+  while (at < firstStart) {
+    if (bytes[at] !== 0x25) {
+      at++;
+      continue;
+    }
+    const comment = at;
+    while (at < firstStart && bytes[at] !== CR && bytes[at] !== LF) at++;
+    if (RECOVERY_TOKEN.test(latin1(bytes, comment, at))) {
+      return `the comment at byte ${comment}, before the first object, holds object or cross-reference syntax`;
+    }
   }
   return undefined;
 }
@@ -1258,6 +1302,10 @@ export async function checkPdfStructure(
   if (stray) {
     fail(`The file is not laid out as pdf-lib writes one (${stray}); pdf-lib skips such bytes, while a viewer reads on past the endobj before them and fails to read that object (dropping it, or rebuilding the file from the raw bytes).`, 'object_framing');
   }
+  const headerRegion = headerRegionProblem(bytes, layout, tailStart);
+  if (headerRegion) {
+    fail(`The file's header is not written as pdf-lib writes one (${headerRegion}); a viewer can take cross-reference data, a page count or objects from those bytes, which no check or digest covers.`, 'object_framing');
+  }
   for (const { ref, stream } of layout.xrefStreams) {
     const problem = streamFilterProblem(stream.dict);
     if (problem) fail(`The cross-reference stream (object ${ref.objectNumber}) is not encoded as pdf-lib writes one (${problem}); pdf.js would decode different entries from it.`, 'stream_filter');
@@ -1291,6 +1339,23 @@ export async function checkPdfStructure(
   if (startxref !== Number(tail[1]) || startxref !== xref.offset) {
     fail(`startxref (${startxref}) does not point at the cross-reference section (offset ${xref.offset}).`, 'xref_mismatch');
   }
+  // pdf.js takes a file for linearized when the first object it lexes, from
+  // where its header check stopped, is a dictionary with /Linearized; it
+  // then reads its cross-reference data after the first `endobj`, and its
+  // page count and first page from that dictionary, not from the final
+  // startxref and the page tree. The sealer never writes one, so a first
+  // object that names /Linearized anywhere is refused, read by the upload
+  // check's own code (`pdfJsFirstObject`, upload-xref.ts) so the two cannot
+  // drift. With that refused, the offset pdf.js uses is the one below.
+  let linearized: boolean;
+  try {
+    linearized = pdfJsFirstObject(bytes, 0, bytes.length).named;
+  } catch {
+    linearized = true; // a first object nested too deep to read as pdf.js does
+  }
+  if (linearized) {
+    fail('The first object pdf.js reads names /Linearized: a viewer would take the file for a linearized one and read its cross-reference data, page count and first page from that dictionary instead of the final startxref. The sealer never writes one.', 'xref_malformed');
+  }
   // The end of the file is spelled as pdf-lib writes it, and pdf.js reads
   // the same offset from it. pdf-lib skips any PDF whitespace around the
   // number after `startxref`; pdf.js skips only space, tab, CR and LF
@@ -1311,7 +1376,7 @@ export async function checkPdfStructure(
     const problem = storedDataProblem(container.dict, container.stored, container.decoded);
     if (problem) fail(`${container.label} is not encoded as pdf-lib writes one (${problem}); those bytes are in the file for a viewer rebuilding it to read, and no check or digest covers them.`, 'stream_filter');
   }
-  const shape = xrefShapeProblem(bytes, layout, xref);
+  const shape = xrefShapeProblem(bytes, xref);
   if (shape) {
     fail(`The cross-reference section is not one pdf.js reads as pdf-lib does (${shape}); a viewer would rebuild it from the raw bytes.`, 'xref_malformed');
   }
