@@ -64,6 +64,7 @@ import { sendEnvelope } from './lifecycle';
 import { titleDigest } from '../audit/binding';
 import { instantiateTemplate } from '../templates/service';
 import { FieldCapError } from './field-caps';
+import { FieldRuleError } from '../fields/rules';
 import { EnvelopeNotSealableError } from '../pdf/envelope-seal-check';
 import { CHAIN_SEND_MAX } from '../audit/chain-budget';
 import { solidPng } from '../verify/__fixtures__/sealed-pdf';
@@ -364,5 +365,38 @@ describe('SECURITY: send refuses a draft whose audit chain could not be sealed',
     await expect(instantiateTemplate({ ctx, templateId: 'env1', roleMappings: {} }))
       .rejects.toThrow('An envelope can have at most 100 recipients.');
     expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+});
+
+describe('SECURITY: send refuses conditions and formulas the server could not enforce', () => {
+  const at = (id: string, type: string, recipientId: string, meta: unknown = null) =>
+    ({ id, type, recipientId, required: false, envelopeItemId: 'item0', page: 1, meta });
+  const bob = { id: 'r2', email: 'bob@example.com', name: 'Bob', recipientRole: 'SIGNER', signingOrder: 2, tokenJti: null, signatures: [] };
+
+  it('refuses a cloned draft whose field is conditioned on a NOTE, and sends nothing', async () => {
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], {
+      fields: [
+        { id: 'f1', recipientId: 'r1', required: true, envelopeItemId: 'item0', type: 'SIGNATURE', page: 1 },
+        at('note', 'NOTE', 'r1', { noteText: 'Read this' }),
+        at('dep', 'TEXT', 'r1', { condition: { whenFieldId: 'note', equals: '' } }),
+      ],
+    });
+    await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toThrow(FieldRuleError);
+    expect(mocks.commit).not.toHaveBeenCalled();
+    expect(mocks.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("refuses a formula reading another signer's field in a parallel envelope", async () => {
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], {
+      recipients: [envelopeWith([]).recipients[0], bob],
+      fields: [
+        { id: 'f1', recipientId: 'r1', required: true, envelopeItemId: 'item0', type: 'SIGNATURE', page: 1 },
+        { id: 'f2', recipientId: 'r2', required: true, envelopeItemId: 'item0', type: 'SIGNATURE', page: 1 },
+        at('n', 'NUMBER', 'r2'),
+        at('t', 'FORMULA', 'r1', { formula: '{n} * 2' }),
+      ],
+    });
+    await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toThrow(/does not sign before/);
+    expect(mocks.commit).not.toHaveBeenCalled();
   });
 });

@@ -129,10 +129,20 @@ describe('completeRecipientSigning', () => {
 
   beforeEach(() => {
     db.recipientFindUnique.mockImplementation(async () => ({
-      ...recipientRow({ tokenJti: jti }), envelope: { fields: ownFields },
+      ...recipientRow({ tokenJti: jti }),
+      // Alice signs first, so Bob's rules may read her answers.
+      envelope: {
+        fields: ownFields, routingMode: 'SEQUENTIAL',
+        recipients: [recipientRow({ id: 'r1', name: 'Alice', email: 'alice@example.com', signingOrder: 1, signingStatus: 'SIGNED' }), recipientRow()],
+      },
     }));
     db.fieldFindMany.mockImplementation(async ({ where }: { where: { id: { in: string[] } } }) =>
-      [{ id: 'a-answer', value: 'yes' }, { id: 'a-count', value: '5' }, { id: 'a-drawing', value: 'data:image/png;base64,AAAA' }]
+      [
+        { id: 'a-answer', type: 'TEXT', recipientId: 'r1', meta: null, value: 'yes' },
+        { id: 'a-count', type: 'NUMBER', recipientId: 'r1', meta: null, value: '5' },
+        { id: 'a-drawing', type: 'DRAWING', recipientId: 'r1', meta: null, value: 'data:image/png;base64,AAAA' },
+        { id: 'b-num', type: 'NUMBER', recipientId: 'r2', meta: null, value: '3' },
+      ]
         .filter((f) => where.id.in.includes(f.id)));
     // After the commit: Bob is the last signer.
     db.envelopeFindUnique.mockImplementation(async () => ({
@@ -153,7 +163,7 @@ describe('completeRecipientSigning', () => {
     const valueReads = db.fieldFindMany.mock.calls.map((c) => c[0]);
     expect(valueReads[0]).toEqual({
       where: { envelopeId: 'env1', id: { in: ['a-answer', 'a-count'] } },
-      select: { id: true, value: true },
+      select: { id: true, type: true, recipientId: true, value: true, meta: true },
     });
     // The condition on Alice's answer held, and the formula used her count.
     const written = Object.fromEntries(db.fieldUpdate.mock.calls.map((c) => [c[0].where.id, c[0].data.value]));
@@ -161,7 +171,7 @@ describe('completeRecipientSigning', () => {
     // Routing reads only the field a pending recipient's condition names.
     expect(valueReads[1]).toEqual({
       where: { envelopeId: 'env1', id: { in: ['b-num'] } },
-      select: { id: true, value: true },
+      select: { id: true, type: true, recipientId: true, value: true, meta: true },
     });
     expect(db.envelopeFindUnique.mock.calls[0]![0].include.fields).toBeUndefined();
   });

@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   findRecipient: vi.fn(),
+  // Other recipients' fields, read where a rule names them.
+  findFields: vi.fn(),
   transaction: vi.fn(),
   // When set, answers in place of the real pattern worker.
   evaluatePatterns: null as null | ((jobs: unknown, opts: unknown) => Promise<unknown>),
@@ -10,6 +12,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../prisma', () => ({
   prisma: {
     recipient: { findUnique: mocks.findRecipient },
+    field: { findMany: mocks.findFields },
     fieldAttachment: { findMany: async () => [] },
     $transaction: mocks.transaction,
   },
@@ -63,6 +66,7 @@ beforeEach(() => {
   // Every case here signs as the same recipient of the same sender.
   _resetFieldPatternLimits();
   mocks.evaluatePatterns = null;
+  mocks.findFields.mockResolvedValue([]);
 });
 
 describe('completeRecipientSigning field validation', () => {
@@ -539,5 +543,158 @@ describe("completeRecipientSigning DATE fields carry the server's date", () => {
     await expect(pending).rejects.toThrow('reached persistence');
     expect(stored).toEqual({ d: '2026-11-06' });
     expect(signedAt?.toISOString()).toBe('2026-11-07T01:30:00.000Z');
+  });
+});
+
+describe('SECURITY: visibility and formulas read only values the server settles', () => {
+  const run = async (fieldValues: Record<string, string>) => {
+    const stored: Record<string, string> = {};
+    persistInto(stored);
+    await expect(completeRecipientSigning({ ...base, fieldValues })).rejects.toThrow('reached persistence');
+    return stored;
+  };
+  const shownWhen = (id: string, whenFieldId: string, equals: string, o: Record<string, unknown> = {}) =>
+    field({ id, type: 'TEXT', required: true, meta: { condition: { whenFieldId, equals } }, ...o });
+
+  it('a posted FORMULA value cannot hide a field its worked-out value shows', async () => {
+    withFields([
+      field({ id: 'qty', type: 'NUMBER' }),
+      field({ id: 'total', type: 'FORMULA', meta: { formula: '{qty} * 2' } }),
+      shownWhen('dep', 'total', '4'),
+    ]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { qty: '2', total: '999' } }))
+      .rejects.toThrow('Required field TEXT not filled');
+    // The control: shown and filled, it is stored, with the worked-out total.
+    expect(await run({ qty: '2', total: '999', dep: 'ok' })).toEqual({ qty: '2', total: '4', dep: 'ok' });
+  });
+
+  it('a posted FORMULA value cannot show a field its worked-out value hides', async () => {
+    withFields([
+      field({ id: 'qty', type: 'NUMBER' }),
+      field({ id: 'total', type: 'FORMULA', meta: { formula: '{qty} * 2' } }),
+      shownWhen('dep', 'total', '999', { required: false }),
+    ]);
+    expect(await run({ qty: '2', total: '999', dep: 'injected' })).toEqual({ qty: '2', total: '4' });
+  });
+
+  it.each([
+    ['NAME', 'Signer', 'Someone else'],
+    ['EMAIL', 'signer@example.com', 'x@example.com'],
+  ])("a %s field gives conditions its recipient's value, not the posted one", async (type, own, posted) => {
+    withFields([
+      field({ id: 'who', type }),
+      shownWhen('dep', 'who', own, { meta: { condition: { whenFieldId: 'who', equals: own }, pattern: '^\\d{5}$', patternMessage: 'Enter a ZIP code.' } }),
+    ]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { who: posted } })).rejects.toThrow('Required field TEXT not filled');
+    await expect(completeRecipientSigning({ ...base, fieldValues: { who: posted, dep: 'abc' } })).rejects.toThrow('Enter a ZIP code.');
+    // What is stored for the field is the recipient's own value too.
+    expect(await run({ who: posted, dep: '12345' })).toEqual({ who: own, dep: '12345' });
+  });
+
+  it.each(['NOTE', 'DECLINE', 'LINE', 'STAMP', 'SIGNATURE', 'ATTACHMENT'])(
+    'a %s field gives conditions an empty value, whatever was posted for it',
+    async (type) => {
+      withFields([field({ id: 'src', type }), shownWhen('dep', 'src', '')]);
+      await expect(completeRecipientSigning({ ...base, fieldValues: { src: 'x' } }))
+        .rejects.toThrow('Required field TEXT not filled');
+    },
+  );
+
+  it("a value posted for a hidden field changes no other field's visibility and no formula", async () => {
+    withFields([
+      field({ id: 'cb', type: 'CHECKBOX' }),
+      shownWhen('hidden', 'cb', 'true', { type: 'NUMBER', required: false }),
+      shownWhen('dep', 'hidden', '5', { required: false }),
+      shownWhen('needed', 'hidden', ''),
+      field({ id: 'total', type: 'FORMULA', meta: { formula: '{hidden} + 1' } }),
+    ]);
+    // `hidden` is hidden (the box is unchecked), so it reads as empty: `needed` is shown and required.
+    await expect(completeRecipientSigning({ ...base, fieldValues: { cb: '', hidden: '5', dep: 'injected' } }))
+      .rejects.toThrow('Required field TEXT not filled');
+    expect(await run({ cb: '', hidden: '5', dep: 'injected', needed: 'ok', total: '6' })).toEqual({ needed: 'ok' });
+  });
+
+  it('gives the same answer for a chain of conditions in any field order', async () => {
+    const chain = [
+      field({ id: 'cb', type: 'CHECKBOX' }),
+      shownWhen('b', 'cb', 'true', { required: false }),
+      shownWhen('c', 'b', '', { required: false }),
+      shownWhen('d', 'c', 'go', { required: false }),
+    ];
+    const posted = { cb: '', b: 'x', c: 'go', d: 'kept' };
+    withFields(chain);
+    const forward = await run({ ...posted });
+    withFields([...chain].reverse());
+    const backward = await run({ ...posted });
+    expect(forward).toEqual({ c: 'go', d: 'kept' });
+    expect(backward).toEqual(forward);
+  });
+
+  it.each([
+    ['refers to itself', [{ id: 'total', formula: '{total}' }]],
+    ['refers to itself through another formula', [{ id: 'total', formula: '{other}' }, { id: 'other', formula: '{total} + 1' }]],
+  ])('never stores the posted number for a formula that %s', async (_case, formulas) => {
+    withFields(formulas.map((f) => field({ id: f.id, type: 'FORMULA', meta: { formula: f.formula } })));
+    expect(await run(Object.fromEntries(formulas.map((f) => [f.id, '999'])))).toEqual({});
+  });
+
+  it('hides fields whose conditions name each other, and stores nothing for them', async () => {
+    withFields([shownWhen('a', 'b', ''), shownWhen('b', 'a', '')]);
+    expect(await run({ a: 'x', b: 'y' })).toEqual({});
+  });
+
+  it('works a formula out from visible values as before', async () => {
+    withFields([
+      field({ id: 'qty', type: 'NUMBER' }),
+      field({ id: 'price', type: 'NUMBER' }),
+      field({ id: 'sub', type: 'FORMULA', meta: { formula: '{qty} * {price}' } }),
+      field({ id: 'total', type: 'FORMULA', meta: { formula: '{sub} + 1' } }),
+    ]);
+    expect(await run({ qty: '3', price: '4', sub: '', total: '' })).toEqual({ qty: '3', price: '4', sub: '12', total: '13' });
+  });
+
+  describe("other recipients' fields", () => {
+    const alice = { id: 'r0', name: 'Alice', email: 'alice@example.com', recipientRole: 'SIGNER', signingOrder: 1 };
+    const withEnvelope = (routingMode: string, fields: unknown[], others: Array<{ id: string }>) => {
+      mocks.findRecipient.mockResolvedValue({
+        id: 'r1', envelopeId: 'env1', email: 'signer@example.com', name: 'Signer', recipientRole: 'SIGNER', signingOrder: 2,
+        envelope: {
+          routingMode, fields,
+          recipients: [alice, { id: 'r1', name: 'Signer', email: 'signer@example.com', recipientRole: 'SIGNER', signingOrder: 2 }],
+        },
+      });
+      mocks.findFields.mockImplementation(async ({ where }: { where: { id: { in: string[] } } }) =>
+        others.filter((f) => where.id.in.includes(f.id)));
+    };
+
+    it("reads an earlier signer's NAME as her name, not a stored string", async () => {
+      withEnvelope('SEQUENTIAL', [shownWhen('dep', 'aname', 'Alice')], [
+        { id: 'aname', type: 'NAME', recipientId: 'r0', meta: null, value: 'Mallory' },
+      ] as never);
+      await expect(completeRecipientSigning({ ...base, fieldValues: {} })).rejects.toThrow('Required field TEXT not filled');
+    });
+
+    it("reads an earlier signer's field as empty where her own condition hid it", async () => {
+      withEnvelope('SEQUENTIAL', [shownWhen('dep', 'aval', 'yes', { required: false })], [
+        { id: 'aval', type: 'TEXT', recipientId: 'r0', meta: { condition: { whenFieldId: 'acb', equals: 'true' } }, value: 'yes' },
+        { id: 'acb', type: 'CHECKBOX', recipientId: 'r0', meta: null, value: null },
+      ] as never);
+      expect(await run({ dep: 'injected' })).toEqual({});
+    });
+
+    it("reads a shown earlier signer's answer, and a formula takes her number", async () => {
+      withEnvelope('SEQUENTIAL', [shownWhen('dep', 'aval', 'yes'), field({ id: 'total', type: 'FORMULA', meta: { formula: '{acount} * 2' } })], [
+        { id: 'aval', type: 'TEXT', recipientId: 'r0', meta: null, value: 'yes' },
+        { id: 'acount', type: 'NUMBER', recipientId: 'r0', meta: null, value: '5' },
+      ] as never);
+      expect(await run({ dep: 'ok' })).toEqual({ dep: 'ok', total: '10' });
+    });
+
+    it('reads another signer of a parallel envelope as empty, whoever signed first', async () => {
+      withEnvelope('PARALLEL', [shownWhen('dep', 'aval', 'yes', { required: false })], [
+        { id: 'aval', type: 'TEXT', recipientId: 'r0', meta: null, value: 'yes' },
+      ] as never);
+      expect(await run({ dep: 'injected' })).toEqual({});
+    });
   });
 });

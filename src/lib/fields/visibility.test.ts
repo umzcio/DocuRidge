@@ -1,0 +1,50 @@
+import { describe, expect, it } from 'vitest';
+import { resolveFieldStates, type RuleField } from './visibility';
+
+const me = { id: 'r', name: 'Pat', email: 'pat@example.com', recipientRole: 'SIGNER', signingOrder: 1 };
+const f = (id: string, type: string, o: Partial<RuleField> = {}): RuleField => ({ id, type, recipientId: 'r', value: null, ...o });
+const when = (whenFieldId: string, equals: string, extra: Record<string, unknown> = {}) => ({ condition: { whenFieldId, equals }, ...extra });
+const resolve = (fields: RuleField[], outside?: Parameters<typeof resolveFieldStates>[0]['outside']) =>
+  resolveFieldStates({ fields, recipients: [me], routingMode: 'SEQUENTIAL', outside });
+
+describe('resolveFieldStates', () => {
+  it('gives the same result for every order of the fields', () => {
+    const fields = [
+      f('qty', 'NUMBER', { value: '2' }),
+      f('total', 'FORMULA', { meta: { formula: '{qty} * 3' } }),
+      f('big', 'TEXT', { meta: when('total', '6'), value: 'b' }),
+      f('small', 'TEXT', { meta: when('total', '1'), value: 's' }),
+      f('chain', 'NUMBER', { meta: when('small', ''), value: '4' }),
+      f('sum', 'FORMULA', { meta: { formula: '{chain} + {small}' } }),
+      f('loopA', 'TEXT', { meta: when('loopB', ''), value: 'a' }),
+      f('loopB', 'TEXT', { meta: when('loopA', ''), value: 'b' }),
+    ];
+    const expected = Object.fromEntries(fields.map((x) => [x.id, [resolve(fields).isVisible(x.id), resolve(fields).valueOf(x.id)]]));
+    expect(expected).toMatchObject({ total: [true, '6'], big: [true, 'b'], small: [false, ''], chain: [true, '4'], sum: [true, ''], loopA: [false, ''] });
+    for (let seed = 1; seed < 40; seed++) {
+      const shuffled = [...fields].sort((x, y) => ((x.id.charCodeAt(0) * seed) % 7) - ((y.id.charCodeAt(0) * seed) % 7) || (seed % 2 ? 1 : -1));
+      const states = resolve(shuffled);
+      for (const x of fields) expect([states.isVisible(x.id), states.valueOf(x.id)]).toEqual(expected[x.id]);
+    }
+  });
+
+  it('works out a chain thousands of fields long without deep recursion', () => {
+    const fields = [f('n0', 'NUMBER', { value: '1' })];
+    for (let i = 1; i < 5000; i++) fields.push(f(`n${i}`, 'FORMULA', { meta: { formula: `{n${i - 1}} + 1` } }));
+    expect(resolve(fields.reverse()).valueOf('n4999')).toBe('5000');
+  });
+
+  it("uses the server's answers for fields it does not hold", () => {
+    const states = resolve(
+      [f('shown', 'TEXT', { meta: when('theirs', 'yes') }), f('total', 'FORMULA', { meta: { formula: '{count} * 2' } }), f('dflt', 'TEXT', { meta: when('gone', '') })],
+      { met: { shown: true }, values: { count: '21' } },
+    );
+    expect(states.isVisible('shown')).toBe(true);
+    expect(states.valueOf('total')).toBe('42');
+    expect(states.isVisible('dflt')).toBe(true);
+  });
+
+  it('never reads a ref spelled like an object property from the server answers', () => {
+    expect(resolve([f('t', 'FORMULA', { meta: { formula: '{constructor} + 1' } })], { values: {} }).valueOf('t')).toBe('');
+  });
+});

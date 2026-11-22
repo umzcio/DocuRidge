@@ -60,7 +60,7 @@ Upload PDFs --> Place Fields --> Send Envelope --> Recipient Signs --> Seal & Ve
 - **Per-field properties** via JSON meta: read-only, char limit, regex pattern, min/max for numbers, options for select fields, formula expression, conditional show-if rule, recipient-uploaded attachment, sender-uploaded stamp image
 - **Multi-select contextual toolbar**: select multiple fields with shift-click, change required state / recipient / size in bulk
 - **Per-field assignee chip**: tiny pill on each placed field opens a portalled menu to reassign without touching the right rail
-- **Conditional logic**: any field can be hidden until a source field has a chosen value; the source picker adapts to the source type (CHECKBOX → checked/unchecked, DROPDOWN/RADIO → option select, everything else → exact match)
+- **Conditional logic**: any field can be hidden until a source field has a chosen value; the source picker adapts to the source type (CHECKBOX → checked/unchecked, DROPDOWN/RADIO → option select, everything else → exact match). A condition or formula may read a field of the same recipient, of a CC, or of a signer who signs earlier in a sequential envelope, and only a field that holds a value (not a signature, initials, attachment, drawing, note, line, stamp or decline); the server refuses anything else on save and send (`src/lib/fields/rules.ts`)
 
 ### Recipients & Routing
 - **Sequential or parallel** routing (default sequential)

@@ -13,7 +13,7 @@ import {
   type CommentActionState,
 } from './actions';
 import { DocumentView } from './document-view';
-import { evaluateFormula as evalFormula, formatFormulaValue as formatFormula } from '@/lib/formula/eval';
+import { resolveFieldStates, type OutsideSources } from '@/lib/fields/visibility';
 import { Select } from '@/components/ui/select';
 import {
   Dialog,
@@ -77,6 +77,12 @@ interface Props {
   /** Every document in the envelope, in order. The recipient sees all of them. */
   documents: Array<{ id: string; title: string }>;
   fields: FieldDef[];
+  /**
+   * What this recipient's conditions and formulas read from other
+   * recipients' fields, worked out by the server (envelopes/field-sources.ts)
+   * as the submission will work it out again.
+   */
+  outsideSources?: OutsideSources;
   consentAlreadyGiven: boolean;
   isSignedIn: boolean;
   /** Pre-loaded saved signature (drawn or typed) from the recipient's User row, if any. */
@@ -179,6 +185,7 @@ export function SigningCeremony(props: Props) {
           recipient={props.recipient}
           documents={props.documents}
           fields={props.fields}
+          outsideSources={props.outsideSources ?? {}}
           defaultSignature={props.defaultSignature ?? null}
           defaultInitials={props.defaultInitials ?? null}
           isSignedIn={props.isSignedIn}
@@ -324,6 +331,7 @@ function SignStage(props: {
   };
   documents: Array<{ id: string; title: string }>;
   fields: FieldDef[];
+  outsideSources: OutsideSources;
   onDone: (msg: string) => void;
   defaultSignature: SavedMark | null;
   defaultInitials: SavedMark | null;
@@ -453,30 +461,26 @@ function SignStage(props: {
     }
   }, [state.ok, state.message, props, draftKey]);
 
-  // FORMULA fields are auto-computed from `values` of other fields. Their
-  // computed value flows into the same `values`-shaped lookup so the
-  // checklist, document overlay, and required-check can all treat them
-  // identically to any other text-y field. Chains of formulas (one
-  // referencing another) settle after a few passes — bound the loop.
-  const formulaValues = (() => {
-    const computed: Record<string, string> = {};
-    const allRefs: Record<string, string> = { ...values };
-    for (let pass = 0; pass < 5; pass++) {
-      let changed = false;
-      for (const f of props.fields) {
-        if (f.type !== 'FORMULA' || !f.formula) continue;
-        const r = evalFormula(f.formula, allRefs);
-        const next = r.ok ? formatFormula(r.value) : '';
-        if (computed[f.id] !== next) {
-          computed[f.id] = next;
-          allRefs[f.id] = next;
-          changed = true;
-        }
-      }
-      if (!changed) break;
-    }
-    return computed;
-  })();
+  // Which fields are shown, and what each FORMULA works out to: the rules
+  // the server enforces the submission with (fields/visibility.ts), over the
+  // values on this page and what the server worked out from other
+  // recipients' fields. A hidden field gives every rule naming it an empty
+  // value; NAME and EMAIL give this recipient's own; a FORMULA never reads a
+  // number typed or restored from a draft.
+  const fieldStates = resolveFieldStates({
+    fields: props.fields.map((f) => ({
+      id: f.id,
+      type: f.type,
+      recipientId: props.recipient.id,
+      meta: { condition: f.condition, formula: f.formula },
+      value: values[f.id] ?? null,
+    })),
+    recipients: [{ id: props.recipient.id, name: props.recipient.name, email: props.recipient.email, recipientRole: props.recipient.role }],
+    routingMode: 'SEQUENTIAL',
+    outside: props.outsideSources,
+  });
+  const formulaValues: Record<string, string> = {};
+  for (const f of props.fields) if (f.type === 'FORMULA') formulaValues[f.id] = fieldStates.valueOf(f.id);
   function fieldValue(f: FieldDef): string {
     if (f.type === 'FORMULA') return formulaValues[f.id] ?? '';
     return values[f.id] ?? '';
@@ -498,18 +502,9 @@ function SignStage(props: {
     if (f.type === 'APPROVE') return !!values[f.id];
     return !!values[f.id];
   }
-  /**
-   * Conditional visibility — a field is visible iff it has no condition or
-   * the controlling field's current value equals the trigger. Hidden fields
-   * are excluded from completeness math, the checklist, and document
-   * overlays. The server applies the same rule when validating submission.
-   */
-  function isFieldVisible(f: FieldDef): boolean {
-    if (!f.condition) return true;
-    const sourceValue = values[f.condition.whenFieldId] ?? '';
-    return sourceValue === f.condition.equals;
-  }
-  const visibleFields = props.fields.filter(isFieldVisible);
+  // Hidden fields are excluded from completeness math, the checklist, the
+  // document overlays and the submission.
+  const visibleFields = props.fields.filter((f) => fieldStates.isVisible(f.id));
   const multiDoc = props.documents.length > 1;
   const documentLabel = (doc: { title: string }, idx: number) =>
     `Document ${idx + 1} of ${props.documents.length}: ${doc.title}`;
