@@ -836,6 +836,7 @@ function activityMeta(type: string): { verb: string; icon: React.ReactNode; tone
     case 'envelope.cloned':            return { verb: 'cloned this envelope', icon: <CopyIcon />, tone: 'bg-muted text-muted-foreground' };
     case 'envelope.forwarded':         return { verb: 'forwarded the sealed PDF', icon: <SendIconSm />, tone: 'bg-status-sent-bg text-status-sent' };
     case 'envelope.share_viewed':      return { verb: 'opened the forwarded link', icon: <EyeIcon />, tone: 'bg-status-progress-bg text-status-progress' };
+    case 'envelope.share_downloaded':  return { verb: 'downloaded the sealed PDF through the forwarded link', icon: <EyeIcon />, tone: 'bg-status-progress-bg text-status-progress' };
     case 'recipient.reassigned':       return { verb: 'reassigned to a new recipient', icon: <ArrowRightIcon />, tone: 'bg-status-sent-bg text-status-sent' };
     case 'envelope.completed':         return { verb: 'document completed', icon: <Check />, tone: 'bg-success-bg text-success' };
     case 'envelope.voided_by_sender':  return { verb: 'voided the document', icon: <X />, tone: 'bg-destructive-bg text-destructive' };
@@ -895,6 +896,7 @@ function certEventLabel(type: string): string {
     case 'envelope.cloned':         return 'CLONED';
     case 'envelope.forwarded':      return 'FORWARDED';
     case 'envelope.share_viewed':   return 'SHARE OPENED';
+    case 'envelope.share_downloaded': return 'SHARE DOWNLOADED';
     case 'recipient.reassigned':    return 'REASSIGNED';
     case 'recipient.skipped_by_condition': return 'SKIPPED';
     default:                        return type.replace(/[._]/g, ' ').toUpperCase();

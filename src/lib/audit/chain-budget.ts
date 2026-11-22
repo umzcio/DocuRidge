@@ -597,6 +597,22 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     baseMs: resolveShareViewWindowMs, maxMs: DAY, actor: 'anyone', unrecordable: 'skip',
     bound: `per share link: the first view from each of its first ${SHARE_ADDRESSES_RECORDED} distinct addresses, one view per SHARE_VIEW_AUDIT_WINDOW_MINUTES (an hour) while it is viewed, and past those addresses one marked view per window from a new one; until the link expires (admitShareView)`,
   },
+  'envelope.share_downloaded': {
+    // The sealed PDF served through a share link (share/access.ts), which
+    // needs no view of the page first. The views' rule (`admitShareView`),
+    // counted apart from the views: per link, the first download from each
+    // of its first SHARE_ADDRESSES_RECORDED address blocks, a download in
+    // every base window in which it is downloaded at all, and past those
+    // addresses one marked download a window from a new one. Apart, so
+    // that a holder's views of the page (theirs or anyone's) never keep a
+    // download off the chain, and a download is told from a view. Never
+    // refused: the holder has the link, and the file with it. Stored per
+    // link: what its views store, once more.
+    kind: 'thinned',
+    key: shareKey,
+    baseMs: resolveShareViewWindowMs, maxMs: DAY, actor: 'anyone', unrecordable: 'skip',
+    bound: `per share link, as its views and counted apart from them: the first download from each of its first ${SHARE_ADDRESSES_RECORDED} distinct addresses, one download per SHARE_VIEW_AUDIT_WINDOW_MINUTES (an hour) while it is downloaded, and past those addresses one marked download per window from a new one; until the link expires (admitShareView)`,
+  },
   'envelope.seal_failed': {
     kind: 'always',
     reserve: true,
@@ -737,7 +753,8 @@ async function underThresholds(
 }
 
 /**
- * `envelope.share_viewed` (see its entry in EVENT_POLICY for what is
+ * `envelope.share_viewed`, and `envelope.share_downloaded` by the same rule
+ * over its own events (see their entries in EVENT_POLICY for what is
  * recorded and why). Returns what to add to the event's data when it is
  * recorded: `viewer` (the address's block) with `newAddress` for a block's
  * first view, or with `beyondAddressCap` for a new block past the link's
@@ -820,7 +837,9 @@ export async function admitEnvelopeEvent(
   const policy = EVENT_POLICY[args.type];
   if (policy.kind === 'always') return true;
   if (policy.kind === 'change') return admitChange(tx, policy, args, chainEvents, now);
-  if (args.type === 'envelope.share_viewed') return admitShareView(tx, policy, args, chainEvents, now);
+  if (args.type === 'envelope.share_viewed' || args.type === 'envelope.share_downloaded') {
+    return admitShareView(tx, policy, args, chainEvents, now);
+  }
   return admitThinned(tx, policy, args, chainEvents, now);
 }
 

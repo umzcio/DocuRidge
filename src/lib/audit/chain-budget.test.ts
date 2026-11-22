@@ -226,6 +226,7 @@ describe('every event type has a decision', () => {
     'envelope.verified': 'thinned',
     'envelope.cloned': 'thinned',
     'envelope.share_viewed': 'thinned',
+    'envelope.share_downloaded': 'thinned',
   };
 
   it('has exactly one policy per type, each with its bound stated', () => {
@@ -907,6 +908,81 @@ describe('SECURITY: what the chain records of a share link\'s views', () => {
     advance(HOUR);
     await view('unknown');
     expect(views()).toHaveLength(2);
+  });
+
+  describe('and of the sealed PDF downloaded through it', () => {
+    const download = (ipAddress: string, shareId = 'share-a') =>
+      record('envelope.share_downloaded', { ipAddress, userAgent: 'curl/8.5', data: { shareId, viewCount: 1 } });
+    const downloads = (shareId = 'share-a') =>
+      ofType('envelope.share_downloaded').filter((r) => (r.data as { shareId: string }).shareId === shareId);
+
+    it('SECURITY: records a download whether or not the page was viewed, and apart from the views', async () => {
+      // Straight to the download URL: the link's first event of any kind.
+      await download('198.51.100.7');
+      expect(downloads()).toHaveLength(1);
+      expect(downloads()[0]).toMatchObject({
+        ipAddress: '198.51.100.7', userAgent: 'curl/8.5', data: { shareId: 'share-a', viewer: '198.51.100.7', newAddress: true },
+      });
+      // A view a moment earlier, from the same address, does not stand in for the download...
+      await view('203.0.113.9');
+      await download('203.0.113.9');
+      expect(downloads().map((r) => r.ipAddress)).toEqual(['198.51.100.7', '203.0.113.9']);
+      // ...nor a download for the view.
+      await view('198.51.100.7');
+      expect(views().map((r) => r.ipAddress)).toEqual(['203.0.113.9', '198.51.100.7']);
+    });
+
+    it('SECURITY: a holder who keeps viewing the page cannot keep a download off the chain', async () => {
+      for (let i = 0; i < 24 * 60; i++) {
+        await view('198.51.100.7');
+        advance(MINUTE);
+        if (i % 200 === 7) await download(`2001:db8:1:${i.toString(16)}::1`);
+      }
+      expect(downloads()).toHaveLength(Math.ceil((24 * 60 - 7) / 200));
+      expect(downloads().every((r) => (r.data as { newAddress?: boolean }).newAddress === true)).toBe(true);
+    });
+
+    it('SECURITY: a burst of downloads adds one event, and a month of them one a window: bounded like the views', async () => {
+      for (let i = 0; i < 500; i++) await download('198.51.100.7');
+      expect(downloads()).toHaveLength(1);
+      for (let i = 0; i < 30 * 24 * 6; i++) {
+        advance(10 * MINUTE);
+        await download('198.51.100.7');
+      }
+      expect(downloads().length).toBeLessThanOrEqual(1 + 30 * 24);
+      expect(longestSilence('envelope.share_downloaded')).toBeLessThanOrEqual(HOUR + 10 * MINUTE);
+      // Rotating addresses: the link's hundred, then one marked download a window.
+      for (let i = 0; i < 400; i++) await download(`2001:db8:0:${i.toString(16)}::1`);
+      const marked = (flag: string) => downloads().filter((r) => (r.data as Record<string, unknown>)[flag] === true);
+      // (The first address of all was the link's own first, a hundredth of the hundred.)
+      expect(marked('newAddress')).toHaveLength(SHARE_ADDRESSES_RECORDED);
+      expect(marked('beyondAddressCap').length).toBeLessThanOrEqual(1);
+      // None of which used up the views' own hundred, or another link's.
+      await view('192.0.2.1');
+      expect(views().at(-1)).toMatchObject({ data: { newAddress: true } });
+      await download('192.0.2.1', 'share-b');
+      expect(downloads('share-b')[0]).toMatchObject({ data: { newAddress: true } });
+    });
+
+    it('stores what it marks, hashed like any event: a chain with one in it verifies as before', async () => {
+      await download('198.51.100.7');
+      const row = mocks.rows[0]!;
+      expect(row.data).toEqual({ shareId: 'share-a', viewCount: 1, viewer: '198.51.100.7', newAddress: true });
+      expect(row.eventHash).toBe(await hashAuditEventBody({
+        envelopeId: 'env1', seq: 1, type: 'envelope.share_downloaded', actorUserId: null, actorRecipientId: null, actorEmail: null,
+        actorName: null, ipAddress: '198.51.100.7', userAgent: 'curl/8.5', data: row.data as Record<string, unknown>, prevHash: GENESIS_PREV_HASH,
+      }));
+    });
+
+    it('is never refused: on a chain with no room it is left out, and the download goes on', async () => {
+      seedChain(CHAIN_SIGNER_FLOOR);
+      await expect(download('198.51.100.7')).resolves.toBeUndefined();
+      expect(downloads()).toHaveLength(0);
+      // Sealed (as an envelope with a share link is): held to its window alone.
+      mocks.sealed = true;
+      await download('198.51.100.7');
+      expect(downloads()).toHaveLength(1);
+    });
   });
 
   it('follows SHARE_VIEW_AUDIT_WINDOW_MINUTES for its window', async () => {

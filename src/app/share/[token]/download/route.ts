@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server';
+import { captureClientContext } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
+import { recordShareAccess } from '@/lib/share/access';
 import {
   documentRefusalResponse,
   isHeadRequest,
@@ -16,6 +18,16 @@ export const dynamic = 'force-dynamic';
  * revoked, envelope completed) and serves the sealed PDF stream. Each
  * download counts against the link's `document_read` limit and the
  * process-wide limit on reads in flight (documents/serve.ts).
+ *
+ * A download that is served is counted on the share row and offered to the
+ * envelope's audit chain (`envelope.share_downloaded`, share/access.ts),
+ * whether or not the page was ever loaded: this URL is all a holder of the
+ * link needs, and it used to leave no trace. That happens once the file is
+ * open and its read slot held, so what is recorded is a download the server
+ * was about to send, never one it then refused as busy; the envelope is
+ * sealed, so the chain has no seal to wait behind, and the slot is held for
+ * one short append more. A HEAD, a refusal or a link that is no longer good
+ * records nothing.
  */
 export function GET(req: Request, ctx: { params: Promise<{ token: string }> }) {
   return respond(req, ctx, isHeadRequest(req));
@@ -66,5 +78,11 @@ async function respond(
     signal: req.signal,
   });
   if (!served.ok) return documentRefusalResponse(served);
+  await recordShareAccess({
+    share,
+    envelopeId: share.envelopeId,
+    kind: 'download',
+    ...captureClientContext(req.headers),
+  });
   return storedPdfResponse(served.body, headers);
 }

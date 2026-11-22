@@ -12,6 +12,9 @@ const mocks = vi.hoisted(() => ({
   recorded: [] as Array<Record<string, unknown>>,
   updates: [] as Array<Record<string, unknown>>,
   allowed: true,
+  /** Other uses of the link counted between this request's read of the row and its own update. */
+  viewedMeanwhile: 0,
+  updateFails: false,
 }));
 
 vi.mock('next/headers', () => ({ headers: async () => new Headers({ 'user-agent': 'vitest' }) }));
@@ -25,7 +28,9 @@ vi.mock('@/lib/prisma', () => ({
       findUnique: async () => mocks.share,
       update: async ({ data }: { data: Record<string, unknown> }) => {
         mocks.updates.push(data);
-        return mocks.share;
+        if (mocks.updateFails) throw new Error('db down');
+        // The row as the update left it, which may be further on than this request read it.
+        return { viewCount: (mocks.share!.viewCount as number) + 1 + mocks.viewedMeanwhile };
       },
     },
   },
@@ -61,6 +66,8 @@ beforeEach(() => {
   mocks.recorded.length = 0;
   mocks.updates.length = 0;
   mocks.allowed = true;
+  mocks.viewedMeanwhile = 0;
+  mocks.updateFails = false;
 });
 
 describe('the share page and the audit chain', () => {
@@ -77,6 +84,19 @@ describe('the share page and the audit chain', () => {
       expect(mocks.updates).toEqual([{ lastViewedAt: expect.any(Date), viewCount: { increment: 1 } }]);
     },
   );
+
+  it('records the counter as this view left it, not a guess from the row as it was read', async () => {
+    shareLastViewed(5);
+    // Two other uses (views or downloads) were counted while this request was on its way.
+    mocks.viewedMeanwhile = 2;
+    await view();
+    expect(mocks.recorded).toEqual([expect.objectContaining({ data: { shareId: 'share1', viewCount: 10 } })]);
+    // A counter that could not be written does not keep the view off the chain.
+    mocks.recorded.length = 0;
+    mocks.updateFails = true;
+    await view();
+    expect(mocks.recorded).toEqual([expect.objectContaining({ type: 'envelope.share_viewed', data: { shareId: 'share1', viewCount: 8 } })]);
+  });
 
   it('offers nothing for a link that is revoked, expired, unknown, or over its rate limit', async () => {
     shareLastViewed(null);

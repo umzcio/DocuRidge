@@ -1,9 +1,9 @@
 import Link from 'next/link';
 import { headers } from 'next/headers';
 import { prisma } from '@/lib/prisma';
-import { recordEnvelopeEvent } from '@/lib/audit/envelope';
 import { captureClientContext } from '@/lib/auth/session';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { recordShareAccess } from '@/lib/share/access';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,8 +12,9 @@ export const dynamic = 'force-dynamic';
  * token can land here without dashboard auth — the URL itself is the
  * capability. Token is checked for existence + expiration + revocation;
  * if any fails the page shows a clean error state and never reveals
- * envelope contents. View counter increments on every successful render
- * so the sender can see whether their forward landed.
+ * envelope contents. The link's counter increments on every successful
+ * render so the sender can see whether their forward landed, and on every
+ * download served (download/route.ts), which needs no render first.
  */
 export default async function SharePage({
   params,
@@ -50,24 +51,10 @@ export default async function SharePage({
   const rl = await checkRateLimit(`share:${share.id}`, 'share_view');
   if (!rl.allowed) return <ShareError reason="rate_limited" />;
 
-  // The counter always advances — it is cheap and it is what the sender reads.
-  await prisma.envelopeShare.update({
-    where: { id: share.id },
-    data: { lastViewedAt: new Date(), viewCount: { increment: 1 } },
-  }).catch(() => null);
-  // Every view is offered to the audit chain, which alone decides whether
-  // it is a repeat to leave out (`envelope.share_viewed` in EVENT_POLICY,
-  // audit/chain-budget.ts): by the link's and this address's last RECORDED
-  // view. Never by the row's `lastViewedAt`, which every view moves: a
-  // viewer who came back just inside the window each time would then keep
-  // every later view, their own and everyone else's, off the chain.
-  await recordEnvelopeEvent({
-    envelopeId: share.envelope.id,
-    type: 'envelope.share_viewed',
-    ipAddress,
-    userAgent,
-    data: { shareId: share.id, viewCount: share.viewCount + 1 },
-  }).catch(() => null);
+  // The counter always advances, and every view is offered to the audit
+  // chain, which alone decides whether it is a repeat to leave out
+  // (share/access.ts; the download route does the same for a download).
+  await recordShareAccess({ share, envelopeId: share.envelope.id, kind: 'view', ipAddress, userAgent });
 
   const sender = share.envelope.createdBy;
   const completedAt = share.envelope.completedAt;
@@ -111,8 +98,8 @@ export default async function SharePage({
           <DownloadIcon /> Download sealed PDF
         </a>
         <p className="mt-5 text-[11.5px] text-faint leading-snug">
-          You&apos;re viewing this document via a forwarded share link. Every view is recorded
-          in the document&apos;s tamper-evident audit chain.
+          You&apos;re viewing this document via a forwarded share link. Views and downloads are
+          recorded in the document&apos;s tamper-evident audit chain.
         </p>
       </div>
     </div>

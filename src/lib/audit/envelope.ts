@@ -70,6 +70,8 @@ export const ENVELOPE_EVENT_TYPES = [
   'envelope.deleted',
   'envelope.forwarded',
   'envelope.share_viewed',
+  /** The sealed PDF was served through a share link (`data.shareId`), to whoever holds the link. */
+  'envelope.share_downloaded',
   'recipient.reassigned',
   'comment.added',
   'envelope.advanced',

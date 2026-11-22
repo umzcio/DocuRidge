@@ -666,8 +666,10 @@ model EnvelopeComment {
 /// Public view-link for a sealed envelope. Created when the sender uses
 /// "Forward" on a COMPLETED envelope; anyone with the token can view +
 /// download the sealed PDF until `expiresAt`. Tokens are random 32-byte
-/// base64url strings, indexed unique. Visits update `lastViewedAt` and
-/// increment `viewCount` so the sender can see if their forward landed.
+/// base64url strings, indexed unique. Every use of the link (a view of
+/// its page, or a download of the sealed PDF, with or without the page)
+/// updates `lastViewedAt` and increments `viewCount`, so the sender can
+/// see if their forward landed.
 model EnvelopeShare {
   id            String   @id @default(cuid())
   envelopeId    String
