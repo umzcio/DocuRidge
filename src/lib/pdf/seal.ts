@@ -14,6 +14,7 @@ import {
 import { sha256Hex } from '../util';
 import { SealBindingError, assertDocumentsMatchChain, assertRecipientsMatchChain } from '../audit/seal-binding';
 import { chainBindings } from '../audit/binding';
+import { auditEventTime } from '../audit/canonical';
 import { childLogger } from '../logger';
 import { getOrCreateOrgKey, signHex } from '../crypto/org-key';
 import { PdfWorkerError, runPdfJob } from '../pdf-worker/runner';
@@ -750,7 +751,8 @@ export async function persistSealedEnvelope(
   }
 }
 
-async function buildManifest(
+/** Exported for the round-trip test against Postgres (audit/chain-roundtrip.integration.test.ts): the manifest exactly as a seal lists stored events. */
+export async function buildManifest(
   env: any,
   orgKey: { keyId: string; fingerprint: string; publicKeyPem: string; algorithm: string },
   sealedContent: SealedContentDigest,
@@ -778,7 +780,8 @@ async function buildManifest(
   const events = env.auditEvents.map((e: any) => ({
     seq: e.seq,
     type: e.type,
-    createdAt: e.createdAt.toISOString(),
+    // The one formatter of an event's instant: the string its body was hashed with (audit/canonical.ts).
+    createdAt: auditEventTime(e.createdAt),
     actor: { userId: e.actorUserId, recipientId: e.actorRecipientId, email: e.actorEmail, name: e.actorName },
     ipAddress: e.ipAddress,
     userAgent: e.userAgent,

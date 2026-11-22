@@ -132,6 +132,11 @@ export async function buildSealedPdf(opts: {
   recipients?: Array<Record<string, unknown>>;
   /** The manifest's envelope title (default `Test`). */
   title?: string;
+  /**
+   * A manifest made elsewhere (the seal's own `buildManifest`), used whole in
+   * place of the fixture's: only its `sealedContent` is this file's.
+   */
+  manifestFrom?: Record<string, unknown>;
 }): Promise<Uint8Array> {
   const source = await buildSource();
   const out = await PDFDocument.create();
@@ -157,7 +162,7 @@ export async function buildSealedPdf(opts: {
   };
   if (opts.declaredDigestVersion !== undefined) sealedContent.digestVersion = opts.declaredDigestVersion;
 
-  const manifest = {
+  const manifest = opts.manifestFrom ? { ...opts.manifestFrom, sealedContent } : {
     version: opts.legacyManifest ? 1 : 3,
     generator: 'DocuRidge',
     envelope: { id: 'env_test', orgId: 'org_test', title: opts.title ?? 'Test', sentAt: null, completedAt: null },

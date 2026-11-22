@@ -11,7 +11,7 @@ function exportedEvent(e: StoredAuditEvent) {
   return {
     seq: e.seq,
     type: e.type,
-    createdAt: e.createdAt.toISOString(),
+    createdAt: auditEventTime(e.createdAt),
     actor: { userId: e.actorUserId, recipientId: e.actorRecipientId, email: e.actorEmail, name: e.actorName },
     ipAddress: e.ipAddress,
     userAgent: e.userAgent,

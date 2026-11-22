@@ -1,7 +1,7 @@
 import { test, expect, type Page, type Browser } from '@playwright/test';
 import { execSync } from 'node:child_process';
 import { writeFileSync, readFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { PDFDocument, StandardFonts, PDFName, PDFDict, PDFRawStream, PDFHexString, PDFString } from 'pdf-lib';
 import {
@@ -107,14 +107,23 @@ async function findManifestStream(doc: PDFDocument): Promise<PDFRawStream | null
   return null;
 }
 
+/** The checkout this spec file is in (tests/e2e is two levels down). */
+const REPO_ROOT = resolve(__dirname, '..', '..');
+
 function runVerify(filePath: string, extraArgs: string[] = []): { code: number; stdout: string; stderr: string } {
   // Run on the host where tsx + node_modules are available. The verify
   // script is fully self-contained and does not consult the database.
+  //
+  // From the checkout these specs belong to, which is the one the stack
+  // under test was built from: never a fixed path. A seal is verified by
+  // the verifier of its own release; another checkout's may be older and
+  // not know how this one hashes its events (it failed every seal with
+  // `event_hash` when run from the main checkout against a branch build).
   try {
     const out = execSync(`npx tsx scripts/verify.ts ${extraArgs.join(' ')} ${filePath}`, {
       encoding: 'utf8',
       stdio: 'pipe',
-      cwd: '/projects/DocuRidge',
+      cwd: REPO_ROOT,
     });
     return { code: 0, stdout: out, stderr: '' };
   } catch (err: any) {
