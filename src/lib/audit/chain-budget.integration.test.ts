@@ -59,6 +59,7 @@ import {
 } from './envelope';
 import { GENESIS_PREV_HASH, hashAuditEventBody } from './canonical';
 import { DEFAULT_ENVELOPE_MAX_FIELDS } from '../envelopes/field-caps';
+import { claimForwardMails, queueForwardMails, settleForwardMail } from '../share/forward-retry';
 import {
   CHAIN_APPEND_MAX,
   CHAIN_SEND_MAX,
@@ -274,7 +275,10 @@ describe.skipIf(!TEST_DATABASE_URL)('the audit chain against Postgres', () => {
     expect(await admitted('envelope.share_viewed', { ipAddress: 'unknown', data: { shareId: 'share-a' } }, new Date())).toBe(false);
 
     // Rotating addresses: the link's hundred are each recorded, then one marked view a window.
-    for (let i = 0; i < SHARE_ADDRESSES_RECORDED + 20; i++) await view('share-a', `2001:db8::${i.toString(16)}`, ++views);
+    for (let i = 0; i < SHARE_ADDRESSES_RECORDED + 20; i++) await view('share-a', `2001:db8:0:${i.toString(16)}::1`, ++views);
+    // One /64 is one viewer, however many of its addresses view.
+    for (let i = 0; i < 20; i++) await view('share-b', `2001:db8:ffff:1::${i.toString(16)}`, ++views);
+    expect(await stored('share-b')).toHaveLength(2);
     const a = await stored('share-a');
     expect(a.filter((e) => (e.data as { newAddress?: boolean }).newAddress)).toHaveLength(SHARE_ADDRESSES_RECORDED);
     expect(a.filter((e) => (e.data as { beyondAddressCap?: boolean }).beyondAddressCap)).toHaveLength(1);
@@ -283,10 +287,10 @@ describe.skipIf(!TEST_DATABASE_URL)('the audit chain against Postgres', () => {
     const stranger = { ipAddress: '192.0.2.44', data: { shareId: 'share-a', viewCount: 1 } };
     expect(await admitEnvelopeEvent(prisma, { envelopeId, type: 'envelope.share_viewed', ...stranger }, views, new Date())).toBe(false);
     expect(await admitEnvelopeEvent(prisma, { envelopeId, type: 'envelope.share_viewed', ...stranger }, views, new Date(Date.now() + 61 * 60_000)))
-      .toEqual({ data: { beyondAddressCap: true } });
+      .toEqual({ data: { viewer: '192.0.2.44', beyondAddressCap: true } });
     // The other link is not affected.
     expect(await admitEnvelopeEvent(prisma, { envelopeId, type: 'envelope.share_viewed', ipAddress: '192.0.2.44', data: { shareId: 'share-b' } }, views, new Date()))
-      .toEqual({ data: { newAddress: true } });
+      .toEqual({ data: { viewer: '192.0.2.44', newAddress: true } });
   });
 
   it('records a seal failure whose cause changed, comparing the stored JSON whatever its key order', async () => {
@@ -551,4 +555,28 @@ describe.skipIf(!TEST_DATABASE_URL)('the audit chain against Postgres', () => {
     await expect(assertChainSealable(envelopeId)).resolves.toBeUndefined();
     await expect(verifyEnvelopeChain(envelopeId)).resolves.toEqual({ ok: true });
   }, 900_000);
+
+  it('SECURITY: claims a forward\'s mails once: concurrent retries mail nobody twice, and a retry mails only those not reached', async () => {
+    const addresses = Array.from({ length: 25 }, (_, i) => `${'x'.repeat(200)}${i}@example.com`);
+    await queueForwardMails(prisma, { orgId, envelopeId, shareId: `share-${run}`, addresses });
+    await queueForwardMails(prisma, { orgId, envelopeId, shareId: `other-${run}`, addresses: ['elsewhere@example.com'] });
+
+    const claims = await Promise.all(Array.from({ length: 6 }, () => claimForwardMails({ envelopeId, shareId: `share-${run}` })));
+    const claimed = claims.flat();
+    expect(claimed.map((c) => c.toAddress).sort()).toEqual([...addresses].sort());
+    expect(new Set(claimed.map((c) => c.id)).size).toBe(25);
+
+    // Every fifth mail fails; a retry is offered exactly those, once.
+    for (const [i, mail] of claimed.entries()) await settleForwardMail(mail.id, i % 5 !== 0);
+    const failed = claimed.filter((_, i) => i % 5 === 0).map((c) => c.toAddress).sort();
+    const retries = (await Promise.all(Array.from({ length: 4 }, () => claimForwardMails({ envelopeId, shareId: `share-${run}` })))).flat();
+    expect(retries.map((c) => c.toAddress).sort()).toEqual(failed);
+    for (const mail of retries) await settleForwardMail(mail.id, true);
+    expect(await claimForwardMails({ envelopeId, shareId: `share-${run}` })).toEqual([]);
+    // A claim nobody settled is not taken over at once, and is after its time.
+    const other = await claimForwardMails({ envelopeId, shareId: `other-${run}` });
+    expect(other.map((c) => c.toAddress)).toEqual(['elsewhere@example.com']);
+    expect(await claimForwardMails({ envelopeId, shareId: `other-${run}` })).toEqual([]);
+    expect(await claimForwardMails({ envelopeId, shareId: `other-${run}`, now: new Date(Date.now() + 10 * 60_000) })).toHaveLength(1);
+  });
 });

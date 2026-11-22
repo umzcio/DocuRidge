@@ -30,6 +30,9 @@ const mocks = vi.hoisted(() => ({
   rateLimitKeys: [] as string[],
   shareCreate: vi.fn(),
   retryableForward: vi.fn(),
+  claimForwardMails: vi.fn(),
+  settleForwardMail: vi.fn(),
+  forwardMails: [] as Array<{ id: string; toAddress: string }>,
   sendMail: vi.fn(),
   mayMailRecipient: vi.fn(),
 }));
@@ -76,6 +79,12 @@ vi.mock('@/lib/mail', () => ({ sendMail: mocks.sendMail, mayMailRecipient: mocks
 vi.mock('@/lib/share/forward-retry', async (actual) => ({
   ...(await actual<typeof import('@/lib/share/forward-retry')>()),
   retryableForward: mocks.retryableForward,
+  // Where each address's mail stands: queued with the share, claimed to be mailed, settled after.
+  queueForwardMails: async (_tx: unknown, args: { addresses: string[] }) => {
+    mocks.forwardMails = args.addresses.map((toAddress, i) => ({ id: `mail_${i}`, toAddress }));
+  },
+  claimForwardMails: mocks.claimForwardMails,
+  settleForwardMail: mocks.settleForwardMail,
 }));
 vi.mock('@/lib/email/templates', () => ({
   envelopeForwardTemplate: () => ({ subject: 'Forwarded', text: 'text', html: '<p>html</p>' }),
@@ -149,6 +158,9 @@ beforeEach(() => {
   mocks.rateLimit = { allowed: true, retryAfterSeconds: 60 };
   mocks.rateLimitKeys.length = 0;
   mocks.retryableForward.mockResolvedValue(null);
+  mocks.forwardMails = [];
+  mocks.claimForwardMails.mockImplementation(async () => mocks.forwardMails);
+  mocks.settleForwardMail.mockResolvedValue(undefined);
   mocks.shareCreate.mockResolvedValue({ id: 'share_1' });
   mocks.sendMail.mockResolvedValue({ delivered: true, refusedByAllowlist: false });
   actAs('u_owner', 'SENDER');
@@ -390,8 +402,10 @@ describe('forwardCompletedAction — recipient list', () => {
     expect(mocks.sendMail).toHaveBeenCalledTimes(3);
     expect(mocks.recordEnvelopeEvent).toHaveBeenCalledWith({
       envelopeId: 'env_1', type: 'email.failed', actorUserId: 'u_owner',
-      data: { forward: true, shareId: 'share_1', deliveredCount: 1, failedCount: 2, failedTo: ['hr@example.com', 'legal@example.com'] },
+      data: { forward: true, shareId: 'share_1', deliveredCount: 1, failedCount: 2 },
     });
+    // Each address's state is settled as its mail goes: what a retry will go by.
+    expect(mocks.settleForwardMail.mock.calls).toEqual([['mail_0', true], ['mail_1', false], ['mail_2', false]]);
   });
 
   it('records nothing more than the forward when every mail was delivered', async () => {
@@ -402,8 +416,10 @@ describe('forwardCompletedAction — recipient list', () => {
 
   it('SECURITY: a retry reuses the share whose mail failed: no new share, no second envelope.forwarded, only those it failed for', async () => {
     mocks.retryableForward.mockResolvedValue({
-      shareId: 'share_1', token: 'tok-of-share-1', expiresAt: new Date('2099-01-01T00:00:00.000Z'), note: 'see attached', mailTo: ['hr@example.com'],
+      shareId: 'share_1', token: 'tok-of-share-1', expiresAt: new Date('2099-01-01T00:00:00.000Z'), note: 'see attached',
     });
+    // The one address the first attempt did not reach is what the claim returns.
+    mocks.claimForwardMails.mockResolvedValue([{ id: 'mail_1', toAddress: 'hr@example.com' }]);
     const result = await forwardCompletedAction({ ok: false }, forwardForm('finance@example.com, hr@example.com'));
     expect(mocks.retryableForward).toHaveBeenCalledWith({ envelopeId: 'env_1', userId: 'u_owner', addresses: ['finance@example.com', 'hr@example.com'] });
     expect(result).toEqual({ ok: true, delivered: ['hr@example.com'], failed: [], success: 'Sent again to 1 recipient.' });
@@ -415,6 +431,16 @@ describe('forwardCompletedAction — recipient list', () => {
       envelopeId: 'env_1', type: 'email.sent', actorUserId: 'u_owner',
       data: { forward: true, shareId: 'share_1', deliveredCount: 1, failedCount: 0, retry: true },
     });
+  });
+
+  it('SECURITY: a retry submitted twice mails nobody twice: the request that claimed nothing says so and sends nothing', async () => {
+    mocks.retryableForward.mockResolvedValue({ shareId: 'share_1', token: 'tok', expiresAt: new Date('2099-01-01T00:00:00.000Z'), note: null });
+    mocks.claimForwardMails.mockResolvedValue([]);
+    const result = await forwardCompletedAction({ ok: false }, forwardForm('finance@example.com, hr@example.com'));
+    expect(result).toEqual({ ok: false, error: expect.stringMatching(/being mailed by another request/) });
+    expect(mocks.claimForwardMails).toHaveBeenCalledWith({ envelopeId: 'env_1', shareId: 'share_1' });
+    expect(mocks.sendMail).not.toHaveBeenCalled();
+    expect(mocks.recordEnvelopeEvent).not.toHaveBeenCalled();
   });
 
   it('names an address that is not one', async () => {

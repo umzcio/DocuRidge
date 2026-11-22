@@ -35,7 +35,7 @@ import { revalidatePath } from 'next/cache';
 import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { chainRefusalMessage } from '@/lib/audit/chain-budget';
-import { forwardOutcome, retryableForward } from '@/lib/share/forward-retry';
+import { claimForwardMails, forwardOutcome, queueForwardMails, retryableForward, settleForwardMail } from '@/lib/share/forward-retry';
 import { EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE, isEmailAddress } from '@/lib/email-address';
 
 export interface VoidActionState {
@@ -452,7 +452,7 @@ export async function forwardCompletedAction(
   // The same form sent again after its mail failed is a retry of the share
   // it made, not another forward (src/lib/share/forward-retry.ts).
   const retry = await retryableForward({ envelopeId: env.id, userId: session.user.id, addresses: valid });
-  let attempt: { shareId: string; token: string; expiresAt: Date; note: string | null; mailTo: string[] };
+  let attempt: { shareId: string; token: string; expiresAt: Date; note: string | null };
   if (retry) {
     attempt = retry;
   } else {
@@ -474,6 +474,8 @@ export async function forwardCompletedAction(
             expiresAt,
           },
         });
+        // Where each address's mail stands, from the start: what a retry goes by.
+        await queueForwardMails(tx, { orgId: env.orgId, envelopeId: env.id, shareId: share.id, addresses: valid });
         await record({
           envelopeId: env.id,
           type: 'envelope.forwarded',
@@ -482,7 +484,7 @@ export async function forwardCompletedAction(
         });
         return share.id;
       });
-      attempt = { shareId, token, expiresAt, note: parsed.data.note ?? null, mailTo: valid };
+      attempt = { shareId, token, expiresAt, note: parsed.data.note ?? null };
     } catch (err) {
       const refused = chainRefusalMessage(err);
       if (refused) return { ok: false, error: refused };
@@ -493,12 +495,21 @@ export async function forwardCompletedAction(
   const viewUrl = `${getEnv().PUBLIC_URL}/share/${encodeURIComponent(attempt.token)}`;
   const forwarderName = env.createdBy?.name ?? session.user.name ?? 'A DocuRidge user';
 
+  // The addresses still to be mailed are claimed, one conditional update for
+  // them all: an address is mailed by the one request that claimed it, so a
+  // retry submitted twice mails nobody twice, and one already reached is
+  // never claimed again.
+  const claimed = await claimForwardMails({ envelopeId: env.id, shareId: attempt.shareId });
+  if (claimed.length === 0) {
+    return { ok: false, error: 'This forward is being mailed by another request right now. Reload in a moment to see how it went.' };
+  }
+
   // Each address has its own outcome: a mail that is not delivered, or
   // whose sending throws, is a failure for that address and no reason to
   // stop mailing the rest.
   const delivered: string[] = [];
   const failed: string[] = [];
-  for (const email of attempt.mailTo) {
+  for (const { id: mailId, toAddress: email } of claimed) {
     const tmpl = envelopeForwardTemplate({
       recipientEmail: email,
       forwarderName,
@@ -519,15 +530,17 @@ export async function forwardCompletedAction(
         envelopeId: env.id,
       });
       (result.delivered ? delivered : failed).push(email);
+      await settleForwardMail(mailId, result.delivered);
     } catch (err) {
       log.error({ envelopeId: env.id, err: err instanceof Error ? err.name : 'unknown' }, 'forward mail failed');
       failed.push(email);
+      await settleForwardMail(mailId, false).catch(() => undefined);
     }
   }
 
   // What happened to the mail is part of the record: the link exists, and
   // was counted, whether or not anyone received it.
-  const outcome = forwardOutcome({ shareId: attempt.shareId, retry: !!retry, delivered, failed });
+  const outcome = forwardOutcome({ shareId: attempt.shareId, retry: !!retry, delivered: delivered.length, failed: failed.length });
   if (outcome) {
     await recordEnvelopeEvent({ envelopeId: env.id, type: outcome.type, actorUserId: session.user.id, data: outcome.data });
   }

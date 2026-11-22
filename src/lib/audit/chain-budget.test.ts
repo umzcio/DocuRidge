@@ -841,7 +841,7 @@ describe('SECURITY: what the chain records of a share link\'s views', () => {
       await view('198.51.100.7');
       advance(MINUTE);
       // A new viewer arrives now and then, always inside the window of the holder's last recorded view.
-      if (i % 300 === 7) await view(`2001:db8:1::${i.toString(16)}`);
+      if (i % 300 === 7) await view(`2001:db8:1:${i.toString(16)}::1`);
     }
     const firsts = marked('newAddress').map((r) => r.ipAddress);
     expect(firsts).toHaveLength(1 + Math.ceil((2 * 24 * 60 - 7) / 300));
@@ -850,9 +850,9 @@ describe('SECURITY: what the chain records of a share link\'s views', () => {
   });
 
   it('SECURITY: an attacker rotating addresses spends the link\'s hundred, visibly, and still cannot silence it or a new viewer', async () => {
-    // A thousand addresses in a few minutes.
+    // A thousand addresses in a few minutes, each in a /64 of its own.
     for (let i = 0; i < 1000; i++) {
-      await view(`2001:db8::${i.toString(16)}`);
+      await view(`2001:db8:0:${i.toString(16)}::1`);
       if (i % 100 === 99) advance(MINUTE);
     }
     // The first hundred are each recorded; the rest share one marked view a window.
@@ -867,7 +867,7 @@ describe('SECURITY: what the chain records of a share link\'s views', () => {
     for (let hour = 0; hour < 48; hour++) {
       advance(HOUR);
       await view(`198.51.100.${hour}`);
-      await view('2001:db8::1');
+      await view('2001:db8:0:1::1');
       // The genuine viewer comes back: known by now, recorded by the link's window when it is free.
       if (hour % 12 === 5) await view('203.0.113.9');
     }
@@ -880,6 +880,21 @@ describe('SECURITY: what the chain records of a share link\'s views', () => {
     // Another link on the envelope is untouched by all of it.
     await view('203.0.113.9', 'share-b');
     expect(views('share-b')[0]).toMatchObject({ data: { newAddress: true } });
+  });
+
+  it('SECURITY: counts an IPv6 viewer as its /64, so one host cannot be a hundred viewers', async () => {
+    // One /64, a new address in it for every request.
+    for (let i = 0; i < 300; i++) await view(`2001:db8:0:1:${i.toString(16)}::${(i * 7).toString(16)}`);
+    expect(views()).toHaveLength(1);
+    expect(views()[0]).toMatchObject({ ipAddress: '2001:db8:0:1:0::0', data: { viewer: '2001:db8:0:1::/64', newAddress: true } });
+    // The same host written as IPv4-in-IPv6 and as IPv4 is one viewer too.
+    await view('::ffff:203.0.113.5');
+    await view('203.0.113.5');
+    await view('::ffff:cb00:7105');
+    expect(marked('newAddress').map((r) => (r.data as { viewer: string }).viewer)).toEqual(['2001:db8:0:1::/64', '203.0.113.5']);
+    // Another /64 is another viewer.
+    await view('2001:db8:0:2::1');
+    expect(marked('newAddress')).toHaveLength(3);
   });
 
   it('SECURITY: goes by the link alone when the address is not one the proxy vouches for', async () => {
@@ -907,7 +922,7 @@ describe('SECURITY: what the chain records of a share link\'s views', () => {
   it('stores what it marks: the mark is in the hash', async () => {
     await view('198.51.100.7');
     const row = mocks.rows[0]!;
-    expect(row.data).toEqual({ shareId: 'share-a', viewCount: 1, newAddress: true });
+    expect(row.data).toEqual({ shareId: 'share-a', viewCount: 1, viewer: '198.51.100.7', newAddress: true });
     expect(row.eventHash).toBe(await hashAuditEventBody({
       envelopeId: 'env1', seq: 1, type: 'envelope.share_viewed', actorUserId: null, actorRecipientId: null, actorEmail: null,
       actorName: null, ipAddress: '198.51.100.7', userAgent: 'Mozilla/5.0', data: row.data as Record<string, unknown>, prevHash: GENESIS_PREV_HASH,

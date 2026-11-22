@@ -1,129 +1,201 @@
 import { cutOnCodePoint } from './storable-text';
 import { describe, it, expect, beforeEach, afterAll } from 'vitest';
-import { USER_AGENT_MAX_LENGTH, getClientIp, getUserAgent, timingSafeEqual, randomBase64Url, sha256Hex } from './util';
+import {
+  USER_AGENT_MAX_LENGTH,
+  clientAddressBlock,
+  getClientIp,
+  getUserAgent,
+  resolveClientAddress,
+  timingSafeEqual,
+  randomBase64Url,
+  sha256Hex,
+} from './util';
 
-function makeHeaders(entries: Record<string, string>): Headers {
-  return new Headers(entries);
+
+/**
+ * What reaches `getClientIp`, for each way a deployment can be wired and
+ * each thing a client can add. The client is at CLIENT, nginx at PROXY, and
+ * (for two hops) a CDN at CDN in front of nginx; FORGED is what a client
+ * writes into a header of its own. Next fills a missing X-Forwarded-For
+ * with the address of whoever connected to it (base-server.js:
+ * `req.headers['x-forwarded-for'] ??= socket.remoteAddress`).
+ */
+const CLIENT = '203.0.113.5';
+const PROXY = '172.20.0.3';
+const CDN = '198.51.100.20';
+const FORGED = '6.6.6.6';
+type ProxySets = 'both' | 'xff' | 'xri' | 'none';
+type ClientAdds = 'nothing' | 'xff' | 'xri';
+
+function arriving(proxySets: ProxySets, clientAdds: ClientAdds, hops: 0 | 1 | 2): Headers {
+  // What the client sent.
+  let xff: string[] = clientAdds === 'xff' ? [FORGED] : [];
+  let xri: string | null = clientAdds === 'xri' ? FORGED : null;
+  let peer = CLIENT; // who the next hop sees connecting
+  if (hops === 2) {
+    // The CDN appends the address it saw and passes the rest through.
+    xff = [...xff, peer];
+    peer = CDN;
+  }
+  if (hops >= 1) {
+    if (proxySets === 'both' || proxySets === 'xff') xff = [...xff, peer];
+    if (proxySets === 'both' || proxySets === 'xri') xri = peer;
+    peer = PROXY;
+  }
+  // Next, for a request that still has no X-Forwarded-For.
+  if (xff.length === 0) xff = [peer];
+  const headers = new Headers({ 'x-forwarded-for': xff.join(', ') });
+  if (xri) headers.set('x-real-ip', xri);
+  return headers;
 }
 
-const ORIGINAL_TRUSTED_PROXY_HOPS = process.env.TRUSTED_PROXY_HOPS;
-
-describe('getClientIp', () => {
+describe('getClientIp: one source per configuration', () => {
+  const settings = ['TRUSTED_PROXY_HOPS', 'CLIENT_IP_HEADER'] as const;
+  const original = Object.fromEntries(settings.map((name) => [name, process.env[name]]));
   beforeEach(() => {
-    delete process.env.TRUSTED_PROXY_HOPS;
+    for (const name of settings) delete process.env[name];
   });
-
   afterAll(() => {
-    if (ORIGINAL_TRUSTED_PROXY_HOPS === undefined) {
-      delete process.env.TRUSTED_PROXY_HOPS;
-    } else {
-      process.env.TRUSTED_PROXY_HOPS = ORIGINAL_TRUSTED_PROXY_HOPS;
+    for (const name of settings) {
+      if (original[name] === undefined) delete process.env[name];
+      else process.env[name] = original[name];
+    }
+  });
+  const address = (proxySets: ProxySets, clientAdds: ClientAdds, hops: 0 | 1 | 2, header?: string) => {
+    process.env.TRUSTED_PROXY_HOPS = String(hops);
+    if (header) process.env.CLIENT_IP_HEADER = header;
+    else delete process.env.CLIENT_IP_HEADER;
+    return getClientIp(arriving(proxySets, clientAdds, hops));
+  };
+
+  /**
+   * The decision table, default CLIENT_IP_HEADER (x-forwarded-for). Rows: what
+   * the proxy sets; columns: what the client adds (nothing, X-Forwarded-For,
+   * X-Real-IP). SHARED is the proxy's own address: every client the same.
+   */
+  const SHARED = PROXY;
+  const TABLE: Record<0 | 1 | 2, Record<ProxySets, [string, string, string]>> = {
+    // No proxy declared: nothing is believed, whatever arrives.
+    0: {
+      both: ['unknown', 'unknown', 'unknown'],
+      xff: ['unknown', 'unknown', 'unknown'],
+      xri: ['unknown', 'unknown', 'unknown'],
+      none: ['unknown', 'unknown', 'unknown'],
+    },
+    // One nginx. It must append to X-Forwarded-For; then nothing a client adds matters.
+    1: {
+      both: [CLIENT, CLIENT, CLIENT],
+      xff: [CLIENT, CLIENT, CLIENT],
+      // Misconfigured for this setting (CLIENT_IP_HEADER=x-real-ip is the one for it): the proxy's
+      // address for everyone, or whatever X-Forwarded-For a client sends. A warning says so.
+      xri: [SHARED, FORGED, SHARED],
+      none: [SHARED, FORGED, SHARED],
+    },
+    // A CDN in front of nginx; both append.
+    2: {
+      both: [CLIENT, CLIENT, CLIENT],
+      xff: [CLIENT, CLIENT, CLIENT],
+      // nginx does not append: the list is one short, so the entry two from the right is the client's own.
+      xri: [CLIENT, FORGED, CLIENT],
+      none: [CLIENT, FORGED, CLIENT],
+    },
+  };
+  const adds: ClientAdds[] = ['nothing', 'xff', 'xri'];
+
+  for (const hops of [0, 1, 2] as const) {
+    for (const proxySets of ['both', 'xff', 'xri', 'none'] as const) {
+      it(`TRUSTED_PROXY_HOPS=${hops}, proxy sets ${proxySets}: ${TABLE[hops][proxySets].join(' / ')}`, () => {
+        expect(adds.map((clientAdds) => address(proxySets, clientAdds, hops))).toEqual(TABLE[hops][proxySets]);
+      });
+    }
+  }
+
+  it('SECURITY: in every supported wiring, nothing a client adds changes the address, and it is the client\'s own', () => {
+    const supported: Array<[ProxySets, 1 | 2, string | undefined]> = [
+      ['both', 1, undefined], ['xff', 1, undefined], ['both', 2, undefined], ['xff', 2, undefined],
+      // A proxy that sets X-Real-IP only, with the setting for it.
+      ['xri', 1, 'x-real-ip'], ['both', 1, 'x-real-ip'],
+    ];
+    for (const [proxySets, hops, header] of supported) {
+      for (const clientAdds of adds) {
+        expect(address(proxySets, clientAdds, hops, header), `${proxySets} ${hops} ${header} ${clientAdds}`).toBe(CLIENT);
+      }
     }
   });
 
-  it('blocks the XFF-spoofing forgery: returns the right-most entry, not the client-supplied left-most one', () => {
-    const headers = makeHeaders({ 'x-forwarded-for': '1.2.3.4, 203.0.113.9' });
-    expect(getClientIp(headers)).toBe('203.0.113.9');
+  it('SECURITY: a proxy that sets only X-Real-IP never makes every client "unknown" (the reviewer\'s trace)', () => {
+    process.env.TRUSTED_PROXY_HOPS = '1';
+    // As Next delivers it: X-Forwarded-For filled with the nginx container's address.
+    const headers = new Headers({ 'x-real-ip': CLIENT, 'x-forwarded-for': PROXY });
+    expect(getClientIp(headers)).toBe(PROXY);
+    expect(getClientIp(new Headers({ 'x-real-ip': CLIENT, 'x-forwarded-for': `::ffff:${PROXY}` }))).toBe(`::ffff:${PROXY}`);
+    // The log line that tells the operator which setting it is.
+    expect(resolveClientAddress(headers).hint).toMatch(/set CLIENT_IP_HEADER=x-real-ip, or have the proxy set X-Forwarded-For/);
+    // With it, each client is itself again.
+    process.env.CLIENT_IP_HEADER = 'x-real-ip';
+    expect(resolveClientAddress(headers)).toEqual({ address: CLIENT });
   });
 
-  it('believes x-real-ip and the right-most x-forwarded-for entry when they agree, as the shipped nginx sets them', () => {
-    const headers = makeHeaders({ 'x-forwarded-for': '1.2.3.4, 203.0.113.9', 'x-real-ip': '203.0.113.9' });
-    expect(getClientIp(headers)).toBe('203.0.113.9');
+  it('SECURITY: a client cannot opt out of its address by sending X-Real-IP behind a proxy that sets X-Forwarded-For', () => {
+    expect(getClientIp(new Headers({ 'x-real-ip': '1.1.1.1', 'x-forwarded-for': CLIENT }))).toBe(CLIENT);
+    expect(getClientIp(new Headers({ 'x-forwarded-for': CLIENT }))).toBe(CLIENT);
   });
 
-  it('SECURITY: believes neither header when they differ: one of them came from the client', () => {
-    // A proxy that sets only X-Forwarded-For passes a client's X-Real-IP through...
-    expect(getClientIp(makeHeaders({ 'x-forwarded-for': '198.51.100.7', 'x-real-ip': '203.0.113.9' }))).toBe('unknown');
-    // ...and one that sets only X-Real-IP passes a client's X-Forwarded-For through.
-    expect(getClientIp(makeHeaders({ 'x-forwarded-for': '203.0.113.9', 'x-real-ip': '198.51.100.7' }))).toBe('unknown');
-    // So nobody is recorded at, or rate-limited as, an address of their choosing.
-  });
-
-  it('returns x-real-ip when there is no x-forwarded-for header at all', () => {
-    const headers = makeHeaders({ 'x-real-ip': '203.0.113.9' });
-    expect(getClientIp(headers)).toBe('203.0.113.9');
-  });
-
-  it('falls through to x-forwarded-for when x-real-ip is whitespace-only', () => {
-    const headers = makeHeaders({
-      'x-forwarded-for': '1.2.3.4, 203.0.113.9',
-      'x-real-ip': '   ',
-    });
-    expect(getClientIp(headers)).toBe('203.0.113.9');
-  });
-
-  it('returns a single-entry x-forwarded-for as-is', () => {
-    const headers = makeHeaders({ 'x-forwarded-for': '203.0.113.9' });
-    expect(getClientIp(headers)).toBe('203.0.113.9');
-  });
-
-  it('with TRUSTED_PROXY_HOPS=2 returns the second entry from the right', () => {
+  it('gives no hint when the headers agree, and none for a wiring with nothing to compare', () => {
+    expect(resolveClientAddress(new Headers({ 'x-real-ip': CLIENT, 'x-forwarded-for': `evil, ${CLIENT}` }))).toEqual({ address: CLIENT });
+    expect(resolveClientAddress(new Headers({ 'x-forwarded-for': CLIENT }))).toEqual({ address: CLIENT });
     process.env.TRUSTED_PROXY_HOPS = '2';
-    const headers = makeHeaders({
-      'x-forwarded-for': '1.2.3.4, 198.51.100.7, 203.0.113.9',
-    });
-    expect(getClientIp(headers)).toBe('198.51.100.7');
+    expect(resolveClientAddress(new Headers({ 'x-real-ip': CDN, 'x-forwarded-for': `${CLIENT}, ${CDN}` }))).toEqual({ address: CLIENT });
   });
 
-  it('with TRUSTED_PROXY_HOPS=2, does not believe a list that did not come through both proxies', () => {
-    process.env.TRUSTED_PROXY_HOPS = '2';
-    const headers = makeHeaders({ 'x-forwarded-for': '203.0.113.9' });
-    expect(getClientIp(headers)).toBe('unknown');
+  it('answers "unknown", with a hint, only when the believed header is not there at all', () => {
+    expect(resolveClientAddress(new Headers({}))).toMatchObject({ address: 'unknown', hint: expect.stringMatching(/without X-Forwarded-For/) });
+    expect(getClientIp(new Headers({ 'x-forwarded-for': ' , , ' }))).toBe('unknown');
+    process.env.CLIENT_IP_HEADER = 'x-real-ip';
+    expect(resolveClientAddress(new Headers({ 'x-forwarded-for': CLIENT }))).toMatchObject({ address: 'unknown', hint: expect.stringMatching(/without X-Real-IP/) });
   });
 
-  it('with TRUSTED_PROXY_HOPS=2, ignores x-real-ip, which is the address of the proxy in front of nginx', () => {
-    process.env.TRUSTED_PROXY_HOPS = '2';
-    const headers = makeHeaders({ 'x-forwarded-for': '1.2.3.4, 198.51.100.7, 203.0.113.9', 'x-real-ip': '203.0.113.9' });
-    expect(getClientIp(headers)).toBe('198.51.100.7');
-    expect(getClientIp(makeHeaders({ 'x-real-ip': '203.0.113.9' }))).toBe('unknown');
+  it('reads the list as it is written: spaces, IPv6, one entry', () => {
+    expect(getClientIp(new Headers({ 'x-forwarded-for': '  1.2.3.4  ,   203.0.113.9   ' }))).toBe('203.0.113.9');
+    expect(getClientIp(new Headers({ 'x-forwarded-for': '2001:db8::1' }))).toBe('2001:db8::1');
+    expect(getClientIp(new Headers({ 'x-forwarded-for': '203.0.113.9', 'x-real-ip': '   ' }))).toBe('203.0.113.9');
   });
 
-  it('returns "unknown" when no headers are present', () => {
-    expect(getClientIp(makeHeaders({}))).toBe('unknown');
+  it('falls back to the defaults for settings it cannot read (the env loader refuses them at boot)', () => {
+    for (const hops of ['not-a-number', '-1', '']) {
+      process.env.TRUSTED_PROXY_HOPS = hops;
+      expect(getClientIp(new Headers({ 'x-forwarded-for': `1.2.3.4, ${CLIENT}` }))).toBe(CLIENT);
+    }
+    process.env.CLIENT_IP_HEADER = 'X-Real-IP';
+    expect(getClientIp(new Headers({ 'x-real-ip': CLIENT, 'x-forwarded-for': PROXY }))).toBe(CLIENT);
+    process.env.CLIENT_IP_HEADER = 'forwarded';
+    expect(getClientIp(new Headers({ 'x-real-ip': CLIENT, 'x-forwarded-for': PROXY }))).toBe(PROXY);
+  });
+});
+
+describe('clientAddressBlock', () => {
+  it('counts an IPv6 address as its /64, however it is written', () => {
+    const block = '2001:db8:0:1::/64';
+    for (const address of ['2001:db8:0:1::1', '2001:0db8:0000:0001:ffff:ffff:ffff:ffff', '2001:DB8:0:1:a:b:c:d', '[2001:db8:0:1::2]', '2001:db8:0:1::2%eth0', '2001:db8::1:0:0:0:1']) {
+      expect(clientAddressBlock(address), address).toBe(block);
+    }
+    expect(clientAddressBlock('2001:db8:0:2::1')).toBe('2001:db8:0:2::/64');
+    expect(clientAddressBlock('::1')).toBe('0:0:0:0::/64');
+    expect(clientAddressBlock('fe80::1')).toBe('fe80:0:0:0::/64');
   });
 
-  it('returns "unknown" for an empty x-forwarded-for header', () => {
-    const headers = makeHeaders({ 'x-forwarded-for': '' });
-    expect(getClientIp(headers)).toBe('unknown');
+  it('counts an IPv4 address as itself, also when it is written as IPv6', () => {
+    expect(clientAddressBlock('203.0.113.5')).toBe('203.0.113.5');
+    expect(clientAddressBlock(' 203.0.113.5 ')).toBe('203.0.113.5');
+    expect(clientAddressBlock('::ffff:203.0.113.5')).toBe('203.0.113.5');
+    expect(clientAddressBlock('::FFFF:cb00:7105')).toBe('203.0.113.5');
+    expect(clientAddressBlock('0:0:0:0:0:ffff:203.0.113.5')).toBe('203.0.113.5');
   });
 
-  it('returns "unknown" for an x-forwarded-for header of only commas and whitespace', () => {
-    const headers = makeHeaders({ 'x-forwarded-for': ' , , ' });
-    expect(getClientIp(headers)).toBe('unknown');
-  });
-
-  it('trims whitespace around entries', () => {
-    const headers = makeHeaders({ 'x-forwarded-for': '  1.2.3.4  ,   203.0.113.9   ' });
-    expect(getClientIp(headers)).toBe('203.0.113.9');
-  });
-
-  it('returns an IPv6 entry unmodified', () => {
-    const headers = makeHeaders({ 'x-forwarded-for': '2001:db8::1' });
-    expect(getClientIp(headers)).toBe('2001:db8::1');
-  });
-
-  it('falls back to 1-hop behavior when TRUSTED_PROXY_HOPS is non-numeric', () => {
-    process.env.TRUSTED_PROXY_HOPS = 'not-a-number';
-    const headers = makeHeaders({ 'x-forwarded-for': '1.2.3.4, 203.0.113.9' });
-    expect(getClientIp(headers)).toBe('203.0.113.9');
-  });
-
-  it('SECURITY: with TRUSTED_PROXY_HOPS=0 (no proxy) believes no header at all', () => {
-    process.env.TRUSTED_PROXY_HOPS = '0';
-    expect(getClientIp(makeHeaders({ 'x-forwarded-for': '1.2.3.4, 203.0.113.9' }))).toBe('unknown');
-    expect(getClientIp(makeHeaders({ 'x-real-ip': '203.0.113.9' }))).toBe('unknown');
-    expect(getClientIp(makeHeaders({ 'x-forwarded-for': '203.0.113.9', 'x-real-ip': '203.0.113.9' }))).toBe('unknown');
-  });
-
-  it('reads an empty TRUSTED_PROXY_HOPS as unset', () => {
-    process.env.TRUSTED_PROXY_HOPS = '';
-    expect(getClientIp(makeHeaders({ 'x-forwarded-for': '1.2.3.4, 203.0.113.9' }))).toBe('203.0.113.9');
-  });
-
-  it('falls back to 1-hop behavior when TRUSTED_PROXY_HOPS is negative', () => {
-    process.env.TRUSTED_PROXY_HOPS = '-1';
-    const headers = makeHeaders({ 'x-forwarded-for': '1.2.3.4, 203.0.113.9' });
-    expect(getClientIp(headers)).toBe('203.0.113.9');
+  it('returns what is not an address as it is', () => {
+    for (const text of ['unknown', '', 'not:an:address', '1::2::3', '2001:db8:0:1:1:1:1:1:1', '::ffff:999.1.1.1', 'gggg::1']) {
+      expect(clientAddressBlock(text), text).toBe(text.toLowerCase());
+    }
   });
 });
 

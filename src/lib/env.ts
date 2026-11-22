@@ -127,14 +127,26 @@ const Schema = z.object({
   PASSWORD_MIN_LENGTH: z.coerce.number().int().min(8).default(12),
 
   /**
-   * Number of trusted reverse proxies in front of the app, which is how far
-   * the address headers are believed (`getClientIp`, src/lib/util.ts): 1 is
-   * the documented deployment behind one nginx; n > 1 takes the entry n from
-   * the RIGHT of X-Forwarded-For (the deployed nginx appends with
+   * Number of trusted reverse proxies in front of the app (`getClientIp`,
+   * src/lib/util.ts): the client's address is the entry this many from the
+   * RIGHT of X-Forwarded-For (the deployed nginx appends with
    * $proxy_add_x_forwarded_for, so anything further left was supplied by the
-   * client); 0 says there is no proxy, and no header is believed.
+   * client); 1 is the documented deployment behind one nginx; 0 says there
+   * is no proxy, and no header is believed.
    */
   TRUSTED_PROXY_HOPS: z.coerce.number().int().min(0).default(1),
+  /**
+   * The one header the client's address is taken from (`getClientIp`):
+   * X-Forwarded-For, which the proxy must append to, or X-Real-IP, for a
+   * proxy that sets only that. Never both: a client must not be able to
+   * change the answer by adding a header.
+   */
+  CLIENT_IP_HEADER: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .pipe(z.enum(['x-forwarded-for', 'x-real-ip']))
+    .default('x-forwarded-for'),
 
   RL_LOGIN_PER_MIN: z.coerce.number().int().positive().default(10),
   /**

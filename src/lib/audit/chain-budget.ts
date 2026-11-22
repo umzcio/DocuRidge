@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
-import { UNKNOWN_CLIENT_ADDRESS, USER_AGENT_MAX_LENGTH } from '../util';
+import { UNKNOWN_CLIENT_ADDRESS, USER_AGENT_MAX_LENGTH, clientAddressBlock } from '../util';
 import { getEnv } from '../env';
 import { resolveShareViewWindowMs } from '../share/view-policy';
 import { cutOnCodePoint } from '../storable-text';
@@ -581,7 +581,7 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     //     from an address beyond them, marked `beyondAddressCap`.
     // A link is mailed to at most 25 people, and nothing identifies an
     // unauthenticated viewer but the address (which the event stores in any
-    // case), so under the cap no viewer can keep another's first view off
+    // case; an IPv6 address counts as its /64), so under the cap no viewer can keep another's first view off
     // the chain: only by spending all hundred addresses, which the chain
     // then shows, and even then the link is never silent and new viewers
     // still leave a marked view every window. An address counts only when
@@ -734,8 +734,9 @@ async function underThresholds(
 /**
  * `envelope.share_viewed` (see its entry in EVENT_POLICY for what is
  * recorded and why). Returns what to add to the event's data when it is
- * recorded: `newAddress` for an address's first view, `beyondAddressCap`
- * for a new address past the link's hundred.
+ * recorded: `viewer` (the address's block) with `newAddress` for a block's
+ * first view, or with `beyondAddressCap` for a new block past the link's
+ * hundred.
  *
  * Cost: one or two reads of the link's rows by address or by window, and for
  * a new address one count of the link's first views.
@@ -754,15 +755,18 @@ async function admitShareView(
   const seen = (extra: EventWhere) => tx.auditEvent.findFirst({ where: { envelopeId, type, AND: [link, extra] }, select: { id: true } });
 
   // An address the proxy does not vouch for says nothing about who is viewing.
-  const address = args.ipAddress && args.ipAddress !== UNKNOWN_CLIENT_ADDRESS ? args.ipAddress : null;
-  if (address && !(await seen({ ipAddress: address }))) {
+  // One that it does counts as its block (`clientAddressBlock`): an IPv6
+  // address as its /64, or one host with a /64 to itself would be a hundred
+  // viewers. The event keeps the full address; the block goes in its data.
+  const viewer = args.ipAddress && args.ipAddress !== UNKNOWN_CLIENT_ADDRESS ? clientAddressBlock(args.ipAddress) : null;
+  if (viewer && !(await seen(dataIs('viewer', viewer)))) {
     const firsts = await tx.auditEvent.count({ where: { envelopeId, type, AND: [link, dataIs('newAddress', true)] } });
     if (firsts < SHARE_ADDRESSES_RECORDED) {
-      return (await underThresholds(tx, policy, args, chainEvents, true)) ? { data: { newAddress: true } } : false;
+      return (await underThresholds(tx, policy, args, chainEvents, true)) ? { data: { viewer, newAddress: true } } : false;
     }
     // Past the cap: new addresses share one marked view a window, apart from the link's own.
     if (await seen({ ...dataIs('beyondAddressCap', true), ...inWindow })) return false;
-    return (await underThresholds(tx, policy, args, chainEvents, false)) ? { data: { beyondAddressCap: true } } : false;
+    return (await underThresholds(tx, policy, args, chainEvents, false)) ? { data: { viewer, beyondAddressCap: true } } : false;
   }
   // A known address, or none to go by: one view of the link per window.
   if (await seen(inWindow)) return false;

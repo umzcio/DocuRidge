@@ -17,15 +17,35 @@ reload nginx; that file also documents the case-canonicalization redirect
 DocuRidge needs (`/DocuRidge` vs `/docuridge`) and the trailing-slash gotcha
 with Next.js.
 
-The app takes each client's address from the headers that snippet sets
-(`X-Real-IP` and `X-Forwarded-For`), and believes them only as far as
-`TRUSTED_PROXY_HOPS` says it should: `1`, the default, is this deployment.
-Set it to the number of proxies if another sits in front of nginx (a CDN),
-and to `0` if the app is ever reached with no proxy at all, in which case no
-header is believed and every client is recorded as `unknown`. With `1`, a
-request whose two headers name different addresses is `unknown` too: that
-happens only when the proxy in front does not set both, so keep both
-`proxy_set_header` lines.
+The app takes each client's address from exactly one header, and which one
+is a matter of configuration, never of what a request carries:
+
+| Your proxy | Settings | The address is |
+|---|---|---|
+| nginx with the shipped snippet (sets both headers) | none (`TRUSTED_PROXY_HOPS=1`, `CLIENT_IP_HEADER=x-forwarded-for`) | the last entry of `X-Forwarded-For`, which nginx appended |
+| a proxy that appends to `X-Forwarded-For` only | none | the same |
+| a proxy that sets `X-Real-IP` only | `CLIENT_IP_HEADER=x-real-ip` | `X-Real-IP` |
+| another proxy in front of nginx (a CDN) | `TRUSTED_PROXY_HOPS=2` (or more) | that many entries from the right of `X-Forwarded-For` |
+| no proxy at all | `TRUSTED_PROXY_HOPS=0` | `unknown` for everyone |
+
+The header that is not believed is not read, so a client cannot change its
+address, or hide it, by sending one.
+
+The proxy has to set the header that is believed. The case to watch for is a
+proxy that sets only `X-Real-IP` while the app is left at its default: Next
+fills the missing `X-Forwarded-For` with the address of whoever connected to
+it, which is the proxy, so every client is then seen at the proxy's address.
+What you would notice: every audit event and session shows the same private
+address (the proxy container's), and the per-address rate limits (sign-in,
+registration, password reset, signing links, public forms) are one bucket
+for all users, so one busy or hostile client makes everyone see "Too many
+requests". The app log says so once per process, as a warning from
+`client-address` that names `CLIENT_IP_HEADER=x-real-ip`; set it, or add
+`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` to the proxy.
+(The same warning appears, harmlessly, when a client behind a correctly
+configured proxy sends an `X-Real-IP` of its own.) With no proxy and the
+default settings, a client can write any address into `X-Forwarded-For`:
+set `TRUSTED_PROXY_HOPS=0` if the app is ever reached directly.
 
 ## 2. Mail allowlist removal
 

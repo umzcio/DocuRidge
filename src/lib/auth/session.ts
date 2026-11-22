@@ -2,7 +2,8 @@ import { cache } from 'react';
 import { cookies } from 'next/headers';
 import { prisma } from '../prisma';
 import { getEnv, getBasePath } from '../env';
-import { randomBase64Url, getClientIp, getUserAgent } from '../util';
+import { randomBase64Url, getUserAgent, resolveClientAddress } from '../util';
+import { childLogger } from '../logger';
 import { shouldWriteHeartbeat } from './heartbeat';
 import type { OrgRole, User } from '@prisma/client';
 
@@ -148,10 +149,26 @@ export function captureClientContext(headers: Headers): {
   ipAddress: string;
   userAgent: string;
 } {
+  const client = resolveClientAddress(headers);
+  if (client.hint) warnAboutClientAddress(client.hint);
   return {
-    ipAddress: getClientIp(headers),
+    ipAddress: client.address,
     userAgent: getUserAgent(headers),
   };
+}
+
+const warnedAboutClientAddress = new Set<string>();
+
+/**
+ * Say, once per process and kind, that the proxy's headers and the
+ * configuration do not match (`resolveClientAddress`): an operator whose
+ * proxy sets a header other than the one that is believed otherwise sees
+ * only its symptom, every client sharing one rate limit.
+ */
+function warnAboutClientAddress(hint: string): void {
+  if (warnedAboutClientAddress.has(hint)) return;
+  warnedAboutClientAddress.add(hint);
+  childLogger({ module: 'client-address' }).warn({ setting: 'CLIENT_IP_HEADER / TRUSTED_PROXY_HOPS' }, hint);
 }
 
 export const SESSION_COOKIE_NAME = SESSION_COOKIE;
