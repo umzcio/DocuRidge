@@ -29,7 +29,9 @@ const HANDLERS: HandlerTable = {
   // decoder and embedder, here and not in the app process. The caller bounds
   // the set first (count, bytes, declared pixels) and sets the time limit:
   // a decoder that does not return ends with this process.
-  inspectImages: async (input) => ({ results: await inspectImagesForEmbedding(input.images) }),
+  inspectImages: async (input) => ({
+    results: await inspectImagesForEmbedding(input.images, Array.isArray(input.fit) ? input.fit : []),
+  }),
   // Registered in production too: /readyz uses it as a smoke test.
   ping: async () => PING_REPLY,
 };

@@ -69,6 +69,7 @@ import {
   type EmbeddableImageFormat,
   type SignatureImageCheck,
 } from './signature-image';
+import { fitWithin, type ImageBox } from './image-sizes';
 import { readImageValue } from './stored-image';
 
 export { SIGNING_IMAGES_TOO_LARGE_MESSAGE };
@@ -113,6 +114,14 @@ export const IMAGE_SET_SMALL_BYTES = 4 * 1024 * 1024;
  * inspection for the costliest layout (measured 0.1 s a megapixel).
  */
 export const SIGNING_SUBMISSION_MAX_PIXELS = 16_000_000;
+/**
+ * What a signer is told when the images of one submission are over that, or
+ * over the byte budget, as they arrived. The signing page posts each image
+ * within its kind's box (image-sizes.ts), so this is a submission of some
+ * fifty drawings, or one from another client: smaller drawings do fit.
+ */
+export const SIGNING_SUBMISSION_TOO_LARGE_MESSAGE =
+  'Your signature and drawings are too large to submit together. Clear the largest drawings and draw them again, smaller, then submit again.';
 /** How long a verdict on one caller's image is remembered. */
 export const IMAGE_VERDICT_TTL_MS = 2 * 60_000;
 /** Verdicts remembered, and the most stored-image bytes they hold between them. */
@@ -196,8 +205,18 @@ export async function checkImageSet(
   /** Who the images are from (a signing recipient, a user): one caller runs one inspection at a time. */
   caller: string,
   options: {
-    /** The most the set may declare together, if less than the envelope's budget (SEAL_MAX_IMAGE_PIXELS). */
+    /**
+     * The most the images that arrive may declare together (what inspecting
+     * them costs). The images to store are held to the envelope's budget
+     * (SEAL_MAX_IMAGE_PIXELS) besides.
+     */
     maxPixels?: number;
+    /**
+     * `fit[i]`: the box image `i` is kept within (image-sizes.ts). One that
+     * arrives larger is scaled down by the worker, and the scaled image is
+     * the one to store. Undefined: kept at the size it arrived.
+     */
+    fit?: ReadonlyArray<ImageBox | undefined>;
   } = {},
 ): Promise<ImageSetCheck> {
   const tooLargeSet: ImageSetCheck = { ok: false, reason: 'too_large', over: 'set', index: null };
@@ -238,7 +257,10 @@ export async function checkImageSet(
     // As UTF-8 (the default), under which two strings digest alike only if
     // they are the same string wherever either is ASCII, as base64 is: a
     // string that is not an image can never pass as a copy of one that is.
-    const digest = createHash('sha256').update(base64).digest('hex');
+    // With the box it is kept within: the same image as a signature and as
+    // a drawing is two images to store.
+    const box = options.fit?.[i];
+    const digest = `${createHash('sha256').update(base64).digest('hex')}${box ? `:${box.width}x${box.height}` : ''}`;
     digestOf[i] = digest;
     if (!firstOf.has(digest)) firstOf.set(digest, i);
   }
@@ -247,11 +269,23 @@ export async function checkImageSet(
   if (firstOf.size === 0) return { ok: true, formats, stored: normal };
 
   // 3. Headers only: format, declared size, structure, and the pixels declared in all.
-  const pixelLimit = Math.min(getSealImagePixelLimit(), options.maxPixels ?? Infinity);
+  const arrivingLimit = options.maxPixels ?? Infinity;
+  const keptLimit = getSealImagePixelLimit();
   let pixels = 0;
+  let keptPixels = 0;
   const formatOf = new Map<string, EmbeddableImageFormat>();
   const storedOf = new Map<string, string>();
-  const distinct: Array<{ index: number; digest: string; bytes: Uint8Array; width: number; height: number }> = [];
+  const distinct: Array<{
+    index: number;
+    digest: string;
+    bytes: Uint8Array;
+    /** As it arrived. */
+    width: number;
+    height: number;
+    box: ImageBox | undefined;
+    /** As it will be stored. */
+    kept: ImageBox;
+  }> = [];
   sinceYield = 0;
   for (const [digest, index] of firstOf) {
     const base64 = images[index]!;
@@ -265,10 +299,13 @@ export async function checkImageSet(
       const { bytes: _bytes, base64: _base64, width: _width, height: _height, format: _format, ...failed } = check;
       return { ok: false, reason: 'unreadable', index, check: failed.ok ? IMAGE_UNREADABLE_CHECK : failed };
     }
+    const box = options.fit?.[index];
+    const kept = box ? fitWithin(check.width, check.height, box) : { width: check.width, height: check.height };
     pixels += check.width * check.height;
-    if (pixels > pixelLimit) return tooLargeSet;
+    keptPixels += kept.width * kept.height;
+    if (pixels > arrivingLimit || keptPixels > keptLimit) return tooLargeSet;
     formatOf.set(digest, check.format);
-    distinct.push({ index, digest, bytes: check.bytes, width: check.width, height: check.height });
+    distinct.push({ index, digest, bytes: check.bytes, width: check.width, height: check.height, box, kept });
   }
 
   const unreadable = (index: number | null): ImageSetCheck => ({
@@ -337,7 +374,7 @@ export async function checkImageSet(
   try {
     const output: unknown = await runPdfJob(
       'inspectImages',
-      { images: distinct.map((p) => p.bytes) },
+      { images: distinct.map((p) => p.bytes), fit: distinct.map((p) => p.box ?? null) },
       small
         ? { lane: 'images', caller, queueMs: IMAGE_SET_QUEUE_MS, timeoutMs: inspectionTimeoutMs(freshPixels) }
         : { lane: 'images-large', caller, queueMs: IMAGE_SET_LARGE_QUEUE_MS, timeoutMs: inspectionTimeoutMs(freshPixels) },
@@ -373,7 +410,7 @@ export async function checkImageSet(
     const bytes = verdict.bytes;
     if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > maxBytes) return unreadable(sent.index);
     const header = inspectEmbeddableImageHeader(bytes);
-    if (!header.ok || header.format !== 'png' || header.width !== sent.width || header.height !== sent.height) {
+    if (!header.ok || header.format !== 'png' || header.width !== sent.kept.width || header.height !== sent.kept.height) {
       return unreadable(sent.index);
     }
     const stored = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');

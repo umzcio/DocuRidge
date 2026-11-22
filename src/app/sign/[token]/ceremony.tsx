@@ -23,6 +23,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { SIGNATURE_FONTS, DEFAULT_SIGNATURE_FONT, fontByKey, type SignatureFontKey } from '@/lib/signature-fonts';
+import { SIGNER_IMAGE_BOX, fitWithin, type ImageBox } from '@/lib/signing/image-sizes';
 import { isSafeFieldPattern, MAX_PATTERNED_VALUE_LENGTH, patternedValueTooLongMessage } from '@/lib/fields/pattern';
 import { checkPatternOffThread, type ClientPatternResult } from '@/lib/fields/pattern-client';
 
@@ -215,6 +216,26 @@ export function SigningCeremony(props: Props) {
 }
 
 /* ─── Consent stage ─────────────────────────────────────────────── */
+/**
+ * A PNG data URL of a region of `source`, scaled down to fit `box` when it
+ * is larger (never up). The pads' bitmaps follow the screen's pixel ratio,
+ * so the same mark was nine times the pixels from a phone at ratio 3 as from
+ * a laptop; what is posted is held to one size for its kind
+ * (signing/image-sizes.ts). The server scales down anything larger anyway.
+ */
+function exportWithin(source: HTMLCanvasElement, sx: number, sy: number, sw: number, sh: number, box: ImageBox): string {
+  const size = fitWithin(sw, sh, box);
+  const out = document.createElement('canvas');
+  out.width = size.width;
+  out.height = size.height;
+  const ctx = out.getContext('2d');
+  if (!ctx) return source.toDataURL('image/png');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, size.width, size.height);
+  return out.toDataURL('image/png');
+}
+
 function ConsentStage({ token, onDone }: { token: string; onDone: () => void }) {
   const [state, formAction] = useActionState(consentAction, initial);
   const [accepted, setAccepted] = useState(false);
@@ -1281,13 +1302,7 @@ function SignatureModal({
     const sy = Math.max(0, minY - pad);
     const sw = Math.min(width - sx, maxX - minX + 1 + pad * 2);
     const sh = Math.min(height - sy, maxY - minY + 1 + pad * 2);
-    const out = document.createElement('canvas');
-    out.width = sw;
-    out.height = sh;
-    const outCtx = out.getContext('2d');
-    if (!outCtx) return c.toDataURL('image/png');
-    outCtx.drawImage(c, sx, sy, sw, sh, 0, 0, sw, sh);
-    return out.toDataURL('image/png');
+    return exportWithin(c, sx, sy, sw, sh, SIGNER_IMAGE_BOX[kind === 'SIGNATURE' ? 'signature' : 'initials']);
   }
 
   /**
@@ -1322,7 +1337,7 @@ function SignatureModal({
     ctx2.fillStyle = '#0F1115';
     ctx2.textBaseline = 'alphabetic';
     ctx2.fillText(text, pad, pad + ascent);
-    return scratch.toDataURL('image/png');
+    return exportWithin(scratch, 0, 0, w, h, SIGNER_IMAGE_BOX[kind === 'SIGNATURE' ? 'signature' : 'initials']);
   }
 
   function adopt() {
@@ -1583,13 +1598,7 @@ function DrawingModal({
     const sy = Math.max(0, minY - pad);
     const sw = Math.min(width - sx, maxX - minX + 1 + pad * 2);
     const sh = Math.min(height - sy, maxY - minY + 1 + pad * 2);
-    const out = document.createElement('canvas');
-    out.width = sw;
-    out.height = sh;
-    const outCtx = out.getContext('2d');
-    if (!outCtx) return c.toDataURL('image/png');
-    outCtx.drawImage(c, sx, sy, sw, sh, 0, 0, sw, sh);
-    return out.toDataURL('image/png');
+    return exportWithin(c, sx, sy, sw, sh, SIGNER_IMAGE_BOX.drawing);
   }
   function save() {
     if (!hasStrokes) return;

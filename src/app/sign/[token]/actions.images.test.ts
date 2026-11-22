@@ -8,7 +8,7 @@ import { makeJpeg, makePng, maximalPng } from '@/lib/signing/__fixtures__/images
  * (PDF_WORKER_MODE=inline), so every inflate is recorded with whether a job
  * was running.
  */
-const track = vi.hoisted(() => ({ inJob: false, inflates: [] as boolean[] }));
+const track = vi.hoisted(() => ({ inJob: false, jobs: 0, inflates: [] as boolean[] }));
 const mocks = vi.hoisted(() => ({ completeRecipientSigning: vi.fn(), loadSigningSession: vi.fn() }));
 vi.mock('node:zlib', async (orig) => {
   const actual = await orig<typeof import('node:zlib')>();
@@ -25,11 +25,14 @@ vi.mock('@/lib/pdf-worker/runner', async (orig) => {
   return {
     ...actual,
     runPdfJob: vi.fn(async (...args: Parameters<typeof actual.runPdfJob>) => {
+      // Counted, not flagged: several submissions' jobs can be under way at once.
+      track.jobs++;
       track.inJob = true;
       try {
         return await actual.runPdfJob(...args);
       } finally {
-        track.inJob = false;
+        track.jobs--;
+        track.inJob = track.jobs > 0;
       }
     }),
   };
@@ -73,7 +76,7 @@ const { runPdfJob, PdfWorkerError } = await import('@/lib/pdf-worker/runner');
 const { forgetImageVerdicts } = await import('@/lib/signing/image-set');
 
 const TOO_LARGE =
-  'Your drawings and signature images are too large for this document. Use smaller images or type your signature.';
+  'Your signature and drawings are too large to submit together. Clear the largest drawings and draw them again, smaller, then submit again.';
 const dataUrl = (png: Buffer) => `data:image/png;base64,${png.toString('base64')}`;
 
 /** A session whose recipient has `count` DRAWING fields (d0, d1, …) and one TEXT field. */
@@ -196,6 +199,33 @@ describe('submitSigningAction and the images of a submission', () => {
     }
   });
 
+  it("stores a signature, initials and drawing from a high-density screen within their kinds' boxes", async () => {
+    sessionWithDrawings(1);
+    // What the pads made on a phone at pixel ratio 3 (and what a client that does not scale posts).
+    const result = await submit(
+      { d0: dataUrl(makePng({ width: 1536, height: 840, tag: 'drawing' })) },
+      {
+        signatureImagePngBase64: makePng({ width: 1536, height: 540 }).toString('base64'),
+        initialsImagePngBase64: makePng({ width: 1536, height: 540, tag: 'initials' }).toString('base64'),
+      },
+    );
+    expect(result).toMatchObject({ ok: true });
+    const stored = mocks.completeRecipientSigning.mock.calls[0]![0];
+    const { inspectEmbeddableImageHeader } = await import('@/lib/signing/signature-image');
+    const { readImageValue } = await import('@/lib/signing/stored-image');
+    const size = (value: string) => {
+      const read = readImageValue(value);
+      if (!read.ok) throw new Error('not an image value');
+      const header = inspectEmbeddableImageHeader(read.bytes);
+      if (!header.ok) throw new Error(header.detail);
+      return [header.width, header.height];
+    };
+    expect(size(stored.signatureImagePngBase64)).toEqual([728, 256]);
+    expect(size(stored.initialsImagePngBase64)).toEqual([512, 180]);
+    expect(size(stored.fieldValues.d0)).toEqual([768, 420]);
+    // 0.83 + 0.83 + 1.29 megapixels arrived; 0.19 + 0.09 + 0.32 are kept.
+  });
+
   it('a submission without images runs no job', async () => {
     sessionWithDrawings(1);
     expect(await submit({ text: 'hello', d0: '' }, { typedSignature: 'Alice' })).toMatchObject({ ok: true });
@@ -313,7 +343,7 @@ describe('submitSigningAction and the images of a submission', () => {
 
   it("holds one submission's images to fewer pixels than an envelope's", async () => {
     sessionWithDrawings(3);
-    // Three images at the 8 MP cap: 24 MP, under the envelope's 32 and over a submission's 16.
+    // Three images at the 8 MP cap: 24 MP, under the envelope's budget and over a submission's 16.
     const result = await submit(Object.fromEntries([0, 1, 2].map((i) => [`d${i}`, dataUrl(maximalPng(`s${i}`))])));
     expect(result).toEqual({ ok: false, error: TOO_LARGE });
     expect(runPdfJob).not.toHaveBeenCalled();

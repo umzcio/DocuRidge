@@ -39,9 +39,11 @@
 import { createHash } from 'node:crypto';
 import { PDFDocument, PngEmbedder, type PDFImage } from 'pdf-lib';
 import { PdfComplexityError } from '../pdf/seal-limits';
+import { fitWithin, type ImageBox } from './image-sizes';
 import { jpegToRgba } from './jpeg-pixels';
 import { encodeRgbaPng, pngToRgba } from './png-pixels';
 import { readPngScanlines } from './png-scanlines';
+import { downscaleRgba } from './rgba-scale';
 import {
   inspectEmbeddableImageHeader,
   maxImageBytes,
@@ -70,6 +72,14 @@ export interface EmbeddingInspectionOptions {
   document: PDFDocument;
   /** Where an image is being accepted: the most bytes the image to store may be. */
   storedSizeLimit?: number;
+  /**
+   * Where an image is being accepted: the box an image of its kind is kept
+   * within (image-sizes.ts). A larger one is scaled down to fit, and the
+   * scaled image is the one stored, checked against the embedder and
+   * reported (`width`, `height`, `bytes`). A seal passes none: it draws
+   * what was stored.
+   */
+  fit?: ImageBox;
 }
 
 interface DecodedPng {
@@ -116,7 +126,8 @@ export async function inspectImageForEmbedding(
 ): Promise<EmbeddingInspection> {
   const header = inspectEmbeddableImageHeader(bytes, options.limits);
   if (!header.ok) return { ok: false, detail: header.detail };
-  const { format, width, height } = header;
+  const { format } = header;
+  let { width, height } = header;
 
   let rgba: Uint8Array;
   let normal: Uint8Array;
@@ -139,6 +150,14 @@ export async function inspectImageForEmbedding(
       read.plain && read.colorType === 6 && read.bitDepth === 8 && !read.interlaced
         ? new Uint8Array(bytes)
         : new Uint8Array(encodeRgbaPng(width, height, rgba));
+  }
+  // Larger than its kind is kept at: scaled down, and from here on the
+  // scaled image is the image.
+  const kept = options.fit ? fitWithin(width, height, options.fit) : { width, height };
+  if (kept.width !== width || kept.height !== height) {
+    rgba = downscaleRgba(rgba, width, height, kept.width, kept.height);
+    ({ width, height } = kept);
+    normal = new Uint8Array(encodeRgbaPng(width, height, rgba));
   }
   // The limit on what is stored. A seal stores nothing, and must still draw
   // an image that was accepted and stored before it was kept in this form.
@@ -163,14 +182,35 @@ export type ImageJobResult =
   | { ok: true; width: number; height: number; bytes: Uint8Array }
   | { ok: false; tooLarge?: true };
 
-/** `inspectImageForEmbedding` for each image on one scratch document: the `inspectImages` job. */
-export async function inspectImagesForEmbedding(images: ReadonlyArray<Uint8Array>): Promise<ImageJobResult[]> {
-  const document = await PDFDocument.create();
+/** A box as a job's input may carry it: two whole numbers of pixels, or nothing. */
+function boxFrom(value: unknown): ImageBox | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const { width, height } = value as { width?: unknown; height?: unknown };
+  return Number.isInteger(width) && Number.isInteger(height) && (width as number) >= 1 && (height as number) >= 1
+    ? { width: width as number, height: height as number }
+    : undefined;
+}
+
+/**
+ * `inspectImageForEmbedding` for each image: the `inspectImages` job.
+ * `fit[i]`, when given, is the box image `i` is kept within. Each image gets
+ * a scratch document of its own, so the pixels pdf-lib holds for one are let
+ * go before the next is read.
+ */
+export async function inspectImagesForEmbedding(
+  images: ReadonlyArray<Uint8Array>,
+  fit: ReadonlyArray<unknown> = [],
+): Promise<ImageJobResult[]> {
   const results: ImageJobResult[] = [];
-  for (const bytes of images) {
+  for (let i = 0; i < images.length; i++) {
+    const bytes = images[i];
     const inspection =
       bytes instanceof Uint8Array
-        ? await inspectImageForEmbedding(bytes, { document, storedSizeLimit: maxImageBytes() })
+        ? await inspectImageForEmbedding(bytes, {
+            document: await PDFDocument.create(),
+            storedSizeLimit: maxImageBytes(),
+            fit: boxFrom(fit[i]),
+          })
         : { ok: false as const, detail: '' };
     results.push(
       inspection.ok
@@ -204,6 +244,12 @@ export function sealImageKey(value: string, formats: readonly EmbeddableImageFor
  * left out of a document that then seals with an empty box, or being drawn
  * as something the signers did not see. The failure is permanent and
  * recorded as such: the stored image never changes.
+ *
+ * Each image is written into the document (deflated) as soon as it has been
+ * checked, rather than when the document is saved: pdf-lib otherwise keeps
+ * every image's decoded pixels, four bytes a pixel, until the save, which
+ * for an envelope at the pixel budget was several hundred megabytes held at
+ * once. Now it is one image's at a time.
  */
 export async function embedSealImages(
   document: PDFDocument,
@@ -219,6 +265,7 @@ export async function embedSealImages(
     if (!inspection || !inspection.ok || !formats.includes(inspection.format)) {
       throw new PdfComplexityError('seal_image_unreadable', 'An image stored on the envelope is not one the seal can embed');
     }
+    await inspection.image.embed();
     images.set(key, inspection.image);
   }
   return images;

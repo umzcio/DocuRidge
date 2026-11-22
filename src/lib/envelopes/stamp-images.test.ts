@@ -144,7 +144,7 @@ describe('checkStampImages', () => {
   });
 
   it('refuses distinct maximal stamps past the pixel budget from their headers, decompressing none', async () => {
-    // Under the byte budget (200 x 87 KB), far over the 32 MP the seal allows: stopped at the fifth header.
+    // Under the byte budget (200 x 87 KB), far over the 112 MP the seal allows: stopped at the fourteenth header.
     const fields = Array.from({ length: 200 }, (_, i) => png(maximalPng(`n${i}`)));
     const started = performance.now();
     expect(await checkStampImages(fields)).toEqual(tooLarge);
@@ -392,6 +392,61 @@ describe('checkStampImages', () => {
 describe('the cost of a set of images', () => {
   const small = () => png(makePng({ width: 300, height: 300 }));
 
+  describe('images kept within a box', () => {
+    const header = (base64: string) => inspectEmbeddableImageHeader(Buffer.from(base64, 'base64'));
+    // What a phone at pixel ratio 3 posted for a signature, and for a drawing.
+    const phoneSignature = makePng({ width: 1536, height: 540 }).toString('base64');
+    const phoneDrawing = makePng({ width: 1536, height: 840, tag: 'drawing' }).toString('base64');
+    const signature = { width: 768, height: 256 };
+    const drawing = { width: 768, height: 432 };
+
+    it('stores each scaled down to fit its box, and tells the worker the box', async () => {
+      const checked = await checkImageSet([phoneSignature, phoneDrawing], ['png'], 'sign:r1', { fit: [signature, drawing] });
+      if (!checked.ok) throw new Error(checked.reason);
+      expect(header(checked.stored[0]!)).toMatchObject({ ok: true, width: 728, height: 256 });
+      expect(header(checked.stored[1]!)).toMatchObject({ ok: true, width: 768, height: 420 });
+      expect((vi.mocked(runPdfJob).mock.calls[0]![1] as { fit: unknown }).fit).toEqual([signature, drawing]);
+      // One that fits is stored at its own size, and without a box nothing is scaled.
+      const fits = await checkImageSet([makePng({ width: 600, height: 200 }).toString('base64')], ['png'], 'sign:r1', { fit: [signature] });
+      expect(fits.ok && header(fits.stored[0]!)).toMatchObject({ width: 600, height: 200 });
+      const unboxed = await checkImageSet([phoneSignature], ['png'], 'sign:r2');
+      expect(unboxed.ok && header(unboxed.stored[0]!)).toMatchObject({ width: 1536, height: 540 });
+    });
+
+    it('the same image under two boxes is two images to store, each remembered for its box', async () => {
+      const checked = await checkImageSet([phoneSignature, phoneSignature, phoneSignature], ['png'], 'sign:r1', {
+        fit: [signature, drawing, signature],
+      });
+      if (!checked.ok) throw new Error(checked.reason);
+      expect(jobImages()[0]).toHaveLength(2);
+      expect(header(checked.stored[0]!)).toMatchObject({ width: 728, height: 256 });
+      expect(header(checked.stored[1]!)).toMatchObject({ width: 768, height: 270 });
+      expect(checked.stored[2]).toBe(checked.stored[0]);
+      // Again: no job, and each use gets the form for its box.
+      const again = await checkImageSet([phoneSignature, phoneSignature], ['png'], 'sign:r1', { fit: [drawing, signature] });
+      expect(runPdfJob).toHaveBeenCalledTimes(1);
+      expect(again.ok && [again.stored[0], again.stored[1]]).toEqual([checked.stored[1], checked.stored[0]]);
+    });
+
+    it("counts the envelope's budget in the pixels that are kept, and a submission's in those that arrive", async () => {
+      // 0.83 megapixels as posted, 0.19 as kept.
+      process.env.SEAL_MAX_IMAGE_PIXELS = '250000';
+      expect((await checkImageSet([phoneSignature], ['png'], 'sign:r1', { fit: [signature] })).ok).toBe(true);
+      forgetImageVerdicts();
+      expect(await checkImageSet([phoneSignature], ['png'], 'sign:r1')).toEqual({ ok: false, reason: 'too_large', over: 'set', index: null });
+      // What arrives is still what inspecting costs: the caller's own bound is on that.
+      expect(await checkImageSet([phoneSignature], ['png'], 'sign:r1', { fit: [signature], maxPixels: 800_000 })).toEqual({
+        ok: false, reason: 'too_large', over: 'set', index: null,
+      });
+    });
+
+    it('takes nothing on trust from a worker that did not scale as told', async () => {
+      const full = makePng({ width: 1536, height: 540 });
+      vi.mocked(runPdfJob).mockResolvedValueOnce({ results: [{ ok: true, width: 1536, height: 540, bytes: new Uint8Array(full) }] } as never);
+      expect(await checkImageSet([phoneSignature], ['png'], 'sign:r1', { fit: [signature] })).toMatchObject({ ok: false, reason: 'unreadable', index: 0 });
+    });
+  });
+
   it('the same images from the same caller again cost no job; another caller has its own', async () => {
     const fields = [small(), png(makePng({ width: 120, height: 60, tag: 'logo' }))];
     const first = await checkStampImagesFor(fields, 'user:u1');
@@ -511,7 +566,8 @@ describe('reading an image without decompressing it', () => {
   });
 
   it('the seal pixel budget is counted from headers, so sending an envelope decompresses nothing', () => {
-    const images = Array.from({ length: 4 }, (_, i) => maximalPng(`n${i}`).toString('base64'));
+    // Thirteen images at the 8 MP cap are under the default budget of 112 MP; a fourteenth is over.
+    const images = Array.from({ length: 13 }, (_, i) => maximalPng(`n${i}`).toString('base64'));
     expect(() => assertSealImagePixels(images)).not.toThrow();
     expect(() => assertSealImagePixels([...images, maximalPng('one more').toString('base64')])).toThrow(/pixels/);
     expect(track.inflates).toEqual([]);

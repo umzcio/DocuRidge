@@ -48,8 +48,31 @@ export const DEFAULT_MAX_IMAGE_DIMENSION = 4096;
 /** Width x height ceiling (8 MP, about 70 MB of transient pdf-lib decode buffers). */
 export const DEFAULT_MAX_IMAGE_PIXELS = 8388608;
 
-/** Default ceiling on width x height summed over the distinct images one seal embeds (32 MP, four maximum-size images). */
-export const DEFAULT_SEAL_MAX_IMAGE_PIXELS = 33554432;
+/**
+ * Default ceiling on width x height summed over the distinct images one seal
+ * embeds: 112 megapixels, derived from the product's own caps.
+ *
+ *   an envelope has at most 100 recipients (ENVELOPE_MAX_RECIPIENTS);
+ *   a signer's images are kept within their kinds' boxes (image-sizes.ts):
+ *     a signature   768 x 256 = 0.197 MP
+ *     initials      512 x 256 = 0.131 MP
+ *     a drawing     768 x 432 = 0.332 MP
+ *   so a signer with a signature, initials and two drawings stores at most
+ *   0.197 + 0.131 + 2 x 0.332 = 0.992 MP, and 100 of them 99.2 MP;
+ *   which leaves 12.8 MP for the sender's stamps (one at the 8 MP cap for
+ *   one image, and several of ordinary size).
+ *
+ * Measured at that size (100 signers' 400 images, 105.7 MP of pen strokes):
+ * 16 s of the seal job's 60 s, most of it deflating the images into the PDF,
+ * and under 100 MB held for them at any moment, since each image is written
+ * into the document as it is checked (png-decode-check.ts). The cost follows
+ * the pixels, so what is kept per image is bounded where images are accepted.
+ *
+ * It was 64 MP, then 32 MP: with a phone's signature at 0.83 MP and a
+ * drawing at 1.29 MP (before the boxes), about 25 signers with one drawing
+ * each filled 32 MP, and the signers after them were refused.
+ */
+export const DEFAULT_SEAL_MAX_IMAGE_PIXELS = 112_000_000;
 
 /**
  * Default ceiling on the stored (base64) size of every image one envelope
@@ -482,9 +505,15 @@ export function signatureImageMessage(check: SignatureImageCheck): string {
   return check.message ?? 'Invalid signature image.';
 }
 
-/** What a signer is told when the images of a submission are over the seal's image budgets. */
+/**
+ * What a signer is told when the envelope cannot take the images of their
+ * submission: with what it already stores they would be over the seal's
+ * image budgets. Nothing the signer does to their own images changes what
+ * the others stored (a typed signature is an image too), so the text says
+ * what does work: leaving optional drawings out, or the sender.
+ */
 export const SIGNING_IMAGES_TOO_LARGE_MESSAGE =
-  'Your drawings and signature images are too large for this document. Use smaller images or type your signature.';
+  'This document already holds as many signature and drawing images as it can be sealed with, so yours could not be added. Nothing was recorded. If a drawing is optional, leave it empty and submit again; otherwise ask the sender, who can send the document again with fewer drawing fields or have their administrator raise the limit.';
 
 /** Pixel budget for the distinct images one seal decodes. */
 export function getSealImagePixelLimit(): number {

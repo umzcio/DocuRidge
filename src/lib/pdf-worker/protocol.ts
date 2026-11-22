@@ -69,7 +69,11 @@ export interface PdfJobInputMap {
    * decompressed included: the part of checking an uploaded image that must
    * not run in the app process (envelopes/stamp-images.ts).
    */
-  inspectImages: { images: Uint8Array[] };
+  inspectImages: {
+    images: Uint8Array[];
+    /** Per image: the box it is kept within (scaled down to fit), or null (signing/image-sizes.ts). */
+    fit?: Array<{ width: number; height: number } | null>;
+  };
   /** Smoke test (readyz): no input; reads nothing, so it runs under the sandbox. */
   ping: Record<string, never>;
   diagnostic: DiagnosticInput;

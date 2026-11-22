@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { PDFDocument } from 'pdf-lib';
 import sharp from 'sharp';
-import { realJpeg } from './__fixtures__/images';
+import { embeddedHasMask, embeddedRgba, realJpeg } from './__fixtures__/images';
 import { jpegShape, jpegToRgba } from './jpeg-pixels';
 import { embedSealImages, inspectImageForEmbedding, sealImageKey } from './png-decode-check';
 import { pngToRgba } from './png-pixels';
@@ -28,7 +28,6 @@ function withSegment(jpeg: Buffer, marker: number, data: Buffer): Buffer {
   return Buffer.concat([jpeg.subarray(0, 2), head, data, jpeg.subarray(2)]);
 }
 
-type Decoded = { width: number; height: number; rgbChannel: Uint8Array; alphaChannel?: Uint8Array };
 
 describe('accepted JPEGs', () => {
   it.each([
@@ -62,11 +61,9 @@ describe('accepted JPEGs', () => {
     for (const value of [Buffer.from(accepted.bytes).toString('base64'), jpeg.toString('base64')]) {
       const document = await PDFDocument.create();
       const images = await embedSealImages(document, [{ base64: value, formats: ['png', 'jpeg'] }]);
-      const decoded = (images.get(sealImageKey(value, ['png', 'jpeg'])) as unknown as { embedder: { image: Decoded } }).embedder.image;
-      const drawn = Buffer.alloc(WIDTH * HEIGHT * 4, 255);
-      for (let i = 0; i < WIDTH * HEIGHT; i++) decoded.rgbChannel.subarray(i * 3, i * 3 + 3).forEach((v, k) => (drawn[i * 4 + k] = v));
-      expect(decoded.alphaChannel).toBeUndefined();
-      expect(drawn.equals(Buffer.from(pixels.rgba))).toBe(true);
+      const image = images.get(sealImageKey(value, ['png', 'jpeg']))!;
+      expect(embeddedHasMask(document, image)).toBe(false);
+      expect(embeddedRgba(document, image).equals(Buffer.from(pixels.rgba))).toBe(true);
       // The sealed file holds no JPEG stream.
       expect(Buffer.from(await document.save()).includes('DCTDecode')).toBe(false);
     }

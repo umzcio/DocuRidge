@@ -15,8 +15,9 @@ import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { stageRecipientAttachment, AttachmentValidationError } from '@/lib/storage';
 import { signatureImageMessage } from '@/lib/signing/signature-image';
+import { SIGNER_IMAGE_BOX } from '@/lib/signing/image-sizes';
 import {
-  SIGNING_IMAGES_TOO_LARGE_MESSAGE,
+  SIGNING_SUBMISSION_TOO_LARGE_MESSAGE,
   SIGNING_SUBMISSION_MAX_PIXELS,
   checkImageSet,
   storedImageValue,
@@ -229,12 +230,16 @@ export async function submitSigningAction(
     // expense. (The same images again cost no job: their verdict is kept.)
     const perRecipient = await checkRateLimit(`rcpt:${session.recipient.id}`, 'signing_token');
     if (!perRecipient.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
+    // Each image is kept within its kind's box (signing/image-sizes.ts): the
+    // signing page posts them that size, and one that arrives larger (another
+    // client, a default saved earlier) is scaled down where it is checked.
     const checked = await checkImageSet(images.map((image) => image.value), ['png'], `sign:${session.recipient.id}`, {
       maxPixels: SIGNING_SUBMISSION_MAX_PIXELS,
+      fit: images.map((image) => SIGNER_IMAGE_BOX[image.kind]),
     });
     if (!checked.ok) {
       if (checked.reason === 'busy') return { ok: false, error: CANONICAL_BUSY_MESSAGE };
-      if (checked.reason === 'too_large') return { ok: false, error: SIGNING_IMAGES_TOO_LARGE_MESSAGE };
+      if (checked.reason === 'too_large') return { ok: false, error: SIGNING_SUBMISSION_TOO_LARGE_MESSAGE };
       const image = checked.index === null ? undefined : images[checked.index];
       if (image && image.kind !== 'drawing') return { ok: false, error: signatureImageMessage(checked.check) };
       const why = checked.check.reason === 'not_base64' ? 'unsupported image format.' : checked.check.message;

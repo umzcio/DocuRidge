@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PDFDocument, PDFName, PDFRawStream } from 'pdf-lib';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -91,6 +91,7 @@ const signatureField = (id: string, recipientId: string, i = 0) => ({
   recipient: { name: recipientId, email: `${recipientId}@example.com` },
 });
 
+afterEach(() => vi.unstubAllEnvs());
 beforeEach(async () => {
   vi.restoreAllMocks();
   vi.clearAllMocks();
@@ -118,6 +119,8 @@ describe('buildSealedEnvelope images', () => {
   }, 120_000);
 
   it('refuses distinct images over the pixel budget before embedding anything', async () => {
+    // Nine images at the 8 MP cap: 75 MP, over a budget set to 64.
+    vi.stubEnv('SEAL_MAX_IMAGE_PIXELS', '67108864');
     const recipients = Array.from({ length: 9 }, (_, i) => recipient(`r${i}`, grayPng(4096, 2048, 10 + i)));
     const fields = recipients.map((r, i) => signatureField(`f${i}`, r.id, i));
     mocks.envelopeFind.mockResolvedValue(envelopeWith(recipients, fields));

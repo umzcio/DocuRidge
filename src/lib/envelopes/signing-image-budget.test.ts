@@ -117,9 +117,12 @@ describe('the seal image budget at signing', () => {
     })).catch((e: unknown) => e);
 
     expect(err).toBeInstanceOf(SigningImagesTooLargeError);
-    expect((err as Error).message).toBe(
-      'Your drawings and signature images are too large for this document. Use smaller images or type your signature.',
-    );
+    // Nothing the signer does to their own images helps (a typed signature is an image too):
+    // the text says what does.
+    expect((err as Error).message).toMatch(/^This document already holds as many signature and drawing images as it can be sealed with/);
+    expect((err as Error).message).toMatch(/If a drawing is optional, leave it empty/);
+    expect((err as Error).message).toMatch(/ask the sender/);
+    expect((err as Error).message).not.toMatch(/type your signature/);
     expectNothingWritten();
   });
 

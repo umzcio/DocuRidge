@@ -1,4 +1,5 @@
-import { crc32, deflateSync } from 'node:zlib';
+import { crc32, deflateSync, inflateSync } from 'node:zlib';
+import { PDFName, type PDFDocument, type PDFImage, type PDFRawStream } from 'pdf-lib';
 
 /** Assemble one PNG chunk (length, type, data, CRC). */
 export function pngChunk(type: string, data: Buffer): Buffer {
@@ -72,4 +73,29 @@ export function realJpeg(): Buffer {
     '/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAAMABADAREAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAAAQME/8QAJBAAAQQABQQDAAAAAAAAAAAAAQIDBBEABRIhMRMUIlFBUqH/xAAXAQADAQAAAAAAAAAAAAAAAAABAwQC/8QAKxEAAgECBAMHBQAAAAAAAAAAAQIRAyEEEjFRABMiBRRBUmFxgSQyNEKh/9oADAMBAAIRAxEAPwBaixzNbytpBEFpxMd3ToSst9WTGCjYANpcbA29bUMLfmYelAhq7ggbZuWZCmxAJpyZIvqZ0df83EAASSiQctmRoK+QrUJABv8AN4KkKnwzJQUMxGWu4JQANS+3jyBsCDZVHc392TzRpU92fk0+qoxJJ0OXmAkSfBFqWE+wvaPIBTFfE3kQok3EMoaRplZR0nX24cxfUyWWmxpQq3iNRPmTAcJ5+5J/OMDA3RsR+xdlJ9FquANrAn1341h/q68V7wjen20jl02yj3i/jxulRUS86YyhSlogl4RwhJukF2c1Xld+J+b35vENGq+F7JOLUy7pnM7ikNIjyj+/DcO3eK9XFVupk64IsSaig5hscxsI4//Z',
     'base64',
   );
+}
+
+/**
+ * The pixels a PDF document holds for an image a seal embedded
+ * (`embedSealImages` writes each into the document as it goes): its RGB
+ * stream and soft mask, inflated, as RGBA.
+ */
+export function embeddedRgba(document: PDFDocument, image: PDFImage): Buffer {
+  const stream = document.context.lookup(image.ref) as PDFRawStream;
+  const rgb = inflateSync(stream.contents);
+  const mask = stream.dict.get(PDFName.of('SMask'));
+  const alpha = mask ? inflateSync((document.context.lookup(mask) as PDFRawStream).contents) : null;
+  const out = Buffer.alloc((rgb.length / 3) * 4, 255);
+  for (let i = 0; i < rgb.length / 3; i++) {
+    out[i * 4] = rgb[i * 3]!;
+    out[i * 4 + 1] = rgb[i * 3 + 1]!;
+    out[i * 4 + 2] = rgb[i * 3 + 2]!;
+    if (alpha) out[i * 4 + 3] = alpha[i]!;
+  }
+  return out;
+}
+
+/** Whether the document holds a soft mask for the image (it does not for one with no transparency). */
+export function embeddedHasMask(document: PDFDocument, image: PDFImage): boolean {
+  return (document.context.lookup(image.ref) as PDFRawStream).dict.has(PDFName.of('SMask'));
 }

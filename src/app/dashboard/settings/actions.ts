@@ -1,5 +1,6 @@
 'use server';
 
+import { SIGNER_IMAGE_BOX } from '@/lib/signing/image-sizes';
 import { checkImageSet, storedImageValue } from '@/lib/signing/image-set';
 import { signatureImageMessage } from '@/lib/signing/signature-image';
 import { z } from 'zod';
@@ -270,7 +271,10 @@ export async function saveDefaultSignatureAction(
   let png: string | null = null;
   if (typeof pngRaw === 'string' && pngRaw) {
     if (pngRaw.length > Math.ceil(MAX_SIG_BYTES / 3) * 4 + 64) return { ok: false, error: 'Signature image too large.' };
-    const checked = await checkImageSet([pngRaw], ['png'], `user:${session.user.id}`);
+    // Kept within the box of its kind, as it would be when posted at signing.
+    const checked = await checkImageSet([pngRaw], ['png'], `user:${session.user.id}`, {
+      fit: [SIGNER_IMAGE_BOX[kind === 'SIGNATURE' ? 'signature' : 'initials']],
+    });
     if (!checked.ok) {
       if (checked.reason === 'busy') return { ok: false, error: 'DocuRidge is busy. Try again shortly.' };
       if (checked.reason === 'too_large') return { ok: false, error: 'Signature image too large.' };

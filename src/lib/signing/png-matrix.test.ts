@@ -1,3 +1,4 @@
+import { embeddedRgba } from './__fixtures__/images';
 import { describe, expect, it } from 'vitest';
 import { PDFDocument, PngEmbedder } from 'pdf-lib';
 import sharp from 'sharp';
@@ -61,9 +62,10 @@ async function checker(png: Buffer): Promise<Uint8Array | null> {
 /** The seal: the pixels it embeds for a stored value, or null when it refuses the envelope. */
 async function seal(value: string): Promise<Buffer | null> {
   try {
-    const images = await embedSealImages(await PDFDocument.create(), [{ base64: value, formats: ['png'] }]);
-    const image = images.get(sealImageKey(value, ['png']))!;
-    return drawn((image as unknown as { embedder: { image: Decoded } }).embedder.image);
+    const document = await PDFDocument.create();
+    const images = await embedSealImages(document, [{ base64: value, formats: ['png'] }]);
+    // What the document holds for it once it is written in.
+    return embeddedRgba(document, images.get(sealImageKey(value, ['png']))!);
   } catch (err) {
     if (err instanceof PdfComplexityError && err.limit === 'seal_image_unreadable') return null;
     throw err;
