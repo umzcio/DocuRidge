@@ -13,7 +13,7 @@ purpose.
 | `pdfium.d.cts` | A minimal type declaration for `pdfium.cjs`. |
 | `LICENSE.pdfium` | PDFium's licence (BSD-3-Clause, with the Apache License 2.0 text PDFium ships). |
 | `LICENSE.hyzyla-pdfium` | The MIT licence of `@hyzyla/pdfium`. |
-| `licenses/` | Licences of the libraries PDFium's build compiles in (FreeType, libjpeg-turbo, OpenJPEG, Little CMS, zlib, ICU, Abseil, AGG, fast_float, simdutf, libpng, libtiff, LLVM libc), and of the Emscripten glue. |
+| `licenses/` | Licences of the libraries PDFium's build compiles in (FreeType, libjpeg-turbo, OpenJPEG, Little CMS, zlib, ICU, Abseil, AGG, fast_float, simdutf, libpng, libtiff, LLVM libc), of the Emscripten glue, and of musl (MIT), on which the C library Emscripten links in is based. |
 
 ## Pin
 
