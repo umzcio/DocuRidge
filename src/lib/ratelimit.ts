@@ -37,7 +37,11 @@ export type Action =
    */
   | 'password_reset_mail'
   /** A registration's mail (verification link or existing-account notice), per address mailed: hourly. */
-  | 'registration_mail';
+  | 'registration_mail'
+  /** Saving a default signature or initials image from settings (an image inspection each), per user. */
+  | 'default_signature'
+  /** The same, per org: all its users together. */
+  | 'default_signature_org';
 
 /**
  * Actions counted per clock hour rather than per minute: the mail one address
@@ -71,6 +75,9 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   // Per hour (HOURLY). Room for someone who asks again because a mail is slow, and no more.
   password_reset_mail: () => getEnv().RL_ACCOUNT_MAIL_PER_HOUR,
   registration_mail: () => getEnv().RL_ACCOUNT_MAIL_PER_HOUR,
+  // A person saves a signature and initials, and perhaps corrects one: a few a minute at most.
+  default_signature: () => 10,
+  default_signature_org: () => 60,
 };
 
 export interface RateLimitResult {

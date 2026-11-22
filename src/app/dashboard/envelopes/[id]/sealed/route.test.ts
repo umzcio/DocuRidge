@@ -181,7 +181,7 @@ describe('GET /dashboard/envelopes/[id]/sealed', () => {
     try {
       // Another user holds the only slot; this user's first download is recorded and then refused.
       const { admitDocumentRead } = await import('@/lib/documents/read-gate');
-      const held = await admitDocumentRead('user:other');
+      const held = await admitDocumentRead('user:other', 'org:other');
       for (let i = 0; i < 20; i++) expect((await GET(request(), params)).status).toBe(503);
       held.release();
       expect(state.audit.map((e) => [(e as { type: string }).type, (e as { data?: unknown }).data])).toEqual([
@@ -200,7 +200,7 @@ describe('GET /dashboard/envelopes/[id]/sealed', () => {
     const { admitDocumentRead } = await import('@/lib/documents/read-gate');
     process.env.DOCUMENT_READ_CONCURRENCY = '1';
     try {
-      const held = await admitDocumentRead('user:other');
+      const held = await admitDocumentRead('user:other', 'org:other');
       for (let i = 0; i < 10; i++) {
         const gone = new AbortController();
         const pending = GET(new NextRequest('http://localhost/dashboard/envelopes/e1/sealed', { signal: gone.signal }), params);

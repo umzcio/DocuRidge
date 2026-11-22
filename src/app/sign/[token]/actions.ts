@@ -234,7 +234,7 @@ export async function submitSigningAction(
     // Each image is kept within its kind's box (signing/image-sizes.ts): the
     // signing page posts them that size, and one that arrives larger (another
     // client, a default saved earlier) is scaled down where it is checked.
-    const checked = await checkImageSet(images.map((image) => image.value), ['png'], `sign:${session.recipient.id}`, {
+    const checked = await checkImageSet(images.map((image) => image.value), ['png'], { key: `sign:${session.recipient.id}`, org: session.envelope.orgId }, {
       maxPixels: SIGNING_SUBMISSION_MAX_PIXELS,
       fit: images.map((image) => SIGNER_IMAGE_BOX[image.kind]),
     });

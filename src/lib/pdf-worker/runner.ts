@@ -60,23 +60,34 @@
  *                 job per child, and ended after a few idle minutes.
  *   images-large  image sets declaring more, which take up to seconds, kept
  *                 apart so they cannot hold up the short ones.
- * In a lane each `caller` runs one job at a time and may have a few waiting.
- * A free slot goes to the waiting job, of a caller with none running, whose
- * caller has used the least of the lane's time lately (job time, halving
- * every PDF_WORKER_LANE_USE_HALF_LIFE_MS and remembered after the job ends),
- * then to the job that has waited longest: a caller that keeps asking does
- * not stand ahead of one that has had nothing. The jobs waiting in a lane
- * are bounded in all; when a job arrives at a full lane, room is made for
- * it only at the expense of a caller that is better off than it would be:
- * one with more jobs waiting than the newcomer would have, or one with as
- * many that also has a job running where the newcomer has none. That
- * caller's newest waiting job is put out (refused as busy). Otherwise the
+ * A lane admits by fair-gate.ts. Each job names its `caller` (a signing
+ * recipient, a user) and the `party` it answers to (the organisation):
+ * callers are cheap to make (an envelope has up to fifty recipients, and
+ * accounts are free), so what one party may hold is counted over all its
+ * callers together. In a lane each caller runs one job at a time and may
+ * have a few waiting; one party's callers may have three quarters of the
+ * lane's waiting places, and while another party waits, all but one of its
+ * slots (the one, where that is all there is). A free slot goes to the
+ * waiting job, within those limits, whose party has used the least of the
+ * lane's time lately (job time, halving every
+ * PDF_WORKER_LANE_USE_HALF_LIFE_MS and remembered after the job ends), then
+ * whose caller has, then to the job that has waited longest: a caller or a
+ * party that keeps asking does not stand ahead of one that has had nothing,
+ * however many fresh callers it queued first, and a party past its share
+ * does not stand ahead of one within it. When a job arrives at a full lane, room
+ * is made for it only at the expense of a party better off than its own
+ * would be: one with more jobs waiting than the newcomer's party would
+ * have, or one with as many that also has a job running where the
+ * newcomer's has none. That party's newest waiting job is put out (refused
+ * as busy), even when each of its callers has only that one. Otherwise the
  * newcomer is the one refused: it has lost nothing yet, whereas the job it
- * would displace is the only one some caller has (a signer who was served
+ * would displace is the only one some party has (a signer who was served
  * a moment ago and is submitting again is such a caller, and fresh
- * arrivals used to put its job out, one after another). So a few callers
- * cannot fill a lane's wait against the rest, and no caller's only job is
- * given up for someone who arrived later.
+ * arrivals used to put its job out, one after another). So neither a few
+ * callers nor many callers of one party can fill a lane's wait against the
+ * rest, and no party's only job is given up for someone who arrived later.
+ * A job may hold a lane's slot for its time limit, which image-set.ts keeps
+ * under the wait the lane's other callers have (IMAGE_SET_LARGE_MAX_PIXELS).
  *
  * Failures of the worker itself reject with PdfWorkerError:
  *   timeout        the job ran past its limit; the child got SIGKILL
@@ -91,7 +102,7 @@
  */
 
 import { fork, type ChildProcess } from 'node:child_process';
-import { fairGate, newFairGateState, type FairGateState } from '../fair-gate';
+import { fairGate, newFairGateState, type FairGate, type FairGateState } from '../fair-gate';
 import { getLogger } from '../logger';
 import { resolvePdfWorkerEntry, type PdfWorkerEntry } from './entry';
 import { PdfWorkerError, reviveError, serializeErrorForChild, type PdfWorkerFailure } from './errors';
@@ -135,11 +146,18 @@ export interface RunPdfJobOptions {
   lane?: PdfWorkerLane;
   /**
    * Who the job is for. With `lane`: one caller runs one job at a time in
-   * it. Without: the organisation whose document or envelope it is, which
+   * it, and its turn goes by its own use of the lane. Without: the organisation whose document or envelope it is, which
    * its share of the main slots and its turn go by; jobs that name nobody
    * are counted together as one caller.
    */
   caller?: string;
+  /**
+   * With `lane`: the party `caller` answers to (the organisation of the
+   * envelope or user). The lane's limits on what one party may hold, running
+   * and waiting, are on all its callers together; left out, the caller is
+   * its own party.
+   */
+  party?: string;
   /** A job a seal waits on (the check of one of its documents): it runs in the slots seals may use. */
   forSeal?: boolean;
 }
@@ -153,13 +171,15 @@ interface LaneRules {
   waitingPerCaller: number;
   /** Jobs waiting in the lane in all. */
   maxWaiting: number;
+  /** Jobs one party's callers may have waiting together: three quarters of the lane's. */
+  maxWaitingPerParty: number;
   /** Keep one child started and waiting. */
   warm: boolean;
 }
 
 export const PDF_WORKER_LANES: Record<PdfWorkerLane, LaneRules> = {
-  images: { concurrency: 2, waitingPerCaller: 2, maxWaiting: 16, warm: true },
-  'images-large': { concurrency: 1, waitingPerCaller: 1, maxWaiting: 8, warm: false },
+  images: { concurrency: 2, waitingPerCaller: 2, maxWaiting: 16, maxWaitingPerParty: 12, warm: true },
+  'images-large': { concurrency: 1, waitingPerCaller: 1, maxWaiting: 8, maxWaitingPerParty: 6, warm: false },
 };
 
 /** How fast a caller's use of a lane is forgotten: it halves in this long. */
@@ -306,20 +326,7 @@ interface Standby {
   detach(): void;
 }
 
-interface LaneWaiting {
-  caller: string;
-  grant: () => void;
-  /** Put this job out of the wait: it is refused as busy. */
-  evict: () => void;
-}
-
 interface LanePool {
-  active: number;
-  /** Callers with a job running. */
-  running: Set<string>;
-  waiting: LaneWaiting[];
-  /** Job time each caller has used in the lane (`ms` as of `at`, halving with age), most recently seen last. */
-  used: Map<string, { ms: number; at: number }>;
   standby: Standby | null;
 }
 
@@ -329,128 +336,44 @@ const lanePools: Partial<Record<PdfWorkerLane, LanePool>> = ((globalThis as Reco
   {}) as Partial<Record<PdfWorkerLane, LanePool>>;
 
 function lanePool(lane: PdfWorkerLane): LanePool {
-  return (lanePools[lane] ??= { active: 0, running: new Set(), waiting: [], used: new Map(), standby: null });
+  return (lanePools[lane] ??= { standby: null });
 }
 
-function laneUse(pool: LanePool, caller: string, at: number): number {
-  const past = pool.used.get(caller);
-  return past ? past.ms * 0.5 ** ((at - past.at) / PDF_WORKER_LANE_USE_HALF_LIFE_MS) : 0;
-}
-
-function recordLaneUse(pool: LanePool, caller: string, ms: number): void {
-  const at = performance.now();
-  const total = laneUse(pool, caller, at) + ms;
-  pool.used.delete(caller);
-  pool.used.set(caller, { ms: total, at });
-  if (pool.used.size > LANE_USE_REMEMBERED) {
-    for (const oldest of pool.used.keys()) {
-      pool.used.delete(oldest);
-      if (pool.used.size <= LANE_USE_REMEMBERED) break;
-    }
-  }
-}
-
-/** Each free slot to the waiting job, of a caller with none running, whose caller has used the lane least lately; then the earliest. */
-function admitLaneWaiting(lane: PdfWorkerLane): void {
-  const pool = lanePool(lane);
-  while (pool.active < PDF_WORKER_LANES[lane].concurrency && pool.waiting.length > 0) {
-    const at = performance.now();
-    let next = -1;
-    let least = Infinity;
-    for (let i = 0; i < pool.waiting.length; i++) {
-      const caller = pool.waiting[i]!.caller;
-      if (pool.running.has(caller)) continue;
-      const use = laneUse(pool, caller, at);
-      if (use < least) {
-        next = i;
-        least = use;
-        if (use === 0) break;
-      }
-    }
-    if (next < 0) return;
-    pool.waiting.splice(next, 1)[0]!.grant();
-  }
+// Who runs in a lane, and who waits (fair-gate.ts): the caller is the key,
+// the party it answers to the share. Shared through globalThis too.
+const LANE_GATES = Symbol.for('docuridge.pdfWorker.laneGates');
+const laneStates: Partial<Record<PdfWorkerLane, FairGateState>> = ((globalThis as Record<symbol, unknown>)[LANE_GATES] ??=
+  {}) as Partial<Record<PdfWorkerLane, FairGateState>>;
+const laneGates = {} as Record<PdfWorkerLane, FairGate<'job'>>;
+for (const lane of Object.keys(PDF_WORKER_LANES) as PdfWorkerLane[]) {
+  const rules = PDF_WORKER_LANES[lane];
+  laneGates[lane] = fairGate<'job'>((laneStates[lane] ??= newFairGateState()), {
+    capacity: () => rules.concurrency,
+    reserved: () => ({}),
+    // While another party waits: all but one slot, or the one there is.
+    sharePerCaller: (concurrency) => Math.max(1, concurrency - 1),
+    perKey: 1,
+    maxWaitingPerKey: rules.waitingPerCaller,
+    maxWaitingPerShare: rules.maxWaitingPerParty,
+    maxWaiting: rules.maxWaiting,
+    makeRoom: true,
+    // Turns by the party's use first: one that queued many fresh callers
+    // does not stand ahead of another party's caller each time it holds nothing.
+    rankByShare: true,
+    useHalfLifeMs: PDF_WORKER_LANE_USE_HALF_LIFE_MS,
+    useRemembered: LANE_USE_REMEMBERED,
+    busy: () => new PdfWorkerError('busy'),
+  });
 }
 
 /**
- * A slot in `lane` for `caller`: a one-shot release, or `busy` after
- * `queueMs`, at once past the caller's own waiting cap, or when the job is
- * put out of a full lane (see the lanes above).
+ * A slot in `lane` for `caller`, of `party`: a one-shot release, or `busy`
+ * after `queueMs`, at once past the caller's or the party's own waiting cap,
+ * or when the job is put out of a full lane (see the lanes above).
  */
-function acquireLaneSlot(lane: PdfWorkerLane, caller: string, queueMs: number): Promise<() => void> {
-  const pool = lanePool(lane);
-  const rules = PDF_WORKER_LANES[lane];
-  return new Promise((resolve, reject) => {
-    const waitingOf = (who: string) => pool.waiting.reduce((n, w) => n + (w.caller === who ? 1 : 0), 0);
-    const mine = waitingOf(caller);
-    if (mine >= rules.waitingPerCaller) return reject(new PdfWorkerError('busy'));
-    if (pool.waiting.length >= rules.maxWaiting) {
-      // Full. This job would give its caller `mine + 1` waiting. Room is
-      // made only by a caller better off than that: more waiting, or as
-      // many and a job running besides, where this caller has none running.
-      // Of those, the one with the most waiting gives up its newest (then
-      // the one that holds a slot, then the one that has used the lane
-      // most). If there is none, this job is the one refused.
-      const counts = new Map<string, number>();
-      for (const w of pool.waiting) counts.set(w.caller, (counts.get(w.caller) ?? 0) + 1);
-      const at = performance.now();
-      const holdsSlot = (who: string) => pool.running.has(who);
-      let heaviest: string | null = null;
-      let most = 0;
-      for (const [who, n] of counts) {
-        if (who === caller) continue;
-        const betterOff = n > mine + 1 || (n === mine + 1 && holdsSlot(who) && !holdsSlot(caller));
-        if (!betterOff) continue;
-        const ahead =
-          heaviest === null ||
-          n > most ||
-          (n === most &&
-            (holdsSlot(who) !== holdsSlot(heaviest)
-              ? holdsSlot(who)
-              : laneUse(pool, who, at) > laneUse(pool, heaviest, at)));
-        if (ahead) {
-          heaviest = who;
-          most = n;
-        }
-      }
-      if (heaviest === null) return reject(new PdfWorkerError('busy'));
-      for (let i = pool.waiting.length - 1; i >= 0; i--) {
-        if (pool.waiting[i]!.caller === heaviest) {
-          pool.waiting.splice(i, 1)[0]!.evict();
-          break;
-        }
-      }
-    }
-    const entry: LaneWaiting = {
-      caller,
-      grant: () => {
-        clearTimeout(timer);
-        pool.active++;
-        pool.running.add(caller);
-        const started = performance.now();
-        let released = false;
-        resolve(() => {
-          if (released) return;
-          released = true;
-          pool.active--;
-          pool.running.delete(caller);
-          recordLaneUse(pool, caller, performance.now() - started);
-          admitLaneWaiting(lane);
-        });
-      },
-      evict: () => {
-        clearTimeout(timer);
-        reject(new PdfWorkerError('busy'));
-      },
-    };
-    const timer = setTimeout(() => {
-      const at = pool.waiting.indexOf(entry);
-      if (at >= 0) pool.waiting.splice(at, 1);
-      reject(new PdfWorkerError('busy'));
-    }, queueMs);
-    pool.waiting.push(entry);
-    admitLaneWaiting(lane);
-  });
+async function acquireLaneSlot(lane: PdfWorkerLane, caller: string, party: string, queueMs: number): Promise<() => void> {
+  const held = await laneGates[lane].acquire({ key: caller, share: party, cls: 'job', units: 1, queueMs });
+  return () => held.release();
 }
 
 function forkChild(entry: PdfWorkerEntry, heapMb: number): ChildProcess {
@@ -546,16 +469,16 @@ export function retirePdfWorkerStandby(lane: PdfWorkerLane): void {
 
 /** Forget every caller's use of the lanes (tests). */
 export function forgetPdfWorkerLaneUse(): void {
-  for (const pool of Object.values(lanePools)) pool?.used.clear();
+  for (const gate of Object.values(laneGates)) gate.forgetUse();
 }
 
 /** A lane's state (tests and diagnostics). */
 export function pdfWorkerLaneState(lane: PdfWorkerLane): { active: number; waiting: number; standbyPid: number | null } {
-  const pool = lanePool(lane);
-  const standby = pool.standby;
+  const standby = lanePool(lane).standby;
+  const { held, waiting } = laneGates[lane].inFlight();
   return {
-    active: pool.active,
-    waiting: pool.waiting.length,
+    active: held,
+    waiting,
     standbyPid: standby && !standby.dead && standby.ready ? (standby.child.pid ?? null) : null,
   };
 }
@@ -627,7 +550,8 @@ export async function runPdfJob<K extends PdfJobKind>(
       release();
     }
   }
-  const release = await acquireLaneSlot(lane, opts.caller ?? '', opts.queueMs ?? pdfWorkerQueueMs());
+  const caller = opts.caller ?? '';
+  const release = await acquireLaneSlot(lane, caller, opts.party ?? caller, opts.queueMs ?? pdfWorkerQueueMs());
   try {
     const heapMb = opts.heapMb ?? positiveInt('PDF_WORKER_HEAP_MB', DEFAULT_PDF_WORKER_HEAP_MB);
     const started = PDF_WORKER_LANES[lane].warm ? takeStandby(lane) : null;

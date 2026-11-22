@@ -52,7 +52,7 @@ async function respond(
     ? session.envelope.items.find((i) => i.id === itemId)
     : session.envelope.items[0];
   if (!item) return new NextResponse('No document', { status: 404 });
-  const reader = { key: `sign:${session.recipient.id}`, signal: req.signal };
+  const reader = { key: `sign:${session.recipient.id}`, org: session.envelope.orgId, signal: req.signal };
   if (new URL(req.url).searchParams.get('upload') === '1') {
     const original = {
       'content-type': 'application/pdf',

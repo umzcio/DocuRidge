@@ -69,10 +69,10 @@ describe('serveStoredPdf', () => {
     writeFileSync(join(sealedDir, 'e1.pdf'), sealed);
     const row = seedLegacyDocument(state.rows, uploadsDir, 'df1', await pdf('upload'));
 
-    const a = await serveStoredPdf('sealed', 'e1.pdf', { key: 'share:s1' });
+    const a = await serveStoredPdf('sealed', 'e1.pdf', { org: 'org:1', key: 'share:s1' });
     expect(a.ok && a.body.size).toBe(sealed.byteLength);
     expect(a.ok && (await bytesOf(a.body.stream)).equals(sealed)).toBe(true);
-    const b = await serveStoredPdf('upload', row.storagePath as string, { key: 'user:u1' });
+    const b = await serveStoredPdf('upload', row.storagePath as string, { org: 'org:1', key: 'user:u1' });
     expect(b.ok && sha256(await bytesOf(b.body.stream))).toBe(row.sha256);
     expect(state.limited).toEqual([
       ['doc:share:s1', 'document_read'],
@@ -82,7 +82,7 @@ describe('serveStoredPdf', () => {
 
   it('refuses a caller past its limit before it waits for a slot or opens anything', async () => {
     state.allowed = false;
-    expect(await serveStoredPdf('sealed', 'missing.pdf', { key: 'share:s1' })).toEqual({
+    expect(await serveStoredPdf('sealed', 'missing.pdf', { org: 'org:1', key: 'share:s1' })).toEqual({
       ok: false,
       status: 429,
       retryAfterSeconds: 9,
@@ -93,8 +93,8 @@ describe('serveStoredPdf', () => {
     process.env.DOCUMENT_READ_CONCURRENCY = '1';
     process.env.DOCUMENT_READ_QUEUE_MS = '20';
     writeFileSync(join(sealedDir, 'e1.pdf'), randomBytes(1000));
-    const held = await serveStoredPdf('sealed', 'e1.pdf', { key: 'api:t1', limited: true });
-    expect(await serveStoredPdf('sealed', 'e1.pdf', { key: 'api:t2', limited: true })).toEqual({
+    const held = await serveStoredPdf('sealed', 'e1.pdf', { org: 'org:1', key: 'api:t1', limited: true });
+    expect(await serveStoredPdf('sealed', 'e1.pdf', { org: 'org:1', key: 'api:t2', limited: true })).toEqual({
       ok: false,
       status: 503,
       retryAfterSeconds: 30,
@@ -104,14 +104,14 @@ describe('serveStoredPdf', () => {
   });
 
   it('a missing file answers 410 and a path outside the root throws; neither keeps a slot', async () => {
-    expect(await serveStoredPdf('sealed', 'missing.pdf', { key: 'user:u1' })).toEqual({ ok: false, status: 410 });
+    expect(await serveStoredPdf('sealed', 'missing.pdf', { org: 'org:1', key: 'user:u1' })).toEqual({ ok: false, status: 410 });
     expect(await storedPdfRefusal('sealed', 'missing.pdf')).toEqual({ ok: false, status: 410 });
     expect(await storedPdfRefusal('upload', 'orgr/missing.pdf')).toEqual({ ok: false, status: 410 });
     writeFileSync(join(sealedDir, 'there.pdf'), 'x');
     expect(await storedPdfRefusal('sealed', 'there.pdf')).toBeNull();
     await expect(storedPdfRefusal('sealed', '../outside.pdf')).rejects.toThrow('Invalid sealed path');
-    await expect(serveStoredPdf('sealed', '../outside.pdf', { key: 'user:u1' })).rejects.toThrow('Invalid sealed path');
-    await expect(serveStoredPdf('upload', '../outside.pdf', { key: 'user:u1' })).rejects.toThrow('Invalid storage path');
+    await expect(serveStoredPdf('sealed', '../outside.pdf', { org: 'org:1', key: 'user:u1' })).rejects.toThrow('Invalid sealed path');
+    await expect(serveStoredPdf('upload', '../outside.pdf', { org: 'org:1', key: 'user:u1' })).rejects.toThrow('Invalid storage path');
   });
 });
 
@@ -132,7 +132,7 @@ describe('serveCanonicalDocument', () => {
     });
 
     const served = await Promise.all(
-      Array.from({ length: 12 }, (_, i) => serveCanonicalDocument('df1', { key: `sign:r${i}` })),
+      Array.from({ length: 12 }, (_, i) => serveCanonicalDocument('df1', { org: 'org:1', key: `sign:r${i}` })),
     );
     vi.mocked(runPdfJob).mockImplementation(real);
     expect(most).toBeLessThanOrEqual(DOCUMENT_MAKE_CONCURRENCY);
@@ -146,7 +146,7 @@ describe('serveCanonicalDocument', () => {
   });
 
   it('an unknown document answers 409 and keeps no slot', async () => {
-    expect(await serveCanonicalDocument('nope', { key: 'user:u1' })).toEqual({ ok: false, status: 409 });
+    expect(await serveCanonicalDocument('nope', { org: 'org:1', key: 'user:u1' })).toEqual({ ok: false, status: 409 });
   });
 });
 
@@ -154,9 +154,9 @@ describe('an aborted request', () => {
   it('leaves the wait for a slot at once, opening nothing', async () => {
     process.env.DOCUMENT_READ_CONCURRENCY = '1';
     writeFileSync(join(sealedDir, 'e1.pdf'), randomBytes(1000));
-    const held = await serveStoredPdf('sealed', 'e1.pdf', { key: 'user:u1' });
+    const held = await serveStoredPdf('sealed', 'e1.pdf', { org: 'org:1', key: 'user:u1' });
     const gone = new AbortController();
-    const waiting = serveStoredPdf('sealed', 'e1.pdf', { key: 'user:u2', signal: gone.signal });
+    const waiting = serveStoredPdf('sealed', 'e1.pdf', { org: 'org:1', key: 'user:u2', signal: gone.signal });
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(documentReadsInFlight()).toEqual({ active: 1, waiting: 1 });
     const started = performance.now();
@@ -182,12 +182,12 @@ describe('an aborted request', () => {
     });
     // How long the whole first pass takes, for comparison.
     const whole = performance.now();
-    const served = await serveCanonicalDocument('big', { key: 'sign:r1' });
+    const served = await serveCanonicalDocument('big', { org: 'org:1', key: 'sign:r1' });
     const wholeMs = performance.now() - whole;
     if (served.ok) served.body.discard();
 
     const gone = new AbortController();
-    const pending = serveCanonicalDocument('big', { key: 'sign:r1', signal: gone.signal });
+    const pending = serveCanonicalDocument('big', { org: 'org:1', key: 'sign:r1', signal: gone.signal });
     await new Promise((resolve) => setTimeout(resolve, Math.max(1, wholeMs / 10)));
     const started = performance.now();
     gone.abort();
@@ -201,7 +201,7 @@ describe('an aborted request', () => {
 describe('responses', () => {
   it('declares the length of a streamed body and carries Retry-After on a refusal', async () => {
     writeFileSync(join(sealedDir, 'e1.pdf'), randomBytes(1234));
-    const served = await serveStoredPdf('sealed', 'e1.pdf', { key: 'user:u1' });
+    const served = await serveStoredPdf('sealed', 'e1.pdf', { org: 'org:1', key: 'user:u1' });
     if (!served.ok) throw new Error('not served');
     const res = storedPdfResponse(served.body, { 'content-type': 'application/pdf' });
     expect(res.headers.get('content-length')).toBe('1234');

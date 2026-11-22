@@ -9,7 +9,7 @@
  * number of fields.
  */
 
-import { checkImageSet, storedImageValue } from '../signing/image-set';
+import { checkImageSet, storedImageValue, type ImageSetCaller } from '../signing/image-set';
 
 export const STAMP_UNREADABLE_MESSAGE = 'Stamp image could not be read, or does not match its declared file type.';
 /**
@@ -48,8 +48,8 @@ export interface StampField {
 
 export async function checkStampImages(
   fields: ReadonlyArray<StampField>,
-  /** Whose request this is (the user): one caller's images are inspected one request at a time. */
-  caller: string,
+  /** Whose request this is (the user, and its organisation): one caller's images are inspected one request at a time. */
+  caller: ImageSetCaller,
 ): Promise<StampCheck> {
   const unreadable = (field: number | null): StampCheck => ({
     ok: false,

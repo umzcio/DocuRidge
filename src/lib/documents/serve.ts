@@ -60,6 +60,12 @@ const log = childLogger({ module: 'documents-serve' });
  */
 export interface DocumentReader {
   key: string;
+  /**
+   * The organisation whose document it is. The read gate's limits on what
+   * one party may hold are on this, all its callers together (read-gate.ts):
+   * callers are cheap to make, organisations are not.
+   */
+  org: string;
   limited?: boolean;
   /**
    * The request's abort signal: when the client goes away, the read leaves
@@ -102,6 +108,8 @@ export type CanonicalServe = { ok: true; body: StoredPdfBody; sha256: string } |
  */
 export function canonicalFailureStatus(err: unknown, documentFileId: string): 409 | 503 | null {
   if (err instanceof PdfWorkerError) return err.reason === 'busy' || err.reason === 'unavailable' ? 503 : 409;
+  // The line to make a missing copy had no place in time, or the read ran out of time in it.
+  if (err instanceof DocumentReadBusyError || err instanceof DocumentReadAbortedError) return 503;
   if (err instanceof CanonicalIntegrityError) {
     log.error({ documentFileId }, 'canonical copy does not match its record');
     return 409;
@@ -144,7 +152,7 @@ async function admitted<T extends { body: StoredPdfBody }>(
     // With the signal: an aborted request leaves the wait list at once, and
     // once it holds a slot the abort releases it (which ends the body, or
     // stops the hashing that comes before there is one).
-    slot = await admitDocumentRead(reader.key, reader.signal);
+    slot = await admitDocumentRead(reader.key, reader.org, reader.signal);
   } catch (err) {
     if (err instanceof DocumentReadAbortedError) return aborted;
     if (!(err instanceof DocumentReadBusyError)) throw err;
@@ -166,7 +174,7 @@ async function admitted<T extends { body: StoredPdfBody }>(
  * requests for such a document would otherwise each hold an upload while
  * they queue for the worker.
  */
-async function canonicalOf(documentFileId: string) {
+async function canonicalOf(documentFileId: string, reader: DocumentReader, slot: DocumentReadSlot | null) {
   const row = await prisma.documentFile.findUnique({
     where: { id: documentFileId },
     select: { canonicalSha256: true, canonicalRefusal: true },
@@ -175,7 +183,7 @@ async function canonicalOf(documentFileId: string) {
     return ensureCanonicalDocument(documentFileId);
   }
   // Those that waited find the row settled by the one before them.
-  return withDocumentMake(() => ensureCanonicalDocument(documentFileId));
+  return withDocumentMake(reader, slot, () => ensureCanonicalDocument(documentFileId), reader.signal);
 }
 
 /**
@@ -187,7 +195,7 @@ async function canonicalOf(documentFileId: string) {
 export async function serveCanonicalDocument(documentFileId: string, reader: DocumentReader): Promise<CanonicalServe> {
   try {
     return await admitted(reader, async (slot) => {
-      const canonical = await canonicalOf(documentFileId);
+      const canonical = await canonicalOf(documentFileId, reader, slot);
       const path = canonicalPdfPath(canonical);
       const changed = () => log.error({ documentFileId }, 'canonical copy does not match its record');
       let body: StoredPdfBody;
@@ -214,9 +222,9 @@ export async function serveCanonicalDocument(documentFileId: string, reader: Doc
  * records the download before it serves: a document that cannot be shown is
  * refused before anything is recorded.
  */
-export async function canonicalRefusal(documentFileId: string): Promise<DocumentRefusal | null> {
+export async function canonicalRefusal(documentFileId: string, reader: DocumentReader): Promise<DocumentRefusal | null> {
   try {
-    await canonicalOf(documentFileId);
+    await canonicalOf(documentFileId, reader, null);
     return null;
   } catch (err) {
     const status = canonicalFailureStatus(err, documentFileId);

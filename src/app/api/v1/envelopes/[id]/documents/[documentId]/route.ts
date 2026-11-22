@@ -105,7 +105,7 @@ async function respond(req: NextRequest, { params }: RouteContext, head: boolean
   };
   if (head) return storedPdfHeadResponse(headers);
 
-  const reader = { key: `api:${guard.auth.token.id}`, limited: true, signal: req.signal };
+  const reader = { key: `api:${guard.auth.token.id}`, org: guard.auth.token.orgId, limited: true, signal: req.signal };
   const refusal = (refused: DocumentRefusal) =>
     NextResponse.json(
       { error: documentRefusalMessage(refused) },
@@ -118,7 +118,7 @@ async function respond(req: NextRequest, { params }: RouteContext, head: boolean
   // So is an upload whose file is gone (it used to end in a 500).
   const unavailable =
     variant === 'canonical'
-      ? await canonicalRefusal(item.documentFileId)
+      ? await canonicalRefusal(item.documentFileId, reader)
       : await storedPdfRefusal('upload', item.documentFile.storagePath);
   if (unavailable) return refusal(unavailable);
   const download = {

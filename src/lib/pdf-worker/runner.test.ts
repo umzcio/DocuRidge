@@ -16,6 +16,13 @@ import { PdfWorkerError, reviveError } from './errors';
 import { DEFAULT_PDF_RESIDENT_BYTES, forgetResidentBytesUse, reserveResidentBytes, residentBytesHeld } from '../resident-bytes';
 import { serializeError } from './protocol';
 import {
+  IMAGE_SET_LARGE_MAX_PIXELS,
+  IMAGE_SET_LARGE_QUEUE_MS,
+  IMAGE_SET_QUEUE_MS,
+  IMAGE_SET_SMALL_PIXELS,
+  inspectionTimeoutMs,
+} from '../signing/image-set';
+import {
   DEFAULT_PDF_JOB_TIMEOUT_SEAL_MS,
   DEFAULT_PDF_JOB_TIMEOUT_UPLOAD_MS,
   DEFAULT_PDF_WORKER_QUEUE_MS,
@@ -532,6 +539,86 @@ describe('runPdfJob lanes', () => {
     expect(await newcomer).toBe('ran');
     expect(await Promise.all(others)).toEqual(others.map(() => 'ran'));
     await Promise.all(holders);
+  }, 60_000);
+
+  it('SECURITY: 18 callers of one organisation cannot fill the images lane against another organisation\'s signer', async () => {
+    forgetPdfWorkerLaneUse();
+    const { concurrency, maxWaiting } = PDF_WORKER_LANES.images;
+    const outcome = (caller: string, party: string, queueMs = 8000) =>
+      pid({ lane: 'images', caller, party, queueMs }).then(() => 'ran', (e: PdfWorkerError) => e.reason);
+    // Its callers take both slots, then one job each for every waiting place (recipients it minted).
+    const holders = Array.from({ length: concurrency }, (_, k) =>
+      spin({ lane: 'images', caller: `sign:h${k}`, party: 'org:attacker', timeoutMs: 1500 }),
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    const theirs = Array.from({ length: maxWaiting }, (_, k) => outcome(`sign:a${k}`, 'org:attacker'));
+    await new Promise((r) => setTimeout(r, 30));
+    // Another organisation's signer is queued, not refused, and served when the first slot frees,
+    // within the wait a signing submission has.
+    const started = Date.now();
+    expect(await outcome('sign:victim', 'org:victim', 5000)).toBe('ran');
+    expect(Date.now() - started).toBeLessThan(4000);
+    await Promise.all([...holders, ...theirs]);
+  }, 60_000);
+
+  it('SECURITY: a full lane puts out a job of the party with the most waiting, though each of its callers has one', async () => {
+    forgetPdfWorkerLaneUse();
+    const { concurrency, maxWaiting } = PDF_WORKER_LANES.images;
+    const outcome = (caller: string, party: string) =>
+      pid({ lane: 'images', caller, party, queueMs: 8000 }).then(() => 'ran', (e: PdfWorkerError) => e.reason);
+    const holders = Array.from({ length: concurrency }, (_, k) =>
+      spin({ lane: 'images', caller: `sign:h${k}`, party: 'org:h', timeoutMs: 1500 }),
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    // Two parties fill the wait, one job per caller: the larger has most of it.
+    const big: Array<Promise<string>> = [];
+    const small: Array<Promise<string>> = [];
+    for (let k = 0; big.length + small.length < maxWaiting; k++) {
+      if (big.length < PDF_WORKER_LANES.images.maxWaitingPerParty) big.push(outcome(`sign:a${k}`, 'org:big'));
+      else small.push(outcome(`sign:b${k}`, 'org:small'));
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    expect(pdfWorkerLaneState('images').waiting).toBe(maxWaiting);
+    expect(await outcome('sign:newcomer', 'org:new')).toBe('ran');
+    const bigResults = await Promise.all(big);
+    // The job put out was the larger party's newest; the smaller party lost nothing.
+    expect(bigResults.filter((r) => r === 'busy')).toEqual(['busy']);
+    expect(bigResults[bigResults.length - 1]).toBe('busy');
+    expect(await Promise.all(small)).toEqual(small.map(() => 'ran'));
+    await Promise.all(holders);
+  }, 60_000);
+
+  it('SECURITY: one organisation cannot fill the large-images lane against another organisation', async () => {
+    forgetPdfWorkerLaneUse();
+    const { maxWaiting } = PDF_WORKER_LANES['images-large'];
+    const holder = spin({ lane: 'images-large', caller: 'sign:h', party: 'org:attacker', timeoutMs: 1000 });
+    await new Promise((r) => setTimeout(r, 150));
+    let theirsRan = 0;
+    const theirs = Array.from({ length: maxWaiting }, (_, k) =>
+      pid({ lane: 'images-large', caller: `sign:a${k}`, party: 'org:attacker', queueMs: 20_000 }).then(
+        () => void theirsRan++,
+        (e: unknown) => e,
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    // Queued, not refused, and served when the running job ends, ahead of everything the first
+    // organisation queued.
+    await pid({ lane: 'images-large', caller: 'sign:victim', party: 'org:victim', queueMs: 20_000 });
+    expect(theirsRan).toBe(0);
+    await holder;
+    await Promise.all(theirs);
+  }, 60_000);
+
+  it('a job held to the longest an image set may run leaves a caller queued at its start served, not refused', async () => {
+    forgetPdfWorkerLaneUse();
+    // The most any set may declare (image-set.ts), as one job of that time limit that never finishes early.
+    const longest = inspectionTimeoutMs(IMAGE_SET_LARGE_MAX_PIXELS);
+    expect(longest).toBeLessThan(IMAGE_SET_LARGE_QUEUE_MS);
+    expect(inspectionTimeoutMs(IMAGE_SET_SMALL_PIXELS)).toBeLessThan(IMAGE_SET_QUEUE_MS);
+    const holder = spin({ lane: 'images-large', caller: 'user:sender', party: 'org:a', timeoutMs: longest });
+    await new Promise((r) => setTimeout(r, 50));
+    await pid({ lane: 'images-large', caller: 'sign:other', party: 'org:b', queueMs: IMAGE_SET_LARGE_QUEUE_MS });
+    expect(((await holder) as PdfWorkerError).reason).toBe('timeout');
   }, 60_000);
 
   it('a child ended for idling is not handed to a job that arrives before its exit is reported', async () => {

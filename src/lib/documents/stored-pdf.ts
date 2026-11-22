@@ -104,7 +104,7 @@ export async function openStoredPdf(
     if (!stat.isFile()) throw new Error('Not a file');
     size = stat.size;
     const stopped = () => slot.released;
-    if (expect && (await withDocumentVerify(async () => (stopped() ? null : digestOf(file, size, stopped)))) !== expect.sha256) {
+    if (expect && (await withDocumentVerify(slot, async () => (stopped() ? null : digestOf(file, size, stopped)))) !== expect.sha256) {
       if (stopped()) throw new Error('The read was given up');
       throw new StoredPdfIntegrityError();
     }

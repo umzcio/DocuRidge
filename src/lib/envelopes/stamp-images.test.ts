@@ -35,7 +35,7 @@ vi.mock('../pdf-worker/runner', async (orig) => {
 });
 
 const { STAMPS_TOO_LARGE_MESSAGE, STAMP_TOO_LARGE_MESSAGE, STAMP_UNREADABLE_MESSAGE, checkStampImages: checkStampImagesFor } = await import('./stamp-images');
-const checkStampImages = (fields: Parameters<typeof checkStampImagesFor>[0]) => checkStampImagesFor(fields, 'user:u1');
+const checkStampImages = (fields: Parameters<typeof checkStampImagesFor>[0]) => checkStampImagesFor(fields, { key: 'user:u1', org: 'org:1' });
 const { runPdfJob, PdfWorkerError } = await import('../pdf-worker/runner');
 const { IMAGE_VERDICT_TTL_MS, checkImageSet, forgetImageVerdicts } = await import('../signing/image-set');
 const { reserveResidentBytes, residentBytesHeld } = await import('../resident-bytes');
@@ -100,13 +100,14 @@ describe('checkStampImages', () => {
   it('gives the job a time limit from the pixels the headers declare', async () => {
     await checkStampImages([png(makePng({ width: 300, height: 300 }))]);
     // An ordinary image: the lane for short jobs, in the caller's name.
-    expect(vi.mocked(runPdfJob).mock.calls[0]![2]).toEqual({ lane: 'images', caller: 'user:u1', queueMs: 5000, timeoutMs: 3500 });
+    expect(vi.mocked(runPdfJob).mock.calls[0]![2]).toEqual({ lane: 'images', caller: 'user:u1', party: 'org:1', queueMs: 5000, timeoutMs: 3500 });
     vi.mocked(runPdfJob).mockClear();
     // Past two megapixels declared: the other lane, so seconds of work cannot hold up the short jobs.
     await checkStampImages([png(maximalPng()), png(maximalPng('second'))]);
     expect(vi.mocked(runPdfJob).mock.calls[0]![2]).toEqual({
       lane: 'images-large',
       caller: 'user:u1',
+      party: 'org:1',
       queueMs: 20_000,
       timeoutMs: 3000 + 17 * 500,
     });
@@ -292,7 +293,7 @@ describe('checkStampImages', () => {
       // It was a verdict on that set, for that caller: the other image alone is still looked at, and is sound,
       // and another caller's same set is looked at too.
       expect((await checkStampImages([other])).ok).toBe(true);
-      expect((await checkStampImagesFor([slow, other], 'user:u2')).ok).toBe(true);
+      expect((await checkStampImagesFor([slow, other], { key: 'user:u2', org: 'org:1' })).ok).toBe(true);
       expect(runPdfJob).toHaveBeenCalledTimes(3);
     }
     // A crash, or a worker with no slot, is not a verdict: the next attempt runs.
@@ -401,20 +402,20 @@ describe('the cost of a set of images', () => {
     const drawing = { width: 768, height: 432 };
 
     it('stores each scaled down to fit its box, and tells the worker the box', async () => {
-      const checked = await checkImageSet([phoneSignature, phoneDrawing], ['png'], 'sign:r1', { fit: [signature, drawing] });
+      const checked = await checkImageSet([phoneSignature, phoneDrawing], ['png'], { key: 'sign:r1', org: 'org:1' }, { fit: [signature, drawing] });
       if (!checked.ok) throw new Error(checked.reason);
       expect(header(checked.stored[0]!)).toMatchObject({ ok: true, width: 728, height: 256 });
       expect(header(checked.stored[1]!)).toMatchObject({ ok: true, width: 768, height: 420 });
       expect((vi.mocked(runPdfJob).mock.calls[0]![1] as { fit: unknown }).fit).toEqual([signature, drawing]);
       // One that fits is stored at its own size, and without a box nothing is scaled.
-      const fits = await checkImageSet([makePng({ width: 600, height: 200 }).toString('base64')], ['png'], 'sign:r1', { fit: [signature] });
+      const fits = await checkImageSet([makePng({ width: 600, height: 200 }).toString('base64')], ['png'], { key: 'sign:r1', org: 'org:1' }, { fit: [signature] });
       expect(fits.ok && header(fits.stored[0]!)).toMatchObject({ width: 600, height: 200 });
-      const unboxed = await checkImageSet([phoneSignature], ['png'], 'sign:r2');
+      const unboxed = await checkImageSet([phoneSignature], ['png'], { key: 'sign:r2', org: 'org:1' });
       expect(unboxed.ok && header(unboxed.stored[0]!)).toMatchObject({ width: 1536, height: 540 });
     });
 
     it('the same image under two boxes is two images to store, each remembered for its box', async () => {
-      const checked = await checkImageSet([phoneSignature, phoneSignature, phoneSignature], ['png'], 'sign:r1', {
+      const checked = await checkImageSet([phoneSignature, phoneSignature, phoneSignature], ['png'], { key: 'sign:r1', org: 'org:1' }, {
         fit: [signature, drawing, signature],
       });
       if (!checked.ok) throw new Error(checked.reason);
@@ -423,7 +424,7 @@ describe('the cost of a set of images', () => {
       expect(header(checked.stored[1]!)).toMatchObject({ width: 768, height: 270 });
       expect(checked.stored[2]).toBe(checked.stored[0]);
       // Again: no job, and each use gets the form for its box.
-      const again = await checkImageSet([phoneSignature, phoneSignature], ['png'], 'sign:r1', { fit: [drawing, signature] });
+      const again = await checkImageSet([phoneSignature, phoneSignature], ['png'], { key: 'sign:r1', org: 'org:1' }, { fit: [drawing, signature] });
       expect(runPdfJob).toHaveBeenCalledTimes(1);
       expect(again.ok && [again.stored[0], again.stored[1]]).toEqual([checked.stored[1], checked.stored[0]]);
     });
@@ -431,11 +432,11 @@ describe('the cost of a set of images', () => {
     it("counts the envelope's budget in the pixels that are kept, and a submission's in those that arrive", async () => {
       // 0.83 megapixels as posted, 0.19 as kept.
       process.env.SEAL_MAX_IMAGE_PIXELS = '250000';
-      expect((await checkImageSet([phoneSignature], ['png'], 'sign:r1', { fit: [signature] })).ok).toBe(true);
+      expect((await checkImageSet([phoneSignature], ['png'], { key: 'sign:r1', org: 'org:1' }, { fit: [signature] })).ok).toBe(true);
       forgetImageVerdicts();
-      expect(await checkImageSet([phoneSignature], ['png'], 'sign:r1')).toEqual({ ok: false, reason: 'too_large', over: 'set', index: null });
+      expect(await checkImageSet([phoneSignature], ['png'], { key: 'sign:r1', org: 'org:1' })).toEqual({ ok: false, reason: 'too_large', over: 'set', index: null });
       // What arrives is still what inspecting costs: the caller's own bound is on that.
-      expect(await checkImageSet([phoneSignature], ['png'], 'sign:r1', { fit: [signature], maxPixels: 800_000 })).toEqual({
+      expect(await checkImageSet([phoneSignature], ['png'], { key: 'sign:r1', org: 'org:1' }, { fit: [signature], maxPixels: 800_000 })).toEqual({
         ok: false, reason: 'too_large', over: 'set', index: null,
       });
     });
@@ -443,23 +444,23 @@ describe('the cost of a set of images', () => {
     it('takes nothing on trust from a worker that did not scale as told', async () => {
       const full = makePng({ width: 1536, height: 540 });
       vi.mocked(runPdfJob).mockResolvedValueOnce({ results: [{ ok: true, width: 1536, height: 540, bytes: new Uint8Array(full) }] } as never);
-      expect(await checkImageSet([phoneSignature], ['png'], 'sign:r1', { fit: [signature] })).toMatchObject({ ok: false, reason: 'unreadable', index: 0 });
+      expect(await checkImageSet([phoneSignature], ['png'], { key: 'sign:r1', org: 'org:1' }, { fit: [signature] })).toMatchObject({ ok: false, reason: 'unreadable', index: 0 });
     });
   });
 
   it('the same images from the same caller again cost no job; another caller has its own', async () => {
     const fields = [small(), png(makePng({ width: 120, height: 60, tag: 'logo' }))];
-    const first = await checkStampImagesFor(fields, 'user:u1');
+    const first = await checkStampImagesFor(fields, { key: 'user:u1', org: 'org:1' });
     expect(first).toMatchObject({ ok: true });
     expect(runPdfJob).toHaveBeenCalledTimes(1);
     // Posted again (a Save refused for something else and sent again, or sent again on purpose).
-    for (let i = 0; i < 5; i++) expect(await checkStampImagesFor(fields, 'user:u1')).toEqual(first);
+    for (let i = 0; i < 5; i++) expect(await checkStampImagesFor(fields, { key: 'user:u1', org: 'org:1' })).toEqual(first);
     expect(runPdfJob).toHaveBeenCalledTimes(1);
     // One new image among them: only it goes to the worker.
-    await checkStampImagesFor([...fields, png(makePng({ width: 50, height: 50, tag: 'new' }))], 'user:u1');
+    await checkStampImagesFor([...fields, png(makePng({ width: 50, height: 50, tag: 'new' }))], { key: 'user:u1', org: 'org:1' });
     expect(jobImages()[1]).toHaveLength(1);
     // Nothing one caller's images were found to be is taken on trust for another's.
-    await checkStampImagesFor(fields, 'user:u2');
+    await checkStampImagesFor(fields, { key: 'user:u2', org: 'org:1' });
     expect(runPdfJob).toHaveBeenCalledTimes(3);
     expect(jobImages()[2]).toHaveLength(2);
   });
@@ -539,11 +540,23 @@ describe('the cost of a set of images', () => {
     }
   });
 
+  it('SECURITY: refuses, from the headers, a stamp set whose job could hold the large-images lane past the wait of those behind it', async () => {
+    // Three images at the per-image cap: 25 MP, a 16-second job before; the cap is 24 MP (a 15-second one).
+    const three = [png(maximalPng('a')), png(maximalPng('b')), png(maximalPng('c'))];
+    expect(await checkStampImages(three)).toEqual(tooLarge);
+    expect(runPdfJob).not.toHaveBeenCalled();
+    // Two are within it, in the lane for large sets, with a time limit under that lane's wait.
+    expect(await checkStampImages(three.slice(0, 2))).toMatchObject({ ok: true });
+    const { IMAGE_SET_LARGE_QUEUE_MS } = await import('../signing/image-set');
+    expect(vi.mocked(runPdfJob).mock.calls[0]![2]).toMatchObject({ lane: 'images-large' });
+    expect(vi.mocked(runPdfJob).mock.calls[0]![2]!.timeoutMs).toBeLessThan(IMAGE_SET_LARGE_QUEUE_MS);
+  }, 30_000);
+
   it('a caller may hold a set to fewer pixels than the envelope budget (a signing submission does)', async () => {
     const two = [maximalPng('a'), maximalPng('b')].map((b) => b.toString('base64'));
-    expect(await checkImageSet(two, ['png'], 'sign:r1', { maxPixels: 16_000_000 })).toEqual({ ok: false, reason: 'too_large', over: 'set', index: null });
+    expect(await checkImageSet(two, ['png'], { key: 'sign:r1', org: 'org:1' }, { maxPixels: 16_000_000 })).toEqual({ ok: false, reason: 'too_large', over: 'set', index: null });
     expect(runPdfJob).not.toHaveBeenCalled();
-    expect(await checkImageSet(two, ['png'], 'sign:r1')).toMatchObject({ ok: true });
+    expect(await checkImageSet(two, ['png'], { key: 'sign:r1', org: 'org:1' })).toMatchObject({ ok: true });
   }, 20_000);
 });
 
