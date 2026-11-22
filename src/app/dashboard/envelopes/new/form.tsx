@@ -186,7 +186,8 @@ interface FieldDef {
   stampMimeType?: string;
   /**
    * Show this field only when the value of `whenFieldId` equals `equals`.
-   * For CHECKBOX sources, `equals` is the literal "true" / "false". For
+   * For CHECKBOX sources, `equals` is "true" (checked) or "false" (left
+   * unchecked; fields/visibility.ts). For
    * DROPDOWN / RADIO sources, `equals` is one of the source's options.
    * When the condition is unmet, the field is hidden from the recipient
    * (no checklist row, no overlay) and skipped by the required-check.
@@ -2264,7 +2265,7 @@ function RecipientRoutingEditor({
       onUpdate({ condition: undefined });
       return;
     }
-    onUpdate({ condition: { whenFieldId: id, equals: cond?.equals ?? '' } });
+    onUpdate({ condition: { whenFieldId: id, equals: equalsForSource(candidates.find((c) => c.id === id), cond?.equals) } });
   }
   function setEquals(v: string) {
     if (!cond) return;
@@ -2392,7 +2393,7 @@ function ConditionalLogicSection({
       return;
     }
     onUpdateField(field.id, {
-      condition: { whenFieldId: srcId, equals: cond?.equals ?? '' },
+      condition: { whenFieldId: srcId, equals: equalsForSource(candidates.find((c) => c.id === srcId), cond?.equals) },
     });
   }
   function setEquals(v: string) {
@@ -2448,6 +2449,16 @@ function ConditionalLogicSection({
   );
 }
 
+/**
+ * The trigger to keep when a condition's source changes: a checkbox is met
+ * only by "Checked" or "Unchecked" (fields/visibility.ts), so any other
+ * value becomes "Unchecked" rather than a rule no box could meet.
+ */
+function equalsForSource(source: FieldDef | undefined, current: string | undefined): string {
+  if (source?.type === 'CHECKBOX') return current === 'true' ? 'true' : 'false';
+  return current ?? '';
+}
+
 function equalsHint(source: FieldDef): string {
   switch (source.type) {
     case 'CHECKBOX':  return 'Checked or unchecked.';
@@ -2461,13 +2472,14 @@ function ConditionEqualsControl({
   source, value, onChange,
 }: { source: FieldDef; value: string; onChange: (v: string) => void }) {
   if (source.type === 'CHECKBOX') {
+    // "Unchecked" is met by a box left unticked: stored as 'false', and the
+    // empty value older builders stored reads the same way.
     return (
       <Select
-        value={value}
+        value={value === 'true' ? 'true' : 'false'}
         onChange={onChange}
         ariaLabel="Match value"
         options={[
-          { value: '',      label: '— Choose —' },
           { value: 'true',  label: 'Checked' },
           { value: 'false', label: 'Unchecked' },
         ]}

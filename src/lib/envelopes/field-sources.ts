@@ -2,6 +2,7 @@ import { prisma } from '../prisma';
 import {
   conditionMet,
   fieldCondition,
+  legacySignerIds,
   fieldFormula,
   formulaRefs,
   resolveFieldStates,
@@ -49,6 +50,24 @@ export async function loadReferencedFields(
 }
 
 /**
+ * These recipients, with those who signed before the current field rules
+ * marked `legacy` (fields/visibility.ts): their `recipient.signed` event
+ * lacks the marker. Reads those events only when someone has signed.
+ */
+export async function withLegacySigners(
+  envelopeId: string,
+  recipients: ReadonlyArray<RuleRecipient & { signingStatus?: string }>,
+): Promise<RuleRecipient[]> {
+  if (!recipients.some((r) => r.signingStatus === 'SIGNED')) return [...recipients];
+  const events = await prisma.auditEvent.findMany({
+    where: { envelopeId, type: 'recipient.signed' },
+    select: { type: true, actorRecipientId: true, data: true },
+  });
+  const legacy = legacySignerIds(recipients, events);
+  return recipients.map((r) => (legacy.has(r.id) ? { ...r, legacy: true } : r));
+}
+
+/**
  * What one recipient's conditions and formulas read from other recipients'
  * fields (`OutsideSources`), worked out from the rows as stored by the same
  * rules the signing page and the submission apply to the recipient's own
@@ -65,7 +84,7 @@ export async function loadOutsideSources(args: {
   envelopeId: string;
   recipient: RuleRecipient;
   ownFields: readonly RuleField[];
-  recipients: readonly RuleRecipient[];
+  recipients: ReadonlyArray<RuleRecipient & { signingStatus?: string }>;
   routingMode: string;
 }): Promise<OutsideSources> {
   const ownIds = new Set(args.ownFields.map((f) => f.id));
@@ -73,7 +92,10 @@ export async function loadOutsideSources(args: {
   if (named.length === 0) return {};
   const loaded = await loadReferencedFields(args.envelopeId, named, ownIds);
 
-  const states = resolveFieldStates({ fields: [...loaded.values()], recipients: args.recipients, routingMode: args.routingMode });
+  // Their fields as the seal will read them: a recipient who signed before
+  // the current rules keeps the rule they signed under.
+  const recipients = await withLegacySigners(args.envelopeId, args.recipients);
+  const states = resolveFieldStates({ fields: [...loaded.values()], recipients, routingMode: args.routingMode });
   const recipientById = new Map(args.recipients.map((r) => [r.id, r]));
   const read = (id: string): { type: string | undefined; value: string } => {
     const src = loaded.get(id);

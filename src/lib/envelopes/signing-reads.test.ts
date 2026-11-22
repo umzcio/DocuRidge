@@ -21,6 +21,8 @@ vi.mock('../prisma', () => ({
     envelope: { findUnique: db.envelopeFindUnique },
     recipient: { findUnique: db.recipientFindUnique, findMany: db.recipientFindMany },
     field: { findMany: db.fieldFindMany },
+    // Which signings recorded the field rules they were checked under: none here.
+    auditEvent: { findMany: async () => [] },
     fieldAttachment: { findMany: async () => [] },
     organisation: { findUnique: async () => null },
   },

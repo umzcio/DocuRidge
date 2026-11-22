@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolveFieldStates, type RuleField } from './visibility';
+import { FIELD_VISIBILITY_VERSION, legacySignerIds, resolveFieldStates, type RuleField } from './visibility';
 
 const me = { id: 'r', name: 'Pat', email: 'pat@example.com', recipientRole: 'SIGNER', signingOrder: 1 };
 const f = (id: string, type: string, o: Partial<RuleField> = {}): RuleField => ({ id, type, recipientId: 'r', value: null, ...o });
@@ -46,5 +46,38 @@ describe('resolveFieldStates', () => {
 
   it('never reads a ref spelled like an object property from the server answers', () => {
     expect(resolve([f('t', 'FORMULA', { meta: { formula: '{constructor} + 1' } })], { values: {} }).valueOf('t')).toBe('');
+  });
+});
+
+describe('legacy signings', () => {
+  it('are the signed recipients whose recipient.signed event lacks the field rules marker', () => {
+    const recipients = [
+      { id: 'old', signingStatus: 'SIGNED' }, { id: 'new', signingStatus: 'SIGNED' },
+      { id: 'none', signingStatus: 'SIGNED' }, { id: 'skipped', signingStatus: 'SKIPPED' }, { id: 'cc', signingStatus: 'NOT_SIGNED' },
+    ];
+    const events = [
+      { type: 'recipient.signed', actorRecipientId: 'old', data: { bound: {} } },
+      { type: 'recipient.signed', actorRecipientId: 'new', data: { visibility: FIELD_VISIBILITY_VERSION } },
+      { type: 'recipient.skipped_by_condition', actorRecipientId: 'skipped', data: { visibility: FIELD_VISIBILITY_VERSION } },
+    ];
+    expect([...legacySignerIds(recipients, events)].sort()).toEqual(['none', 'old']);
+  });
+
+  it('keep the rule their signing page used: their own stored value compared exactly, any other recipient as empty', () => {
+    const states = resolveFieldStates({
+      fields: [
+        f('cb', 'CHECKBOX'),
+        f('unticked', 'TEXT', { meta: when('cb', 'false') }),
+        f('nameIs', 'TEXT', { meta: when('nm', 'Pat') }),
+        f('nm', 'NAME', { value: 'Pat' }),
+        { ...f('theirs', 'TEXT', { meta: when('other', 'yes') }) },
+        { id: 'other', type: 'TEXT', recipientId: 'earlier', value: 'yes' },
+      ],
+      recipients: [{ ...me, legacy: true }, { id: 'earlier', recipientRole: 'SIGNER', signingOrder: 0 }],
+      routingMode: 'SEQUENTIAL',
+    });
+    expect(states.isVisible('unticked')).toBe(false);
+    expect(states.isVisible('nameIs')).toBe(true);
+    expect(states.isVisible('theirs')).toBe(false);
   });
 });

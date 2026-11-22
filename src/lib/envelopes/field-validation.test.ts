@@ -4,6 +4,8 @@ const mocks = vi.hoisted(() => ({
   findRecipient: vi.fn(),
   // Other recipients' fields, read where a rule names them.
   findFields: vi.fn(),
+  // The signings recorded so far, which say what field rules each was checked under.
+  findEvents: vi.fn(),
   transaction: vi.fn(),
   // When set, answers in place of the real pattern worker.
   evaluatePatterns: null as null | ((jobs: unknown, opts: unknown) => Promise<unknown>),
@@ -13,6 +15,7 @@ vi.mock('../prisma', () => ({
   prisma: {
     recipient: { findUnique: mocks.findRecipient },
     field: { findMany: mocks.findFields },
+    auditEvent: { findMany: mocks.findEvents },
     fieldAttachment: { findMany: async () => [] },
     $transaction: mocks.transaction,
   },
@@ -67,6 +70,7 @@ beforeEach(() => {
   _resetFieldPatternLimits();
   mocks.evaluatePatterns = null;
   mocks.findFields.mockResolvedValue([]);
+  mocks.findEvents.mockResolvedValue([]);
 });
 
 describe('completeRecipientSigning field validation', () => {
@@ -696,5 +700,48 @@ describe('SECURITY: visibility and formulas read only values the server settles'
       ] as never);
       expect(await run({ dep: 'injected' })).toEqual({});
     });
+
+    it("reads an earlier signer who signed before these rules by the rule she signed under, as the seal will", async () => {
+      // Her `avis` was conditioned on "Unchecked" with the box unticked: her
+      // signing page never met that, so it was hidden, and it reads as empty.
+      const hers = [
+        { id: 'avis', type: 'TEXT', recipientId: 'r0', meta: { condition: { whenFieldId: 'acb', equals: 'false' } }, value: 'yes' },
+        { id: 'acb', type: 'CHECKBOX', recipientId: 'r0', meta: null, value: null },
+      ];
+      withEnvelope('SEQUENTIAL', [shownWhen('dep', 'avis', 'yes', { required: false })], hers as never);
+      const own = await mocks.findRecipient();
+      mocks.findRecipient.mockResolvedValue({
+        ...own, envelope: { ...own.envelope, recipients: [{ ...alice, signingStatus: 'SIGNED' }, own.envelope.recipients[1]] },
+      });
+      mocks.findEvents.mockResolvedValue([{ type: 'recipient.signed', actorRecipientId: 'r0', data: { bound: {} } }]);
+      expect(await run({ dep: 'injected' })).toEqual({});
+      // Signed under these rules, her field was shown and holds "yes".
+      mocks.findEvents.mockResolvedValue([{ type: 'recipient.signed', actorRecipientId: 'r0', data: { visibility: 1 } }]);
+      expect(await run({ dep: 'kept' })).toEqual({ dep: 'kept' });
+    });
+  });
+});
+
+describe('completeRecipientSigning: a condition on "Unchecked"', () => {
+  const box = () => field({ id: 'cb', type: 'CHECKBOX' });
+  const dep = (equals: string) =>
+    field({ id: 'dep', type: 'TEXT', required: true, meta: { condition: { whenFieldId: 'cb', equals } } });
+
+  it.each([['false'], ['']])('shows and enforces a field conditioned on %j when the box is left unticked', async (equals) => {
+    withFields([box(), dep(equals)]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { cb: '' } })).rejects.toThrow('Required field TEXT not filled');
+    await expect(completeRecipientSigning({ ...base, fieldValues: {} })).rejects.toThrow('Required field TEXT not filled');
+    const stored: Record<string, string> = {};
+    persistInto(stored);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { dep: 'ok' } })).rejects.toThrow('reached persistence');
+    expect(stored).toEqual({ dep: 'ok' });
+  });
+
+  it('hides it when the box is ticked', async () => {
+    withFields([box(), dep('false')]);
+    const stored: Record<string, string> = {};
+    persistInto(stored);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { cb: 'true', dep: 'injected' } })).rejects.toThrow('reached persistence');
+    expect(stored).toEqual({ cb: 'true' });
   });
 });

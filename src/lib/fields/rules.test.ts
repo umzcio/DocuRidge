@@ -26,7 +26,7 @@ describe('fieldRuleProblem', () => {
   it.each(['FORMULA', 'NAME', 'EMAIL', 'TEXT', 'CHECKBOX', 'DROPDOWN', 'NUMBER', 'DATE', 'APPROVE'])(
     'accepts a condition on a %s field, whose value the server settles itself',
     (type) => {
-      expect(check([{ id: 'src', type, recipientId: 'b' }, dependent('src')])).toBeNull();
+      expect(check([{ id: 'src', type, recipientId: 'b' }, dependent('src', 'b', type === 'CHECKBOX' ? 'true' : 'x')])).toBeNull();
     },
   );
 
@@ -88,5 +88,19 @@ describe('fieldRuleProblem', () => {
       recipients: [{ ...alice, recipientRole: 'SIGNER', signingOrder: 1, name: 'Alice', meta: null }],
       routingMode: 'SEQUENTIAL',
     }))).toMatch(/holds no value to calculate with/);
+  });
+});
+
+describe('fieldRuleProblem on checkbox conditions', () => {
+  const box: RuleCheckField = { id: 'cb', type: 'CHECKBOX', recipientId: 'a' };
+
+  it.each(['true', 'false', ''])('accepts %j, which a box can meet', (equals) => {
+    expect(check([box, dependent('cb', 'a', equals)])).toBeNull();
+    expect(check([box], [alice, { ...bob, condition: { whenFieldId: 'cb', equals } }])).toBeNull();
+  });
+
+  it.each(['yes', 'TRUE', 'checked', 'on'])('refuses %j, which no box could meet', (equals) => {
+    expect(check([box, dependent('cb', 'a', equals)])).toMatch(/must be "Checked" or "Unchecked"/);
+    expect(check([box], [alice, { ...bob, condition: { whenFieldId: 'cb', equals } }])).toMatch(/must be "Checked" or "Unchecked"/);
   });
 });

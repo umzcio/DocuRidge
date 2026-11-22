@@ -45,9 +45,12 @@ import {
 } from './seal-limits';
 import { readFlattenedCopy } from '../flatten/writer';
 import { drawnWidth, fitText, splitLines, winAnsiSafe } from './winansi';
+import { resolveFieldStates } from '../fields/visibility';
 
 /** A field to stamp, as the parent read it, with Prisma `Decimal` coordinates turned into numbers. */
 export interface SealRenderField {
+  /** The row's id, which other fields' conditions and formulas name (fields/visibility.ts). */
+  id?: string;
   type: string;
   /** 1-indexed page within its document. */
   page: number;
@@ -68,6 +71,11 @@ export interface SealRenderRecipient {
   name: string;
   email: string;
   signatures: Array<{ imagePngBase64: string | null; typedSignature: string | null; fieldId: string | null }>;
+  /** Role and turn: which other recipients' fields this one's conditions may read (fields/visibility.ts). */
+  recipientRole?: string;
+  signingOrder?: number;
+  /** Signed before the current field rules: their fields keep the rule they were shown them under. */
+  legacyVisibility?: boolean;
 }
 
 /** Exactly what the audit page draws. Dates stay Dates (the IPC clone keeps them). */
@@ -123,6 +131,8 @@ export interface SealRenderInput {
    * row goes with each field (signature vs initials).
    */
   fieldsById: Record<string, { type: string }>;
+  /** The envelope's routing mode, which decides whose fields a condition may read (default SEQUENTIAL). */
+  routingMode?: string;
   auditPage: AuditPageData;
 }
 
@@ -212,6 +222,11 @@ export async function renderSealedEnvelope(
   // bounded as at upload and send, checked before each document is copied.
   assertEnvelopeItemCount(input.items.length);
   assertSealImagePixels(sealImageSet(input.recipients, input.items.flatMap((item) => item.fields)));
+  // A field hidden from its recipient when they signed draws nothing, by the
+  // same rules that hid it (fields/visibility.ts), worked out again from the
+  // stored rows; nor is any image only it would have drawn embedded.
+  const shown = shownFields(input);
+  const drawn = input.items.flatMap((item) => item.fields.filter((field) => shown.has(field)));
   // Every stored image is held to the rule images are accepted under, before
   // any is embedded: rows from before that rule may hold a file pdf-lib's
   // decoder never returns from, and this job would then die at its time
@@ -219,7 +234,7 @@ export async function renderSealedEnvelope(
   // What the drawing code below places is what that check embedded: each
   // distinct image once, made from the pixels the check read. It never reads
   // a stored image value itself.
-  const sealImages = await embedSealImages(out, sealImageUses(input.recipients, input.items.flatMap((item) => item.fields)));
+  const sealImages = await embedSealImages(out, sealImageUses(drawnSignatures(input, drawn), drawn));
   const itemCosts: PdfSealCost[] = [];
   // The image bytes the copies checked below may decode, across the
   // envelope, so that a seal of many older copies fails at once rather
@@ -288,7 +303,7 @@ export async function renderSealedEnvelope(
     );
     for (const [i, page] of pages.entries()) {
       const pageNumber = i + 1; // 1-indexed within the source item
-      const fields = item.fields.filter((field) => field.page === pageNumber);
+      const fields = item.fields.filter((field) => field.page === pageNumber && shown.has(field));
       // pdf.js keeps the current path across the end of a form, and a stamp
       // drawn with `S` would stroke one left open in the copied page too.
       // The content check refuses such a page; this `n` ends one anyway.
@@ -515,6 +530,55 @@ export async function runSealJob(
 }
 
 /**
+ * The fields that are shown, so drawn: every field but those whose condition
+ * was unmet for their recipient (fields/visibility.ts). Recipients who signed
+ * before those rules keep the rule they were shown their fields under.
+ */
+function shownFields(input: SealRenderInput): Set<SealRenderField> {
+  const all = input.items.flatMap((item) => item.fields);
+  // A field with no id is named by no condition; it still has its own.
+  const ids = all.map((field, i) => field.id ?? `\u0000${i}`);
+  const states = resolveFieldStates({
+    fields: all.map((field, i) => ({
+      id: ids[i]!, type: field.type, recipientId: field.recipientId, meta: field.meta, value: field.value,
+    })),
+    recipients: input.recipients.map((r) => ({
+      id: r.id, name: r.name, email: r.email, recipientRole: r.recipientRole, signingOrder: r.signingOrder,
+      legacy: r.legacyVisibility === true,
+    })),
+    routingMode: input.routingMode ?? 'SEQUENTIAL',
+  });
+  return new Set(all.filter((_, i) => states.isVisible(ids[i]!)));
+}
+
+/**
+ * The adopted signature (or initials) row a SIGNATURE or INITIALS field
+ * draws: the recipient's row anchored to a field of the same type, else
+ * their first (legacy data, before separate signature/initials capture).
+ */
+function signatureFor(
+  field: SealRenderField,
+  recipients: SealRenderRecipient[],
+  fieldsById: Record<string, { type: string }>,
+): SealRenderRecipient['signatures'][number] | undefined {
+  const recipient = recipients.find((r) => r.id === field.recipientId);
+  if (!recipient) return undefined;
+  const matching = recipient.signatures.find((s) => !!s.fieldId && fieldsById[s.fieldId]?.type === field.type);
+  return matching ?? recipient.signatures[0];
+}
+
+/** The recipients with only the signature rows a drawn SIGNATURE or INITIALS field uses. */
+function drawnSignatures(input: SealRenderInput, drawn: SealRenderField[]): SealRenderRecipient[] {
+  const used = new Set<SealRenderRecipient['signatures'][number]>();
+  for (const field of drawn) {
+    if (field.type !== 'SIGNATURE' && field.type !== 'INITIALS') continue;
+    const signature = signatureFor(field, input.recipients, input.fieldsById);
+    if (signature) used.add(signature);
+  }
+  return input.recipients.map((r) => ({ ...r, signatures: r.signatures.filter((s) => used.has(s)) }));
+}
+
+/**
  * The embedded image for a stored value, as one of `formats`. Every image a
  * seal draws was embedded by `embedSealImages`; one that is missing here is
  * a value that function was not shown, and is not read now.
@@ -545,18 +609,7 @@ async function stampField(args: {
 }): Promise<void> {
   const { doc, page, field, recipients, fieldsById, font, sealImages, onWarning } = args;
   const recipient = recipients.find((r) => r.id === field.recipientId);
-  // Pick the Signature row whose anchor field matches THIS field's type.
-  // Falls back to the first row when there's no type match (legacy data
-  // before separate signature/initials capture).
-  const signature = (() => {
-    if (!recipient) return undefined;
-    const matching = recipient.signatures.find((s) => {
-      if (!s.fieldId) return false;
-      const anchorType = fieldsById[s.fieldId]?.type;
-      return anchorType === field.type;
-    });
-    return matching ?? recipient.signatures[0];
-  })();
+  const signature = signatureFor(field, recipients, fieldsById);
   const pw = page.getWidth();
   const ph = page.getHeight();
   const box = uiToPdf({ x: field.x, y: field.y, w: field.w, h: field.h }, pw, ph);

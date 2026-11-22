@@ -26,9 +26,9 @@ import {
 import { ENVELOPE_BINDING_VERSION, titleDigest } from '../audit/binding';
 import { SEAL_BINDING_MESSAGE, SealBindingError } from '../audit/seal-binding';
 import { envelopeLayoutInTx, recipientBindingInTx } from './signing-binding';
-import { resolveFieldStates, type RuleRecipient } from '../fields/visibility';
+import { FIELD_VISIBILITY_VERSION, conditionMet, isSigningRole, resolveFieldStates, type RuleField, type RuleRecipient } from '../fields/visibility';
 import { assertFieldRulesEnforceable, storedFieldRules } from '../fields/rules';
-import { loadOutsideSources, loadReferencedFields } from './field-sources';
+import { loadOutsideSources, loadReferencedFields, withLegacySigners } from './field-sources';
 import { sendMail } from '../mail';
 import { envelopeSentTemplate, envelopeCompletedTemplate, envelopeReminderTemplate } from '../email/templates';
 import { getEnv } from '../env';
@@ -1229,7 +1229,7 @@ export async function completeRecipientSigning(args: {
           orgId: true,
           // Who signs before whom decides which other fields a rule may read (fields/visibility.ts).
           routingMode: true,
-          recipients: { select: { id: true, name: true, email: true, recipientRole: true, signingOrder: true } },
+          recipients: { select: { id: true, name: true, email: true, recipientRole: true, signingOrder: true, signingStatus: true } },
           fields: {
             where: { recipientId: args.recipientId },
             select: { id: true, recipientId: true, type: true, page: true, required: true, value: true, defaultValue: true, meta: true },
@@ -1753,6 +1753,9 @@ export async function completeRecipientSigning(args: {
         hasDrawnInitials: !!args.initialsImagePngBase64,
         hasTypedInitials: !!args.typedInitials,
         bound: binding.bound,
+        // The field rules this submission was checked under: the seal draws
+        // its fields by the same ones (fields/visibility.ts).
+        visibility: FIELD_VISIBILITY_VERSION,
       },
     });
   });
@@ -1794,16 +1797,14 @@ async function advanceOrComplete(
   // as the signing of its own recipient settled it: empty if it was hidden,
   // its recipient's name for a NAME, a FORMULA worked out again, never a
   // posted string. Those rules may read other fields, so those are read too.
-  const sourceFields = conditionSources.size > 0 ? await loadReferencedFields(env.id, [...conditionSources]) : new Map();
+  const sourceFields = conditionSources.size > 0 ? await loadReferencedFields(env.id, [...conditionSources]) : new Map<string, RuleField>();
   const sourceStates = resolveFieldStates({
     fields: [...sourceFields.values()],
-    recipients: env.recipients,
+    // As the seal reads them: one who signed before these rules keeps theirs.
+    recipients: sourceFields.size > 0 ? await withLegacySigners(env.id, env.recipients) : env.recipients,
     routingMode: env.routingMode,
   });
-  const fieldValueByDbId: Record<string, string> = {};
-  for (const f of sourceFields.values()) {
-    if (conditionSources.has(f.id) && f.value != null) fieldValueByDbId[f.id] = sourceStates.valueOf(f.id);
-  }
+  const recipientById = new Map(env.recipients.map((r) => [r.id, r]));
   const skipsThisAdvance: { id: string; sourceFieldId: string; equals: string; actual: string }[] = [];
   for (const r of env.recipients) {
     if (r.recipientRole !== 'SIGNER' && r.recipientRole !== 'APPROVER'
@@ -1813,14 +1814,19 @@ async function advanceOrComplete(
       condition?: { whenFieldId: string; equals: string };
     };
     if (!meta.condition) continue;
-    // Only evaluate once the source field has actually been filled. A
-    // condition referencing a not-yet-signed earlier recipient defers to a
-    // later advance (this is harmless — sequential routing won't reach this
-    // recipient until earlier ones complete). Without this guard, every
-    // pending conditional recipient would be skipped at send time.
-    if (!(meta.condition.whenFieldId in fieldValueByDbId)) continue;
-    const actual = fieldValueByDbId[meta.condition.whenFieldId]!;
-    if (actual === meta.condition.equals) continue;
+    // Only evaluate once the source is settled: its recipient has signed or
+    // been skipped, or never signs. A condition on a recipient still to sign
+    // defers to a later advance (sequential routing won't reach this
+    // recipient until earlier ones complete); without this guard every
+    // pending conditional recipient would be skipped at send time. A source
+    // left empty is settled too, and read as empty: a box left unticked
+    // meets "Unchecked". A source the envelope does not hold never skips.
+    const src = sourceFields.get(meta.condition.whenFieldId);
+    if (!src) continue;
+    const owner = recipientById.get(src.recipientId);
+    if (!owner || (isSigningRole(owner.recipientRole) && owner.signingStatus === 'NOT_SIGNED')) continue;
+    const actual = sourceStates.valueOf(src.id);
+    if (conditionMet(src.type, actual, meta.condition.equals)) continue;
     skipsThisAdvance.push({
       id: r.id,
       sourceFieldId: meta.condition.whenFieldId,

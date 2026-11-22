@@ -12,6 +12,9 @@
  *    not settled when this field's recipient signs (`sourceCounts`): it would
  *    always read as empty;
  *  - conditions and formulas that refer to one another in a loop;
+ *  - a condition on a CHECKBOX other than "Checked" (`'true'`) or
+ *    "Unchecked" (`'false'`, or the empty string older builders stored),
+ *    which no box could meet;
  *  - a routing condition naming a field of the same recipient or of one who
  *    does not sign before them.
  *
@@ -24,6 +27,7 @@
  * the same way at every step and never waits on a value that cannot come.
  */
 import {
+  CHECKBOX_CONDITION_VALUES,
   VALUELESS_FIELD_TYPES,
   fieldCondition,
   fieldFormula,
@@ -81,6 +85,9 @@ export function fieldRuleProblem(args: {
         if (VALUELESS_FIELD_TYPES.has(src.type)) {
           return `A ${label(f.type)} field is shown only when a ${label(src.type)} field has a given value, but a ${label(src.type)} field holds no value to compare. Choose another field for its condition.`;
         }
+        if (src.type === 'CHECKBOX' && !CHECKBOX_CONDITION_VALUES.has(f.condition.equals)) {
+          return `A ${label(f.type)} field's condition on a checkbox must be "Checked" or "Unchecked".`;
+        }
         if (!counts(src, f)) {
           return `A ${label(f.type)} field's condition reads a field of a recipient who does not sign before the field's own recipient, so its value is not known when the field is shown. Choose a field of the same recipient, or of one who signs earlier in a sequential envelope.`;
         }
@@ -113,6 +120,9 @@ export function fieldRuleProblem(args: {
     const who = r.name || 'a recipient';
     if (VALUELESS_FIELD_TYPES.has(src.type)) {
       return `Conditional routing for ${who} reads a ${label(src.type)} field, which holds no value to compare. Choose another field.`;
+    }
+    if (src.type === 'CHECKBOX' && !CHECKBOX_CONDITION_VALUES.has(r.condition.equals)) {
+      return `Conditional routing for ${who} on a checkbox must be "Checked" or "Unchecked".`;
     }
     const owner = recipientById.get(src.recipientId);
     // Settled once its recipient has signed or been skipped, whatever the

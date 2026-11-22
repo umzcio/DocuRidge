@@ -2,8 +2,11 @@
  * Which fields are shown, and what value each field gives the conditions and
  * formulas that name it. One computation, run by the signing page (what the
  * signer is shown and asked for), by `completeRecipientSigning` (what is
- * enforced and stored) and by routing (who is skipped), so the three cannot
- * disagree.
+ * enforced and stored), by routing (who is skipped) and by the seal (what
+ * is drawn: a hidden field draws nothing), so none of them can disagree.
+ * The seal works it out again from the stored rows, which give the same
+ * answer the signing did: a hidden field's value was never stored, and
+ * every value a rule may read was settled before the dependent signed.
  *
  * Only values the server itself settles or stores decide anything:
  *
@@ -24,6 +27,23 @@
  *    conditions naming each other) gives an empty value and, if it has a
  *    condition, is hidden: a fixed answer rather than one that depends on
  *    the order fields are looked at.
+ *  - A CHECKBOX is checked ('true') or not (empty or missing). A condition
+ *    on one is met by "Checked" (`equals: 'true'`) when it is checked and by
+ *    "Unchecked" (`'false'`, or the empty string older builders stored) when
+ *    it is not; any other `equals` is refused on save and never met.
+ *
+ * Recipients who signed before these rules (`legacy`, told apart by the
+ * marker their `recipient.signed` event lacks: FIELD_VISIBILITY_VERSION)
+ * keep, at the seal and wherever their fields are read later, the rule the
+ * signing page showed them their fields under: a field is shown when the
+ * stored value of its source, one of their own fields, equals the
+ * condition's `equals` exactly (that page held no other recipient's
+ * values, so a source of another recipient read as empty). The values a
+ * page posts for its own shown fields are what was stored, so this is what
+ * they were shown: a field they were not shown is not drawn, and one they
+ * filled is not dropped. (The server then compared other recipients' stored
+ * values where the page did not; a field it held shown that the page hid
+ * was never filled, and is not drawn.)
  *
  * Pure and dependency-light (the formula evaluator only): the signing page
  * imports it.
@@ -38,6 +58,13 @@ import { evaluateFormula, formatFormulaValue } from '../formula/eval';
  * condition or formula reference to one is refused when an envelope is
  * saved or sent (fields/rules.ts); one already stored reads as empty.
  */
+/**
+ * The rules a signing was checked under, recorded in its `recipient.signed`
+ * event (`visibility`). A signing without it was checked under the earlier
+ * rule (`legacy` above).
+ */
+export const FIELD_VISIBILITY_VERSION = 1;
+
 export const VALUELESS_FIELD_TYPES: ReadonlySet<string> = new Set([
   'SIGNATURE', 'INITIALS', 'ATTACHMENT', 'DRAWING', 'NOTE', 'LINE', 'STAMP', 'DECLINE',
 ]);
@@ -66,6 +93,24 @@ export interface RuleRecipient {
   email?: string;
   recipientRole?: string;
   signingOrder?: number;
+  /** Signed before these rules: their fields keep the rule they were shown them under (module comment). */
+  legacy?: boolean;
+}
+
+/** The recipients of these events who signed without the FIELD_VISIBILITY_VERSION marker. */
+export function legacySignerIds(
+  signed: Iterable<{ id: string; signingStatus?: string }>,
+  events: Iterable<{ type: string; actorRecipientId?: string | null; data?: unknown }>,
+): Set<string> {
+  const current = new Set<string>();
+  for (const e of events) {
+    if (e.type !== 'recipient.signed' || !e.actorRecipientId) continue;
+    const marker = e.data && typeof e.data === 'object' ? (e.data as { visibility?: unknown }).visibility : undefined;
+    if (marker === FIELD_VISIBILITY_VERSION) current.add(e.actorRecipientId);
+  }
+  const legacy = new Set<string>();
+  for (const r of signed) if (r.signingStatus === 'SIGNED' && !current.has(r.id)) legacy.add(r.id);
+  return legacy;
 }
 
 /** A field's condition, if its meta holds a well-formed one. */
@@ -95,10 +140,19 @@ export function formulaRefs(formula: string): string[] {
   return refs;
 }
 
-/** Whether a source's value meets a condition's `equals`. */
-export function conditionMet(_sourceType: string | undefined, value: string, equals: string): boolean {
+/** Whether a source's value meets a condition's `equals` (a CHECKBOX as the module comment says). */
+export function conditionMet(sourceType: string | undefined, value: string, equals: string): boolean {
+  if (sourceType === 'CHECKBOX') {
+    const checked = value === 'true';
+    if (equals === 'true') return checked;
+    if (equals === 'false' || equals === '') return !checked;
+    return false;
+  }
   return value === equals;
 }
+
+/** The `equals` values a condition on a CHECKBOX may hold: "Checked", "Unchecked", and the empty "Unchecked" of older builders. */
+export const CHECKBOX_CONDITION_VALUES: ReadonlySet<string> = new Set(['true', 'false', '']);
 
 /** Whether a recipient of this role acts in turn (a missing role counts as a signer). */
 export function isSigningRole(role: string | undefined): boolean {
@@ -168,10 +222,19 @@ export function resolveFieldStates(args: {
 
   // The references each field's result rests on, among `fields`: the
   // condition's source and a formula's refs, where they count.
+  const isLegacy = (f: RuleField) => recipientById.get(f.recipientId)?.legacy === true;
+  // The earlier rule: a source of the field's own recipient by its stored
+  // value, any other as empty, compared exactly.
+  const legacyVisible = (f: RuleField, cond: FieldCondition): boolean => {
+    const src = byId.get(cond.whenFieldId);
+    const raw = src && src.recipientId === f.recipientId ? src.value ?? '' : '';
+    return raw === cond.equals;
+  };
+
   const edges = new Map<string, string[]>();
   for (const f of byId.values()) {
     const out: string[] = [];
-    const cond = fieldCondition(f.meta);
+    const cond = isLegacy(f) ? undefined : fieldCondition(f.meta);
     if (cond) {
       const src = byId.get(cond.whenFieldId);
       if (src && counts(src, f)) out.push(src.id);
@@ -202,7 +265,9 @@ export function resolveFieldStates(args: {
     let result = true;
     const cond = fieldCondition(f.meta);
     if (cond) {
-      if (looped.has(f.id)) {
+      if (isLegacy(f)) {
+        result = legacyVisible(f, cond);
+      } else if (looped.has(f.id)) {
         result = false;
       } else if (byId.has(cond.whenFieldId)) {
         const src = sourceValue(cond.whenFieldId, f);
