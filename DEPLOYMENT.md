@@ -738,19 +738,28 @@ guarantee and its limits. What an operator notices:
   `PDF_MAX_ANNOTATIONS`) no longer apply to uploads (PDFium reads the upload,
   not pdf-lib); they still bound the seal, `npm run verify`, Type3 font reads
   and the checks of older copies.
-- **New refusals.** A PDF that draws text in a font it does not embed is
-  refused (`unembedded_font`, with the font's name), unless PDFium draws the
-  font with its standard faces: the 14 standard fonts, and Arial, Times New
-  Roman and Courier New, which Office often leaves out. An XFA form is refused
-  (`xfa_form`). The version 6 refusals for visible annotations, hidden layers
+- **New refusals.** A PDF that holds a font it does not embed is refused
+  (`unembedded_font`, with the font's name), unless PDFium draws the font
+  with its standard faces: the 14 standard fonts, and Arial, Times New Roman
+  and Courier New, which Office often leaves out. Every font in the file is
+  checked, including in patterns, soft masks and Type3 glyphs, and a
+  composite (CID) font must be embedded whatever its name; fonts used only
+  for invisible OCR text are not held to it. An XFA form is refused
+  (`xfa_form`), and so is a page side over 14,400 points or under 3 points,
+  or a page scaled by a /UserUnit (`page_size`); the page editor refuses a
+  /UserUnit page too. The version 6 refusals for visible annotations, hidden layers
   and forms that ask to be redrawn no longer occur: PDFium's own drawing of
   them is what the sender reviews.
 - **The uploaded original** is offered as a separate download, labelled as
   not the signed record, to senders and signers (it holds the text a
   flattened copy does not). It is served from the original's file, which was
-  already kept.
+  already kept, whole: hidden layers and comments, attachments, earlier
+  revisions and metadata in it go with it, and the label says so.
 - **Older copies are not touched.** Rows of version 6 and earlier keep their
-  copies and every check they had. `canonical-backfill --recanonicalize`
+  copies and every check they had. A row with no copy at all (from before
+  canonical copies) gets one the version 6 way when its envelope is sealed,
+  and when the backfill reaches it under an envelope already sent; a new
+  `canonicalizeV6` job in the main bundle does it. `canonical-backfill --recanonicalize`
   flattens the copies no sent envelope or template uses; a copy of version 6
   or earlier can no longer be made again, so `--verify --repair` reports a
   missing one as `not_reproducible`.
