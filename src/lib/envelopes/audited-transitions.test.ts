@@ -228,6 +228,9 @@ vi.mock('../prisma', () => {
           holder.audit.filter((e) => !where || matchesEvent(e, where)).at(-1) ?? null,
         count: async ({ where }: { where: Record<string, unknown> }) =>
           holder.audit.filter((e) => matchesEvent(e, where)).length,
+        // Routing reads which signings recorded the field rules they were checked under.
+        findMany: async ({ where }: { where: Record<string, unknown> }) =>
+          holder.audit.filter((e) => matchesEvent(e, where)).map((e) => ({ ...e })),
         aggregate: async ({ where }: { where: Record<string, unknown> }) => {
           const found = holder.audit.filter((e) => matchesEvent(e, where));
           return { _count: { _all: found.length }, _max: { createdAt: (found.at(-1)?.createdAt as Date | undefined) ?? null } };
@@ -418,6 +421,7 @@ import { CHAIN_APPEND_MAX, MAILS_RESERVED_PER_RECIPIENT, getChainSealMax } from 
 import { USER_AGENT_MAX_LENGTH } from '../util';
 import { envelopeLayout, readEnvelopeLayout, readSigningBinding, stampedField, storedValueDigest, titleDigest } from '../audit/binding';
 import { SealBindingError, assertRecipientsMatchChain, type BindingSource } from '../audit/seal-binding';
+import { FIELD_VISIBILITY_VERSION } from '../fields/visibility';
 import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 
 /**
@@ -2441,6 +2445,23 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
 
     // And the rows, read as the seal reads them, are what the events say.
     expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+  });
+
+  it('records the field rules the signing was checked under, which the seal draws by', async () => {
+    await completeRecipientSigning(submit());
+    expect(event('recipient.signed', 'r1')!.data).toMatchObject({ visibility: FIELD_VISIBILITY_VERSION });
+  });
+
+  it.each([
+    ['skips a recipient routed on "Checked"', 'true', 'SKIPPED'],
+    ['routes a recipient on "Unchecked"', 'false', 'NOT_SIGNED'],
+    ['routes a recipient on the empty "Unchecked" older builders stored', '', 'NOT_SIGNED'],
+  ])('%s when the earlier signer left the box unticked', async (_case, equals, status) => {
+    db.state.fields.push(fieldRow('agree', 'r1', 'CHECKBOX'));
+    (db.state.recipients.get('r2') as unknown as { meta: unknown }).meta = { condition: { whenFieldId: 'agree', equals } };
+    // The box is not posted: left unticked, it stores nothing.
+    await completeRecipientSigning(submit());
+    expect(db.state.recipients.get('r2')).toMatchObject({ signingStatus: status });
   });
 
   it.each([

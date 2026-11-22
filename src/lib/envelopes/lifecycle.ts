@@ -26,7 +26,9 @@ import {
 import { ENVELOPE_BINDING_VERSION, titleDigest } from '../audit/binding';
 import { SEAL_BINDING_MESSAGE, SealBindingError } from '../audit/seal-binding';
 import { envelopeLayoutInTx, recipientBindingInTx } from './signing-binding';
-import { evaluateFormula, formatFormulaValue } from '../formula/eval';
+import { FIELD_VISIBILITY_VERSION, conditionMet, isSigningRole, resolveFieldStates, type RuleField, type RuleRecipient } from '../fields/visibility';
+import { assertFieldRulesEnforceable, storedFieldRules } from '../fields/rules';
+import { loadOutsideSources, loadReferencedFields, withLegacySigners } from './field-sources';
 import { sendMail } from '../mail';
 import { envelopeSentTemplate, envelopeCompletedTemplate, envelopeReminderTemplate } from '../email/templates';
 import { getEnv } from '../env';
@@ -229,6 +231,10 @@ export async function sendEnvelope(args: {
   // Fields can also arrive by template or API instance, which skip `addField`.
   assertFieldCaps(env.fields.map((f) => ({ document: f.envelopeItemId, page: f.page })));
   assertPatternFieldCap(env.fields.map((f) => ({ recipient: f.recipientId, pattern: fieldMetaPattern(f.meta) })));
+  // Conditions and formulas: only ones the server can enforce from values it
+  // settles itself (fields/rules.ts). The builder refuses the rest when it
+  // saves; clones, templates and API instances arrive here unchecked.
+  assertFieldRulesEnforceable(storedFieldRules({ fields: env.fields, recipients: env.recipients, routingMode: env.routingMode }));
   // Time the envelope's patterns now (off this thread, in the senders' lane),
   // so that its first signer does not wait for it. Nothing is refused here
   // for a slow one: a sender saving a pattern is told then, and these may be
@@ -677,7 +683,9 @@ async function deliverSigningInvite(
  * The checks run on the envelope's status and recipient rows alone; the
  * documents and fields are loaded only for a link that passes them, and then
  * only this recipient's own fields. A used, superseded or closed link reads
- * nothing else, and no link ever reads another recipient's field values.
+ * nothing else. Another recipient's field values are read only where this
+ * recipient's conditions and formulas name them (field-sources.ts), and the
+ * page is handed only what those rules make of them.
  */
 export type SigningEnvelope = NonNullable<Awaited<ReturnType<typeof loadSigningEnvelope>>>;
 
@@ -1158,29 +1166,6 @@ export interface SigningResult {
 }
 
 /**
- * The ids of the fields these fields' conditions (`meta.condition.whenFieldId`)
- * and formulas (each `{ref}` in `meta.formula`, as the evaluator reads it)
- * refer to: the only other fields whose values a submission reads.
- */
-function referencedFieldIds(fields: ReadonlyArray<{ meta: unknown }>): Set<string> {
-  const ids = new Set<string>();
-  for (const f of fields) {
-    const meta = (f.meta && typeof f.meta === 'object' ? f.meta : {}) as {
-      formula?: unknown;
-      condition?: { whenFieldId?: unknown };
-    };
-    if (typeof meta.condition?.whenFieldId === 'string') ids.add(meta.condition.whenFieldId);
-    if (typeof meta.formula === 'string') {
-      for (const m of meta.formula.matchAll(/\{([^}]*)\}/g)) {
-        const ref = m[1]!.trim();
-        if (ref) ids.add(ref);
-      }
-    }
-  }
-  return ids;
-}
-
-/**
  * `at` as YYYY-MM-DD (the form DATE fields store and the seal prints) on the
  * calendar of `timeZone`, or of UTC when that is missing, a name this
  * runtime does not know, or a UTC offset: the zone comes from the signer's
@@ -1242,6 +1227,9 @@ export async function completeRecipientSigning(args: {
       envelope: {
         select: {
           orgId: true,
+          // Who signs before whom decides which other fields a rule may read (fields/visibility.ts).
+          routingMode: true,
+          recipients: { select: { id: true, name: true, email: true, recipientRole: true, signingOrder: true, signingStatus: true } },
           fields: {
             where: { recipientId: args.recipientId },
             select: { id: true, recipientId: true, type: true, page: true, required: true, value: true, defaultValue: true, meta: true },
@@ -1294,18 +1282,8 @@ export async function completeRecipientSigning(args: {
   });
   const attachmentByFieldId = new Set(attachmentRows.map((a) => a.fieldId));
 
-  // Conditional visibility — a field with `meta.condition` is treated as
-  // hidden when its source value doesn't match. We blank its submitted value
-  // so the sealed PDF never stamps a stale "show-if" answer, and we skip
-  // required + meta enforcement for it.
   function getMeta(f: { meta: unknown }) {
-    return (f.meta && typeof f.meta === 'object' ? f.meta : {}) as {
-      readOnly?: boolean; charLimit?: number; pattern?: string;
-      patternMessage?: string; min?: number; max?: number;
-      options?: string[];
-      formula?: string;
-      condition?: { whenFieldId: string; equals: string };
-    };
+    return (f.meta && typeof f.meta === 'object' ? f.meta : {}) as { readOnly?: boolean };
   }
 
   // The values below are settled before visibility is worked out, since they
@@ -1350,43 +1328,10 @@ export async function completeRecipientSigning(args: {
     if (f.required || args.fieldValues[f.id]) args.fieldValues[f.id] = today;
   }
 
-  // Visibility is derived from the envelope's stored field values + the
-  // submitted values (later recipients can have conditions referencing
-  // earlier recipients' fields). The lookup is only ever read at the ids this
-  // recipient's conditions and formulas name, so only those other fields'
-  // values are loaded.
-  const allFieldsValueLookup: Record<string, string> = {};
-  for (const f of fields) {
-    // current recipient — use submitted value
-    const v = args.fieldValues[f.id];
-    if (v !== undefined) allFieldsValueLookup[f.id] = v;
-    else if (f.value != null) allFieldsValueLookup[f.id] = f.value;
-  }
-  const ownIds = new Set(fields.map((f) => f.id));
-  const referencedIds = [...referencedFieldIds(fields)].filter((id) => !ownIds.has(id));
-  if (referencedIds.length > 0) {
-    const referenced = await prisma.field.findMany({
-      where: { envelopeId: args.envelopeId, id: { in: referencedIds } },
-      select: { id: true, value: true },
-    });
-    for (const f of referenced) if (f.value != null) allFieldsValueLookup[f.id] = f.value;
-  }
-  function isVisible(f: { meta: unknown }): boolean {
-    const m = getMeta(f);
-    if (!m.condition) return true;
-    return (allFieldsValueLookup[m.condition.whenFieldId] ?? '') === m.condition.equals;
-  }
-  // Strip values for fields whose condition is unmet so they aren't stamped.
-  for (const f of fields) {
-    if (!isVisible(f)) {
-      delete args.fieldValues[f.id];
-    }
-  }
-
-  // APPROVE / NOTE / DECLINE — canonicalize what the client posted so a
-  // tampered submission can't forge identity or stamp text. The client may
-  // include any string; we replace it with the trusted server-generated
-  // version (or strip it for display-only / non-action types).
+  // APPROVE / NOTE / DECLINE / NAME / EMAIL: the server's own value, set
+  // before any condition or formula reads it, so a tampered submission can
+  // neither forge identity or stamp text nor steer visibility with a value
+  // that is then replaced. The client may include any string.
   const approvalTs = new Date().toISOString();
   for (const f of fields) {
     if (f.type === 'APPROVE') {
@@ -1406,41 +1351,37 @@ export async function completeRecipientSigning(args: {
       // a recipient is submitting (not declining), they didn't click it —
       // strip any stale value.
       delete args.fieldValues[f.id];
+    } else if ((f.type === 'NAME' || f.type === 'EMAIL') && args.fieldValues[f.id] !== undefined) {
+      // The seal draws the recipient row; what is stored says the same.
+      args.fieldValues[f.id] = f.type === 'NAME' ? recipient.name : recipient.email;
     }
   }
 
-  // FORMULA fields are recomputed server-side from the *complete* envelope
-  // value lookup (other recipients' previously-signed values + this
-  // recipient's submission). Whatever the client posted for a FORMULA field
-  // is overwritten; the recipient cannot stamp an arbitrary value.
-  {
-    const refMap: Record<string, string> = { ...allFieldsValueLookup };
-    // Apply this recipient's just-submitted values into the lookup so chained
-    // formulas (one referencing another) settle correctly.
-    for (const f of fields) {
-      const v = args.fieldValues[f.id];
-      if (v !== undefined) refMap[f.id] = v;
-    }
-    for (let pass = 0; pass < 5; pass++) {
-      let changed = false;
-      for (const f of fields) {
-        if (f.type !== 'FORMULA') continue;
-        if (!isVisible(f)) continue;
-        const meta = getMeta(f);
-        if (!meta.formula) {
-          args.fieldValues[f.id] = '';
-          continue;
-        }
-        const r = evaluateFormula(meta.formula, refMap);
-        const next = r.ok ? formatFormulaValue(r.value) : '';
-        if (refMap[f.id] !== next) {
-          refMap[f.id] = next;
-          args.fieldValues[f.id] = next;
-          changed = true;
-        }
-      }
-      if (!changed) break;
-    }
+  // Visibility and FORMULA values: one computation (fields/visibility.ts),
+  // the one the signing page runs, over the values settled above and, for
+  // fields of other recipients that this recipient's conditions and
+  // formulas name, over what is stored for them (field-sources.ts, which
+  // reads only those fields). A hidden field gives every rule that names it
+  // an empty value, and a FORMULA is worked out, never taken from the post.
+  const self: RuleRecipient = {
+    id: recipient.id, name: recipient.name, email: recipient.email,
+    recipientRole: recipient.recipientRole, signingOrder: recipient.signingOrder,
+  };
+  const others: RuleRecipient[] = (recipient.envelope.recipients ?? []).filter((r) => r.id !== recipient.id);
+  const routingMode = recipient.envelope.routingMode ?? 'SEQUENTIAL';
+  const ruleFields = fields.map((f) => ({
+    id: f.id, type: f.type, recipientId: recipient.id, meta: f.meta, value: args.fieldValues[f.id] ?? null,
+  }));
+  const outside = await loadOutsideSources({
+    envelopeId: args.envelopeId, recipient: self, ownFields: ruleFields, recipients: [self, ...others], routingMode,
+  });
+  const states = resolveFieldStates({ fields: ruleFields, recipients: [self], routingMode, outside });
+  const isVisible = (f: { id: string }) => states.isVisible(f.id);
+  for (const f of fields) {
+    // A hidden field's value is dropped, so the sealed PDF never stamps a
+    // stale "show-if" answer; required and property checks skip it below.
+    if (!isVisible(f)) delete args.fieldValues[f.id];
+    else if (f.type === 'FORMULA') args.fieldValues[f.id] = states.valueOf(f.id);
   }
 
   // Required-field check: SIGNATURE / INITIALS each have their own
@@ -1812,6 +1753,9 @@ export async function completeRecipientSigning(args: {
         hasDrawnInitials: !!args.initialsImagePngBase64,
         hasTypedInitials: !!args.typedInitials,
         bound: binding.bound,
+        // The field rules this submission was checked under: the seal draws
+        // its fields by the same ones (fields/visibility.ts).
+        visibility: FIELD_VISIBILITY_VERSION,
       },
     });
   });
@@ -1849,16 +1793,18 @@ async function advanceOrComplete(
     const source = (r.meta && typeof r.meta === 'object' ? r.meta : {}) as { condition?: { whenFieldId?: unknown } };
     if (typeof source.condition?.whenFieldId === 'string') conditionSources.add(source.condition.whenFieldId);
   }
-  const fieldValueByDbId: Record<string, string> = {};
-  if (conditionSources.size > 0) {
-    const sources = await prisma.field.findMany({
-      where: { envelopeId: env.id, id: { in: [...conditionSources] } },
-      select: { id: true, value: true },
-    });
-    for (const f of sources) {
-      if (f.value != null) fieldValueByDbId[f.id] = f.value;
-    }
-  }
+  // A source gives the value the field rules give it (fields/visibility.ts),
+  // as the signing of its own recipient settled it: empty if it was hidden,
+  // its recipient's name for a NAME, a FORMULA worked out again, never a
+  // posted string. Those rules may read other fields, so those are read too.
+  const sourceFields = conditionSources.size > 0 ? await loadReferencedFields(env.id, [...conditionSources]) : new Map<string, RuleField>();
+  const sourceStates = resolveFieldStates({
+    fields: [...sourceFields.values()],
+    // As the seal reads them: one who signed before these rules keeps theirs.
+    recipients: sourceFields.size > 0 ? await withLegacySigners(env.id, env.recipients) : env.recipients,
+    routingMode: env.routingMode,
+  });
+  const recipientById = new Map(env.recipients.map((r) => [r.id, r]));
   const skipsThisAdvance: { id: string; sourceFieldId: string; equals: string; actual: string }[] = [];
   for (const r of env.recipients) {
     if (r.recipientRole !== 'SIGNER' && r.recipientRole !== 'APPROVER'
@@ -1868,14 +1814,19 @@ async function advanceOrComplete(
       condition?: { whenFieldId: string; equals: string };
     };
     if (!meta.condition) continue;
-    // Only evaluate once the source field has actually been filled. A
-    // condition referencing a not-yet-signed earlier recipient defers to a
-    // later advance (this is harmless — sequential routing won't reach this
-    // recipient until earlier ones complete). Without this guard, every
-    // pending conditional recipient would be skipped at send time.
-    if (!(meta.condition.whenFieldId in fieldValueByDbId)) continue;
-    const actual = fieldValueByDbId[meta.condition.whenFieldId]!;
-    if (actual === meta.condition.equals) continue;
+    // Only evaluate once the source is settled: its recipient has signed or
+    // been skipped, or never signs. A condition on a recipient still to sign
+    // defers to a later advance (sequential routing won't reach this
+    // recipient until earlier ones complete); without this guard every
+    // pending conditional recipient would be skipped at send time. A source
+    // left empty is settled too, and read as empty: a box left unticked
+    // meets "Unchecked". A source the envelope does not hold never skips.
+    const src = sourceFields.get(meta.condition.whenFieldId);
+    if (!src) continue;
+    const owner = recipientById.get(src.recipientId);
+    if (!owner || (isSigningRole(owner.recipientRole) && owner.signingStatus === 'NOT_SIGNED')) continue;
+    const actual = sourceStates.valueOf(src.id);
+    if (conditionMet(src.type, actual, meta.condition.equals)) continue;
     skipsThisAdvance.push({
       id: r.id,
       sourceFieldId: meta.condition.whenFieldId,

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   createDraft: vi.fn(), addEnvelopeFile: vi.fn(), addRecipient: vi.fn(),
   addField: vi.fn(), sendEnvelope: vi.fn(), previewEnvelopeFile: vi.fn(),
-  envelopeUpdate: vi.fn(), metaUpsert: vi.fn(),
+  envelopeUpdate: vi.fn(), metaUpsert: vi.fn(), fieldUpdate: vi.fn(), recipientUpdate: vi.fn(),
 }));
 const auth = vi.hoisted(() => ({
   session: null as null | { user: { id: string }; orgId: string; role: string },
@@ -22,6 +22,9 @@ vi.mock('@/lib/envelopes/service', () => mocks);
 vi.mock('@/lib/envelopes/lifecycle', () => ({ sendEnvelope: mocks.sendEnvelope }));
 vi.mock('@/lib/prisma', () => ({ prisma: {
   envelope: { update: mocks.envelopeUpdate }, envelopeMeta: { upsert: mocks.metaUpsert },
+  // The second pass, which rewrites conditions and formulas to stored ids.
+  field: { findUnique: async () => ({ meta: {} }), update: mocks.fieldUpdate },
+  recipient: { update: mocks.recipientUpdate },
 } }));
 vi.mock('@/lib/storage', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/storage')>()),
@@ -159,6 +162,45 @@ describe('create-and-send validation before persistence', () => {
     await expect(createAndSendEnvelopeAction({ ok: false }, submission({ recipients: [], fields: [], intent: 'save' })))
       .rejects.toThrow('REDIRECT:/dashboard/envelopes/envelope');
     expect(mocks.sendEnvelope).not.toHaveBeenCalled();
+  });
+
+  describe('conditions and formulas the server could not enforce', () => {
+    const bob = { ...signer, clientId: 'bob', name: 'Bob', email: 'bob@example.com', signingOrder: 2 };
+    const at = (o: Record<string, unknown>) => ({ ...field, required: false, ...o });
+
+    it.each(['NOTE', 'DECLINE', 'LINE', 'STAMP'])('refuses a condition on a %s field before creating a draft', async (type) => {
+      const result = await createAndSendEnvelopeAction({ ok: false }, submission({
+        fields: [field, at({ id: 'src', type, y: 0.4 }), at({ id: 'dep', type: 'TEXT', y: 0.6, condition: { whenFieldId: 'src', equals: '' } })],
+      }));
+      expect(result.error).toMatch(/holds no value to compare/);
+      expect(mocks.createDraft).not.toHaveBeenCalled();
+    });
+
+    it("refuses a formula reading a later signer's field by its data label, on save too", async () => {
+      const result = await createAndSendEnvelopeAction({ ok: false }, submission({
+        intent: 'save',
+        recipients: [signer, bob],
+        fields: [
+          field,
+          at({ id: 'bnum', recipientClientId: 'bob', type: 'NUMBER', y: 0.4, dataLabel: 'amount' }),
+          at({ id: 'tot', type: 'FORMULA', y: 0.6, formula: '{ amount } * 2' }),
+        ],
+      }));
+      expect(result.error).toMatch(/does not sign before/);
+      expect(mocks.createDraft).not.toHaveBeenCalled();
+    });
+
+    it("stores a condition on an earlier signer's checkbox", async () => {
+      await expect(createAndSendEnvelopeAction({ ok: false }, submission({
+        recipients: [signer, bob],
+        fields: [
+          field,
+          at({ id: 'cb', type: 'CHECKBOX', y: 0.4 }),
+          { ...field, id: 'bsig', recipientClientId: 'bob', condition: { whenFieldId: 'cb', equals: 'true' } },
+        ],
+      }))).rejects.toThrow('REDIRECT:/dashboard/envelopes/envelope');
+      expect(mocks.fieldUpdate).toHaveBeenCalledOnce();
+    });
   });
 
   it('persists auto-reminders disabled when the form posts the string false', async () => {

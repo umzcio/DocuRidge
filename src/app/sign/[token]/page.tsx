@@ -6,6 +6,7 @@ import { loadGatedSigningSession } from '@/lib/signing/session-gate';
 import { captureClientContext, getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { accountDefaultsForRecipient } from '@/lib/signing/account-defaults';
+import { loadOutsideSources } from '@/lib/envelopes/field-sources';
 import { SigningCeremony } from './ceremony';
 import { AccessCodeGate } from './access-code-gate';
 
@@ -56,6 +57,16 @@ export default async function SignPage({
   const recipientFields = session.envelope.fields.filter(
     (f) => f.recipientId === session.recipient.id,
   );
+  // Conditions and formulas naming other recipients' fields: worked out here,
+  // as the submission works them out (field-sources.ts). The page is handed
+  // whether each such condition is met and the values its formulas read.
+  const outsideSources = await loadOutsideSources({
+    envelopeId: session.envelope.id,
+    recipient: session.recipient,
+    ownFields: recipientFields,
+    recipients: session.envelope.recipients,
+    routingMode: session.envelope.routingMode,
+  });
 
   return (
     <div className="min-h-screen bg-background">
@@ -117,6 +128,7 @@ export default async function SignPage({
               : null,
           };
         })}
+        outsideSources={outsideSources}
         consentAlreadyGiven={!!session.recipient.consentGivenAt}
         isSignedIn={!!dashSession}
         comments={comments.map((c) => ({

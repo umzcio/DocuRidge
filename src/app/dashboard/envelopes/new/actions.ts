@@ -43,6 +43,8 @@ import {
   builderSaveTimeoutMs,
 } from '@/lib/envelopes/document-work';
 import { requestDeadline, type RequestDeadline } from '@/lib/request-deadline';
+import { fieldRuleProblem } from '@/lib/fields/rules';
+import { formulaRefs } from '@/lib/fields/visibility';
 import { EnvelopeNotSealableError, assertEnvelopeCostsSealable } from '@/lib/pdf/envelope-seal-check';
 import type { PdfSealCost } from '@/lib/pdf/seal-limits';
 
@@ -415,6 +417,34 @@ async function createAndSend(
       return { ok: false, error: `A field on page ${f.page} of ${d.filename} extends past page bounds. Move or resize it before continuing.` };
     }
   }
+
+  // Conditions and formulas: only ones the server can enforce from values it
+  // settles itself (fields/rules.ts), refused here before anything is
+  // written. A formula names a field by its client id or its data label, as
+  // `rewriteFormulaRefs` below resolves it; a condition or ref naming no
+  // field is dropped or kept verbatim below, as before.
+  const fieldClientIds = new Set(parsedFields.map((f) => f.id));
+  const clientIdByLabel = new Map<string, string>();
+  for (const f of parsedFields) if (f.dataLabel) clientIdByLabel.set(f.dataLabel.trim(), f.id);
+  const ruleProblem = fieldRuleProblem({
+    fields: parsedFields.map((f) => ({
+      id: f.id,
+      type: f.type,
+      recipientId: f.recipientClientId,
+      condition: f.condition,
+      formulaRefs: f.type === 'FORMULA' && f.formula
+        ? formulaRefs(f.formula).flatMap((ref) => {
+            const id = fieldClientIds.has(ref) ? ref : clientIdByLabel.get(ref);
+            return id ? [id] : [];
+          })
+        : undefined,
+    })),
+    recipients: parsedRecipients.map((r) => ({
+      id: r.clientId, name: r.name, recipientRole: r.role, signingOrder: r.signingOrder, condition: r.condition,
+    })),
+    routingMode: input.routingMode,
+  });
+  if (ruleProblem) return { ok: false, error: ruleProblem };
 
   // Match lifecycle validation before any writes, so a correctable builder
   // error cannot leave a partially created envelope behind on every retry.

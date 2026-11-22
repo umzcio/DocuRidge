@@ -30,6 +30,7 @@ import { CURRENT_SEALED_CONTENT_DIGEST_VERSION, type SealedContentDigest } from 
 import { QpdfMissingError } from './decrypt';
 import { PdfComplexityError, assertEnvelopeItemCount, getEnvelopeSealLimits } from './seal-limits';
 import { getSealImagePixelLimit } from '../signing/signature-image';
+import { legacySignerIds } from '../fields/visibility';
 import type {
   AuditPageData,
   SealJobOutput,
@@ -271,8 +272,11 @@ interface SealSource {
       sha256: string; canonicalSha256?: string | null; canonicalVersion?: number | null; canonicalSealCost?: Prisma.JsonValue | null;
     };
   }>;
+  /** Decides, with each recipient's role and turn, whose fields a condition may read (fields/visibility.ts). */
+  routingMode?: string;
   recipients: Array<{
     id: string; name: string; email: string; signingStatus: string; signedAt: Date | null;
+    recipientRole?: string; signingOrder?: number;
     signatures: Array<{ imagePngBase64: string | null; typedSignature: string | null; fieldId: string | null }>;
   }>;
   fields: Array<{
@@ -283,7 +287,11 @@ interface SealSource {
     recipient: { name: string } | null;
     attachment: { filename: string; sha256: string; sizeBytes: number } | null;
   }>;
-  auditEvents: Array<{ createdAt: Date; type: string; actorEmail: string | null; actorName: string | null }>;
+  auditEvents: Array<{
+    createdAt: Date; type: string; actorEmail: string | null; actorName: string | null;
+    /** Read for `recipient.signed`: whether the signing recorded the field rules it was checked under. */
+    actorRecipientId?: string | null; data?: unknown;
+  }>;
 }
 
 /**
@@ -389,6 +397,9 @@ async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInpu
       createdAt: e.createdAt, type: e.type, actorEmail: e.actorEmail ?? null, actorName: e.actorName ?? null,
     })),
   };
+  // A signing recorded without the field rules' marker was checked under the
+  // earlier rule, which its fields are drawn by (fields/visibility.ts).
+  const legacy = legacySignerIds(env.recipients, env.auditEvents);
   const input: SealRenderInput = {
     fieldFont: fontKey === 'serif' || fontKey === 'mono' ? fontKey : 'sans',
     items,
@@ -401,8 +412,12 @@ async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInpu
         typedSignature: s.typedSignature ?? null,
         fieldId: s.fieldId ?? null,
       })),
+      ...(r.recipientRole !== undefined ? { recipientRole: r.recipientRole } : {}),
+      ...(r.signingOrder !== undefined ? { signingOrder: r.signingOrder } : {}),
+      ...(legacy.has(r.id) ? { legacyVisibility: true } : {}),
     })),
     fieldsById,
+    ...(env.routingMode !== undefined ? { routingMode: env.routingMode } : {}),
     auditPage,
   };
   return { input, documents };
@@ -436,6 +451,7 @@ function checkedWhenCanonicalized(
 
 function renderField(f: SealSource['fields'][number]): SealRenderField {
   return {
+    id: f.id,
     type: f.type,
     page: f.page,
     x: Number(f.x.toString()),

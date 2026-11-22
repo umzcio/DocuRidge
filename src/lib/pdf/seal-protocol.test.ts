@@ -129,9 +129,10 @@ describe('buildSealedEnvelope as the parent of the seal job', () => {
     const input = mocks.run.mock.calls[0]![1] as SealRenderInput;
     expect(mocks.run.mock.calls[0]![0]).toBe('seal');
     expect(input.fieldFont).toBe('mono');
-    // `required` too: the render reads it to tell a legacy required DATE stored empty.
+    // `required` too: the render reads it to tell a legacy required DATE stored empty;
+    // and the id, which other fields' conditions name.
     expect(input.items[0]!.fields).toEqual([
-      { type: 'SIGNATURE', page: 1, x: 0.25, y: 0.5, w: 0.2, h: 0.1, value: null, recipientId: 'r1', meta: null, required: true },
+      { id: 'f1', type: 'SIGNATURE', page: 1, x: 0.25, y: 0.5, w: 0.2, h: 0.1, value: null, recipientId: 'r1', meta: null, required: true },
     ]);
     expect(input.items[0]!.bytes).toBeInstanceOf(Uint8Array);
     expect(Buffer.from(input.items[0]!.bytes).toString()).toBe('%PDF-1.7 canonical');
@@ -145,6 +146,22 @@ describe('buildSealedEnvelope as the parent of the seal job', () => {
       documents: [{ itemOrder: 0, title: 'a.pdf', sourceSha256: 'b'.repeat(64), canonicalSha256: 'c'.repeat(64), pageCount: 1 }],
     });
     expect(Buffer.from(build.bytes).subarray(0, pdf.length).equals(Buffer.from(pdf))).toBe(true);
+  });
+
+  it("hands on whose fields a condition may read, and which signings keep the earlier field rule", async () => {
+    // The fixture's signing recorded no field-rule marker: signed before the current rules.
+    await sealWith(honest);
+    const legacy = mocks.run.mock.calls[0]![1] as SealRenderInput;
+    expect(legacy.recipients[0]).toMatchObject({ recipientRole: 'SIGNER', signingOrder: 1, legacyVisibility: true });
+
+    const current = envelope();
+    current.auditEvents[0]!.data = { visibility: 1 } as never;
+    mocks.envelopeFind.mockResolvedValue(current);
+    mocks.run.mockClear();
+    await sealWith(honest);
+    const marked = mocks.run.mock.calls[0]![1] as SealRenderInput;
+    expect(marked.recipients[0]).toMatchObject({ recipientRole: 'SIGNER', signingOrder: 1 });
+    expect(marked.recipients[0]!.legacyVisibility).toBeUndefined();
   });
 
   it('answers one signing request; a second one fails the job as crashed', async () => {

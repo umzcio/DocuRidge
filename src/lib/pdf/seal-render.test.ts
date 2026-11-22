@@ -485,6 +485,8 @@ describe('renderSealedEnvelope', () => {
       // A required DATE stored empty before the commit dated every one: as
       // that envelope would have been sealed then, with the seal's date.
       at(7, '', { required: true }),
+      // The box the conditions read, ticked: rows 4 and 6 are shown.
+      { ...at(8, 'true'), id: 'cb', type: 'CHECKBOX' },
     ];
     const today = new Date().toISOString().slice(0, 10);
     const bytes = await renderSealedEnvelope(input([{ bytes: await canonical(await blank.save()), fields }]), signer());
@@ -783,5 +785,69 @@ describe('runSealJob (the worker handler)', () => {
 
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toMatch(/signed manifest/);
+  });
+});
+
+describe('SECURITY: the seal draws nothing for a field its condition hid', () => {
+  const stamp = solidPng(200, 0, 0, 8).toString('base64');
+  const drawing = `data:image/png;base64,${solidPng(0, 200, 0, 8).toString('base64')}`;
+  const box = (checked: boolean) => ({ ...field('CHECKBOX', 1, checked ? 'true' : null), id: 'cb', y: 0.8 });
+  const cases: Array<[string, string | null, Record<string, unknown>]> = [
+    ['SIGNATURE', null, {}],
+    ['INITIALS', null, {}],
+    ['NAME', 'Alice Signer', {}],
+    ['EMAIL', 'alice@example.com', {}],
+    ['NOTE', null, { noteText: 'Sender note' }],
+    ['LINE', null, {}],
+    ['STAMP', null, { stampImageBase64: stamp, stampMimeType: 'image/png' }],
+    ['TEXT', 'Typed value', {}],
+    ['DRAWING', drawing, {}],
+    ['CHECKBOX', 'true', {}],
+    ['DATE', '2026-11-22', {}],
+  ];
+
+  /** Page 1's drawing operators and the sealed file's image objects. */
+  async function rendered(fields: SealRenderInput['items'][number]['fields'], extra: Partial<SealRenderInput> = {}) {
+    const blank = await PDFDocument.create();
+    blank.addPage([612, 792]);
+    const bytes = await renderSealedEnvelope(input([{ bytes: await canonical(await blank.save()), fields }], extra), signer());
+    const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise;
+    const ops = await pdf.getPage(1).then((page) => page.getOperatorList()).then((list) => [...list.fnArray]);
+    await pdf.destroy();
+    const sealed = await PDFDocument.load(bytes);
+    const images = sealed.context.enumerateIndirectObjects()
+      .filter(([, obj]) => obj instanceof PDFRawStream && obj.dict.get(PDFName.of('Subtype'))?.toString() === '/Image').length;
+    return { ops, images };
+  }
+  const conditioned = (type: string, value: string | null, meta: Record<string, unknown>, equals = 'true') =>
+    ({ ...field(type, 1, value), id: 'dep', meta: { ...meta, condition: { whenFieldId: 'cb', equals } } });
+
+  it.each(cases)('draws no %s whose condition was unmet, and embeds no image for it', async (type, value, meta) => {
+    const without = await rendered([box(false)]);
+    const hidden = await rendered([box(false), conditioned(type, value, meta)]);
+    expect(hidden.ops).toEqual(without.ops);
+    expect(hidden.images).toBe(0);
+  });
+
+  it.each(cases)('draws a %s whose condition was met, as before', async (type, value, meta) => {
+    const without = await rendered([box(true)]);
+    const shown = await rendered([box(true), conditioned(type, value, meta)]);
+    expect(shown.ops.length).toBeGreaterThan(without.ops.length);
+  });
+
+  it('draws a field conditioned on "Unchecked" when the box was left unticked, and not when ticked', async () => {
+    const dep = conditioned('NAME', null, {}, 'false');
+    expect((await rendered([box(false), dep])).ops.length).toBeGreaterThan((await rendered([box(false)])).ops.length);
+    expect((await rendered([box(true), dep])).ops).toEqual((await rendered([box(true)])).ops);
+  });
+
+  it('keeps the rule a signer who signed before it was shown their fields under', async () => {
+    // That signing page met "Unchecked" with nothing, so the field was never shown.
+    const legacy = (extra: Record<string, unknown>) => ({
+      recipients: [{ ...input([]).recipients[0]!, ...extra }],
+    });
+    const dep = conditioned('SIGNATURE', null, {}, 'false');
+    expect((await rendered([box(false), dep], legacy({ legacyVisibility: true }))).images).toBe(0);
+    expect((await rendered([box(false), dep], legacy({}))).images).toBe(1);
   });
 });

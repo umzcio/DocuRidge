@@ -1,0 +1,379 @@
+/**
+ * Which fields are shown, and what value each field gives the conditions and
+ * formulas that name it. One computation, run by the signing page (what the
+ * signer is shown and asked for), by `completeRecipientSigning` (what is
+ * enforced and stored), by routing (who is skipped) and by the seal (what
+ * is drawn: a hidden field draws nothing), so none of them can disagree.
+ * The seal works it out again from the stored rows, which give the same
+ * answer the signing did: a hidden field's value was never stored, and
+ * every value a rule may read was settled before the dependent signed.
+ *
+ * Only values the server itself settles or stores decide anything:
+ *
+ *  - A hidden field gives every condition and formula that names it an
+ *    empty value, whatever it held or was posted with.
+ *  - NAME and EMAIL give their recipient's name and email, as the seal draws
+ *    them. FORMULA gives what its formula works out to from these same
+ *    values: never a posted or stored number, its own or another formula's.
+ *  - Types that hold nothing a rule can compare (VALUELESS_FIELD_TYPES) give
+ *    an empty value, whatever was posted for them.
+ *  - Another recipient's field counts only once its value is settled for
+ *    good when the dependent's recipient signs (`sourceCounts`): the
+ *    dependent's own recipient, a recipient who never signs (CC, VIEWER),
+ *    or, in a sequential envelope, a signer whose turn comes strictly
+ *    before. Anything else gives an empty value, so a field's visibility
+ *    cannot depend on who happened to sign first.
+ *  - A field caught in a loop of references (a formula naming itself, two
+ *    conditions naming each other) gives an empty value and, if it has a
+ *    condition, is hidden: a fixed answer rather than one that depends on
+ *    the order fields are looked at.
+ *  - A CHECKBOX is checked ('true') or not (empty or missing). A condition
+ *    on one is met by "Checked" (`equals: 'true'`) when it is checked and by
+ *    "Unchecked" (`'false'`, or the empty string older builders stored) when
+ *    it is not; any other `equals` is refused on save and never met.
+ *
+ * Recipients who signed before these rules (`legacy`, told apart by the
+ * marker their `recipient.signed` event lacks: FIELD_VISIBILITY_VERSION)
+ * keep, at the seal and wherever their fields are read later, the rule the
+ * signing page showed them their fields under: a field is shown when the
+ * stored value of its source, one of their own fields, equals the
+ * condition's `equals` exactly (that page held no other recipient's
+ * values, so a source of another recipient read as empty). The values a
+ * page posts for its own shown fields are what was stored, so this is what
+ * they were shown: a field they were not shown is not drawn, and one they
+ * filled is not dropped. (The server then compared other recipients' stored
+ * values where the page did not; a field it held shown that the page hid
+ * was never filled, and is not drawn.)
+ *
+ * Pure and dependency-light (the formula evaluator only): the signing page
+ * imports it.
+ */
+import { evaluateFormula, formatFormulaValue } from '../formula/eval';
+
+/**
+ * Field types whose value is not one a signer gives and a rule could
+ * compare: marks kept apart from field values (SIGNATURE, INITIALS), a file
+ * (ATTACHMENT), an image (DRAWING), the sender's own annotations (NOTE,
+ * LINE, STAMP) and the decline shortcut, which is never submitted. A
+ * condition or formula reference to one is refused when an envelope is
+ * saved or sent (fields/rules.ts); one already stored reads as empty.
+ */
+/**
+ * The rules a signing was checked under, recorded in its `recipient.signed`
+ * event (`visibility`). A signing without it was checked under the earlier
+ * rule (`legacy` above).
+ */
+export const FIELD_VISIBILITY_VERSION = 1;
+
+export const VALUELESS_FIELD_TYPES: ReadonlySet<string> = new Set([
+  'SIGNATURE', 'INITIALS', 'ATTACHMENT', 'DRAWING', 'NOTE', 'LINE', 'STAMP', 'DECLINE',
+]);
+
+/** Recipients who act in turn; the others (CC, VIEWER) never sign, so their fields never change after sending. */
+const SIGNING_ROLES: ReadonlySet<string> = new Set(['SIGNER', 'APPROVER', 'WITNESS', 'IN_PERSON_SIGNER']);
+
+export interface FieldCondition {
+  whenFieldId: string;
+  equals: string;
+}
+
+/** A field as these rules read it. `value` is what the server stores (or, while signing, has settled) for it. */
+export interface RuleField {
+  id: string;
+  type: string;
+  recipientId: string;
+  meta?: unknown;
+  value?: string | null;
+}
+
+/** A recipient as these rules read it. A missing role counts as a signer. */
+export interface RuleRecipient {
+  id: string;
+  name?: string;
+  email?: string;
+  recipientRole?: string;
+  signingOrder?: number;
+  /** Signed before these rules: their fields keep the rule they were shown them under (module comment). */
+  legacy?: boolean;
+}
+
+/** The recipients of these events who signed without the FIELD_VISIBILITY_VERSION marker. */
+export function legacySignerIds(
+  signed: Iterable<{ id: string; signingStatus?: string }>,
+  events: Iterable<{ type: string; actorRecipientId?: string | null; data?: unknown }>,
+): Set<string> {
+  const current = new Set<string>();
+  for (const e of events) {
+    if (e.type !== 'recipient.signed' || !e.actorRecipientId) continue;
+    const marker = e.data && typeof e.data === 'object' ? (e.data as { visibility?: unknown }).visibility : undefined;
+    if (marker === FIELD_VISIBILITY_VERSION) current.add(e.actorRecipientId);
+  }
+  const legacy = new Set<string>();
+  for (const r of signed) if (r.signingStatus === 'SIGNED' && !current.has(r.id)) legacy.add(r.id);
+  return legacy;
+}
+
+/** A field's condition, if its meta holds a well-formed one. */
+export function fieldCondition(meta: unknown): FieldCondition | undefined {
+  if (!meta || typeof meta !== 'object') return undefined;
+  const c = (meta as { condition?: unknown }).condition;
+  if (!c || typeof c !== 'object') return undefined;
+  const { whenFieldId, equals } = c as { whenFieldId?: unknown; equals?: unknown };
+  if (typeof whenFieldId !== 'string') return undefined;
+  return { whenFieldId, equals: typeof equals === 'string' ? equals : '' };
+}
+
+/** A FORMULA field's expression, if it has one. */
+export function fieldFormula(field: { type: string; meta?: unknown }): string | undefined {
+  if (field.type !== 'FORMULA' || !field.meta || typeof field.meta !== 'object') return undefined;
+  const f = (field.meta as { formula?: unknown }).formula;
+  return typeof f === 'string' && f ? f : undefined;
+}
+
+/** The field ids a formula names, as the evaluator reads them (`{ref}`, trimmed). */
+export function formulaRefs(formula: string): string[] {
+  const refs: string[] = [];
+  for (const m of formula.matchAll(/\{([^}]*)\}/g)) {
+    const ref = m[1]!.trim();
+    if (ref) refs.push(ref);
+  }
+  return refs;
+}
+
+/** Whether a source's value meets a condition's `equals` (a CHECKBOX as the module comment says). */
+export function conditionMet(sourceType: string | undefined, value: string, equals: string): boolean {
+  if (sourceType === 'CHECKBOX') {
+    const checked = value === 'true';
+    if (equals === 'true') return checked;
+    if (equals === 'false' || equals === '') return !checked;
+    return false;
+  }
+  return value === equals;
+}
+
+/** The `equals` values a condition on a CHECKBOX may hold: "Checked", "Unchecked", and the empty "Unchecked" of older builders. */
+export const CHECKBOX_CONDITION_VALUES: ReadonlySet<string> = new Set(['true', 'false', '']);
+
+/** Whether a recipient of this role acts in turn (a missing role counts as a signer). */
+export function isSigningRole(role: string | undefined): boolean {
+  return role === undefined || SIGNING_ROLES.has(role);
+}
+
+function rank(r: RuleRecipient, routingMode: string): number {
+  if (!isSigningRole(r.recipientRole)) return 0;
+  return routingMode === 'PARALLEL' ? 1 : 1 + (r.signingOrder ?? 0);
+}
+
+/**
+ * Whether a field of `source`'s recipient is settled for good by the time
+ * `dependent`'s recipient signs, so a rule of the dependent may read it: the
+ * same recipient, a recipient who never signs, or a signer whose turn comes
+ * strictly before in a sequential envelope (the signing page refuses a
+ * signer while one of those is still pending).
+ */
+export function sourceCounts(
+  source: RuleRecipient | undefined,
+  dependent: RuleRecipient | undefined,
+  routingMode: string,
+): boolean {
+  if (!source || !dependent) return false;
+  if (source.id === dependent.id) return true;
+  return rank(source, routingMode) < rank(dependent, routingMode);
+}
+
+/**
+ * What the rules of one recipient's fields read from fields not among those
+ * handed to `resolveFieldStates` (other recipients' fields, which the
+ * signing page does not hold), worked out by the server from what it
+ * stores: `met`, keyed by dependent field id, whether a condition naming
+ * such a field is met; `values`, keyed by source field id, the value a
+ * formula reads from it.
+ */
+export interface OutsideSources {
+  met?: Readonly<Record<string, boolean>>;
+  values?: Readonly<Record<string, string>>;
+}
+
+export interface FieldStates {
+  /** Whether the field is shown to its recipient (unknown ids: true). */
+  isVisible(fieldId: string): boolean;
+  /** The value the field gives a condition or formula naming it ('' for unknown ids). */
+  valueOf(fieldId: string): string;
+}
+
+/**
+ * Resolve visibility and rule values for `fields` (module comment). Every
+ * field's result is fixed by the rows alone, whatever order they come in.
+ */
+export function resolveFieldStates(args: {
+  fields: readonly RuleField[];
+  recipients: readonly RuleRecipient[];
+  routingMode: string;
+  outside?: OutsideSources;
+}): FieldStates {
+  const { routingMode, outside } = args;
+  const byId = new Map<string, RuleField>();
+  for (const f of args.fields) byId.set(f.id, f);
+  const recipientById = new Map<string, RuleRecipient>();
+  for (const r of args.recipients) recipientById.set(r.id, r);
+
+  const counts = (source: RuleField, dependent: RuleField) =>
+    sourceCounts(recipientById.get(source.recipientId), recipientById.get(dependent.recipientId), routingMode);
+
+  // The references each field's result rests on, among `fields`: the
+  // condition's source and a formula's refs, where they count.
+  const isLegacy = (f: RuleField) => recipientById.get(f.recipientId)?.legacy === true;
+  // The earlier rule: a source of the field's own recipient by its stored
+  // value, any other as empty, compared exactly.
+  const legacyVisible = (f: RuleField, cond: FieldCondition): boolean => {
+    const src = byId.get(cond.whenFieldId);
+    const raw = src && src.recipientId === f.recipientId ? src.value ?? '' : '';
+    return raw === cond.equals;
+  };
+
+  const edges = new Map<string, string[]>();
+  for (const f of byId.values()) {
+    const out: string[] = [];
+    const cond = isLegacy(f) ? undefined : fieldCondition(f.meta);
+    if (cond) {
+      const src = byId.get(cond.whenFieldId);
+      if (src && counts(src, f)) out.push(src.id);
+    }
+    const formula = fieldFormula(f);
+    if (formula) {
+      for (const ref of formulaRefs(formula)) {
+        const src = byId.get(ref);
+        if (src && counts(src, f)) out.push(src.id);
+      }
+    }
+    edges.set(f.id, out);
+  }
+  const { looped, order } = referenceOrder(edges);
+
+  const visible = new Map<string, boolean>();
+  const values = new Map<string, string>();
+
+  const sourceValue = (srcId: string, dependent: RuleField): { type: string | undefined; value: string } => {
+    const src = byId.get(srcId);
+    if (src) return { type: src.type, value: counts(src, dependent) ? valueOf(src) : '' };
+    return { type: undefined, value: ownEntry(outside?.values, srcId) ?? '' };
+  };
+
+  function isVisible(f: RuleField): boolean {
+    const known = visible.get(f.id);
+    if (known !== undefined) return known;
+    let result = true;
+    const cond = fieldCondition(f.meta);
+    if (cond) {
+      if (isLegacy(f)) {
+        result = legacyVisible(f, cond);
+      } else if (looped.has(f.id)) {
+        result = false;
+      } else if (byId.has(cond.whenFieldId)) {
+        const src = sourceValue(cond.whenFieldId, f);
+        result = conditionMet(src.type, src.value, cond.equals);
+      } else {
+        result = ownEntry(outside?.met, f.id) ?? conditionMet(undefined, '', cond.equals);
+      }
+    }
+    visible.set(f.id, result);
+    return result;
+  }
+
+  function valueOf(f: RuleField): string {
+    const known = values.get(f.id);
+    if (known !== undefined) return known;
+    let result = '';
+    if (isVisible(f)) {
+      if (f.type === 'NAME') result = recipientById.get(f.recipientId)?.name ?? '';
+      else if (f.type === 'EMAIL') result = recipientById.get(f.recipientId)?.email ?? '';
+      else if (f.type === 'FORMULA') {
+        const formula = fieldFormula(f);
+        if (formula && !looped.has(f.id)) {
+          const refs: Record<string, string> = Object.create(null);
+          for (const ref of formulaRefs(formula)) refs[ref] = sourceValue(ref, f).value;
+          const r = evaluateFormula(formula, refs);
+          result = r.ok ? formatFormulaValue(r.value) : '';
+        }
+      } else if (!VALUELESS_FIELD_TYPES.has(f.type)) {
+        result = f.value ?? '';
+      }
+    }
+    values.set(f.id, result);
+    return result;
+  }
+
+  // Every field after the ones it rests on, so the memoised lookups above
+  // never recurse more than a step (a chain can be thousands of fields long).
+  for (const id of order) valueOf(byId.get(id)!);
+
+  return {
+    isVisible: (id) => {
+      const f = byId.get(id);
+      return f ? isVisible(f) : true;
+    },
+    valueOf: (id) => {
+      const f = byId.get(id);
+      return f ? valueOf(f) : '';
+    },
+  };
+}
+
+/** `record[key]` if the record holds it itself (a ref may be spelled `constructor`). */
+function ownEntry<T>(record: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
+  return record && Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
+/**
+ * `looped`: the fields that can reach themselves by following `edges`.
+ * `order`: every field, each after all those it reaches. Tarjan's strongly
+ * connected components, which come out in that order; iterative, since an
+ * envelope holds up to thousands of fields.
+ */
+export function referenceOrder(edges: ReadonlyMap<string, readonly string[]>): { looped: Set<string>; order: string[] } {
+  const index = new Map<string, number>();
+  const low = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const looped = new Set<string>();
+  const order: string[] = [];
+  let next = 0;
+  for (const root of edges.keys()) {
+    if (index.has(root)) continue;
+    const work: Array<{ id: string; i: number }> = [{ id: root, i: 0 }];
+    index.set(root, next); low.set(root, next); next++;
+    stack.push(root); onStack.add(root);
+    while (work.length > 0) {
+      const frame = work[work.length - 1]!;
+      const out = edges.get(frame.id) ?? [];
+      if (frame.i < out.length) {
+        const to = out[frame.i++]!;
+        if (to === frame.id) looped.add(to);
+        if (!edges.has(to)) continue;
+        if (!index.has(to)) {
+          index.set(to, next); low.set(to, next); next++;
+          stack.push(to); onStack.add(to);
+          work.push({ id: to, i: 0 });
+        } else if (onStack.has(to)) {
+          low.set(frame.id, Math.min(low.get(frame.id)!, index.get(to)!));
+        }
+        continue;
+      }
+      work.pop();
+      const parent = work[work.length - 1];
+      if (parent) low.set(parent.id, Math.min(low.get(parent.id)!, low.get(frame.id)!));
+      if (low.get(frame.id) === index.get(frame.id)) {
+        const component: string[] = [];
+        let id: string;
+        do {
+          id = stack.pop()!;
+          onStack.delete(id);
+          component.push(id);
+          order.push(id);
+        } while (id !== frame.id);
+        if (component.length > 1) for (const c of component) looped.add(c);
+      }
+    }
+  }
+  return { looped, order };
+}

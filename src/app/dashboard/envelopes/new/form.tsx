@@ -22,6 +22,7 @@ import dynamic from 'next/dynamic';
 import { remapFieldsForPages, type PdfPageEdit } from '@/lib/pdf/page-edits';
 import { filterDuplicateSuggestions } from '@/lib/ai/field-suggestions';
 import { assertSafePageDeletion, uniqueFieldLabels } from '@/lib/pdf/preparation-fields';
+import { VALUELESS_FIELD_TYPES, sourceCounts } from '@/lib/fields/visibility';
 import type { ReviewedSuggestion } from '@/components/pdf/field-suggestions-dialog';
 const PdfEditor = dynamic(() => import('@/components/pdf/pdf-editor').then(m => m.PdfEditor), { ssr: false });
 const FieldSuggestionsDialog = dynamic(() => import('@/components/pdf/field-suggestions-dialog').then(m => m.FieldSuggestionsDialog), { ssr: false });
@@ -185,7 +186,8 @@ interface FieldDef {
   stampMimeType?: string;
   /**
    * Show this field only when the value of `whenFieldId` equals `equals`.
-   * For CHECKBOX sources, `equals` is the literal "true" / "false". For
+   * For CHECKBOX sources, `equals` is "true" (checked) or "false" (left
+   * unchecked; fields/visibility.ts). For
    * DROPDOWN / RADIO sources, `equals` is one of the source's options.
    * When the condition is unmet, the field is hidden from the recipient
    * (no checklist row, no overlay) and skipped by the required-check.
@@ -922,6 +924,7 @@ function PreparePhase(props: {
           selectedField={selectedField}
           recipients={props.recipients}
           allFields={props.fields}
+          routingMode={props.routingMode}
           armedType={props.armedType}
           activeRecipientId={props.activeRecipientId}
           onToggleRequired={props.onToggleRequired}
@@ -1825,6 +1828,8 @@ function RightRail(props: {
   recipients: RecipientDef[];
   /** Full field set — needed so the conditional-logic picker can list other fields as possible sources. */
   allFields: FieldDef[];
+  /** Who signs before whom decides which other fields a condition or formula may read. */
+  routingMode: 'SEQUENTIAL' | 'PARALLEL';
   armedType: FieldType | null;
   activeRecipientId: string | null;
   onToggleRequired: (id: string) => void;
@@ -1889,6 +1894,7 @@ function RightRail(props: {
               field={f}
               allFields={props.allFields}
               recipients={props.recipients}
+              routingMode={props.routingMode}
               onUpdate={(patch) => props.onUpdateField(f.id, patch)}
             />
           )}
@@ -2021,6 +2027,7 @@ function RightRail(props: {
             field={f}
             allFields={props.allFields}
             recipients={props.recipients}
+            routingMode={props.routingMode}
             onUpdateField={props.onUpdateField}
           />
 
@@ -2171,15 +2178,17 @@ function StampSection({
  * stored expression resolves correctly at signing time.
  */
 function FormulaSection({
-  field, allFields, recipients, onUpdate,
+  field, allFields, recipients, routingMode, onUpdate,
 }: {
   field: FieldDef;
   allFields: FieldDef[];
   recipients: RecipientDef[];
+  routingMode: 'SEQUENTIAL' | 'PARALLEL';
   onUpdate: (patch: Partial<FieldDef>) => void;
 }) {
   const refCandidates = allFields.filter(
-    (f) => f.id !== field.id && (f.type === 'NUMBER' || f.type === 'TEXT'),
+    (f) => f.id !== field.id && (f.type === 'NUMBER' || f.type === 'TEXT')
+      && canReadField(f, field, recipients, routingMode),
   );
   const formula = field.formula ?? '';
 
@@ -2245,9 +2254,7 @@ function RecipientRoutingEditor({
   onUpdate: (patch: Partial<RecipientDef>) => void;
 }) {
   const cond = recipient.condition;
-  const candidates = earlierFields.filter(
-    (f) => f.type !== 'SIGNATURE' && f.type !== 'INITIALS',
-  );
+  const candidates = earlierFields.filter((f) => !VALUELESS_FIELD_TYPES.has(f.type));
   const source = cond ? candidates.find((c) => c.id === cond.whenFieldId) : null;
   // Auto-expand if a rule already exists, so editing an existing envelope
   // doesn't hide the configured rule behind the disclosure.
@@ -2258,7 +2265,7 @@ function RecipientRoutingEditor({
       onUpdate({ condition: undefined });
       return;
     }
-    onUpdate({ condition: { whenFieldId: id, equals: cond?.equals ?? '' } });
+    onUpdate({ condition: { whenFieldId: id, equals: equalsForSource(candidates.find((c) => c.id === id), cond?.equals) } });
   }
   function setEquals(v: string) {
     if (!cond) return;
@@ -2339,21 +2346,42 @@ function RecipientRoutingEditor({
 }
 
 /**
- * Per-field "show only when X equals Y" conditional logic. Lists every
- * other placed field as a possible source. The value picker adapts to the
- * source type (CHECKBOX → checked/unchecked; DROPDOWN/RADIO → option select;
- * everything else → free text).
+ * Whether a condition or formula of `dependent` may read `source`: a type
+ * that holds a value, of a recipient whose value is settled when
+ * `dependent`'s recipient signs (fields/visibility.ts). The server refuses
+ * any other on save (fields/rules.ts); this only keeps it out of the pickers.
+ */
+function canReadField(
+  source: FieldDef,
+  dependent: FieldDef,
+  recipients: RecipientDef[],
+  routingMode: 'SEQUENTIAL' | 'PARALLEL',
+): boolean {
+  if (VALUELESS_FIELD_TYPES.has(source.type)) return false;
+  const asRule = (clientId: string) => {
+    const i = recipients.findIndex((r) => r.clientId === clientId);
+    return i < 0 ? undefined : { id: clientId, recipientRole: recipients[i]!.role, signingOrder: i + 1 };
+  };
+  return sourceCounts(asRule(source.recipientClientId), asRule(dependent.recipientClientId), routingMode);
+}
+
+/**
+ * Per-field "show only when X equals Y" conditional logic. Lists the other
+ * placed fields this one may read (`canReadField`) as possible sources. The
+ * value picker adapts to the source type (CHECKBOX → checked/unchecked;
+ * DROPDOWN/RADIO → option select; everything else → free text).
  */
 function ConditionalLogicSection({
-  field, allFields, recipients, onUpdateField,
+  field, allFields, recipients, routingMode, onUpdateField,
 }: {
   field: FieldDef;
   allFields: FieldDef[];
   recipients: RecipientDef[];
+  routingMode: 'SEQUENTIAL' | 'PARALLEL';
   onUpdateField: (id: string, patch: Partial<FieldDef>) => void;
 }) {
   const candidates = allFields.filter(
-    (f) => f.id !== field.id && f.type !== 'SIGNATURE' && f.type !== 'INITIALS',
+    (f) => f.id !== field.id && canReadField(f, field, recipients, routingMode),
   );
   const cond = field.condition;
   const source = cond ? candidates.find((c) => c.id === cond.whenFieldId) : null;
@@ -2365,7 +2393,7 @@ function ConditionalLogicSection({
       return;
     }
     onUpdateField(field.id, {
-      condition: { whenFieldId: srcId, equals: cond?.equals ?? '' },
+      condition: { whenFieldId: srcId, equals: equalsForSource(candidates.find((c) => c.id === srcId), cond?.equals) },
     });
   }
   function setEquals(v: string) {
@@ -2421,6 +2449,16 @@ function ConditionalLogicSection({
   );
 }
 
+/**
+ * The trigger to keep when a condition's source changes: a checkbox is met
+ * only by "Checked" or "Unchecked" (fields/visibility.ts), so any other
+ * value becomes "Unchecked" rather than a rule no box could meet.
+ */
+function equalsForSource(source: FieldDef | undefined, current: string | undefined): string {
+  if (source?.type === 'CHECKBOX') return current === 'true' ? 'true' : 'false';
+  return current ?? '';
+}
+
 function equalsHint(source: FieldDef): string {
   switch (source.type) {
     case 'CHECKBOX':  return 'Checked or unchecked.';
@@ -2434,13 +2472,14 @@ function ConditionEqualsControl({
   source, value, onChange,
 }: { source: FieldDef; value: string; onChange: (v: string) => void }) {
   if (source.type === 'CHECKBOX') {
+    // "Unchecked" is met by a box left unticked: stored as 'false', and the
+    // empty value older builders stored reads the same way.
     return (
       <Select
-        value={value}
+        value={value === 'true' ? 'true' : 'false'}
         onChange={onChange}
         ariaLabel="Match value"
         options={[
-          { value: '',      label: '— Choose —' },
           { value: 'true',  label: 'Checked' },
           { value: 'false', label: 'Unchecked' },
         ]}
