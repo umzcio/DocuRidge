@@ -23,7 +23,7 @@ services:
     # Bounds the app plus its PDF worker children. Each job needs more than its
     # V8 heap (decoded streams, input and output buffers, the app's copies):
     # see "Memory" under the PDF worker settings in .env.example.
-    mem_limit: 4g
+    mem_limit: 6g
     env_file: .env
     extra_hosts:
       - "host.docker.internal:host-gateway"

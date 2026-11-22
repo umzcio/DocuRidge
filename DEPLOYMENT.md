@@ -735,9 +735,9 @@ guarantee and its limits. What an operator notices:
   holds after the job (reserved at `PDF_MAX_SEAL_BYTES` before it starts, as
   for every upload); the child's memory is bounded by the slots
   (`PDF_WORKER_CONCURRENCY`) and these caps. Two flatten jobs at their worst
-  and a full resident budget come to about 4 GiB with the app, which is
-  docker-compose.yml's `mem_limit`: raise it, or lower `PDF_FLATTEN_WASM_MB`,
-  before raising the concurrency. Flatten jobs are `prepare` work under the
+  and a full resident budget come to about 4 GiB with the app, inside
+  docker-compose.yml's `mem_limit` of 6g (raised from 4g for this release): raise
+  it, or lower `PDF_FLATTEN_WASM_MB`, before raising the concurrency. Flatten jobs are `prepare` work under the
   per-organisation shares of the worker slots and the resident budget; the
   version 6 copy a seal makes of a row with none runs as the seal's own work.
   The upload job's time limit (`PDF_JOB_TIMEOUT_UPLOAD_MS`, unchanged at
