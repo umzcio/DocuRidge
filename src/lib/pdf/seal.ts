@@ -262,12 +262,17 @@ async function canonicalSealSource(
     // A copy an earlier version wrote that this version's checks refuse:
     // permanent, and the sender is told which document and what to do.
     if (err instanceof CanonicalCopyFaultError) throw new CanonicalCopyFaultSealError(item.title, err.fault);
+    // What is stored was judged: the canonicalizer's refusal of the document,
+    // or a copy that is not the bytes its row names.
     if (err instanceof CanonicalIntegrityError) {
       log.error({ documentFileId: item.documentFileId }, 'canonical copy does not match its record');
+      throw new CanonicalSealSourceError(item.title, 'judged');
     }
-    if (err instanceof CanonicalRefusedError || err instanceof CanonicalUnavailableError) {
-      throw new CanonicalSealSourceError(item.title);
-    }
+    if (err instanceof CanonicalRefusedError) throw new CanonicalSealSourceError(item.title, 'judged');
+    // Nothing was judged: the copy could not be read, or made and written,
+    // this time (a missing or unreadable file, an I/O error, a full disk).
+    // A retry once the fault has cleared can succeed, so it must stay on offer.
+    if (err instanceof CanonicalUnavailableError) throw new CanonicalSealSourceError(item.title, 'unavailable');
     if (err instanceof QpdfMissingError) throw new PdfWorkerError('unavailable');
     throw err;
   }

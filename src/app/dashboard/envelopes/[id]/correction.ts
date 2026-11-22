@@ -38,32 +38,43 @@ export function needsSealRetry(env: {
 }
 
 /**
- * What the sender of an envelope whose seal is missing can do about it,
- * from the last `envelope.seal_failed` event's data (null when there is
- * none: a crash mid-seal leaves no event).
+ * What can be done about an envelope whose seal is missing, from the last
+ * `envelope.seal_failed` event's data (null when there is none: a crash
+ * mid-seal leaves no event) and who is looking.
  *
- * `retry`: whether sealing again can succeed. It cannot when the cause is in
- * what the envelope stores, which never changes: a document or stored copy
- * the seal refuses (`structure`, `copy_check`) or a stored image it cannot
- * draw (`seal_image_unreadable`). The page then offers no "Retry sealing"
- * (it used to say that retrying would not help, right above the button) and
- * shows `advice`: the actions that do recover, by status. A completed
- * envelope cannot be voided, so the only way on is a clone.
+ * The event says what kind of cause it was (`verdict`, written where the
+ * failure is recorded: lifecycle.ts `sealFailureData`); nothing is guessed
+ * here from its reason. Only `verdict: 'stored'` takes the retry away: what
+ * the envelope stores was judged and refused, so the same seal fails the
+ * same way. Anything else, an event from before the field existed and a
+ * cause this page has never heard of included, keeps "Retry sealing": a
+ * busy worker, a file that could not be read this time, a full disk.
+ *
+ * For a stored verdict the sender gets the actions that do recover, by
+ * status (a completed envelope cannot be voided, so the way on is a clone),
+ * and no retry button. An administrator keeps the button: a verdict of this
+ * version's rules can change with an upgrade, and storage can be repaired.
  */
 export function sealRecovery(
   status: string,
   lastFailure: unknown,
-): { retry: true } | { retry: false; advice: string } {
-  const data = (typeof lastFailure === 'object' && lastFailure !== null ? lastFailure : {}) as { reason?: unknown; limit?: unknown };
-  const permanent = data.reason === 'structure' || data.reason === 'copy_check' || data.limit === 'seal_image_unreadable';
-  if (!permanent) return { retry: true };
-  return {
-    retry: false,
-    advice:
-      status === 'COMPLETED'
-        ? 'Sealing again cannot fix this, and a completed envelope cannot be voided. Use Clone to make a copy of this envelope and collect the signatures again on it.'
-        : 'Sealing again cannot fix this. Void this envelope, then use Clone to send a copy of it.',
-  };
+  isAdmin = false,
+): { retry: boolean; advice?: string } {
+  const data = (typeof lastFailure === 'object' && lastFailure !== null ? lastFailure : {}) as { verdict?: unknown };
+  if (data.verdict !== 'stored') return { retry: true };
+  const recover =
+    status === 'COMPLETED'
+      ? 'A completed envelope cannot be voided: use Clone to make a copy of this envelope and collect the signatures again on it.'
+      : 'Void this envelope, then use Clone to send a copy of it.';
+  return isAdmin
+    ? {
+        retry: true,
+        advice: `Sealing again will fail the same way unless DocuRidge has been upgraded or its storage repaired since. Otherwise: ${recover}`,
+      }
+    : {
+        retry: false,
+        advice: `Sealing again cannot fix this as things are. ${recover} If you think the stored file is sound, ask your administrator, who can retry after an upgrade.`,
+      };
 }
 
 /**

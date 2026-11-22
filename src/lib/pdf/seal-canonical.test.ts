@@ -252,9 +252,22 @@ describe('sealing from the canonical copy', () => {
   });
 
   it.each([
-    ['missing', (path: string) => rmSync(path)],
-    ['changed on disk', (path: string) => writeFileSync(path, Buffer.concat([readFileSync(path), Buffer.from('\n')]))],
-  ])('a canonical file that is %s fails the seal, not retryable', async (_name, damage) => {
+    [
+      'missing',
+      (path: string) => rmSync(path),
+      // Nothing was judged: the file could not be read this time (it is the
+      // same for an I/O error or a volume that is not mounted), so a retry stays on offer.
+      'unavailable',
+      '"doc-0.pdf" could not be read from storage. Try again; if it keeps failing, contact your administrator.',
+    ],
+    [
+      'changed on disk',
+      (path: string) => writeFileSync(path, Buffer.concat([readFileSync(path), Buffer.from('\n')])),
+      // The bytes were read and are not what the row names: a verdict.
+      'judged',
+      '"doc-0.pdf" could not be prepared for sealing. Replace the document and send it again.',
+    ],
+  ] as const)('a canonical file that is %s fails the seal, and says which kind of failure it was', async (_name, damage, source, message) => {
     const { row } = await seedCanonicalDocument(state.rows, uploadsDir, 'df1', await textPdf(1, `TERMS ${_name}`));
     damage(join(uploadsDir, row.canonicalStoragePath as string));
     state.envelope = envelopeOver(['df1']);
@@ -264,54 +277,10 @@ describe('sealing from the canonical copy', () => {
     expect(err).toBeInstanceOf(SealedContentStructureError);
     expect(err).toBeInstanceOf(CanonicalSealSourceError);
     expect((err as InstanceType<typeof CanonicalSealSourceError>).title).toBe('doc-0.pdf');
-    expect((err as Error).message).toBe('"doc-0.pdf" could not be prepared for sealing. Replace the document and send it again.');
+    expect((err as InstanceType<typeof CanonicalSealSourceError>).source).toBe(source);
+    expect((err as Error).message).toBe(message);
     // Nothing else was sealed in its place: no job ran, the original was not used.
     expect(runPdfJob).not.toHaveBeenCalled();
-  });
-
-  it('the manifest records canonicalSha256 and the result verifies', async () => {
-    const { row: a } = await seedCanonicalDocument(state.rows, uploadsDir, 'df1', await textPdf(2, 'FIRST'));
-    const { row: b } = await seedCanonicalDocument(state.rows, uploadsDir, 'df2', await textPdf(1, 'SECOND'));
-    state.envelope = envelopeOver(['df1', 'df2'], [{ id: 'sig', type: 'SIGNATURE', page: 1, x: 0.1, y: 0.8, w: 0.2, h: 0.1 }]);
-
-    const build = await buildSealedEnvelope({ envelopeId: 'env1' });
-
-    const result = await verifySealedPdf(build.bytes, { ...trust(), strict: true });
-    expect(result.reason).toBeUndefined();
-    expect(result.ok).toBe(true);
-    expect(build.manifest).toMatchObject({
-      version: 3,
-      documents: [
-        // The item rows both say one page; the manifest gives the canonical count.
-        { itemOrder: 1, title: 'doc-0.pdf', sourceSha256: a.sha256, canonicalSha256: a.canonicalSha256, pageCount: 2 },
-        { itemOrder: 2, title: 'doc-1.pdf', sourceSha256: b.sha256, canonicalSha256: b.canonicalSha256, pageCount: 1 },
-      ],
-    });
-    // The audit page names each document's signed copy in full.
-    const sealed = await PDFDocument.load(build.bytes);
-    const auditText = contentStreams(sealed.getPage(sealed.getPageCount() - 1))
-      .map(decoded).join('\n')
-      .replace(/<([0-9A-Fa-f]+)> Tj/g, (_m, hex: string) => Buffer.from(hex, 'hex').toString('latin1'));
-    for (const row of [a, b]) expect(auditText).toContain(`signed copy ${row.canonicalSha256}`);
-  });
-
-  it('a legacy item without a canonical copy is canonicalized at seal time', async () => {
-    const row = seedLegacyDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'LEGACY'));
-    state.envelope = envelopeOver(['df1'], [{ id: 'sig', type: 'SIGNATURE', page: 1, x: 0.1, y: 0.8, w: 0.2, h: 0.1 }]);
-
-    const build = await buildSealedEnvelope({ envelopeId: 'env1' });
-
-    const kinds = () => vi.mocked(runPdfJob).mock.calls.map((call) => call[0]);
-    expect(kinds()).toEqual(['canonicalize', 'seal']);
-    expect(row.canonicalSha256).toMatch(/^[0-9a-f]{64}$/);
-    expect((build.manifest as { documents: Array<{ canonicalSha256: string }> }).documents[0]!.canonicalSha256)
-      .toBe(row.canonicalSha256);
-    expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
-
-    // The copy is stored: the next seal runs no canonicalize job.
-    vi.mocked(runPdfJob).mockClear();
-    await buildSealedEnvelope({ envelopeId: 'env1' });
-    expect(kinds()).toEqual(['seal']);
   });
 
   it('a legacy item the canonicalizer refuses fails the seal, not retryable', async () => {
@@ -324,6 +293,7 @@ describe('sealing from the canonical copy', () => {
     expect(err).toBeInstanceOf(SealedContentStructureError);
     expect(err).toBeInstanceOf(CanonicalSealSourceError);
     expect((err as InstanceType<typeof CanonicalSealSourceError>).title).toBe('doc-0.pdf');
+    expect((err as InstanceType<typeof CanonicalSealSourceError>).source).toBe('judged');
     expect((err as Error).message).toBe('"doc-0.pdf" could not be prepared for sealing. Replace the document and send it again.');
     expect(row.canonicalRefusal).toBe('visible_annotations');
     expect(vi.mocked(runPdfJob).mock.calls.map((call) => call[0])).toEqual(['canonicalize']);

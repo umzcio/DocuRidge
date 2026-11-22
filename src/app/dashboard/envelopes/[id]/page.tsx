@@ -123,7 +123,7 @@ export default async function EnvelopeDetailPage({
     return typeof data?.message === 'string' ? data.message : null;
   })();
   // Retry is offered only for a failure that sealing again can get past.
-  const recovery = sealRecovery(env.status, lastSealFailure?.data);
+  const recovery = sealRecovery(env.status, lastSealFailure?.data, ctx.role === 'ADMIN');
   const canRetrySeal = sealMissing && recovery.retry && can(ctx, 'envelope:correct', ownerScope);
 
   // Show "Sign now" if the current user is a pending signer on this document
@@ -263,7 +263,7 @@ export default async function EnvelopeDetailPage({
             </p>
             {sealFailureDetail && <p>{sealFailureDetail}.</p>}
             <p>
-              {!recovery.retry
+              {recovery.advice
                 ? recovery.advice
                 : canRetrySeal
                   ? 'Retry sealing to finish it; completion emails go out once the sealed document is stored.'

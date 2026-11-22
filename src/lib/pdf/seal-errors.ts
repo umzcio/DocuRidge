@@ -18,10 +18,26 @@ export function canonicalSealSourceMessage(title: string): string {
  * SealedContentStructureError revived from the worker stays the plain class.
  */
 export class CanonicalSealSourceError extends SealedContentStructureError {
-  constructor(readonly title: string) {
-    super(canonicalSealSourceMessage(title));
+  /**
+   * `judged`: what is stored was looked at and found wanting (the
+   * canonicalizer refused the document, or the copy is not the bytes its row
+   * names), which no retry changes. `unavailable`: the copy could not be
+   * read, or made and written, this time (a missing file, an I/O error, a
+   * volume not mounted, a full disk): nothing was judged, and a retry after
+   * the fault clears can succeed.
+   */
+  constructor(
+    readonly title: string,
+    readonly source: 'judged' | 'unavailable' = 'judged',
+  ) {
+    super(source === 'judged' ? canonicalSealSourceMessage(title) : canonicalSealSourceUnavailableMessage(title));
     this.name = 'CanonicalSealSourceError';
   }
+}
+
+/** The sender's text for a document whose canonical copy could not be read or made just now. */
+export function canonicalSealSourceUnavailableMessage(title: string): string {
+  return `"${title}" could not be read from storage. Try again; if it keeps failing, contact your administrator.`;
 }
 
 /** What is wrong with a stored copy, for each kind of fault the copy checks find: the middle of a sentence. */

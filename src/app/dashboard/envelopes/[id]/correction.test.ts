@@ -210,7 +210,7 @@ describe('needsSealRetry (the envelope page offers Retry sealing)', () => {
 });
 
 describe('sealRecovery (what the envelope page offers when the seal is missing)', () => {
-  it('offers a retry when there is no failure on record, or one that sealing again may get past', () => {
+  it('offers a retry when there is no failure on record, or one that judged nothing stored', () => {
     expect(sealRecovery('IN_PROGRESS', null)).toEqual({ retry: true });
     expect(sealRecovery('IN_PROGRESS', undefined)).toEqual({ retry: true });
     for (const data of [
@@ -220,23 +220,51 @@ describe('sealRecovery (what the envelope page offers when the seal is missing)'
       // A limit an administrator can raise: retrying after that succeeds.
       { stage: 'build', reason: 'pdf_too_complex', limit: 'seal_image_pixels' },
       { stage: 'build', reason: 'audit_chain' },
+      // The canonical copy could not be read or written this time (EIO, a volume not mounted, a full disk).
+      { stage: 'build', reason: 'storage' },
+    ]) {
+      expect(sealRecovery('IN_PROGRESS', data), JSON.stringify(data)).toEqual({ retry: true });
+      expect(sealRecovery('COMPLETED', data), JSON.stringify(data)).toEqual({ retry: true });
+    }
+  });
+
+  it('does not guess from the reason: an event with no verdict, or a cause it has never heard of, keeps the retry', () => {
+    for (const data of [
+      // Recorded before the event carried a verdict: a failed read was recorded as `structure` too.
+      { stage: 'build', reason: 'structure' },
+      { stage: 'build', reason: 'copy_check', fault: 'draws_differently' },
+      { stage: 'build', reason: 'pdf_too_complex', limit: 'seal_image_unreadable' },
+      { stage: 'build', reason: 'something_new' },
+      { stage: 'build', reason: 'structure', verdict: 'something_new' },
+      'not an object',
     ]) {
       expect(sealRecovery('IN_PROGRESS', data), JSON.stringify(data)).toEqual({ retry: true });
     }
   });
 
   it.each([
-    ['a stored image the seal cannot draw', { stage: 'build', reason: 'pdf_too_complex', limit: 'seal_image_unreadable' }],
-    ['a document the seal cannot read', { stage: 'build', reason: 'structure' }],
-    ['a stored copy the copy checks refuse', { stage: 'build', reason: 'copy_check', fault: 'draws_differently' }],
-  ])('offers no retry for %s, and says what does recover', (_what, data) => {
+    ['a stored image the seal cannot draw', { stage: 'build', reason: 'pdf_too_complex', limit: 'seal_image_unreadable', verdict: 'stored' }],
+    ['a document the seal cannot read', { stage: 'build', reason: 'structure', verdict: 'stored' }],
+    ['a stored copy the copy checks refuse', { stage: 'build', reason: 'copy_check', fault: 'draws_differently', verdict: 'stored' }],
+  ])('offers the sender no retry for %s, says what does recover, and points to the administrator', (_what, data) => {
     const open = sealRecovery('IN_PROGRESS', data);
-    expect(open).toEqual({ retry: false, advice: expect.stringMatching(/^Sealing again cannot fix this\. Void this envelope, then use Clone/) });
+    expect(open.retry).toBe(false);
+    expect(open.advice).toMatch(/^Sealing again cannot fix this as things are\. Void this envelope, then use Clone/);
+    expect(open.advice).toMatch(/ask your administrator/);
     // A completed envelope cannot be voided: the advice must not say to.
     const completed = sealRecovery('COMPLETED', data);
     expect(completed.retry).toBe(false);
-    expect(!completed.retry && completed.advice).toMatch(/cannot be voided\. Use Clone/);
-    expect(!completed.retry && completed.advice).not.toMatch(/Void this envelope/);
+    expect(completed.advice).toMatch(/cannot be voided: use Clone/);
+    expect(completed.advice).not.toMatch(/Void this envelope/);
+    expect(completed.advice).toMatch(/ask your administrator/);
+  });
+
+  it('leaves an administrator the retry for a stored verdict (an upgrade can change it), with the same way out', () => {
+    const data = { stage: 'build', reason: 'copy_check', fault: 'draws_differently', verdict: 'stored' };
+    const open = sealRecovery('IN_PROGRESS', data, true);
+    expect(open.retry).toBe(true);
+    expect(open.advice).toMatch(/unless DocuRidge has been upgraded or its storage repaired/);
+    expect(open.advice).toMatch(/Void this envelope, then use Clone/);
+    expect(sealRecovery('COMPLETED', data, true).advice).toMatch(/cannot be voided: use Clone/);
   });
 });
-

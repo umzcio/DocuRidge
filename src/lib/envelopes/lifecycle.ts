@@ -42,7 +42,13 @@ import {
 import { PdfDecodeLimitError, getPdfDecodeLimits } from '../pdf/decode-limits';
 import { getParseObjectCeiling } from '../pdf/object-ceiling';
 import { SealedContentStructureError } from '../pdf/page-tree';
-import { COPY_FAULT_WORDS, CanonicalCopyFaultSealError, CanonicalSealSourceError, canonicalSealSourceMessage } from '../pdf/seal-errors';
+import {
+  COPY_FAULT_WORDS,
+  CanonicalCopyFaultSealError,
+  CanonicalSealSourceError,
+  canonicalSealSourceMessage,
+  canonicalSealSourceUnavailableMessage,
+} from '../pdf/seal-errors';
 import { isCopyFault, type CopyFault } from '../pdf/copy-fault';
 import {
   SIGNING_IMAGES_TOO_LARGE_MESSAGE,
@@ -2187,28 +2193,45 @@ const COPY_FAULT_REMEDY = 'Void the envelope and send it again with the document
  * by its reason (`worker_busy`, `worker_timeout`, ...); any other error is
  * recorded only as `error`, since its message may carry storage paths. Logs
  * carry it all.
+ *
+ * `verdict` says what kind of cause it was, so that whoever shows the
+ * failure does not have to guess from the reason whether retrying can help:
+ *   'stored'   what the envelope stores was looked at and refused by this
+ *              version's rules (a document, a stored copy, an image). The
+ *              same seal fails the same way until the stored thing or the
+ *              rules change: no retry by the sender, but an administrator
+ *              may retry after an upgrade or a repair of storage.
+ *   (absent)   nothing stored was judged: a busy or failed worker, an I/O
+ *              or resource fault, a limit an administrator can raise, an
+ *              unknown error. A retry may pass.
  */
 function sealFailureData(stage: 'build' | 'claim' | 'persist', err: unknown): Record<string, unknown> {
+  if (err instanceof PdfComplexityError && err.limit === 'seal_image_unreadable') {
+    return { stage, reason: err.code, limit: err.limit, message: sealLimitMessage(err), verdict: 'stored' };
+  }
   if (err instanceof PdfComplexityError || err instanceof PdfDecodeLimitError) {
     return { stage, reason: err.code, limit: err.limit, message: sealLimitMessage(err) };
   }
   // A document the seal could not take from its canonical copy is named:
-  // its title comes from the database, not from the worker.
+  // its title comes from the database, not from the worker. One that could
+  // not be read or made this time is a fault of storage, not a verdict.
   if (err instanceof CanonicalSealSourceError) {
-    return { stage, reason: 'structure', message: canonicalSealSourceMessage(err.title) };
+    return err.source === 'unavailable'
+      ? { stage, reason: 'storage', message: canonicalSealSourceUnavailableMessage(err.title) }
+      : { stage, reason: 'structure', message: canonicalSealSourceMessage(err.title), verdict: 'stored' };
   }
   // A stored copy the copy checks refuse: the kind of fault is recorded, in
   // this process's own words for it, with the title when the parent found it.
   if (err instanceof CanonicalCopyFaultSealError) {
-    return { stage, reason: 'copy_check', fault: err.fault, message: err.message };
+    return { stage, reason: 'copy_check', fault: err.fault, message: err.message, verdict: 'stored' };
   }
   if (err instanceof SealedContentStructureError && isCopyFault(err.copyFault)) {
-    return { stage, reason: 'copy_check', fault: err.copyFault, message: copyFaultMessage(err.copyFault) };
+    return { stage, reason: 'copy_check', fault: err.copyFault, message: copyFaultMessage(err.copyFault), verdict: 'stored' };
   }
   // Any other structure error may have been revived from the worker, with
-  // the child's text: fixed text only.
+  // the child's text: fixed text only. The worker judged the copy it was given.
   if (err instanceof SealedContentStructureError) {
-    return { stage, reason: 'structure', message: SEAL_STRUCTURE_MESSAGE };
+    return { stage, reason: 'structure', message: SEAL_STRUCTURE_MESSAGE, verdict: 'stored' };
   }
   if (err instanceof PdfWorkerError) return { stage, reason: `worker_${err.reason}` };
   // The chain itself is too large to copy into a manifest: fixed text, from
@@ -2278,6 +2301,10 @@ function sealFailureMessage(err: unknown, completed = false): string {
     const cause = sealFailureCause(err);
     if (cause) return `The final document could not be sealed: ${cause}. ${COMPLETED_REMEDY}`;
   }
+  if (err instanceof CanonicalSealSourceError && err.source === 'unavailable') {
+    // Storage, not the document: nothing was judged, and a retry may pass.
+    return `The final document could not be sealed: ${canonicalSealSourceUnavailableMessage(err.title)}`;
+  }
   if (err instanceof CanonicalSealSourceError) {
     return `The final document could not be sealed: "${err.title}" could not be prepared for sealing. Void the envelope, replace the document, and send it again.`;
   }
@@ -2313,6 +2340,7 @@ function sealFailureMessage(err: unknown, completed = false): string {
 
 /** The cause of a seal failure that retrying will not cure, in fixed text; null for one that may pass (a busy worker, an unknown error). */
 function sealFailureCause(err: unknown): string | null {
+  if (err instanceof CanonicalSealSourceError && err.source === 'unavailable') return null;
   if (err instanceof CanonicalSealSourceError) return `"${err.title}" could not be prepared for sealing`;
   if (err instanceof CanonicalCopyFaultSealError) return err.message.replace(/\.$/, '');
   if (err instanceof SealedContentStructureError) {

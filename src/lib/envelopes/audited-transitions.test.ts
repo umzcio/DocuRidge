@@ -1475,6 +1475,7 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
       stage: 'build',
       reason: 'structure',
       message: "A document's page structure is malformed in a way DocuRidge cannot seal",
+      verdict: 'stored',
     });
     const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
     expect((err as Error).message).toBe(
@@ -1491,7 +1492,7 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
 
     const told = '"Contract.pdf" was prepared by an earlier version of DocuRidge, and its stored copy holds content that the signing page and other PDF viewers would draw differently. Upload the document again and use the new upload.';
     expect(db.state.audit.find((e) => e.type === 'envelope.seal_failed')?.data).toEqual({
-      stage: 'build', reason: 'copy_check', fault: 'draws_differently', message: told,
+      stage: 'build', reason: 'copy_check', fault: 'draws_differently', message: told, verdict: 'stored',
     });
     const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
     expect((err as Error).message).toBe(
@@ -1506,7 +1507,7 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
     await completeRecipientSigning(submit());
 
     expect(db.state.audit.find((e) => e.type === 'envelope.seal_failed')?.data).toEqual({
-      stage: 'build', reason: 'copy_check', fault: 'image_budget', message: "A document's stored copy holds more image data than one seal may check",
+      stage: 'build', reason: 'copy_check', fault: 'image_budget', message: "A document's stored copy holds more image data than one seal may check", verdict: 'stored',
     });
     const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
     expect((err as Error).message).toBe(
@@ -1536,12 +1537,47 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
       stage: 'build',
       reason: 'structure',
       message: '"Contract.pdf" could not be prepared for sealing. Replace the document and send it again.',
+      verdict: 'stored',
     });
     const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
     expect((err as Error).message).toBe(
       'The final document could not be sealed: "Contract.pdf" could not be prepared for sealing. Void the envelope, replace the document, and send it again.',
     );
     expect((err as Error).message).not.toMatch(/try again/i);
+  });
+
+  it('records a canonical copy that could not be read this time as a storage fault, with no verdict, and says to try again', async () => {
+    // What buildSealedEnvelope throws when the copy's file cannot be read or
+    // written (EIO, a volume not mounted, a full disk): nothing was judged.
+    vi.mocked(buildSealedEnvelope).mockRejectedValue(new CanonicalSealSourceError('Contract.pdf', 'unavailable'));
+
+    await expect(completeRecipientSigning(submit()))
+      .resolves.toEqual({ envelopeStatus: 'IN_PROGRESS', sealFailed: true });
+
+    expect(db.state.audit.find((e) => e.type === 'envelope.seal_failed')?.data).toEqual({
+      stage: 'build',
+      reason: 'storage',
+      message: '"Contract.pdf" could not be read from storage. Try again; if it keeps failing, contact your administrator.',
+    });
+    const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
+    expect((err as Error).message).toBe(
+      'The final document could not be sealed: "Contract.pdf" could not be read from storage. Try again; if it keeps failing, contact your administrator.',
+    );
+    expect((err as Error).message).not.toMatch(/void|replace|clone/i);
+  });
+
+  it('records no verdict for a failure that judged nothing stored (busy, timeout, a budget, an unknown error)', async () => {
+    for (const err of [
+      new PdfComplexityError('seal_image_pixels', 'child text'),
+      new Error('ENOSPC: no space left on device'),
+    ]) {
+      db.state.audit.length = 0;
+      vi.mocked(buildSealedEnvelope).mockRejectedValue(err);
+      await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch(() => undefined);
+      await completeRecipientSigning(submit()).catch(() => undefined);
+      const failed = db.state.audit.filter((e) => e.type === 'envelope.seal_failed');
+      for (const e of failed) expect(e.data).not.toHaveProperty('verdict');
+    }
   });
 
   it('keeps the generic text for a structure error revived from the worker, even one that looks titled', async () => {
@@ -1553,6 +1589,7 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
       stage: 'build',
       reason: 'structure',
       message: "A document's page structure is malformed in a way DocuRidge cannot seal",
+      verdict: 'stored',
     });
     const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
     expect((err as Error).message).not.toContain('Contract.pdf');
@@ -1579,6 +1616,7 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
       reason: 'pdf_too_complex',
       limit: 'seal_image_unreadable',
       message: 'A signature, drawing or stamp image stored on this envelope is damaged or in a form the sealed document cannot show',
+      verdict: 'stored',
     });
     const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
     expect((err as Error).message).toBe(
