@@ -22,6 +22,8 @@ const mocks = vi.hoisted(() => ({
   footprintQueries: 0,
   recipients: 1,
   sealed: false,
+  /** The envelope's status, as the chain reads it. */
+  status: 'IN_PROGRESS',
   /** What getEnv() returns: the settings the budget reads through it. */
   env: {} as Record<string, unknown>,
 }));
@@ -69,7 +71,7 @@ vi.mock('../prisma', () => {
       // A seeded head row stands for a chain as long as its `seq`.
       return [{ events: mocks.rows.at(-1)?.seq ?? 0, bytes: bytes + mocks.extraBytes }];
     },
-    envelope: { findUnique: async () => ({ orgId: 'org1' }) },
+    envelope: { findUnique: async () => ({ orgId: 'org1', status: mocks.status }) },
     recipient: { count: async () => mocks.recipients },
     sealedDocument: { findUnique: async () => (mocks.sealed ? { id: 'sealed1' } : null) },
     auditEvent: {
@@ -137,6 +139,7 @@ import {
   assertChainSendable,
   assertSignerReserve,
   boundEventData,
+  envelopeEventRefusal,
   clampAuditText,
   eventMaxBytes,
   eventTextBytes,
@@ -179,6 +182,7 @@ beforeEach(() => {
   mocks.footprintQueries = 0;
   mocks.recipients = 1;
   mocks.sealed = false;
+  mocks.status = 'IN_PROGRESS';
   mocks.env = {};
   vi.unstubAllEnvs();
 });
@@ -591,6 +595,51 @@ describe('an unsealed chain at the signer floor', () => {
       .rejects.toThrow(/cannot be recorded and is not served/);
     await expect(record('envelope.verified', { actorUserId: 'u1' })).rejects.toBeInstanceOf(EnvelopeChainFullError);
     expect(mocks.rows).toHaveLength(1);
+  });
+
+  it.each(['VOIDED', 'DECLINED', 'EXPIRED'])(
+    'SECURITY: records a user\'s first download and export of a %s envelope, which will never be signed or sealed, under their windows',
+    async (status) => {
+      mocks.status = status;
+      await record('envelope.downloaded', { actorUserId: 'u1', data: { itemId: 'i1', variant: 'original' } });
+      await record('envelope.verified', { actorUserId: 'u1', data: { verification: { ok: true } } });
+      await record('envelope.downloaded', { actorUserId: 'u2' });
+      expect(mocks.rows.slice(1).map((r) => [r.type, r.actorUserId])).toEqual([
+        ['envelope.downloaded', 'u1'], ['envelope.verified', 'u1'], ['envelope.downloaded', 'u2'],
+      ]);
+      // Repeats are held to their windows, as on a sealed envelope.
+      await record('envelope.verified', { actorUserId: 'u1' });
+      expect(ofType('envelope.verified')).toHaveLength(1);
+      advance(HOUR);
+      await record('envelope.verified', { actorUserId: 'u1' });
+      expect(ofType('envelope.verified')).toHaveLength(2);
+      // And the export's check before it verifies anything says it would be taken.
+      await expect(envelopeEventRefusal({ envelopeId: 'env1', type: 'envelope.verified', actorUserId: 'u3' })).resolves.toBeNull();
+    },
+  );
+
+  it.each(['SENT', 'IN_PROGRESS', 'COMPLETED'])(
+    'still refuses a user\'s first download or export of a %s envelope, which a signer or its seal may still need the room for',
+    async (status) => {
+      mocks.status = status;
+      await expect(record('envelope.downloaded', { actorUserId: 'u1' })).rejects.toBeInstanceOf(EnvelopeChainFullError);
+      await expect(record('envelope.verified', { actorUserId: 'u1' })).rejects.toBeInstanceOf(EnvelopeChainFullError);
+      expect(mocks.rows).toHaveLength(1);
+    },
+  );
+
+  it('says, in its refusal, only what such an envelope can still reach', async () => {
+    const refusal = await envelopeEventRefusal({ envelopeId: 'env1', type: 'envelope.verified', actorUserId: 'u1' });
+    expect(refusal).toMatch(/cannot be recorded and is not served/);
+    expect(refusal).toMatch(/no longer out for signature: when it is sealed, or voided, declined or expired/);
+    // Deciding it wrote nothing.
+    expect(mocks.rows).toHaveLength(1);
+    // A first the chain would take, and a repeat it would leave out, are not refusals.
+    mocks.sealed = true;
+    await expect(envelopeEventRefusal({ envelopeId: 'env1', type: 'envelope.verified', actorUserId: 'u1' })).resolves.toBeNull();
+    await record('envelope.verified', { actorUserId: 'u1' });
+    await expect(envelopeEventRefusal({ envelopeId: 'env1', type: 'envelope.verified', actorUserId: 'u1' })).resolves.toBeNull();
+    expect(ofType('envelope.verified')).toHaveLength(1);
   });
 
   it('never refuses a clone, which is how a sender recovers such an envelope', async () => {

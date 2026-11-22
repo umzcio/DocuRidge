@@ -15,7 +15,13 @@ import { ChainVerifyAbandonedError, ChainVerifyBusyError, withChainVerification 
 import { childLogger } from '@/lib/logger';
 import { getClientIp } from '@/lib/util';
 import { checkRateLimit } from '@/lib/ratelimit';
-import { CHAIN_SEND_MAX, chainRefusalMessage, envelopeChainFootprint, getChainSealMax } from '@/lib/audit/chain-budget';
+import {
+  CHAIN_SEND_MAX,
+  chainRefusalMessage,
+  envelopeChainFootprint,
+  envelopeEventRefusal,
+  getChainSealMax,
+} from '@/lib/audit/chain-budget';
 
 /** The answer for a chain over the seal ceiling: it is not read into this process to be exported. */
 const AUDIT_EXPORT_TOO_LARGE_MESSAGE =
@@ -35,6 +41,9 @@ const DRAFT_EXPORT_TOO_LARGE_MESSAGE =
  *  - the chain is measured (one aggregate query), and one over the seal
  *    ceiling is not exported from here;
  *  - a DRAFT over the send ceiling is not exported either;
+ *  - an export whose `envelope.verified` the chain would refuse (a user's
+ *    first, on a chain that keeps its remaining room for signers) is refused
+ *    before the chain is read or verified;
  *  - the verification runs inside `withChainVerification`: two places
  *    process-wide, one per organisation, given to whoever has cost least
  *    lately; a line bounded per organisation with a deadline, which a
@@ -86,6 +95,11 @@ export async function GET(
   if (env.status === 'DRAFT' && footprint.events > CHAIN_SEND_MAX.events) {
     return new NextResponse(DRAFT_EXPORT_TOO_LARGE_MESSAGE, { status: 409 });
   }
+  // The event this export records is decided now, before seconds of
+  // verification are spent on an answer that would then be refused. The
+  // append below still decides, and still refuses, should the chain move.
+  const refusal = await envelopeEventRefusal({ envelopeId: env.id, type: 'envelope.verified', actorUserId: ctx.userId });
+  if (refusal !== null) return new NextResponse(refusal, { status: 409 });
 
   let verified: VerifiedChain;
   try {

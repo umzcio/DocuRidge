@@ -18,6 +18,8 @@ const mocks = vi.hoisted(() => ({
   hold: null as null | Promise<void>,
   session: { user: { id: 'u1' }, orgId: 'org1', role: 'VIEWER' },
   status: 'IN_PROGRESS',
+  /** What the chain would refuse this export's `envelope.verified` with, decided before anything is verified. */
+  refusal: null as string | null,
 }));
 
 vi.mock('@/lib/auth/session', () => ({ getSession: async () => mocks.session }));
@@ -62,6 +64,13 @@ vi.mock('@/lib/ratelimit', () => ({
   checkRateLimit: async () => ({ allowed: mocks.allowed, count: 11, limit: 10, retryAfterSeconds: 42 }),
 }));
 vi.mock('@/lib/env', () => ({ getEnv: () => ({}) }));
+vi.mock('@/lib/audit/chain-budget', async (actual) => ({
+  ...(await actual<typeof import('@/lib/audit/chain-budget')>()),
+  envelopeEventRefusal: async (args: { type: string }) => {
+    mocks.log.push(`would record ${args.type}`);
+    return mocks.refusal;
+  },
+}));
 
 import { GET } from './route';
 import { CHAIN_SEND_MAX, EnvelopeChainFullError, getChainSealMax } from '@/lib/audit/chain-budget';
@@ -95,6 +104,7 @@ beforeEach(async () => {
   mocks.verification = { ok: true };
   mocks.hold = null;
   mocks.status = 'IN_PROGRESS';
+  mocks.refusal = null;
   mocks.log.length = 0;
   mocks.session = { user: { id: 'u1' }, orgId: 'org1', role: 'VIEWER' };
   forgetChainVerificationUse();
@@ -146,10 +156,10 @@ describe('GET audit.json', () => {
     await chainOf(5);
     const res = await get();
     // No event is read before the verdict; then the stream reads ahead a page at most.
-    expect(mocks.log.slice(0, 3)).toEqual(['measure', 'verify', 'recipients']);
+    expect(mocks.log.slice(0, 4)).toEqual(['measure', 'would record envelope.verified', 'verify', 'recipients']);
     expect(mocks.log.filter((step) => step === 'page').length).toBeLessThanOrEqual(1);
     await res.text();
-    expect(mocks.log).toEqual(['measure', 'verify', 'recipients', 'page', 'page', 'page']);
+    expect(mocks.log).toEqual(['measure', 'would record envelope.verified', 'verify', 'recipients', 'page', 'page', 'page']);
   });
 
   it('answers 429 without appending to the chain once the rate limit is spent', async () => {
@@ -167,6 +177,17 @@ describe('GET audit.json', () => {
     expect(res.status).toBe(409);
     expect(await res.text()).toBe('This download cannot be recorded and is not served.');
     expect(mocks.log).not.toContain('page');
+  });
+
+  it('SECURITY: refuses an export the chain would not record before verifying or reading any of the chain', async () => {
+    mocks.refusal = "This document's audit trail is full, so this download cannot be recorded and is not served.";
+    const res = await get();
+    expect(res.status).toBe(409);
+    expect(await res.text()).toBe(mocks.refusal);
+    // Measured and decided; no place taken in the gate, nothing verified, read or recorded.
+    expect(mocks.log).toEqual(['measure', 'would record envelope.verified']);
+    expect(chainVerificationsInFlight()).toEqual({ active: 0, waiting: 0 });
+    expect(mocks.recordEnvelopeEvent).not.toHaveBeenCalled();
   });
 
   it('still fails on any other error', async () => {
@@ -207,7 +228,7 @@ describe('GET audit.json', () => {
       expect(refused.status).toBe(503);
       expect(refused.headers.get('retry-after')).toBe('30');
       // Both measured the chain (one aggregate query); neither verified, read or recorded anything.
-      expect(mocks.log).toEqual(['measure', 'measure']);
+      expect(mocks.log).toEqual(['measure', 'would record envelope.verified', 'measure', 'would record envelope.verified']);
       expect(mocks.recordEnvelopeEvent).not.toHaveBeenCalled();
       await finishFirst();
       await (await waiting).text();
@@ -219,7 +240,7 @@ describe('GET audit.json', () => {
       await vi.advanceTimersByTimeAsync(CHAIN_VERIFY_WAIT_MS + 5);
       const res = await waiting;
       expect(res.status).toBe(503);
-      expect(mocks.log).toEqual(['measure']);
+      expect(mocks.log).toEqual(['measure', 'would record envelope.verified']);
       vi.useRealTimers();
       await finishFirst();
     });
@@ -232,7 +253,7 @@ describe('GET audit.json', () => {
       gone.abort();
       expect((await waiting).status).toBe(499);
       expect(chainVerificationsInFlight()).toEqual({ active: 1, waiting: 0 });
-      expect(mocks.log).toEqual(['measure']);
+      expect(mocks.log).toEqual(['measure', 'would record envelope.verified']);
       await finishFirst();
     });
 

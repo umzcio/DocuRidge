@@ -65,8 +65,10 @@ import type { EnvelopeEventType, RecordEnvelopeEventArgs } from './envelope';
  * storable (`boundEventData`), so the seal ceiling in bytes is the append
  * ceiling in bytes plus the seal ceiling in events at that size each.
  *
- * After the seal nothing depends on the chain's length, so thinned events
- * are no longer held to the thresholds: their windows alone bound them.
+ * Once the envelope is settled (sealed, or voided, declined or expired: it
+ * will never be signed or sealed again) nothing depends on the chain's
+ * length, so thinned events are no longer held to the thresholds: their
+ * windows alone bound them.
  *
  * A chain over the seal ceiling anyway (grown before these rules) fails the
  * seal at once, from one aggregate query, having loaded nothing.
@@ -366,9 +368,13 @@ export class EnvelopeChainFullError extends Error {
   }
 }
 
-/** Why a first download or export is refused on a chain at the signer floor: it is not served unrecorded. */
+/**
+ * Why a first download or export is refused on a chain at the signer floor:
+ * it is not served unrecorded. Only an envelope still out for signature or
+ * awaiting its seal refuses one, and each of those can still settle.
+ */
 const ACCESS_NOT_RECORDABLE_MESSAGE =
-  "This document's audit trail is full, so this download cannot be recorded and is not served. It becomes available again once the document is sealed.";
+  "This document's audit trail is full, so this download cannot be recorded and is not served. It becomes available again once the document is no longer out for signature: when it is sealed, or voided, declined or expired.";
 
 /** An action was refused because its actor has already done it as often as one envelope records. Nothing was written. */
 export class EnvelopeEventBudgetError extends Error {
@@ -643,6 +649,7 @@ type BudgetClient = Pick<Prisma.TransactionClient, '$queryRaw'> & {
   auditEvent: Pick<Prisma.TransactionClient['auditEvent'], 'count' | 'findFirst' | 'aggregate'>;
   recipient: Pick<Prisma.TransactionClient['recipient'], 'count'>;
   sealedDocument: Pick<Prisma.TransactionClient['sealedDocument'], 'findUnique'>;
+  envelope: Pick<Prisma.TransactionClient['envelope'], 'findUnique'>;
 };
 
 const replacedByTheSender: EventWhere = { type: 'envelope.corrected', ...dataIs('operation', 'replaceRecipient') };
@@ -669,8 +676,24 @@ async function atAppendCeiling(db: Pick<Prisma.TransactionClient, '$queryRaw'>, 
   return chain.bytes + bytes + EVENT_FIXED_BYTES > CHAIN_APPEND_MAX.bytes;
 }
 
-async function isSealed(tx: BudgetClient, envelopeId: string): Promise<boolean> {
+async function isSealed(tx: Pick<BudgetClient, 'sealedDocument'>, envelopeId: string): Promise<boolean> {
   return (await tx.sealedDocument.findUnique({ where: { envelopeId }, select: { id: true } })) !== null;
+}
+
+/** Statuses an envelope never leaves for one that awaits signatures (a void, decline or expiry is final). */
+const ENDED_STATUSES: ReadonlySet<string> = new Set(['VOIDED', 'DECLINED', 'EXPIRED']);
+
+/**
+ * Whether the envelope no longer awaits signatures or a seal: it is sealed,
+ * or it was voided, declined or expired, none of which is ever undone.
+ * Nothing will be sealed from its chain any more, so the room kept for
+ * signers and the seal is no longer needed. A COMPLETED envelope whose seal
+ * has not been stored still awaits it (a retry), so it is not settled.
+ */
+export async function isChainSettled(db: Pick<BudgetClient, 'sealedDocument' | 'envelope'>, envelopeId: string): Promise<boolean> {
+  const envelope = await db.envelope.findUnique({ where: { id: envelopeId }, select: { status: true } });
+  if (envelope && ENDED_STATUSES.has(envelope.status)) return true;
+  return isSealed(db, envelopeId);
 }
 
 async function admitChange(
@@ -777,10 +800,11 @@ async function withdrawnSinceLast(
 }
 
 /**
- * The thresholds of an unsealed chain, for a thinned event its window has
- * let through. Below the append ceiling, and after the seal, the window is
- * the only bound; from the ceiling on repeats are left out, and from the
- * signer floor on so is a first that is not a signer's (or it is refused).
+ * The thresholds of an unsettled chain, for a thinned event its window has
+ * let through. Below the append ceiling, and once the envelope is settled
+ * (`isChainSettled`), the window is the only bound; from the ceiling on
+ * repeats are left out, and from the signer floor on so is a first that is
+ * not a signer's (or it is refused).
  */
 async function underThresholds(
   tx: BudgetClient,
@@ -789,7 +813,7 @@ async function underThresholds(
   chainEvents: number,
   first: boolean,
 ): Promise<boolean> {
-  if (chainEvents < CHAIN_APPEND_MAX.events || (await isSealed(tx, args.envelopeId))) return true;
+  if (chainEvents < CHAIN_APPEND_MAX.events || (await isChainSettled(tx, args.envelopeId))) return true;
   if (!first) return false;
   if (policy.actor === 'recipient' || chainEvents < CHAIN_SIGNER_FLOOR) return true;
   if (policy.unrecordable === 'refuse') throw new EnvelopeChainFullError(args.envelopeId, ACCESS_NOT_RECORDABLE_MESSAGE);
@@ -891,6 +915,26 @@ export async function admitEnvelopeEvent(
 async function chainLength(envelopeId: string): Promise<number> {
   const head = await prisma.auditEvent.findFirst({ where: { envelopeId }, orderBy: { seq: 'desc' }, select: { seq: true } });
   return head?.seq ?? 0;
+}
+
+/**
+ * The text the chain would refuse `args` with now, or null when it would
+ * take it or leave it out: the decision `admitEnvelopeEvent` makes under the
+ * chain lock, made here outside it and writing nothing. For a request that
+ * would otherwise spend seconds before an append it can already know is
+ * refused (the audit export verifies the whole chain first). The append
+ * still decides: a chain that moved in between can refuse it after all.
+ * Cost: what the append's admission costs, plus a read of the chain's head.
+ */
+export async function envelopeEventRefusal(args: RecordEnvelopeEventArgs): Promise<string | null> {
+  try {
+    await admitEnvelopeEvent(prisma, args, await chainLength(args.envelopeId));
+    return null;
+  } catch (err) {
+    const refused = chainRefusalMessage(err);
+    if (refused !== null) return refused;
+    throw err;
+  }
 }
 
 const MAIL_TYPES: EventWhere = { type: { in: ['email.sent', 'email.failed'] } };
