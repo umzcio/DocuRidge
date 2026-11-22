@@ -63,6 +63,12 @@ const db = vi.hoisted(() => ({
   pathLockLog: [] as string[],
   // Stands in for deleting an attachment file from storage.
   removeAttachmentFile: vi.fn(async (_relativePath: string) => undefined),
+  // Runs once, at the first write a transaction makes after it has read the
+  // chain's layout events (a change of recipients, past its layout check):
+  // a direct writer's change, committed while that write waited on a row
+  // lock, and so seen by every later statement of the transaction (READ
+  // COMMITTED). It is applied to the committed rows and to the transaction's.
+  raceAfterLayoutCheck: null as null | (() => void),
 }));
 
 vi.mock('../prisma', () => {
@@ -92,6 +98,21 @@ vi.mock('../prisma', () => {
   };
   const copyRecipients = (holder: Holder) =>
     [...holder.recipients.values()].map((r) => ({ ...(r as object) }));
+  // Transactions that have read the chain's layout events (`raceAfterLayoutCheck`).
+  const layoutChecked = new WeakSet<object>();
+  const race = (holder: Holder) => {
+    const alter = db.raceAfterLayoutCheck;
+    if (!alter || !layoutChecked.has(holder)) return;
+    db.raceAfterLayoutCheck = null;
+    alter();
+    const committed = db.state;
+    db.state = holder;
+    try {
+      alter();
+    } finally {
+      db.state = committed;
+    }
+  };
   function client(holder: Holder, tx?: object, envelopeBefore?: Record<string, unknown>): Record<string, unknown> {
     const envelope = holder.envelope;
     return {
@@ -115,6 +136,7 @@ vi.mock('../prisma', () => {
         count: async () => holder.recipients.size,
         // A recipient a correction adds after send.
         create: async ({ data }: { data: Record<string, unknown> }) => {
+          race(holder);
           const r = { id: `r${holder.recipients.size + 100}`, signingStatus: 'NOT_SIGNED', tokenJti: null, ...data };
           holder.recipients.set(r.id as string, r);
           return { ...r };
@@ -126,6 +148,7 @@ vi.mock('../prisma', () => {
           return { ...r };
         },
         updateMany: async ({ where: full, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+          race(holder);
           // `envelope: {...}` is a relation filter on the row's envelope: a
           // link is pinned only while it is open (status, and not expired).
           const { envelope: onEnvelope, ...where } = full as {
@@ -170,6 +193,7 @@ vi.mock('../prisma', () => {
           return Object.assign(f, data);
         },
         deleteMany: async ({ where }: { where: { recipientId: string } }) => {
+          race(holder);
           const before = holder.fields.length;
           holder.fields = holder.fields.filter((f) => f.recipientId !== where.recipientId);
           return { count: before - holder.fields.length };
@@ -246,8 +270,11 @@ vi.mock('../prisma', () => {
           holder.audit.filter((e) => matchesEvent(e, where)).length,
         // In `seq` order, as every caller asks for them; routing reads which signings
         // recorded the field rules they were checked under.
-        findMany: async ({ where }: { where: Record<string, unknown> }) =>
-          holder.audit.filter((e) => matchesEvent(e, where)).map((e) => ({ ...e })),
+        findMany: async ({ where }: { where: Record<string, unknown> }) => {
+          const types = (where as { type?: { in?: unknown[] } }).type?.in;
+          if (types?.includes('envelope.sent') && types.includes('envelope.corrected')) layoutChecked.add(holder);
+          return holder.audit.filter((e) => matchesEvent(e, where)).map((e) => ({ ...e }));
+        },
         aggregate: async ({ where }: { where: Record<string, unknown> }) => {
           const found = holder.audit.filter((e) => matchesEvent(e, where));
           return { _count: { _all: found.length }, _max: { createdAt: (found.at(-1)?.createdAt as Date | undefined) ?? null } };
@@ -2671,8 +2698,10 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
     /** As the correction action adds a recipient: the rows checked, the row, then the event with the layout after it. */
     const addRecipientAsCorrection = () => commitWithEnvelopeEvents('env1', async (tx, record) => {
       const checked = await checkLayoutBeforeChange(tx, 'env1');
-      await tx.recipient.create({ data: { envelopeId: 'env1', email: 'eli@example.com', name: 'Eli', recipientRole: 'CC', signingOrder: 10 } });
-      await record(await withLayout(tx, { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'addRecipient' } }, checked));
+      const created = await tx.recipient.create({ data: { envelopeId: 'env1', email: 'eli@example.com', name: 'Eli', recipientRole: 'CC', signingOrder: 10 } });
+      await record(await withLayout(tx, { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'addRecipient' } }, checked, {
+        kind: 'add', recipient: { id: created.id, recipientRole: created.recipientRole, name: created.name, email: created.email },
+      }));
     });
     const replaceCopy = () => rebindRecipient({
       recipientId: 'r9', from: { email: 'copy@example.com' }, to: { email: 'dana@example.com', name: 'Dana' },
@@ -2736,6 +2765,50 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
         expect(sealErr).toBeInstanceOf(SealBindingError);
         expect((sealErr as SealBindingError).subject).toBe('envelope');
       });
+    });
+
+    // The same changes, made by someone who writes the rows directly while
+    // the change of recipients runs: after its check passed, before it reads
+    // the rows again (as while one of its writes waited on a row lock they
+    // held). The rows it checked plus its own change are all it may record.
+    const RACES: Array<[string, () => void]> = [
+      ['a signer\'s field moved', () => { db.state.fields.find((f) => f.id === 'amount')!.y = 0.9; }],
+      ['a recipient row inserted', () => { db.state.recipients.set('r8', { ...copy(), id: 'r8', email: 'm@example.com', name: 'Mallory' }); }],
+    ];
+    describe.each(RACES)('SECURITY: with %s while the change runs', (_what, tamper) => {
+      it.each(CHANGES)('%s is refused, records nothing, and the seal still refuses the rows', async (_change, change) => {
+        db.raceAfterLayoutCheck = tamper;
+        const audit = db.state.audit.length;
+
+        const err = await change().catch((e: unknown) => e);
+
+        expect(db.raceAfterLayoutCheck).toBeNull();
+        expect(err).toBeInstanceOf(LayoutBindingError);
+        expect((err as LayoutBindingError).detail).toMatchObject({ when: 'after the change' });
+        expect(db.state.audit).toHaveLength(audit);
+        expect(db.sendMail).not.toHaveBeenCalled();
+        expect(JSON.stringify((err as LayoutBindingError).detail)).not.toMatch(/Mallory/);
+        const sealErr = (() => { try { assertRecipientsMatchChain(sealSource()); return null; } catch (e) { return e; } })();
+        expect(sealErr).toBeInstanceOf(SealBindingError);
+      });
+    });
+
+    it("a copy recipient's field value changed while a change of another recipient runs is refused too", async () => {
+      db.raceAfterLayoutCheck = () => { db.state.fields.find((f) => f.id === 'ccnote')!.value = 'Buyer also owes USD 9,000,000'; };
+      const err = await addRecipientAsCorrection().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(LayoutBindingError);
+      expect((err as LayoutBindingError).detail).toMatchObject({ differs: ['fields of a recipient who does not sign'] });
+    });
+
+    it('control: with nothing else changed meanwhile, each change records exactly the checked rows plus its own change', async () => {
+      for (const [, change] of CHANGES) {
+        await change();
+        const recorded = db.state.audit.filter((e) => readEnvelopeLayout(e.data)).at(-1)!;
+        expect(readEnvelopeLayout(recorded.data)).toEqual(layoutNow());
+      }
+      expect(db.state.audit.filter((e) => readEnvelopeLayout(e.data))).toHaveLength(5);
+      await completeRecipientSigning({ ...submit(), jti: row().tokenJti as string });
+      expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
     });
   });
 

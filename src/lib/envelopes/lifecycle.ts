@@ -26,7 +26,9 @@ import {
 } from '../audit/chain-budget';
 import { ENVELOPE_BINDING_VERSION, titleDigest } from '../audit/binding';
 import { SEAL_BINDING_MESSAGE, SealBindingError } from '../audit/seal-binding';
-import { assertRowsMatchLayoutInTx, envelopeLayoutInTx, recipientBindingInTx, type LayoutChecked } from './signing-binding';
+import {
+  assertRowsMatchLayoutInTx, envelopeLayoutInTx, layoutAfterChange, recipientBindingInTx, type LayoutChange, type LayoutChecked,
+} from './signing-binding';
 import { inheritedAttachmentFields, lastChangeOfHands } from './attachment-holder';
 import { FIELD_VISIBILITY_VERSION, conditionMet, isSigningRole, resolveFieldStates, type RuleField, type RuleRecipient } from '../fields/visibility';
 import { assertFieldRulesEnforceable, storedFieldRules } from '../fields/rules';
@@ -2656,7 +2658,9 @@ export async function rebindRecipient(args: {
       : args.event;
     // The row now names someone else: the event carries the envelope's
     // layout as it is after this change, which the seal holds the rows to.
-    await record(await withLayout(tx, event, checked));
+    await record(await withLayout(tx, event, checked, {
+      kind: 'rebind', recipientId: args.recipientId, name: args.to.name, email: args.to.email,
+    }));
     return inherited.map((a) => a.storagePath);
   });
   for (const path of new Set(released)) await releaseSupersededAttachment(path);
@@ -2769,7 +2773,7 @@ export async function removePendingRecipient(args: {
         'This recipient signed or changed before the removal could be saved, so nothing was removed. Reload to see the current state.',
       );
     }
-    await record(await withLayout(tx, args.event, checked));
+    await record(await withLayout(tx, args.event, checked, { kind: 'remove', recipientId: args.recipientId }));
   });
 }
 
@@ -2780,18 +2784,28 @@ export async function removePendingRecipient(args: {
  * of an envelope sent since bindings would refuse the changed rows.
  *
  * `checked` is what `checkLayoutBeforeChange` returned in this same
- * transaction before its writes: the rows were the chain's latest layout
- * then, so the layout recorded here differs from it only by this change.
+ * transaction before its writes, and `change` the one change those writes
+ * made. Where the rows were held to the chain's latest layout, the layout
+ * recorded is those checked rows with `change` made to them, and the rows
+ * as read after the writes must give exactly that: anything else that
+ * changed them meanwhile (a direct write, committed while this transaction
+ * waited) refuses the change with `LayoutBindingError`, nothing written
+ * (signing-binding.ts `layoutAfterChange`). An envelope sent before
+ * bindings, whose rows the seal holds to no layout, records the rows as
+ * they are.
  */
 export async function withLayout(
   tx: Prisma.TransactionClient,
   event: RecordEnvelopeEventArgs,
   checked: LayoutChecked,
+  change: LayoutChange,
 ): Promise<RecordEnvelopeEventArgs> {
   if (checked.tx !== tx || checked.envelopeId !== event.envelopeId) {
     throw new Error('withLayout: the rows were not held to the layout in this transaction, before its change');
   }
-  return { ...event, data: { ...event.data, layout: await envelopeLayoutInTx(tx, event.envelopeId) } };
+  const after = await envelopeLayoutInTx(tx, event.envelopeId);
+  const layout = checked.rows ? layoutAfterChange(checked.rows, change, after) : after;
+  return { ...event, data: { ...event.data, layout } };
 }
 
 /**

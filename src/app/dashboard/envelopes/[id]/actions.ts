@@ -861,7 +861,10 @@ export async function correctEnvelopeAction(
             },
             signingOrder: created.signingOrder,
           },
-        }, checked));
+        }, checked, {
+          kind: 'add',
+          recipient: { id: created.id, recipientRole: created.recipientRole, name: created.name, email: created.email },
+        }));
         return created;
       });
       // CC / VIEWER roles hold no signing turn — they're notified at

@@ -9,6 +9,8 @@ import {
   storedValueDigest,
   type EnvelopeLayout,
   type SigningBinding,
+  type StampedField,
+  type StampedSignature,
 } from '../audit/binding';
 import { lockEnvelopeChain } from '../audit/envelope';
 
@@ -88,6 +90,88 @@ export class LayoutBindingError extends Error {
 export interface LayoutChecked {
   readonly tx: Prisma.TransactionClient;
   readonly envelopeId: string;
+  /**
+   * The rows as they were checked, when they were held to a layout (an
+   * envelope sent with `binding`): the layout recorded after the change is
+   * worked out from these and the change, never read afresh (`layoutAfterChange`).
+   */
+  readonly rows?: LayoutRows;
+}
+
+/** The rows a layout is worked out from (audit/binding.ts `envelopeLayout`). */
+export interface LayoutRows {
+  readonly recipients: ReadonlyArray<{
+    id: string; recipientRole: string; name: string; email: string;
+    /** Only for a recipient who does not sign: theirs are part of the layout. */
+    signatures: ReadonlyArray<StampedSignature>;
+  }>;
+  readonly fields: ReadonlyArray<StampedField & { recipientId: string }>;
+}
+
+/**
+ * The one change of recipients an event that records a layout makes:
+ *   - `add`: a recipient row, with no fields and no marks;
+ *   - `rebind`: a recipient row names someone else (name and email; the role
+ *     stays), and its fields lose the files the previous holder attached;
+ *   - `remove`: a recipient row and its fields (their attachments with them;
+ *     a mark anchored to one of those fields keeps no anchor).
+ */
+export type LayoutChange =
+  | { kind: 'add'; recipient: { id: string; recipientRole: string; name: string; email: string } }
+  | { kind: 'rebind'; recipientId: string; name: string; email: string }
+  | { kind: 'remove'; recipientId: string };
+
+/** `rows` with `change` made to them. */
+export function rowsAfterChange(rows: LayoutRows, change: LayoutChange): LayoutRows {
+  switch (change.kind) {
+    case 'add':
+      return { recipients: [...rows.recipients, { ...change.recipient, signatures: [] }], fields: rows.fields };
+    case 'rebind':
+      return {
+        recipients: rows.recipients.map((r) => (r.id === change.recipientId ? { ...r, name: change.name, email: change.email } : r)),
+        fields: rows.fields.map((f) => (f.recipientId === change.recipientId ? { ...f, attachment: null } : f)),
+      };
+    case 'remove': {
+      const gone = new Set(rows.fields.filter((f) => f.recipientId === change.recipientId).map((f) => f.id));
+      return {
+        recipients: rows.recipients
+          .filter((r) => r.id !== change.recipientId)
+          .map((r) => ({
+            ...r,
+            signatures: r.signatures.map((s) => (s.fieldId !== null && gone.has(s.fieldId) ? { ...s, fieldId: null } : s)),
+          })),
+        fields: rows.fields.filter((f) => f.recipientId !== change.recipientId),
+      };
+    }
+  }
+}
+
+/** Which parts of two layouts differ, in fixed words for the log. */
+function layoutDifferences(a: EnvelopeLayout, b: EnvelopeLayout): string[] {
+  return [
+    ...(a.roster !== b.roster ? ['recipients'] : []),
+    ...(a.fields !== b.fields ? ['field placement'] : []),
+    ...(a.standing !== b.standing ? ['fields of a recipient who does not sign'] : []),
+  ];
+}
+
+/**
+ * The layout to record for a change of recipients: the checked rows with
+ * the event's own change made to them, and nothing else. `after` is the
+ * layout of the rows as this transaction reads them after its writes (with
+ * the chain lock still held). At READ COMMITTED each statement sees what
+ * other transactions committed before it, so someone who writes the rows
+ * directly (with no chain lock to wait for) could slip a change in between
+ * the check and that read, for instance while one of this transaction's
+ * writes waited on a row lock they held. Such a change is refused,
+ * nothing written, rather than recorded under the org key; one made after
+ * the read is not in the layout recorded, so the seal refuses the rows.
+ */
+export function layoutAfterChange(rows: LayoutRows, change: LayoutChange, after: EnvelopeLayout): EnvelopeLayout {
+  const expected = envelopeLayout(rowsAfterChange(rows, change));
+  const differs = layoutDifferences(expected, after);
+  if (differs.length > 0) throw new LayoutBindingError({ differs, when: 'after the change', change: change.kind });
+  return expected;
 }
 
 /**
@@ -97,8 +181,9 @@ export interface LayoutChecked {
  * routine correction or reassignment would turn rows changed with no event
  * (a field value of a copy recipient, a recipient renamed or added) into a
  * signed commitment, and the seal, which holds the rows to the latest layout,
- * would then sign them. With it, the new layout differs from the one before
- * only by the change the event makes.
+ * would then sign them. With it, and with `layoutAfterChange` holding the
+ * rows read after the writes to the checked rows plus the change, the new
+ * layout differs from the one before only by the change the event makes.
  *
  * Only on an envelope sent with `binding`: one sent before has no layout to
  * hold the rows to, and the seal does not hold them to one.
@@ -118,19 +203,21 @@ export async function assertRowsMatchLayoutInTx(tx: Prisma.TransactionClient, en
     if (chain.sent.unreadable || chain.repeated.length > 0) throw new LayoutBindingError({ event: 'envelope.sent', why: 'unreadable or repeated' });
     const layout = chain.layout;
     if (layout === null || layout === 'unreadable') throw new LayoutBindingError({ why: 'no readable layout' });
-    const stored = await storedLayout(tx, envelopeId);
-    const differs = [
-      ...(stored.roster !== layout.roster ? ['recipients'] : []),
-      ...(stored.fields !== layout.fields ? ['field placement'] : []),
-      ...(stored.standing !== layout.standing ? ['fields of a recipient who does not sign'] : []),
-    ];
+    const rows = await storedRows(tx, envelopeId);
+    const differs = layoutDifferences(envelopeLayout(rows), layout);
     if (differs.length > 0) throw new LayoutBindingError({ differs });
+    return { tx, envelopeId, rows };
   }
   return { tx, envelopeId };
 }
 
 /** The layout of the rows as stored; the caller holds the chain lock. */
 async function storedLayout(tx: Prisma.TransactionClient, envelopeId: string): Promise<EnvelopeLayout> {
+  return envelopeLayout(await storedRows(tx, envelopeId));
+}
+
+/** The rows a layout is worked out from, as stored; the caller holds the chain lock. */
+async function storedRows(tx: Prisma.TransactionClient, envelopeId: string): Promise<LayoutRows> {
   const recipients = await tx.recipient.findMany({
     where: { envelopeId },
     select: { id: true, recipientRole: true, name: true, email: true },
@@ -150,8 +237,13 @@ async function storedLayout(tx: Prisma.TransactionClient, envelopeId: string): P
         select: { recipientId: true, fieldId: true, imagePngBase64: true, typedSignature: true },
       })
     : [];
-  return envelopeLayout({
-    recipients: recipients.map((r) => ({ ...r, signatures: signatures.filter((s) => s.recipientId === r.id) })),
+  return {
+    recipients: recipients.map((r) => ({
+      ...r,
+      signatures: signatures
+        .filter((s) => s.recipientId === r.id)
+        .map((s) => ({ fieldId: s.fieldId, imagePngBase64: s.imagePngBase64, typedSignature: s.typedSignature })),
+    })),
     fields: fields.map((f) => ({ ...stampedField(f), recipientId: f.recipientId })),
-  });
+  };
 }
