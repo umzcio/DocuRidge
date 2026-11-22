@@ -102,6 +102,7 @@ import {
   pdfJobBundle,
   serializeError,
   type ParentMessage,
+  type PdfJobHandler,
   type PdfJobInput,
   type PdfJobKind,
   type PdfJobOutput,
@@ -652,7 +653,9 @@ export async function runPdfJob<K extends PdfJobKind>(
  */
 async function flattenJobHandler<K extends PdfJobKind>(kind: K) {
   const specifier = ['.', 'flatten-jobs'].join('/');
-  const { getFlattenJobHandler } = (await import(/* webpackIgnore: true */ specifier)) as typeof import('./flatten-jobs');
+  const { getFlattenJobHandler } = (await import(/* webpackIgnore: true */ specifier)) as {
+    getFlattenJobHandler<J extends PdfJobKind>(kind: J): PdfJobHandler<J>;
+  };
   return getFlattenJobHandler(kind);
 }
 
