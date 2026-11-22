@@ -493,4 +493,34 @@ describe('SECURITY: one organisation with many callers', () => {
     expect(documentReadsInFlight().waiting).toBe(DOCUMENT_READ_MAX_WAITING_PER_ORG + 1);
     await Promise.all([...theirs, mine]);
   });
+
+  it('eight organisations filling the wait list together do not shut out a ninth: its read takes the place of their newest', async () => {
+    process.env.DOCUMENT_READ_CONCURRENCY = '128';
+    process.env.DOCUMENT_READ_QUEUE_MS = '5000';
+    const orgs = DOCUMENT_READ_MAX_WAITING / DOCUMENT_READ_MAX_WAITING_PER_ORG;
+    const keysPerOrg = DOCUMENT_READ_MAX_WAITING_PER_ORG / DOCUMENT_READ_MAX_WAITING_PER_KEY;
+    // Each organisation's callers hold a slot each (16 of its 64-slot share) and have as many reads waiting as they may.
+    for (let o = 0; o < orgs; o++) for (let k = 0; k < keysPerOrg; k++) await admit(`sign:o${o}k${k}`, `org:o${o}`);
+    const theirs: Array<Promise<unknown>> = [];
+    for (let o = 0; o < orgs; o++) {
+      for (let k = 0; k < keysPerOrg; k++) {
+        for (let i = 0; i < DOCUMENT_READ_MAX_WAITING_PER_KEY; i++) {
+          theirs.push(admitDocumentRead(`sign:o${o}k${k}`, `org:o${o}`).then((slot) => slot.release(), (err: unknown) => err));
+        }
+      }
+    }
+    expect(documentReadsInFlight()).toEqual({ active: 128, waiting: DOCUMENT_READ_MAX_WAITING });
+    await tick(5);
+    // The list is full: another organisation's read is queued, and one of theirs is refused in its place.
+    const mine = admitDocumentRead('sign:victim', 'org:victim');
+    expect(documentReadsInFlight().waiting).toBe(DOCUMENT_READ_MAX_WAITING);
+    expect(await Promise.race(theirs)).toBeInstanceOf(DocumentReadBusyError);
+    // Its caller has used nothing: the next slot to come free is its.
+    held.shift()!.release();
+    const slot = await mine;
+    expect(documentReadsInFlight().active).toBe(128);
+    slot.release();
+    await drain();
+    await Promise.all(theirs);
+  }, 30_000);
 });

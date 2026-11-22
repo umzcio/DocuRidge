@@ -55,7 +55,10 @@
  * A request that does not fit never holds back one that does: a caller
  * whose requests are never granted has used nothing, would rank first for
  * good, and could otherwise stand in everyone's way by asking for more than
- * there is.
+ * there is. Nor does a full wait list: its caps (`maxWaiting`, per share,
+ * per key) are applied to a request only once it has been gone through with
+ * the rest and would wait, so whoever can fill the list cannot keep out a
+ * request that fits.
  *
  * What this does not do: tell one person from many. Callers nobody has seen
  * all count as having used nothing, and are served in the order they asked.
@@ -99,9 +102,13 @@ export interface FairGateRules<C extends string> {
    * comes back, so: only where a holding is short enough for that.
    */
   lendReserves?: boolean;
-  /** Requests one share may have waiting; one more is refused at once. */
+  /**
+   * Requests one share may have waiting; one more is refused at once. Like
+   * every cap on the wait list, it applies only to a request that would
+   * wait: one that is granted on arrival is never refused for it.
+   */
   maxWaitingPerShare: number;
-  /** Requests waiting in all, a backstop on the list's length. */
+  /** Requests waiting in all, a backstop on the list's length (for a request that would wait). */
   maxWaiting: number;
   /** How fast a caller's use is forgotten: it halves in this long. */
   useHalfLifeMs: number;
@@ -478,17 +485,6 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
       const aborted = () => (rules.aborted ? rules.aborted() : rules.busy());
       return new Promise((resolve, reject) => {
         if (signal?.aborted) return reject(aborted());
-        const mine = state.waiting.reduce((n, w) => n + (w.share === share ? 1 : 0), 0);
-        if (
-          mine >= rules.maxWaitingPerShare ||
-          (rules.maxWaitingPerKey !== undefined &&
-            state.waiting.reduce((n, w) => n + (w.key === key ? 1 : 0), 0) >= rules.maxWaitingPerKey)
-        ) {
-          return reject(rules.busy());
-        }
-        if (state.waiting.length >= rules.maxWaiting && !(rules.makeRoom && makeRoomFor(share, mine))) {
-          return reject(rules.busy());
-        }
         /** Out of the wait list, refused with `err`; what it stood in front of may now fit. */
         const leave = (err: Error): void => {
           clearTimeout(timer);
@@ -523,6 +519,35 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
         // decides between this request and whatever is waiting.
         state.waiting.push(entry);
         admit();
+        if (!state.waiting.includes(entry)) return;
+        // Still waiting: only now do the caps on the wait list apply. They
+        // bound what waits; a request that fits now holds a connection no
+        // longer than one that is refused, and refusing it because others
+        // are waiting for what it does not need would let anyone who can
+        // fill the list shut everyone out (a signer's body that fits the
+        // room kept for it, behind a list of builder requests).
+        state.waiting.splice(state.waiting.indexOf(entry), 1);
+        const mine = state.waiting.reduce((n, w) => n + (w.share === share ? 1 : 0), 0);
+        const full = state.waiting.length >= rules.maxWaiting;
+        const refused =
+          mine >= rules.maxWaitingPerShare ||
+          (rules.maxWaitingPerKey !== undefined &&
+            state.waiting.reduce((n, w) => n + (w.key === key ? 1 : 0), 0) >= rules.maxWaitingPerKey) ||
+          (full && !(rules.makeRoom && makeRoomFor(share, mine)));
+        if (refused) {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          reject(rules.busy());
+          // While it was in the list it counted against what others may be
+          // given past their shares or out of a reserve.
+          admit();
+          return;
+        }
+        // Back in its place: it was the newest, and nothing has been queued since.
+        state.waiting.push(entry);
+        // A request put out to make room may have been what kept another from
+        // being given room past its share or out of a reserve.
+        if (full) admit();
       });
     },
     inFlight() {

@@ -3,6 +3,8 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   BODY_BUSY_RETRY_AFTER_SECONDS,
+  BODY_MAX_WAITING,
+  BODY_MAX_WAITING_PER_ADDRESS,
   COUNTED_BODY_MIN,
   admitBody,
   admitRequest,
@@ -86,6 +88,37 @@ describe('admitBody', () => {
     expect(bodyBytesInFlight()).toBe(236 * MiB);
     for (const b of [...builders, signer]) if (b.ok) b.release();
     expect((await fifth).ok).toBe(true);
+  });
+
+  it('admits a signer at once, and queues a tenant, while tiny builder-kind posts fill the wait list', async () => {
+    setBodyAdmissionTimesForTests({ holdMs: 120_000, waitMs: 2_000 });
+    // Builder requests hold the builder's area: the 256 MiB less the 36 MiB kept for others.
+    const holders = await Promise.all(
+      ['198.51.100.21', '198.51.100.22', '198.51.100.23', '198.51.100.24'].map((a) => admitBody(a, 50 * MiB, 'builder')),
+    );
+    holders.push(await admitBody('198.51.100.25', 20 * MiB, 'builder'));
+    expect(holders.every((h) => h.ok)).toBe(true);
+    // 32 addresses, 16 smallest counted builder-kind posts each (any session cookie value makes one): the list is full.
+    const stuffed: Array<Promise<{ ok: boolean }>> = [];
+    for (let a = 0; a < BODY_MAX_WAITING / BODY_MAX_WAITING_PER_ADDRESS; a++) {
+      for (let i = 0; i < BODY_MAX_WAITING_PER_ADDRESS; i++) stuffed.push(admitBody(`203.0.113.${a + 1}`, COUNTED_BODY_MIN + 1, 'builder'));
+    }
+    await new Promise((r) => setTimeout(r, 5));
+    expect(bodiesWaiting()).toBe(BODY_MAX_WAITING);
+    // A signer's 1 MiB submission fits the room kept for others: admitted at once.
+    const signer = await admitBody('192.0.2.77', 1 * MiB, 'other');
+    expect(signer.ok).toBe(true);
+    // A tenant's builder upload does not fit yet: it is queued, at the expense of an address with sixteen waiting.
+    const tenant = admitBody('192.0.2.78', 10 * MiB, 'builder');
+    await new Promise((r) => setTimeout(r, 5));
+    expect(bodiesWaiting()).toBe(BODY_MAX_WAITING);
+    expect((await Promise.race(stuffed.map((p) => p.then((o) => o.ok)))) as boolean).toBe(false);
+    for (const h of [...holders, signer]) if (h.ok) h.release();
+    const admitted = await tenant;
+    expect(admitted.ok).toBe(true);
+    if (admitted.ok) admitted.release();
+    for (const s of await Promise.all(stuffed)) if (s.ok) (s as { ok: true; release: () => void }).release();
+    expect(bodyBytesInFlight()).toBe(0);
   });
 
   it('cannot be configured below the largest body one path takes', () => {

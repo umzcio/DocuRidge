@@ -378,6 +378,27 @@ describe('fairGate', () => {
     expect(await Promise.all([big[0], small, newcomer, fourth])).toEqual(['ran', 'ran', 'ran', 'ran']);
   });
 
+  it("a request that fits now is granted though the wait list, its share's or its key's is full: the caps are on waiting", async () => {
+    make({ capacity: () => 4, reserved: () => ({ seal: 1 }), sharePerCaller: () => 4, maxWaiting: 3, maxWaitingPerShare: 2, maxWaitingPerKey: 2 });
+    // Everything but the seal reserve is held; three requests of another kind wait for room.
+    const holder = await ask('z', { units: 3 });
+    const queued = [ask('a'), ask('a'), ask('b')];
+    for (const p of queued) p.catch(() => undefined);
+    await flush();
+    expect(gate.inFlight()).toEqual({ held: 3, waiting: 3 });
+    // The list is full, and so are a's share and key: a seal request of a's fits the reserve, and is granted.
+    const seal = await ask('a', { cls: 'seal' });
+    expect(gate.inFlight()).toEqual({ held: 4, waiting: 3 });
+    // One that would wait is still refused at once, and the list stays as it was.
+    await expect(ask('c')).rejects.toBeInstanceOf(Busy);
+    await expect(ask('a')).rejects.toBeInstanceOf(Busy);
+    expect(gate.inFlight()).toEqual({ held: 4, waiting: 3 });
+    seal.release();
+    holder.release();
+    for (const p of queued) (await p).release();
+    expect(gate.inFlight()).toEqual({ held: 0, waiting: 0 });
+  });
+
   it("`rankByShare`: a party's fresh callers, queued first, do not stand ahead of another party's caller each time the party holds nothing", async () => {
     const run = async (rankByShare: boolean) => {
       make({ capacity: () => 1, reserved: () => ({}), sharePerCaller: () => 1, rankByShare });

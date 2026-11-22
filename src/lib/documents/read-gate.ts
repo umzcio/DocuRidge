@@ -189,6 +189,10 @@ const reads = fairGate<'read'>(gate.reads, {
   maxWaitingPerKey: DOCUMENT_READ_MAX_WAITING_PER_KEY,
   maxWaitingPerShare: DOCUMENT_READ_MAX_WAITING_PER_ORG,
   maxWaiting: DOCUMENT_READ_MAX_WAITING,
+  // Eight organisations at their own cap fill the list: a ninth's read then
+  // takes the place of the newest read of the one with the most waiting,
+  // rather than being refused at once.
+  makeRoom: true,
   useHalfLifeMs: DOCUMENT_READ_USE_HALF_LIFE_MS,
   useRemembered: DOCUMENT_READ_USE_REMEMBERED,
   busy: () => new DocumentReadBusyError(),
@@ -263,9 +267,12 @@ function slotFor(caller: DocumentReadCaller, holding: FairGateHolding, signal?: 
  * API token) of a document of organisation `org`: at once when one is free
  * within the caller's and the organisation's limits, else waiting up to
  * DOCUMENT_READ_QUEUE_MS. Rejects with DocumentReadBusyError when none comes
- * in time, or at once when the caller already has
- * DOCUMENT_READ_MAX_WAITING_PER_KEY reads waiting, its organisation
- * DOCUMENT_READ_MAX_WAITING_PER_ORG, or the process DOCUMENT_READ_MAX_WAITING.
+ * in time, or at once, when it would have to wait, if the caller already has
+ * DOCUMENT_READ_MAX_WAITING_PER_KEY reads waiting or its organisation
+ * DOCUMENT_READ_MAX_WAITING_PER_ORG. With the process's list full
+ * (DOCUMENT_READ_MAX_WAITING) it takes the place of the newest read of an
+ * organisation with more waiting than its own would have (fair-gate.ts
+ * `makeRoom`), and is refused at once only when there is none.
  *
  * `signal`: the request's. Aborted before or while the read waits, it
  * rejects with DocumentReadAbortedError and leaves the wait list at once;

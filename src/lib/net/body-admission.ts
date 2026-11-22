@@ -183,6 +183,10 @@ const gate = fairGate<BodyKind>(state.gate, {
   // long for a signer to wait out.
   maxWaitingPerShare: BODY_MAX_WAITING_PER_ADDRESS,
   maxWaiting: BODY_MAX_WAITING,
+  // A full list makes room for a newcomer at the expense of the address with
+  // the most waiting: 32 addresses with sixteen small requests each would
+  // otherwise have every other client's upload that must wait refused at once.
+  makeRoom: true,
   useHalfLifeMs: BODY_USE_HALF_LIFE_MS,
   useRemembered: 10_000,
   busy: () => new BodyRoomBusyError(),
