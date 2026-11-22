@@ -7,8 +7,9 @@
  *
  *   - Size: the page as PDFium displays it, its crop box (clipped to its
  *     media box) turned by its /Rotate, upright. The picture is drawn at
- *     FLATTEN_DPI, or, for a page that would exceed MAX_PAGE_PIXELS, at the
- *     highest whole DPI that does not (never below MIN_DPI: such a page is
+ *     FLATTEN_DPI, or, for a page that would exceed MAX_PAGE_PIXELS or have
+ *     a side over MAX_RASTER_SIDE pixels, at the highest whole DPI that does
+ *     not (a page side outside 3 to 14,400 points is refused, `page_size`; never below MIN_DPI: such a page is
  *     refused as too large).
  *   - Drawing: PDFium's own defaults, with nothing a screen setting would
  *     change: annotations as PDFium shows them on screen (not Hidden, not
@@ -51,6 +52,8 @@ export const FLATTEN_DPI = 200;
 export const MAX_PAGE_PIXELS = 40_000_000;
 /** A page that would have to be drawn below this DPI to fit MAX_PAGE_PIXELS is refused. */
 export const MIN_DPI = 24;
+export { MAX_PAGE_POINTS, MAX_RASTER_SIDE, MIN_PAGE_POINTS } from './limits';
+import { MAX_PAGE_POINTS, MAX_RASTER_SIDE, MIN_PAGE_POINTS } from './limits';
 /** Above this many bytes at level 6, a page's picture is also tried with the PNG Up predictor (encodePage). */
 export const PREDICTOR_TRY_BYTES = 256 * 1024;
 /** Above this many bytes at level 1 (and an eighth of its pixel bytes), a page's picture is taken as photographic (encodePage). */
@@ -69,10 +72,10 @@ const FORMTYPE_XFA_FOREGROUND = 3;
 /** FPDF_FORMFILLINFO, version 1, no callbacks: room enough for the whole struct, zeroed. */
 const FORM_FILL_INFO_BYTES = 256;
 
-export type FlattenRefusalKey = 'encrypted' | 'unreadable_pdf' | 'no_pages' | 'xfa_form' | 'unembedded_font' | 'pdf_too_complex';
+export type FlattenRefusalKey = 'encrypted' | 'unreadable_pdf' | 'no_pages' | 'xfa_form' | 'unembedded_font' | 'page_size' | 'pdf_too_complex';
 
 /** Which limit a `pdf_too_complex` refusal met (for logs and tests; the sender sees one text). */
-export type FlattenLimit = 'pages' | 'memory' | 'page_size' | 'bytes' | 'objects';
+export type FlattenLimit = 'pages' | 'memory' | 'bytes' | 'objects';
 
 export type FlattenOutcome =
   | { ok: true; bytes: Uint8Array; pageCount: number; imageBytes: number; pages: FlattenPageStats[] }
@@ -115,8 +118,9 @@ const refuse = (key: FlattenRefusalKey, extra: { font?: string; limit?: FlattenL
 
 /**
  * The DPI one page is drawn at, and its picture's size: FLATTEN_DPI, or the
- * highest whole DPI under it whose picture fits MAX_PAGE_PIXELS. Null when
- * that is below MIN_DPI.
+ * highest whole DPI under it whose picture fits MAX_PAGE_PIXELS and has no
+ * side longer than MAX_RASTER_SIDE. Null when that is below MIN_DPI (which
+ * no page within MIN_PAGE_POINTS..MAX_PAGE_POINTS needs).
  */
 export function pageRaster(widthPt: number, heightPt: number): { dpi: number; width: number; height: number } | null {
   const size = (dpi: number) => ({
@@ -124,14 +128,20 @@ export function pageRaster(widthPt: number, heightPt: number): { dpi: number; wi
     width: Math.max(1, Math.round((widthPt * dpi) / 72)),
     height: Math.max(1, Math.round((heightPt * dpi) / 72)),
   });
+  const fits = (r: { width: number; height: number }) =>
+    r.width * r.height <= MAX_PAGE_PIXELS && r.width <= MAX_RASTER_SIDE && r.height <= MAX_RASTER_SIDE;
   let dpi = FLATTEN_DPI;
   let raster = size(dpi);
-  if (raster.width * raster.height > MAX_PAGE_PIXELS) {
-    dpi = Math.min(FLATTEN_DPI, Math.floor(Math.sqrt((MAX_PAGE_PIXELS * 72 * 72) / (widthPt * heightPt))));
+  if (!fits(raster)) {
+    dpi = Math.min(
+      FLATTEN_DPI,
+      Math.floor(Math.sqrt((MAX_PAGE_PIXELS * 72 * 72) / (widthPt * heightPt))),
+      Math.floor((MAX_RASTER_SIDE * 72) / Math.max(widthPt, heightPt)),
+    );
     raster = size(dpi);
-    while (dpi >= MIN_DPI && raster.width * raster.height > MAX_PAGE_PIXELS) raster = size(--dpi);
+    while (dpi >= MIN_DPI && !fits(raster)) raster = size(--dpi);
   }
-  return dpi >= MIN_DPI ? raster : null;
+  return dpi >= MIN_DPI && fits(raster) ? raster : null;
 }
 
 /**
@@ -337,9 +347,18 @@ async function flattenWith(
         if (form) p._FORM_OnAfterLoadPage(page, form);
         const widthPt = p._FPDF_GetPageWidthF(page);
         const heightPt = p._FPDF_GetPageHeightF(page);
-        if (!(widthPt >= 1 && heightPt >= 1 && widthPt < 1e6 && heightPt < 1e6)) return refuse('unreadable_pdf');
+        if (!Number.isFinite(widthPt) || !Number.isFinite(heightPt)) return refuse('unreadable_pdf');
+        // A page side past what viewers draw (a 50,000-point strip became a
+        // picture PDFium will not draw at all) or under 3 points.
+        const tolerance = 0.001;
+        if (
+          widthPt < MIN_PAGE_POINTS - tolerance || heightPt < MIN_PAGE_POINTS - tolerance ||
+          widthPt > MAX_PAGE_POINTS + tolerance || heightPt > MAX_PAGE_POINTS + tolerance
+        ) {
+          return refuse('page_size');
+        }
         const raster = pageRaster(widthPt, heightPt);
-        if (!raster) return tooComplex('page_size');
+        if (!raster) return refuse('page_size');
         try {
           fonts.checkPage(page);
         } catch (err) {

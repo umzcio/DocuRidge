@@ -135,6 +135,7 @@ describe('canonical refusal table', () => {
       password_protected: 'password_protected',
       xfa_form: 'unsupported_form',
       unembedded_font: 'unsupported_content',
+      page_size: 'unsupported_content',
     };
     for (const [key, code] of Object.entries(codes)) {
       expect(canonicalRefusalUploadCode(key as CanonicalRefusalKey)).toBe(code);

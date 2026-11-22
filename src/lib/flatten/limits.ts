@@ -16,6 +16,25 @@
 import { formatPoints, pageContent, type FlattenedPage } from './writer';
 import type { PdfSealCost, PdfSealLimits } from '../pdf/seal-limits';
 
+/**
+ * The longest side a page's picture may have, in pixels. PDFium draws no
+ * image wider or taller than 131,071 pixels (it leaves it out, silently),
+ * and browsers cap a canvas side at 32,767 (Chrome, Firefox); a page side
+ * past this is drawn at a lower DPI, as a page past MAX_PAGE_PIXELS is.
+ */
+export const MAX_RASTER_SIDE = 32_767;
+/** The page sides PDF viewers support (Acrobat's limits, PDF 1.7 annex C): a page outside them is refused. */
+export const MIN_PAGE_POINTS = 3;
+export const MAX_PAGE_POINTS = 14_400;
+
+/** A page of a flattened copy within those bounds (checked by the parent before a copy is stored). */
+export function pageWithinBounds(page: Pick<FlattenedPage, 'widthPt' | 'heightPt' | 'width' | 'height'>): boolean {
+  const tolerance = 0.02;
+  return page.widthPt >= MIN_PAGE_POINTS - tolerance && page.heightPt >= MIN_PAGE_POINTS - tolerance &&
+    page.widthPt <= MAX_PAGE_POINTS + tolerance && page.heightPt <= MAX_PAGE_POINTS + tolerance &&
+    page.width <= MAX_RASTER_SIDE && page.height <= MAX_RASTER_SIDE;
+}
+
 /** Image bytes a flattened copy may hold per page, on average. */
 export const FLATTEN_PAGE_BYTES = 2 * 1024 * 1024;
 /** Image bytes any flattened copy may hold, whatever its page count. */

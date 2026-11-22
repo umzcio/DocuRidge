@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { FLATTEN_DPI, MAX_PAGE_PIXELS, MIN_DPI, encodePage, flattenPdf, pageRaster, pdfiumExactPoints, type FlattenOptions, type FlattenOutcome } from './flatten';
+import { FLATTEN_DPI, MAX_PAGE_PIXELS, MAX_RASTER_SIDE, MIN_DPI, encodePage, flattenPdf, pageRaster, pdfiumExactPoints, type FlattenOptions, type FlattenOutcome } from './flatten';
 import { PdfiumPinError, loadPdfium } from './pdfium';
 import { pdfiumWasmBytes } from './wasm-source';
 import { readFlattenedCopy, type FlattenedPage } from './writer';
@@ -177,6 +177,21 @@ describe('flattenPdf: refusals and limits', () => {
     expect(big.dpi).toBeGreaterThanOrEqual(MIN_DPI);
     expect(big.width * big.height).toBeLessThanOrEqual(MAX_PAGE_PIXELS);
     expect(pageRaster(100_000, 100_000)).toBeNull();
+    expect(pageRaster(14_400, 14_400)!.dpi).toBeGreaterThanOrEqual(MIN_DPI);
+  });
+
+  it('keeps every side of a long thin page\'s picture within what PDFium and browsers draw, and refuses a side past the PDF limits', async () => {
+    const strip = (w: number, h: number) => contentPdf(`0 0 1 rg 0 0 ${w} ${h / 2} re f`, `/MediaBox [0 0 ${w} ${h}]`);
+    for (const [w, h] of [[14_400, 3], [3, 14_400], [14_400, 100], [14_400, 14_400]] as const) {
+      const [page] = readFlattenedCopy(ok(await flattenPdf(strip(w, h), options())).bytes, { maxPages: 1 }).pages;
+      expect(Math.max(page!.width, page!.height), `${w} x ${h}`).toBeLessThanOrEqual(MAX_RASTER_SIDE);
+      expect(page!.width * page!.height).toBeLessThanOrEqual(MAX_PAGE_PIXELS);
+    }
+    // 50,000 points long: as a 138,889-pixel picture PDFium drew nothing, while pdf.js drew it.
+    for (const [w, h] of [[50_000, 100], [14_402, 100], [100, 2.9]] as const) {
+      expect(await flattenPdf(strip(w, h), options()), `${w} x ${h}`).toEqual({ ok: false, key: 'page_size' });
+    }
+    expect(pageRaster(14_400, 3)!.width).toBeLessThanOrEqual(MAX_RASTER_SIDE);
   });
 
   it('will not start a PDFium that is not the pinned build', async () => {

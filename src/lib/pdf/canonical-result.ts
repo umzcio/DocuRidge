@@ -10,7 +10,7 @@ import type { UploadValidationCode } from '../storage';
 import { PdfWorkerError } from '../pdf-worker/errors';
 import type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
 import { getPdfSealLimits } from './seal-limits';
-import { flattenedCopyCost, flattenedCopyMaxBytes } from '../flatten/limits';
+import { flattenedCopyCost, flattenedCopyMaxBytes, pageWithinBounds } from '../flatten/limits';
 import { FlattenedCopyError, readFlattenedCopy } from '../flatten/writer';
 
 export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
@@ -204,6 +204,8 @@ export const CANONICAL_REFUSAL_MESSAGES: Record<CanonicalRefusalKey, string> = {
     'This PDF requires a password to open. Open it in a PDF reader, save a copy without the password, and re-upload.',
   xfa_form:
     'This PDF is an XFA form, which DocuRidge cannot show as it would look in Adobe Reader. Print it to a new PDF and upload that instead.',
+  page_size:
+    'This PDF has a page DocuRidge cannot show as PDF viewers do: a side longer than 200 inches (14,400 points) or shorter than 3 points, or a page scaled by a user unit. Print it to a new PDF of an ordinary page size and upload that instead.',
   unembedded_font:
     'This PDF uses a font it does not include, so DocuRidge cannot show its text as written. Save or export it again with fonts embedded, or print it to a new PDF, and upload that instead.',
 };
@@ -248,6 +250,7 @@ const UPLOAD_CODES: Record<CanonicalRefusalKey, UploadValidationCode> = {
   password_protected: 'password_protected',
   xfa_form: 'unsupported_form',
   unembedded_font: 'unsupported_content',
+  page_size: 'unsupported_content',
 };
 
 /** The upload error code a refusal is reported under. */
@@ -307,7 +310,7 @@ export function parseCanonicalizeResult(x: unknown): CanonicalizeResult {
       if (err instanceof FlattenedCopyError) return bad();
       throw err;
     }
-    if (layout.pages.length !== pageCount) return bad();
+    if (layout.pages.length !== pageCount || !layout.pages.every(pageWithinBounds)) return bad();
     if (layout.imageBytes > flattenedCopyMaxBytes(pageCount, limits)) return bad();
     const sealCost = flattenedCopyCost(layout.pages);
     if (sealCost.objects > limits.maxSealObjects || sealCost.bytes > limits.maxSealBytes) return bad();

@@ -65,7 +65,9 @@ export type CanonicalRefusalKey =
   /** An XFA form (version 7): PDFium draws only its AcroForm fallback, if any. */
   | 'xfa_form'
   /** Text in a font the PDF does not embed and PDFium has no standard face for (version 7, font-check.ts). */
-  | 'unembedded_font';
+  | 'unembedded_font'
+  /** A page side outside 3 to 14,400 points, or a /UserUnit other than 1 (version 7, flatten.ts). */
+  | 'page_size';
 
 /**
  * The version of this canonicalizer, which the worker reports with every
