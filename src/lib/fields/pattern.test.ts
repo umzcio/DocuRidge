@@ -14,6 +14,7 @@ import {
   FIELD_PATTERN_SLOW_RULE_MS,
   FIELD_PATTERN_TIMEOUT_MS,
   PROBE_CONCURRENCY,
+  SPEEDS_KEPT,
   _resetFieldPatternLimits,
   checkFieldPatternSpeeds,
   evaluateFieldPatterns,
@@ -175,6 +176,68 @@ describe('timing a pattern before it is saved or used', () => {
     const results = await Promise.all(saves);
     expect(results).toEqual(results.map((_, i) => ({ slow: [novel(i)], untimed: [] })));
   });
+});
+
+describe("sharing the senders' timing lane, and the timings kept, between organisations", () => {
+  afterEach(() => _resetFieldPatternLimits());
+
+  let made = 0;
+  // Patterns nobody has timed, each held by the timing's watchdog for its
+  // full 0.4 s: ten of them hold a run until its wall-clock limit.
+  const slowAndNew = () => Array.from({ length: 10 }, () => `^(a+)+x${made++}$`);
+
+  /** Organisations that keep the lane full with runs that last their whole wall-clock limit, until stopped. */
+  function saturate(orgs: string[], wallMs: number) {
+    let stopped = false;
+    const runs = new Map(orgs.map((org) => [org, 0]));
+    const loops = orgs.map(async (org) => {
+      while (!stopped) {
+        await checkFieldPatternSpeeds(slowAndNew(), { sender: org, wallMs, queueMs: 60_000 });
+        runs.set(org, runs.get(org)! + 1);
+      }
+    });
+    return {
+      everyOneHasRun: () => [...runs.values()].every((n) => n > 0),
+      stop: async () => {
+        stopped = true;
+        await Promise.all(loops);
+      },
+    };
+  }
+
+  it('gives an organisation that has used little of it the next slot, however many others keep it full', async () => {
+    const wallMs = 1000;
+    // Three organisations' runs for each of the lane's slots: a newcomer that
+    // queued behind them first come, first served waited for two rounds.
+    const flood = saturate(Array.from({ length: 3 * PROBE_CONCURRENCY }, (_, i) => `flooding-org-${i}`), wallMs);
+    try {
+      while (!flood.everyOneHasRun()) await new Promise((resolve) => setTimeout(resolve, 50));
+      // A save with one ordinary pattern nobody has timed, waiting a little
+      // more than one run: it is timed and saved, not refused as untimed.
+      const ordinary = P`^\d{5}-quiet$`;
+      expect(await checkFieldPatternSpeeds([ordinary], { sender: 'quiet-org', queueMs: wallMs * 1.5 }))
+        .toEqual({ slow: [], untimed: [] });
+    } finally {
+      await flood.stop();
+    }
+  }, 60_000);
+
+  it("keeps the timings an organisation relies on, however many new patterns another has timed", async () => {
+    const ordinary = P`^\d{5}-kept$`;
+    expect(await checkFieldPatternSpeeds([ordinary], { sender: 'quiet-org' })).toEqual({ slow: [], untimed: [] });
+    // More new patterns than the timings kept, all from one organisation.
+    const many = Array.from({ length: SPEEDS_KEPT + 100 }, (_, i) => `^a${i}$`);
+    for (let run = 0; run < 10 && (await timeFieldPatterns(many, { sender: 'busy-org', wallMs: 60_000 })).size < many.length; run++);
+    // The lane is full meanwhile: the quiet organisation's save is answered
+    // from what was kept, without waiting for a slot.
+    const flood = saturate(Array.from({ length: PROBE_CONCURRENCY }, (_, i) => `flooding-org-${i}`), 2000);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(await checkFieldPatternSpeeds([ordinary], { sender: 'quiet-org', queueMs: 1 })).toEqual({ slow: [], untimed: [] });
+    } finally {
+      await flood.stop();
+    }
+  }, 120_000);
 });
 
 describe('preparing a pattern for its timing', () => {
