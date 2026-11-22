@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { redirectTo } from '@/lib/request-origin';
 import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
+import { getOrgKeyOnVolume } from '@/lib/crypto/org-key';
 import { authorize } from '@/lib/authz/can';
 import { recordEnvelopeEvent } from '@/lib/audit/envelope';
 import { buildCompletionCertificate } from '@/lib/completion-certificate';
@@ -44,12 +45,8 @@ export async function GET(
     where: { envelopeId: env.id },
     select: { signedByKeyId: true },
   });
-  const signingKey = sealedDoc?.signedByKeyId
-    ? await prisma.orgSigningKey.findFirst({
-        where: { id: sealedDoc.signedByKeyId, orgId: env.orgId },
-        select: { fingerprint: true },
-      })
-    : null;
+  // Taken from the key volume: a fingerprint only the table vouches for is not printed.
+  const signingKey = sealedDoc?.signedByKeyId ? await getOrgKeyOnVolume(env.orgId, sealedDoc.signedByKeyId) : null;
 
   const head = await prisma.auditEvent.findFirst({
     where: { envelopeId: env.id },

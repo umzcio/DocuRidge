@@ -37,14 +37,22 @@ const TEST_DATABASE_URL = vi.hoisted(() => {
 });
 
 // The org's signing key lives in a key directory this test has no business
-// with; the chain's hashes and order are what is under test, not signatures
-// (verification falls back to hashes alone for an org with no key).
+// with; the chain's hashes and order are what is under test, not Ed25519.
+// Verification never skips signatures, so the stand-in key "signs" with a
+// mark derived from the hash, and the stand-in check accepts exactly that.
 const signature = (hexHash: string) => `test-signature-${hexHash.slice(0, 16)}`;
 vi.mock('../crypto/org-key', () => ({
   getOrCreateOrgKey: async () => ({ keyId: 'integration-test-key' }),
   signHexWithKey: async (_key: unknown, hexHash: string) => `test-signature-${hexHash.slice(0, 16)}`,
-  getOrgKeyForVerify: async () => null,
-  verifyHexSignature: async () => true,
+  getOrgVerifyKeys: async () => ({
+    trusted: new Map([['integration-test-key', { keyId: 'integration-test-key', fingerprint: '', publicKey: new Uint8Array(32), publicKeyPem: '' }]]),
+    untrusted: new Set(),
+  }),
+}));
+vi.mock('./canonical', async (actual) => ({
+  ...(await actual<typeof import('./canonical')>()),
+  verifyHexSignature: async (args: { hexHash: string; hexSignature: string }) =>
+    args.hexSignature === `test-signature-${args.hexHash.slice(0, 16)}`,
 }));
 vi.mock('../webhooks/dispatch', () => ({ dispatchWebhooks: () => undefined }));
 

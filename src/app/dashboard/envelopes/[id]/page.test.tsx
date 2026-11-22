@@ -25,7 +25,7 @@ vi.mock('@/lib/prisma', () => ({
     user: { findUnique: async () => ({ name: 'Sender', email: 'sender@example.com' }), findMany: async () => [] },
     folder: { findMany: async () => [] },
     envelopeComment: { findMany: async () => [] },
-    orgSigningKey: { findUnique: async () => null },
+    orgSigningKey: { findFirst: async () => null },
   },
 }));
 // The page's buttons and panels are client components with server actions

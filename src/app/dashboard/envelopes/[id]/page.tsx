@@ -3,6 +3,7 @@ import { notFound, redirect } from 'next/navigation';
 import { getSession } from '@/lib/auth/session';
 import { can } from '@/lib/authz/can';
 import { prisma } from '@/lib/prisma';
+import { getOrgKeyOnVolume } from '@/lib/crypto/org-key';
 import { getEnvelopeForOwner } from '@/lib/envelopes/service';
 import { expireEnvelope } from '@/lib/envelopes/lifecycle';
 import { Banner } from '@/components/ui/banner';
@@ -83,9 +84,8 @@ export default async function EnvelopeDetailPage({
       select: { id: true, authorName: true, authorUserId: true, body: true, createdAt: true },
     }),
   ]);
-  const orgKey = sealed
-    ? await prisma.orgSigningKey.findUnique({ where: { id: sealed.signedByKeyId } })
-    : null;
+  // From the key volume, never the table's word alone: relying parties pin what this panel prints.
+  const orgKey = sealed ? await getOrgKeyOnVolume(env.orgId, sealed.signedByKeyId) : null;
 
   // Resolve actor user names so the activity log doesn't show "System" for
   // every event the sender triggered.
@@ -584,7 +584,7 @@ function AuditCertificatePane({
     actorName?: string | null;
     ipAddress?: string | null;
   }>;
-  sealed: { chainHeadHash: string; documentFile: { sha256: string } } | null;
+  sealed: { chainHeadHash: string; signedByKeyId?: string; documentFile: { sha256: string } } | null;
   orgKey: { fingerprint: string } | null;
   senderName: string;
   senderEmail: string | null;
@@ -675,7 +675,7 @@ function AuditCertificatePane({
             Certificate version · ed25519
           </p>
           <p className="text-muted-foreground leading-snug">
-            {orgKey ? orgKey.fingerprint : 'unsigned · pre-Phase-4 envelope'}
+            {orgKey ? orgKey.fingerprint : sealed?.signedByKeyId ? 'unavailable · the signing key is not on the key volume' : 'unsigned · pre-Phase-4 envelope'}
           </p>
         </div>
 

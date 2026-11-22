@@ -13,6 +13,8 @@ const mocks = vi.hoisted(() => ({
   largestRead: 0,
   reads: 0,
   key: null as null | { publicKey: Uint8Array },
+  /** Key rows of the org that nothing on the key volume vouches for. */
+  untrustedKeyIds: [] as string[],
 }));
 
 vi.mock('../prisma', () => ({
@@ -35,13 +37,17 @@ vi.mock('../prisma', () => ({
 }));
 vi.mock('../crypto/org-key', async (actual) => ({
   ...(await actual<typeof import('../crypto/org-key')>()),
-  getOrgKeyForVerify: async () => (mocks.key ? { keyId: 'k', fingerprint: 'f', publicKey: mocks.key.publicKey, publicKeyPem: '' } : null),
+  getOrgVerifyKeys: async () => ({
+    trusted: new Map(mocks.key ? [['k', { keyId: 'k', fingerprint: 'f', publicKey: mocks.key.publicKey, publicKeyPem: '' }]] : []),
+    untrusted: new Set(mocks.untrustedKeyIds),
+  }),
 }));
 vi.mock('../env', () => ({ getEnv: () => ({}) }));
 
 import {
   CHAIN_PAGE_EVENTS,
   ChainVerifyAbortedError,
+  NO_TRUSTED_KEY_REASON,
   auditEventPages,
   verifyEnvelopeChain,
   verifyEnvelopeChainPaged,
@@ -97,11 +103,13 @@ function wholeExport(head: Record<string, unknown>, chain: Record<string, unknow
   return JSON.stringify({ ...head, chain: { ...chain, events } }, null, 2);
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   mocks.rows.length = 0;
   mocks.largestRead = 0;
   mocks.reads = 0;
-  mocks.key = null;
+  // The org's key, as the key volume vouches for it; a test of an org without one sets null.
+  mocks.key = { publicKey: await ed.getPublicKeyAsync(privateKey) };
+  mocks.untrustedKeyIds = [];
 });
 
 describe('SECURITY: event times and the chain (body versions 1 and 2)', () => {
@@ -138,7 +146,7 @@ describe('SECURITY: event times and the chain (body versions 1 and 2)', () => {
 
 describe('verifyEnvelopeChainPaged', () => {
   it('SECURITY: reads a long chain a page at a time, never whole', async () => {
-    await seed(3 * CHAIN_PAGE_EVENTS + 17);
+    await seed(3 * CHAIN_PAGE_EVENTS + 17, true);
     const verified = await verifyEnvelopeChainPaged('env1');
     expect(verified).toEqual({
       verification: { ok: true },
@@ -167,11 +175,36 @@ describe('verifyEnvelopeChainPaged', () => {
     expect(broken).toMatchObject({ length: 39, head: { seq: 40 } });
   });
 
-  it('verifies hashes alone, saying so, while the org has no key', async () => {
+  it('SECURITY: never verifies hashes alone: a chain nothing can check the signatures of is not reported as verified', async () => {
+    // Hashes and links all in order, and no signature anywhere: what anyone
+    // who can insert rows can write.
     await seed(12);
+    mocks.key = null;
+    const unverifiable = await verifyEnvelopeChainPaged('env1');
+    expect(unverifiable.verification).toEqual({ ok: false, reason: NO_TRUSTED_KEY_REASON });
+    // Not a break at some event: there is no `brokenAtSeq`, and the chain's own length and head are still told.
+    expect(unverifiable).toMatchObject({ length: 12, head: { seq: 12 } });
+    // The same with signed events: no trusted key, no verdict of success.
+    await seed(12, true);
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: false, reason: NO_TRUSTED_KEY_REASON });
+  });
+
+  it('SECURITY: an unsigned event breaks the chain even when every hash is right', async () => {
+    await seed(12);
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: false, brokenAtSeq: 1, reason: 'event signature missing' });
+  });
+
+  it('SECURITY: checks each event against the key it names, and fails one naming a key the key volume does not hold', async () => {
+    await seed(12, true);
     await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: true });
-    mocks.rows[5] = { ...mocks.rows[5]!, data: { fieldId: 'forged' } };
-    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: false, brokenAtSeq: 6, reason: 'eventHash mismatch (no key registered)' });
+    // A key row that exists in the table only.
+    mocks.untrustedKeyIds = ['planted'];
+    mocks.rows[7] = { ...mocks.rows[7]!, signedByKeyId: 'planted' };
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({
+      ok: false, brokenAtSeq: 8, reason: 'event signed by a key that is not on the key volume',
+    });
+    mocks.rows[3] = { ...mocks.rows[3]!, signedByKeyId: 'no-such-row' };
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: false, brokenAtSeq: 4, reason: 'event signed by an unknown key' });
   });
 
   it('answers for an empty chain and an unknown envelope', async () => {
@@ -189,7 +222,7 @@ describe('verifyEnvelopeChainPaged', () => {
   });
 
   it('gives the event loop turns while it verifies', async () => {
-    await seed(600);
+    await seed(600, true);
     let turns = 0;
     let counting = true;
     const turn = () => {

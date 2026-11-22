@@ -48,7 +48,7 @@ vi.mock('../crypto/org-key', async () => {
   const sign = async (hex: string) => Buffer.from(await ed.signAsync(hexToBytes(hex), state.key.privateKey)).toString('hex');
   return {
     getOrCreateOrgKey: async () => state.key,
-    getOrgKeyForVerify: async () => null,
+    getOrgVerifyKeys: async () => ({ trusted: new Map(), untrusted: new Set() }),
     signHex: v.fn(async (_orgId: string, hex: string) => sign(hex)),
     signHexWithKey: async (_key: unknown, hex: string) => sign(hex),
   };

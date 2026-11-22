@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
 import {
   getOrCreateOrgKey,
-  getOrgKeyForVerify,
+  getOrgVerifyKeys,
   signHexWithKey,
   type OrgKeyMaterial,
 } from '../crypto/org-key';
@@ -706,6 +706,9 @@ function eventLoopTurn(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+/** The reason given when an org's chain has events and the key volume holds no key of the org to check them against. */
+export const NO_TRUSTED_KEY_REASON = 'no signing key of this organisation is on the key volume, so no signature could be checked';
+
 export interface ChainVerification {
   ok: boolean;
   brokenAtSeq?: number;
@@ -724,8 +727,13 @@ export interface VerifiedChain {
  * eventHash matches its body and prevHash (and, for an event recorded since
  * body version 2, its stored time), the chain is unbroken by
  * sequential prevHash references, and every event carries a valid signature
- * by the org's key (hashes only, with a softer reason text, while the org
- * has no key registered).
+ * by the key it names (`signedByKeyId`), which must be a key of the org that
+ * the key volume vouches for (`getOrgVerifyKeys`): active or revoked, so a
+ * chain that spans a key rotation verifies, but never a key known from the
+ * database alone. There is no hash-only mode: an event without a signature,
+ * or signed by a key the volume does not hold, breaks the chain there, and
+ * a chain of an org with no trusted key at all is not verified (`ok: false`
+ * with a reason and no `brokenAtSeq`), which is not success.
  *
  * The cost is one hash and one Ed25519 verification per event, about a
  * millisecond each in this process: some 11 s for a chain at the seal
@@ -747,10 +755,7 @@ export async function verifyEnvelopeChainPaged(
   });
   if (!envelope) return { verification: { ok: false, reason: 'envelope not found' }, length: 0, head: null };
 
-  // No key registered yet: chain integrity can still be verified, just no
-  // signature check. Surface a softer status.
-  const verifier = await getOrgKeyForVerify(envelope.orgId);
-  const suffix = verifier ? '' : ' (no key registered)';
+  const keys = await getOrgVerifyKeys(envelope.orgId);
 
   const head = await prisma.auditEvent.findFirst({
     where: { envelopeId },
@@ -759,8 +764,12 @@ export async function verifyEnvelopeChainPaged(
   });
   if (!head) return { verification: { ok: true }, length: 0, head: null };
   const length = await prisma.auditEvent.count({ where: { envelopeId, seq: { lte: head.seq } } });
+  // Events exist and nothing can check their signatures: said as such, never as a verified chain.
+  if (keys.trusted.size === 0) {
+    return { verification: { ok: false, reason: NO_TRUSTED_KEY_REASON }, length, head };
+  }
   const broken = (e: StoredAuditEvent, reason: string): VerifiedChain => ({
-    verification: { ok: false, brokenAtSeq: e.seq, reason: `${reason}${suffix}` },
+    verification: { ok: false, brokenAtSeq: e.seq, reason },
     length,
     head,
   });
@@ -777,15 +786,17 @@ export async function verifyEnvelopeChainPaged(
       if (!(await auditEventHashVersion(storedAuditEventBody(e), auditEventTime(e.createdAt), e.eventHash))) {
         return broken(e, 'eventHash mismatch');
       }
-      if (verifier) {
-        if (!e.signature) return broken(e, 'event signature missing');
-        const sigOk = await verifyHexSignature({
-          publicKey: verifier.publicKey,
-          hexHash: e.eventHash,
-          hexSignature: e.signature,
-        });
-        if (!sigOk) return broken(e, 'event signature invalid');
+      if (!e.signature) return broken(e, 'event signature missing');
+      const verifier = keys.trusted.get(e.signedByKeyId);
+      if (!verifier) {
+        return broken(e, keys.untrusted.has(e.signedByKeyId) ? 'event signed by a key that is not on the key volume' : 'event signed by an unknown key');
       }
+      const sigOk = await verifyHexSignature({
+        publicKey: verifier.publicKey,
+        hexHash: e.eventHash,
+        hexSignature: e.signature,
+      });
+      if (!sigOk) return broken(e, 'event signature invalid');
       prev = e.eventHash;
     }
   }
