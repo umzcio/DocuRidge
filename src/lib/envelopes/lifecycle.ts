@@ -3,6 +3,7 @@ import { prisma } from '../prisma';
 import { authorize, type AuthnContext } from '../authz/can';
 import { mintSigningToken, verifySigningToken, type MintedSigningToken } from '../signing/token';
 import {
+  EnvelopeEventRepeatedError,
   commitWithEnvelopeEvents,
   lowerSealFence,
   publishEnvelopeEvents,
@@ -25,7 +26,8 @@ import {
 } from '../audit/chain-budget';
 import { ENVELOPE_BINDING_VERSION, titleDigest } from '../audit/binding';
 import { SEAL_BINDING_MESSAGE, SealBindingError } from '../audit/seal-binding';
-import { envelopeLayoutInTx, recipientBindingInTx } from './signing-binding';
+import { assertRowsMatchLayoutInTx, envelopeLayoutInTx, recipientBindingInTx, type LayoutChecked } from './signing-binding';
+import { inheritedAttachmentFields, lastChangeOfHands } from './attachment-holder';
 import { FIELD_VISIBILITY_VERSION, conditionMet, isSigningRole, resolveFieldStates, type RuleField, type RuleRecipient } from '../fields/visibility';
 import { assertFieldRulesEnforceable, storedFieldRules } from '../fields/rules';
 import { loadOutsideSources, loadReferencedFields, withLegacySigners } from './field-sources';
@@ -1004,25 +1006,14 @@ export async function attachRecipientFile(args: {
     // lock in chain order, not by `createdAt`: a wall-clock stamp taken
     // outside that lock (a prepared event carries one set before its
     // append), which two transactions can write out of order or equal.
-    const rebound = await tx.auditEvent.findFirst({
-      where: {
-        envelopeId: args.envelopeId,
-        actorRecipientId: args.recipientId,
-        OR: [
-          { type: 'recipient.reassigned' },
-          { type: 'envelope.corrected', data: { path: ['operation'], equals: 'replaceRecipient' } },
-        ],
-      },
-      orderBy: { seq: 'desc' },
-      select: { seq: true },
-    });
+    const rebound = await lastChangeOfHands(tx, args.envelopeId, args.recipientId);
     const priorUploads = await tx.auditEvent.count({
       where: {
         envelopeId: args.envelopeId,
         type: 'recipient.attachment_uploaded',
         actorRecipientId: args.recipientId,
         data: { path: ['fieldId'], equals: args.fieldId },
-        ...(rebound ? { seq: { gt: rebound.seq } } : {}),
+        ...(rebound !== null ? { seq: { gt: rebound } } : {}),
       },
     });
     // Thrown, not returned, so the transaction rolls back: the recipient
@@ -1038,6 +1029,10 @@ export async function attachRecipientFile(args: {
       where: { fieldId: args.fieldId },
       select: { storagePath: true },
     });
+    // Who holds the row now (read under its lock): the row's id is reused
+    // when it changes hands, so the event names the person who supplied the
+    // file, and the seal attributes it to them (attachment-holder.ts).
+    const holder = await tx.recipient.findUnique({ where: { id: args.recipientId }, select: { name: true, email: true } });
 
     // Locks the chain after the recipient and envelope rows, as the signing
     // commit does; before the file moves, so a seal fence refusing the
@@ -1046,6 +1041,8 @@ export async function attachRecipientFile(args: {
       envelopeId: args.envelopeId,
       type: 'recipient.attachment_uploaded',
       actorRecipientId: args.recipientId,
+      actorEmail: holder?.email ?? null,
+      actorName: holder?.name ?? null,
       ipAddress: args.ipAddress ?? null,
       userAgent: args.userAgent ?? null,
       data: {
@@ -1276,11 +1273,15 @@ export async function completeRecipientSigning(args: {
   const asSubmitted = (text: string, type: string) => toDrawableText(text, { multiline: type === 'ADDRESS' }) ?? text;
 
   // Pre-load attachment rows so the required-check can see what's uploaded.
+  // A file the row's previous holder attached is not this holder's and
+  // counts as missing (a change of hands removes them since 2026-11-22; an
+  // envelope open before then can still hold one).
   const attachmentRows = await prisma.fieldAttachment.findMany({
     where: { fieldId: { in: fields.map((f) => f.id) } },
-    select: { fieldId: true },
+    select: { fieldId: true, sha256: true },
   });
-  const attachmentByFieldId = new Set(attachmentRows.map((a) => a.fieldId));
+  const inheritedAttachments = await inheritedAttachmentFields(prisma, args.envelopeId, recipient.id, attachmentRows);
+  const attachmentByFieldId = new Set(attachmentRows.filter((a) => !inheritedAttachments.has(a.fieldId)).map((a) => a.fieldId));
 
   function getMeta(f: { meta: unknown }) {
     return (f.meta && typeof f.meta === 'object' ? f.meta : {}) as { readOnly?: boolean };
@@ -1600,7 +1601,7 @@ export async function completeRecipientSigning(args: {
     }
   }
 
-  await commitWithEnvelopeEvents(args.envelopeId, async (tx, record) => {
+  const releasedAttachments = await commitWithEnvelopeEvents(args.envelopeId, async (tx, record) => {
     // Claim the row first: only a still-pending recipient holding the same
     // link can sign. A concurrent submit, reassignment (which re-pins the
     // jti) or removal makes this match nothing, and throwing rolls back the
@@ -1624,6 +1625,16 @@ export async function completeRecipientSigning(args: {
       data: { updatedAt: new Date() },
     });
     if (stillOpen.count === 0) throw new RecipientChangedError(ENVELOPE_CLOSED_MESSAGE);
+
+    // Files a previous holder of this row attached, read again under the
+    // row's lock: removed with this signing, so neither its binding nor the
+    // seal lists them as this signer's. Released after the commit.
+    const storedAttachments = await tx.fieldAttachment.findMany({
+      where: { fieldId: { in: fields.map((f) => f.id) } },
+      select: { fieldId: true, sha256: true, storagePath: true },
+    });
+    const notTheirs = await inheritedAttachmentFields(tx, args.envelopeId, recipient.id, storedAttachments);
+    if (notTheirs.size > 0) await tx.fieldAttachment.deleteMany({ where: { fieldId: { in: [...notTheirs] } } });
 
     // The seal's image budgets, checked under the envelope's row lock so that
     // concurrent signers are counted together. Only a submission that adds an
@@ -1726,6 +1737,10 @@ export async function completeRecipientSigning(args: {
     // What the seal will stamp for this recipient, as this transaction
     // stored it: the events below commit to it, so a row changed afterwards
     // no longer matches the chain and the seal refuses (audit/seal-binding.ts).
+    // The claim above trusts `signingStatus`, an ordinary column; the append
+    // of `recipient.signed` refuses a recipient the chain already records as
+    // signed or skipped (`EnvelopeEventRepeatedError`), so a row set back to
+    // NOT_SIGNED cannot have a second commitment recorded over changed rows.
     const binding = await recipientBindingInTx(tx, recipient.id);
 
     for (const f of fields) {
@@ -1758,7 +1773,9 @@ export async function completeRecipientSigning(args: {
         visibility: FIELD_VISIBILITY_VERSION,
       },
     });
+    return storedAttachments.filter((a) => notTheirs.has(a.fieldId)).map((a) => a.storagePath);
   });
+  for (const path of new Set(releasedAttachments)) await releaseSupersededAttachment(path);
 
   // Advance or complete.
   return advanceOrComplete(recipient.envelopeId, args.ipAddress, args.userAgent);
@@ -1835,27 +1852,39 @@ async function advanceOrComplete(
     });
   }
   for (const s of skipsThisAdvance) {
-    await commitWithEnvelopeEvents(env.id, async (tx, record) => {
-      // Only a still-pending recipient is skipped; one who signed or declined
-      // meanwhile keeps that outcome.
-      const { count } = await tx.recipient.updateMany({
-        where: { id: s.id, envelopeId: env.id, signingStatus: 'NOT_SIGNED' },
-        data: { signingStatus: 'SKIPPED' },
+    try {
+      await commitWithEnvelopeEvents(env.id, async (tx, record) => {
+        // Only a still-pending recipient is skipped; one who signed or declined
+        // meanwhile keeps that outcome.
+        const { count } = await tx.recipient.updateMany({
+          where: { id: s.id, envelopeId: env.id, signingStatus: 'NOT_SIGNED' },
+          data: { signingStatus: 'SKIPPED' },
+        });
+        if (count === 0) return;
+        await record({
+          envelopeId: env.id,
+          type: 'recipient.skipped_by_condition',
+          actorRecipientId: s.id,
+          data: {
+            sourceFieldId: s.sourceFieldId,
+            expected: s.equals,
+            actual: s.actual,
+            // The seal still draws a skipped recipient's fields (their name, a note, a stamp).
+            bound: (await recipientBindingInTx(tx, s.id)).bound,
+          },
+        });
       });
-      if (count === 0) return;
-      await record({
-        envelopeId: env.id,
-        type: 'recipient.skipped_by_condition',
-        actorRecipientId: s.id,
-        data: {
-          sourceFieldId: s.sourceFieldId,
-          expected: s.equals,
-          actual: s.actual,
-          // The seal still draws a skipped recipient's fields (their name, a note, a stamp).
-          bound: (await recipientBindingInTx(tx, s.id)).bound,
-        },
-      });
-    });
+    } catch (err) {
+      // The chain already records this recipient as signed or skipped, yet
+      // the row says NOT_SIGNED: the row was set back outside the app. The
+      // skip was refused with nothing written; route nothing further on rows
+      // that disagree with the chain (the seal would refuse them too). The
+      // signing that led here has committed, so its signer is not told of a
+      // failure that is not theirs.
+      if (!(err instanceof EnvelopeEventRepeatedError)) throw err;
+      log.error({ envelopeId: env.id, recipientId: s.id }, 'skip refused: the chain already records this recipient as signed or skipped');
+      return { envelopeStatus: 'IN_PROGRESS' };
+    }
   }
   // Re-fetch the latest actionable-recipient slice after marking skips.
   const signers = (await prisma.recipient.findMany({
@@ -2537,7 +2566,9 @@ export async function mintFreshTokenForRecipient(args: {
  * Point a pending recipient row at a different person: rewrite the identity,
  * reset send / read / consent state (consent is per-person and legally
  * meaningful) and the access-code lockout (it counts the previous holder's
- * wrong guesses), revoke every outstanding link by pinning a freshly minted jti
+ * wrong guesses), remove the files the previous holder attached to the row's
+ * ATTACHMENT fields (theirs, not the new person's; released from storage
+ * after the commit), revoke every outstanding link by pinning a freshly minted jti
  * (or clearing it when no invite follows), and append `event` — all in one
  * transaction, so the identity change is never committed without its audit
  * event or while the previous holder's link still works. The invite email is
@@ -2566,7 +2597,15 @@ export async function rebindRecipient(args: {
         notAfter: args.invite.expiresAt,
       })
     : null;
-  await commitWithEnvelopeEvents(args.event.envelopeId, async (tx, record) => {
+  const released = await commitWithEnvelopeEvents(args.event.envelopeId, async (tx, record) => {
+    // The row's lock first (a no-op write), then the chain's, the order the
+    // signing commit takes them in; then the rows are held to the latest
+    // layout before this change rewrites one of them.
+    await tx.recipient.updateMany({
+      where: { id: args.recipientId, envelopeId: args.event.envelopeId, signingStatus: 'NOT_SIGNED' },
+      data: { signingStatus: 'NOT_SIGNED' },
+    });
+    const checked = await assertRowsMatchLayoutInTx(tx, args.event.envelopeId);
     // Through the one pin, inside the serialised section: a void, decline or
     // expiry that committed before this is seen here, so a closed envelope
     // gets no new holder, no link and no invite.
@@ -2600,10 +2639,27 @@ export async function rebindRecipient(args: {
       });
       throw new RecipientChangedError(open ? RECIPIENT_CHANGED_MESSAGE : ENVELOPE_CLOSED_MESSAGE);
     }
+    // The previous holder's uploads are theirs: the new holder neither
+    // submits them nor is sealed as having supplied them, and is not shown
+    // them as done. Removed with the change of hands, in its transaction (the
+    // event says how many); the files are released once it has committed,
+    // as a superseded upload's are.
+    const inherited = await tx.fieldAttachment.findMany({
+      where: { field: { recipientId: args.recipientId } },
+      select: { fieldId: true, storagePath: true },
+    });
+    if (inherited.length > 0) {
+      await tx.fieldAttachment.deleteMany({ where: { fieldId: { in: inherited.map((a) => a.fieldId) } } });
+    }
+    const event = inherited.length > 0
+      ? { ...args.event, data: { ...args.event.data, attachmentsRemoved: inherited.length } }
+      : args.event;
     // The row now names someone else: the event carries the envelope's
     // layout as it is after this change, which the seal holds the rows to.
-    await record(await withLayout(tx, args.event));
+    await record(await withLayout(tx, event, checked));
+    return inherited.map((a) => a.storagePath);
   });
+  for (const path of new Set(released)) await releaseSupersededAttachment(path);
   if (!args.invite || !minted) return null;
   return {
     ...(await deliverSigningInvite({
@@ -2695,6 +2751,13 @@ export async function removePendingRecipient(args: {
   event: RecordEnvelopeEventArgs;
 }): Promise<void> {
   await commitWithEnvelopeEvents(args.envelopeId, async (tx, record) => {
+    // The row's lock, then the chain's (the signing commit's order), then
+    // the rows held to the latest layout before any of them is deleted.
+    await tx.recipient.updateMany({
+      where: { id: args.recipientId, envelopeId: args.envelopeId, signingStatus: 'NOT_SIGNED' },
+      data: { signingStatus: 'NOT_SIGNED' },
+    });
+    const checked = await assertRowsMatchLayoutInTx(tx, args.envelopeId);
     // Field rows reference the recipient (onDelete: Restrict), so they go
     // first; attachments cascade with their field, comments SetNull.
     await tx.field.deleteMany({ where: { recipientId: args.recipientId } });
@@ -2706,7 +2769,7 @@ export async function removePendingRecipient(args: {
         'This recipient signed or changed before the removal could be saved, so nothing was removed. Reload to see the current state.',
       );
     }
-    await record(await withLayout(tx, args.event));
+    await record(await withLayout(tx, args.event, checked));
   });
 }
 
@@ -2715,10 +2778,30 @@ export async function removePendingRecipient(args: {
  * leaves it: for every event that changes who the recipients are after send
  * (a recipient added, replaced, removed or reassigned). Without it the seal
  * of an envelope sent since bindings would refuse the changed rows.
+ *
+ * `checked` is what `checkLayoutBeforeChange` returned in this same
+ * transaction before its writes: the rows were the chain's latest layout
+ * then, so the layout recorded here differs from it only by this change.
  */
-export async function withLayout(tx: Prisma.TransactionClient, event: RecordEnvelopeEventArgs): Promise<RecordEnvelopeEventArgs> {
+export async function withLayout(
+  tx: Prisma.TransactionClient,
+  event: RecordEnvelopeEventArgs,
+  checked: LayoutChecked,
+): Promise<RecordEnvelopeEventArgs> {
+  if (checked.tx !== tx || checked.envelopeId !== event.envelopeId) {
+    throw new Error('withLayout: the rows were not held to the layout in this transaction, before its change');
+  }
   return { ...event, data: { ...event.data, layout: await envelopeLayoutInTx(tx, event.envelopeId) } };
 }
+
+/**
+ * Hold the rows to the latest layout in the chain, with the chain lock
+ * held, before a change of recipients writes anything; refuses with
+ * `LayoutBindingError`, nothing written, on a difference. Its result is
+ * what `withLayout` takes. A caller that writes a recipient row locks that
+ * row first.
+ */
+export const checkLayoutBeforeChange = assertRowsMatchLayoutInTx;
 
 /**
  * Decline on behalf of the holder of `jti`. Like the signing commit, the

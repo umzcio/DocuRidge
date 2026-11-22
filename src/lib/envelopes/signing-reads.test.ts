@@ -35,6 +35,7 @@ vi.mock('../audit/envelope', () => {
     field: { update: db.fieldUpdate, findMany: async () => [] },
     signature: { create: vi.fn(), findMany: async () => [] },
     user: { findUnique: async () => null },
+    fieldAttachment: { findMany: async () => [] },
   };
   return {
     recordEnvelopeEvent: vi.fn(),

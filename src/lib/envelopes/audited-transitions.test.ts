@@ -113,6 +113,12 @@ vi.mock('../prisma', () => {
         findMany: async () => copyRecipients(holder),
         // An added recipient is counted against the cap (chain-budget.ts).
         count: async () => holder.recipients.size,
+        // A recipient a correction adds after send.
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          const r = { id: `r${holder.recipients.size + 100}`, signingStatus: 'NOT_SIGNED', tokenJti: null, ...data };
+          holder.recipients.set(r.id as string, r);
+          return { ...r };
+        },
         update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
           const r = holder.recipients.get(where.id) as Record<string, unknown> | undefined;
           if (!r) throw new Error('Record to update not found.');
@@ -178,7 +184,17 @@ vi.mock('../prisma', () => {
           })),
       },
       fieldAttachment: {
-        findMany: async () => [],
+        // `fieldId: { in }` or `field: { recipientId }` (the attachments of a recipient's fields).
+        findMany: async ({ where }: { where: { fieldId?: { in: string[] }; field?: { recipientId: string } } }) =>
+          [...(holder.attachments?.values() ?? [])]
+            .filter((a) => !where.fieldId || where.fieldId.in.includes(a.fieldId as string))
+            .filter((a) => !where.field || holder.fields.some((f) => f.id === a.fieldId && f.recipientId === where.field!.recipientId))
+            .map((a) => ({ ...a })),
+        deleteMany: async ({ where }: { where: { fieldId: { in: string[] } } }) => {
+          let count = 0;
+          for (const id of where.fieldId.in) if (holder.attachments?.delete(id)) count++;
+          return { count };
+        },
         findUnique: async ({ where }: { where: { fieldId: string } }) => holder.attachments?.get(where.fieldId) ?? null,
         count: async ({ where }: { where: Record<string, unknown> }) =>
           [...(holder.attachments?.values() ?? [])].filter((a) => matches(a, where)).length,
@@ -228,7 +244,8 @@ vi.mock('../prisma', () => {
           holder.audit.filter((e) => !where || matchesEvent(e, where)).at(-1) ?? null,
         count: async ({ where }: { where: Record<string, unknown> }) =>
           holder.audit.filter((e) => matchesEvent(e, where)).length,
-        // Routing reads which signings recorded the field rules they were checked under.
+        // In `seq` order, as every caller asks for them; routing reads which signings
+        // recorded the field rules they were checked under.
         findMany: async ({ where }: { where: Record<string, unknown> }) =>
           holder.audit.filter((e) => matchesEvent(e, where)).map((e) => ({ ...e })),
         aggregate: async ({ where }: { where: Record<string, unknown> }) => {
@@ -405,7 +422,9 @@ import {
   attachRecipientFile,
   voidEnvelope,
   withLayout,
+  checkLayoutBeforeChange,
 } from './lifecycle';
+import { LayoutBindingError } from './signing-binding';
 import { mintSigningToken } from '../signing/token';
 import { buildSealedEnvelope, persistSealedEnvelope, type SealedBuild } from '../pdf/seal';
 import { PdfComplexityError } from '../pdf/seal-limits';
@@ -416,10 +435,10 @@ import { PdfWorkerError } from '../pdf-worker/errors';
 import { VOID_REASON_MAX } from './void-reason';
 import { AttachmentValidationError } from '../storage';
 import { dispatchWebhooks } from '../webhooks/dispatch';
-import { MAX_SEAL_FENCE_MS, SEAL_FENCE_WAIT_MS, commitWithEnvelopeEvents, prepareEnvelopeEvent, recordEnvelopeEvent } from '../audit/envelope';
+import { EnvelopeEventRepeatedError, MAX_SEAL_FENCE_MS, SEAL_FENCE_WAIT_MS, commitWithEnvelopeEvents, prepareEnvelopeEvent, recordEnvelopeEvent } from '../audit/envelope';
 import { CHAIN_APPEND_MAX, MAILS_RESERVED_PER_RECIPIENT, getChainSealMax } from '../audit/chain-budget';
 import { USER_AGENT_MAX_LENGTH } from '../util';
-import { envelopeLayout, readEnvelopeLayout, readSigningBinding, stampedField, storedValueDigest, titleDigest } from '../audit/binding';
+import { envelopeLayout, readEnvelopeLayout, readSigningBinding, signingBinding, stampedField, storedValueDigest, titleDigest } from '../audit/binding';
 import { SealBindingError, assertRecipientsMatchChain, type BindingSource } from '../audit/seal-binding';
 import { FIELD_VISIBILITY_VERSION } from '../fields/visibility';
 import { solidPng } from '../verify/__fixtures__/sealed-pdf';
@@ -1841,8 +1860,103 @@ describe('a recipient attachment is recorded only for the link that is still cur
     expect(uploads()).toHaveLength(0);
   });
 
+  describe('SECURITY: a file stays with the person who attached it when the row changes hands', () => {
+    const required = () => { db.state.fields.find((f) => f.id === 'fa')!.required = true; };
+    const sign = (jti: string) => completeRecipientSigning({
+      envelopeId: 'env1', recipientId: 'r1', jti, ipAddress: '203.0.113.9', userAgent: 'vitest', fieldValues: {}, typedSignature: 'Signer',
+    });
+    const replaceBySender = () => rebindRecipient({
+      recipientId: 'r1', from: { email: 'alice@example.com' }, to: { email: 'bea@example.com', name: 'Bea' },
+      event: {
+        envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', actorRecipientId: 'r1',
+        data: { operation: 'replaceRecipient', recipientId: 'r1', from: { name: 'Alice', email: 'alice@example.com' }, to: { name: 'Bea', email: 'bea@example.com' } },
+      },
+      invite: { envelopeId: 'env1', orgId: 'org1', senderName: 'Sender', documentTitle: 'Contract' },
+    });
+    const bound = () => readSigningBinding(db.state.audit.filter((e) => e.type === 'recipient.signed').at(-1)!.data);
+
+    it('the upload event names the holder who supplied the file', async () => {
+      await attach(staged());
+      expect(uploads()[0]).toMatchObject({ actorRecipientId: 'r1', actorEmail: 'alice@example.com', actorName: 'Alice' });
+    });
+
+    it.each([
+      ['the holder reassigns the row', () => reassignRecipient(reassign)],
+      ['the sender replaces the recipient', replaceBySender],
+    ])('when %s, the previous holder\'s file is removed in the same commit, its storage released, and the new holder must attach their own', async (_how, rebind) => {
+      required();
+      await attach(staged());
+      await rebind();
+
+      expect(attachments().size).toBe(0);
+      expect(db.removeAttachmentFile).toHaveBeenCalledWith('org1/abc.pdf');
+      const handedOver = db.state.audit.filter((e) => e.type === 'recipient.reassigned' || e.type === 'envelope.corrected').at(-1)!;
+      expect(handedOver.data).toMatchObject({ attachmentsRemoved: 1 });
+      // The required field is not satisfied by the earlier holder's file.
+      await expect(sign(row().tokenJti as string)).rejects.toThrow('Required attachment not uploaded');
+      expect(row().signingStatus).toBe('NOT_SIGNED');
+
+      // Their own upload is theirs, and is what their signing binds.
+      const own = { ...staged(), relativePath: 'org1/own.pdf', filename: 'mine.pdf', sha256: 'ee'.repeat(32) };
+      await expect(attach(own, row().tokenJti as string)).resolves.toBe(true);
+      expect(uploads().at(-1)).toMatchObject({ actorEmail: row().email, actorName: row().name });
+      await sign(row().tokenJti as string);
+      expect(row().signingStatus).toBe('SIGNED');
+      expect(bound()).not.toBeNull();
+    });
+
+    it('a change of hands with no attachment removes nothing and says nothing of it', async () => {
+      await reassignRecipient(reassign);
+      expect(db.state.audit.find((e) => e.type === 'recipient.reassigned')!.data).not.toHaveProperty('attachmentsRemoved');
+      expect(db.removeAttachmentFile).not.toHaveBeenCalled();
+    });
+
+    describe('on an envelope open before this change, where the earlier holder\'s file is still on the row', () => {
+      // As the code before this change left it: the upload, then the change of hands, the attachment row kept.
+      const inheritedFile = async () => {
+        await attach(staged());
+        db.state.attachments = new Map(db.state.attachments);
+        const kept = new Map(db.state.attachments);
+        await reassignRecipient(reassign);
+        db.state.attachments = kept;
+        expect(attachments().get('fa')).toMatchObject({ sha256: 'ab'.repeat(32) });
+      };
+
+      it('a required field is not satisfied by it: the signing is refused', async () => {
+        required();
+        await inheritedFile();
+        await expect(sign(row().tokenJti as string)).rejects.toThrow('Required attachment not uploaded');
+        expect(row().signingStatus).toBe('NOT_SIGNED');
+        expect(attachments().size).toBe(1);
+      });
+
+      it('an optional field\'s file is removed with the signing, so neither the binding nor the seal lists it as the signer\'s', async () => {
+        await inheritedFile();
+        await sign(row().tokenJti as string);
+        expect(row().signingStatus).toBe('SIGNED');
+        expect(attachments().size).toBe(0);
+        expect(db.removeAttachmentFile).toHaveBeenCalledWith('org1/abc.pdf');
+        // The binding is of the rows without it: the seal's check passes on them.
+        const fa = db.state.fields.find((f) => f.id === 'fa')!;
+        expect(bound()).toEqual(readSigningBinding({ bound: signingBinding({
+          name: row().name, email: row().email, signedAt: (row() as RecipientRow & { signedAt: Date }).signedAt,
+          fields: [stampedField({ envelopeItemId: 'item1', page: 1, x: 0, y: 0, w: 0, h: 0, ...fa, attachment: null } as never)],
+          signatures: db.state.signatures.filter((x) => x.recipientId === 'r1') as never,
+        }) }));
+      });
+
+      it('control: a holder\'s own upload, with no change of hands, still counts for a required field', async () => {
+        required();
+        await attach(staged());
+        await sign(originalJti);
+        expect(row().signingStatus).toBe('SIGNED');
+        expect(attachments().get('fa')).toMatchObject({ sha256: 'ab'.repeat(32) });
+      });
+    });
+  });
+
   describe('a superseded file is deleted once no attachment row references it', () => {
-    const file = (name: string) => ({ ...staged(), relativePath: `org1/${name}.pdf`, sha256: name.repeat(32) });
+    const file = (name: string) =>({ ...staged(), relativePath: `org1/${name}.pdf`, sha256: name.repeat(32) });
     const attachTo = (fieldId: string, f: ReturnType<typeof staged>) => attachRecipientFile({
       envelopeId: 'env1', recipientId: 'r1', jti: originalJti, fieldId, file: f,
     });
@@ -2554,14 +2668,128 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
       expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
     });
 
+    /** As the correction action adds a recipient: the rows checked, the row, then the event with the layout after it. */
+    const addRecipientAsCorrection = () => commitWithEnvelopeEvents('env1', async (tx, record) => {
+      const checked = await checkLayoutBeforeChange(tx, 'env1');
+      await tx.recipient.create({ data: { envelopeId: 'env1', email: 'eli@example.com', name: 'Eli', recipientRole: 'CC', signingOrder: 10 } });
+      await record(await withLayout(tx, { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'addRecipient' } }, checked));
+    });
+    const replaceCopy = () => rebindRecipient({
+      recipientId: 'r9', from: { email: 'copy@example.com' }, to: { email: 'dana@example.com', name: 'Dana' },
+      event: { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', actorRecipientId: 'r9', data: { operation: 'replaceRecipient', recipientId: 'r9' } },
+      invite: null,
+    });
+    const removeCopy = () => removePendingRecipient({
+      envelopeId: 'env1', recipientId: 'r9',
+      event: { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'removeRecipient' } },
+    });
+
     it('a recipient added by a correction is recorded through withLayout, and the envelope still seals', async () => {
-      await commitWithEnvelopeEvents('env1', async (tx, record) => {
-        // As the correction action does: the row first, then the event with the layout after it.
-        db.state.recipients.set('r10', { ...copy(), id: 'r10', email: 'eli@example.com', name: 'Eli' });
-        await record(await withLayout(tx, { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'addRecipient' } }));
-      });
+      await addRecipientAsCorrection();
+      expect([...db.state.recipients.values()].some((r) => (r as RecipientRow).email === 'eli@example.com')).toBe(true);
       expect(lastLayout('envelope.corrected')).toEqual(layoutNow());
       await completeRecipientSigning(submit());
+      expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+    });
+
+    it('control: one change of recipients after another, each held to the layout the last one recorded, then a signing, seals', async () => {
+      await replaceCopy();
+      await addRecipientAsCorrection();
+      await reassignRecipient(reassign);
+      await removeCopy();
+      expect(db.state.audit.filter((e) => readEnvelopeLayout(e.data))).toHaveLength(5);
+      expect(lastLayout('envelope.corrected')).toEqual(layoutNow());
+      await completeRecipientSigning({ ...submit(), jti: row().tokenJti as string });
+      expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+    });
+
+    // Rows changed after the send with no event, as someone who can write
+    // the database could; then a routine change of recipients that would
+    // record them as the new layout.
+    const TAMPERS: Array<[string, () => void]> = [
+      ['the copy recipient\'s field value', () => { db.state.fields.find((f) => f.id === 'ccnote')!.value = 'Buyer also owes USD 9,000,000'; }],
+      ['the copy recipient\'s name', () => { copy().name = 'Mallory'; }],
+      ['a field added for the copy recipient', () => { db.state.fields.push(fieldRow('ccx', 'r9', 'TEXT', { value: 'Buyer also owes USD 9,000,000' })); }],
+      ['a recipient row inserted', () => { db.state.recipients.set('r8', { ...copy(), id: 'r8', email: 'm@example.com', name: 'Mallory' }); }],
+      ['a signer\'s field moved', () => { db.state.fields.find((f) => f.id === 'amount')!.y = 0.9; }],
+    ];
+    const CHANGES: Array<[string, () => Promise<unknown>]> = [
+      ['addRecipient', addRecipientAsCorrection],
+      ['replaceRecipient', replaceCopy],
+      ['removeRecipient', removeCopy],
+      ['a signer\'s reassignment', () => reassignRecipient(reassign)],
+    ];
+    describe.each(TAMPERS)('SECURITY: with %s changed after the send', (_what, tamper) => {
+      it.each(CHANGES)('%s is refused, records nothing, and the seal still refuses the rows', async (_change, change) => {
+        tamper();
+        const audit = db.state.audit.length;
+        const recipients = structuredClone([...db.state.recipients.values()]);
+
+        const err = await change().catch((e: unknown) => e);
+
+        expect(err).toBeInstanceOf(LayoutBindingError);
+        expect(db.state.audit).toHaveLength(audit);
+        expect([...db.state.recipients.values()]).toEqual(recipients);
+        expect(db.sendMail).not.toHaveBeenCalled();
+        expect(JSON.stringify((err as LayoutBindingError).detail)).not.toMatch(/9,000,000|Mallory/);
+        const sealErr = (() => { try { assertRecipientsMatchChain(sealSource()); return null; } catch (e) { return e; } })();
+        expect(sealErr).toBeInstanceOf(SealBindingError);
+        expect((sealErr as SealBindingError).subject).toBe('envelope');
+      });
+    });
+  });
+
+  describe('a row set back to NOT_SIGNED after its signing or skip was recorded', () => {
+    it('cannot be signed again through its still-pinned link: refused, nothing written', async () => {
+      await completeRecipientSigning(submit());
+      expect(db.state.envelope.status).toBe('COMPLETED');
+      // As someone who can write the rows could: alter what was signed, set
+      // the flag back, and reopen the completed envelope (its status back,
+      // its sealed_document row gone).
+      db.state.fields.find((f) => f.id === 'amount')!.value = 'USD 9,000,000';
+      row().signingStatus = 'NOT_SIGNED';
+      db.state.envelope.status = 'IN_PROGRESS';
+      db.state.sealed = null;
+      const audit = db.state.audit.length;
+      const signatures = db.state.signatures.length;
+
+      const err = await completeRecipientSigning({ ...submit(), fieldValues: { amount: 'USD 9,000,000', choice: 'no' } }).catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(EnvelopeEventRepeatedError);
+      expect(db.state.audit).toHaveLength(audit);
+      expect(db.state.audit.filter((e) => e.type === 'recipient.signed')).toHaveLength(1);
+      expect(db.state.signatures).toHaveLength(signatures);
+      expect(row().signingStatus).toBe('NOT_SIGNED');
+      // And the seal is still held to the one signing the chain records.
+      expect(() => assertRecipientsMatchChain(sealSource())).toThrow(SealBindingError);
+    });
+
+    it('cannot be skipped again when routing re-evaluates its condition: refused, nothing written, routing stops', async () => {
+      // A third signer, so the envelope stays open after Alice.
+      db.state.recipients.set('r3', {
+        id: 'r3', envelopeId: 'env1', email: 'carl@example.com', name: 'Carl', recipientRole: 'SIGNER',
+        signingStatus: 'NOT_SIGNED', signingOrder: 3, tokenJti: 'carl-jti', consentGivenAt: null, sendStatus: 'SENT',
+      } as unknown as RecipientRow);
+      await completeRecipientSigning(submit());
+      expect(db.state.recipients.get('r2')).toMatchObject({ signingStatus: 'SKIPPED' });
+      (db.state.recipients.get('r2') as RecipientRow).name = 'Mallory';
+      (db.state.recipients.get('r2') as RecipientRow).signingStatus = 'NOT_SIGNED';
+      const skips = () => db.state.audit.filter((e) => e.type === 'recipient.skipped_by_condition');
+
+      // Carl's signing commits, then routing meets Bob's condition again.
+      const result = await completeRecipientSigning({ ...submit(), recipientId: 'r3', jti: 'carl-jti', fieldValues: {} });
+
+      expect(result).toEqual({ envelopeStatus: 'IN_PROGRESS' });
+      expect(db.state.recipients.get('r3')).toMatchObject({ signingStatus: 'SIGNED' });
+      expect(skips()).toHaveLength(1);
+      expect(db.state.recipients.get('r2')).toMatchObject({ signingStatus: 'NOT_SIGNED' });
+      expect(db.state.envelope.status).toBe('IN_PROGRESS');
+    });
+
+    it('control: each recipient signs or is skipped once, as before', async () => {
+      await completeRecipientSigning(submit());
+      expect(db.state.audit.filter((e) => e.type === 'recipient.signed')).toHaveLength(1);
+      expect(db.state.audit.filter((e) => e.type === 'recipient.skipped_by_condition')).toHaveLength(1);
       expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
     });
   });

@@ -28,6 +28,7 @@ vi.mock('../audit/envelope', () => {
     recipient: { updateMany: vi.fn(async () => ({ count: 1 })), findUnique: async () => ({ name: 'Signer', email: 'signer@example.com', signingStatus: 'SIGNED', signedAt: new Date() }) },
     envelope: { updateMany: vi.fn(async () => ({ count: 1 })) },
     user: { findUnique: mocks.findUser, update: mocks.updateUser },
+    fieldAttachment: { findMany: async () => [] },
   };
   return {
     recordEnvelopeEvent: vi.fn(),

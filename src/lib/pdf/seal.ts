@@ -14,6 +14,7 @@ import {
 import { sha256Hex } from '../util';
 import { SealBindingError, assertDocumentsMatchChain, assertRecipientsMatchChain } from '../audit/seal-binding';
 import { chainBindings } from '../audit/binding';
+import { attachmentUploader } from '../envelopes/attachment-holder';
 import { auditEventTime } from '../audit/canonical';
 import { childLogger } from '../logger';
 import { getOrCreateOrgKey, signHex } from '../crypto/org-key';
@@ -289,7 +290,10 @@ interface SealSource {
   }>;
   auditEvents: Array<{
     createdAt: Date; type: string; actorEmail: string | null; actorName: string | null;
-    /** Read for `recipient.signed`: whether the signing recorded the field rules it was checked under. */
+    /**
+     * Read for `recipient.signed` (whether the signing recorded the field rules
+     * it was checked under) and for who supplied each attachment (`attachmentUploader`).
+     */
     actorRecipientId?: string | null; data?: unknown;
   }>;
 }
@@ -388,11 +392,18 @@ async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInpu
     })),
     fields: env.fields
       .filter((f) => f.type === 'ATTACHMENT' && f.attachment)
-      .map((f) => ({
-        type: f.type,
-        recipient: f.recipient ? { name: f.recipient.name } : null,
-        attachment: { filename: f.attachment!.filename, sha256: f.attachment!.sha256, sizeBytes: f.attachment!.sizeBytes },
-      })),
+      .map((f) => {
+        // The person who supplied the file, as the chain recorded the
+        // upload: a recipient row is reused when it changes hands, so its
+        // current name is not necessarily theirs.
+        const uploader = attachmentUploader(env.auditEvents, f.id, f.attachment!.sha256);
+        const name = uploader?.name ?? uploader?.email ?? f.recipient?.name ?? null;
+        return {
+          type: f.type,
+          recipient: name !== null ? { name } : null,
+          attachment: { filename: f.attachment!.filename, sha256: f.attachment!.sha256, sizeBytes: f.attachment!.sizeBytes },
+        };
+      }),
     auditEvents: env.auditEvents.map((e) => ({
       createdAt: e.createdAt, type: e.type, actorEmail: e.actorEmail ?? null, actorName: e.actorName ?? null,
     })),

@@ -34,7 +34,7 @@ vi.mock('./audit/envelope', async (importOriginal) => ({
     fn: (tx: unknown, record: (e: { data: { fieldId: string } }) => Promise<void>) => Promise<unknown>,
   ) => fn({
     $executeRaw: async () => 0,
-    recipient: { updateMany: async () => ({ count: 1 }) },
+    recipient: { updateMany: async () => ({ count: 1 }), findUnique: async () => ({ name: 'Alice', email: 'alice@example.com' }) },
     envelope: { updateMany: async () => ({ count: 1 }) },
     field: { findFirst: async ({ where }: { where: { id: string } }) => ({ id: where.id }) },
     auditEvent: {

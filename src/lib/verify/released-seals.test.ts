@@ -72,6 +72,36 @@ describe('seals made before 2026-11-21 still verify', () => {
     expect(manifest.signedBy.fingerprint).toBe(fingerprint);
   });
 
+  /**
+   * Written by the code as it stood at a4f45bc (2026-11-22), on an envelope
+   * sent since bindings: `envelope.sent` with `binding`, its layout, title
+   * and documents; a reassignment with the layout after it; an attachment
+   * upload as it was recorded then; a bound signing and a bound skip; digest
+   * version 4. Its own throwaway key (`bound-fingerprint.txt`). Whatever the
+   * chain checks learn to refuse, it must keep verifying with exactly the
+   * checks it passed then.
+   */
+  it('bound-digest-v4-objstm, sealed since bindings, verifies with the same checks as when it was sealed', async () => {
+    const boundTrust = { publicKeys: [], fingerprints: [readFileSync(join(DIR, 'bound-fingerprint.txt'), 'utf8').trim()], source: '--fingerprint' };
+    const result = await verifySealedPdf(read('bound-digest-v4-objstm'), { trust: boundTrust, strict: true });
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+    expect(result.keyTrusted).toBe(true);
+    expect(result.digestVersion).toBe(4);
+    expect(result.checks.slice(4)).toEqual([
+      'manifest signature verified',
+      '8 audit event hash(es) verified',
+      '8 audit event signature(s) verified',
+      "8 audit event time(s) covered by the event's own signature",
+      'chain head matches declared head',
+      '2 recipient(s) match the signed events that recorded them',
+      '3 recipient(s) are the ones the audit chain recorded, in the roles it recorded',
+      '1 document(s) are the ones envelope.sent recorded',
+      'docuridge-manifest.json is the only embedded file',
+      '2 page content digest(s) verified (digest version 4)',
+    ]);
+  });
+
   it('the copied dangling reference is in the frozen file (the case is the one it claims)', () => {
     expect(Buffer.from(read('digest-v3-classic-dangling')).toString('latin1')).toMatch(/\/Missing 11 0 R/);
     expect(Buffer.from(read('digest-v3-classic-dangling')).toString('latin1')).not.toMatch(/\n11 0 obj/);

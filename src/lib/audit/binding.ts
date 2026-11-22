@@ -27,7 +27,10 @@ import { canonicalJson } from './canonical';
  *    page prints them.
  *  - `envelope.corrected` (a recipient added, replaced or removed) and
  *    `recipient.reassigned`: `layout` again, as it is after the change, so
- *    the latest one in the chain is the one the rows must match.
+ *    the latest one in the chain is the one the rows must match. Before the
+ *    change writes anything, the rows must still give the latest layout
+ *    already recorded (signing-binding.ts `assertRowsMatchLayoutInTx`), so a
+ *    new layout differs from the last only by its event's change.
  *
  * Only digests go into the chain, never an image or a value: an event is
  * kept for good and copied into the manifest, and its size is bounded
@@ -328,25 +331,55 @@ export interface ChainBindings {
   skipped: Map<string, SigningBinding | 'unreadable' | null>;
   /** The latest `layout` in the chain: `envelope.sent`'s, or that of the last change of recipients after it. */
   layout: EnvelopeLayout | 'unreadable' | null;
+  /**
+   * Commitments the chain makes more than once where it may make one: a
+   * recipient id with more than one signing or skip, or more than one
+   * `envelope.sent`. Each is a binding failure for every reader, never "the
+   * later one wins": a second commitment would otherwise replace the first,
+   * over rows changed in between. Only counted where one of the events
+   * commits to something (a `bound`, or `documents` or `binding` on
+   * `envelope.sent`), or the envelope was sent with `binding`: a chain from
+   * before then committed to nothing, and verifies as it always did.
+   */
+  repeated: Array<{ event: 'envelope.sent' } | { event: 'recipient'; recipientId: string }>;
 }
 
 /** The event types that carry a `layout`. */
-const LAYOUT_EVENTS: readonly string[] = ['envelope.sent', 'envelope.corrected', 'recipient.reassigned'];
+export const LAYOUT_EVENTS: readonly string[] =['envelope.sent', 'envelope.corrected', 'recipient.reassigned'];
 
 /** Collect them from a chain in order (stored rows or a manifest's events). */
 export function chainBindings(
   events: Iterable<{ type: string; actorRecipientId: string | null; data: unknown }>,
 ): ChainBindings {
-  const found: ChainBindings = { sent: null, signed: new Map(), skipped: new Map(), layout: null };
+  const found: ChainBindings = { sent: null, signed: new Map(), skipped: new Map(), layout: null, repeated: [] };
+  // Per recipient id: how many signings and skips, and whether any carries a binding.
+  const outcomes = new Map<string, { count: number; committed: boolean }>();
+  let sentCount = 0;
+  let sentCommitted = false;
   for (const e of events) {
     if (LAYOUT_EVENTS.includes(e.type)) {
       const layout = readEnvelopeLayout(e.data);
       // One that cannot be read stays: a later, readable one does not paper over it.
       if (layout !== null && found.layout !== 'unreadable') found.layout = layout;
     }
-    if (e.type === 'envelope.sent') found.sent = readSentBinding(e.data);
-    else if (e.type === 'recipient.signed' && e.actorRecipientId) found.signed.set(e.actorRecipientId, readSigningBinding(e.data));
-    else if (e.type === 'recipient.skipped_by_condition' && e.actorRecipientId) found.skipped.set(e.actorRecipientId, readSigningBinding(e.data));
+    if (e.type === 'envelope.sent') {
+      found.sent = readSentBinding(e.data);
+      sentCount += 1;
+      const d = (typeof e.data === 'object' && e.data !== null ? e.data : {}) as Record<string, unknown>;
+      if (d.documents !== undefined || d.binding !== undefined) sentCommitted = true;
+      continue;
+    }
+    const signed = e.type === 'recipient.signed';
+    if ((!signed && e.type !== 'recipient.skipped_by_condition') || !e.actorRecipientId) continue;
+    const bound = readSigningBinding(e.data);
+    (signed ? found.signed : found.skipped).set(e.actorRecipientId, bound);
+    const seen = outcomes.get(e.actorRecipientId) ?? { count: 0, committed: false };
+    outcomes.set(e.actorRecipientId, { count: seen.count + 1, committed: seen.committed || bound !== null });
+  }
+  if (sentCount > 1 && sentCommitted) found.repeated.push({ event: 'envelope.sent' });
+  const strict = found.sent?.everySigningBound === true;
+  for (const [recipientId, { count, committed }] of outcomes) {
+    if (count > 1 && (committed || strict)) found.repeated.push({ event: 'recipient', recipientId });
   }
   return found;
 }

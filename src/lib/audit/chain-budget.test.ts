@@ -1138,6 +1138,18 @@ describe('SECURITY: the size the byte arithmetic gives each event is enforced wh
     expect(stored().data).toEqual({ routingMode: 'PARALLEL', recipientCount: 100, documents });
   });
 
+  it('leaves an upload naming its holder untouched at every text\'s longest', async () => {
+    // The upload event carries the holder's email and name (attachment-holder.ts):
+    // with each clamped text and the filename at their longest, its data is still not cut.
+    const upload = { fieldId: 'c'.repeat(25), recipientId: 'c'.repeat(25), filename: '😀'.repeat(128), sha256: 'f'.repeat(64), sizeBytes: 1, mimeType: 'application/pdf' };
+    await record('recipient.attachment_uploaded', {
+      actorRecipientId: 'r1', actorEmail: 'e'.repeat(AUDIT_ACTOR_TEXT_MAX_BYTES), actorName: 'n'.repeat(AUDIT_ACTOR_TEXT_MAX_BYTES),
+      ipAddress: '9'.repeat(64), userAgent: 'U'.repeat(5000), data: upload,
+    });
+    expect(stored().data).toEqual(upload);
+    expect(measured(stored())).toBeLessThanOrEqual(OTHER_EVENT_MAX_BYTES);
+  });
+
   it('holds a once-per-envelope event to its own, larger size', async () => {
     await record('envelope.voided_by_sender', { actorUserId: 'u1', data: { reason: 'z'.repeat(100_000) } });
     expect(measured(stored())).toBeLessThanOrEqual(ONCE_EVENT_MAX_BYTES);

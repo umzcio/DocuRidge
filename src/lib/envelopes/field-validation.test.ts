@@ -349,6 +349,7 @@ function persistInto(stored: Record<string, string>, onSignedAt?: (at: Date) => 
       },
       envelope: { updateMany: vi.fn(async () => ({ count: 1 })) },
       user: { findUnique: vi.fn(async () => null), update: vi.fn() },
+      fieldAttachment: { findMany: async () => [] },
     };
     await fn(tx, vi.fn());
     throw new Error('reached persistence');

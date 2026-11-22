@@ -2,6 +2,7 @@ import { imageDataUrl } from '@/lib/signing/stored-image';
 import Link from 'next/link';
 import { headers } from 'next/headers';
 import { recordRecipientOpened } from '@/lib/envelopes/lifecycle';
+import { inheritedAttachmentFields } from '@/lib/envelopes/attachment-holder';
 import { loadGatedSigningSession } from '@/lib/signing/session-gate';
 import { captureClientContext, getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
@@ -67,6 +68,14 @@ export default async function SignPage({
     recipients: session.envelope.recipients,
     routingMode: session.envelope.routingMode,
   });
+  // A file this row's previous holder attached is not shown as this
+  // holder's upload: the signing commit counts it as missing too.
+  const inherited = await inheritedAttachmentFields(
+    prisma,
+    session.envelope.id,
+    session.recipient.id,
+    recipientFields.flatMap((f) => (f.attachment ? [{ fieldId: f.id, sha256: f.attachment.sha256 }] : [])),
+  );
 
   return (
     <div className="min-h-screen bg-background">
@@ -123,7 +132,7 @@ export default async function SignPage({
             // reader of image values, the bytes the seal will draw.
             stampSrc: imageDataUrl(m.stampImageBase64) ?? undefined,
             condition: m.condition,
-            attachment: f.attachment
+            attachment: f.attachment && !inherited.has(f.id)
               ? { filename: f.attachment.filename, sizeBytes: f.attachment.sizeBytes, sha256: f.attachment.sha256 }
               : null,
           };
