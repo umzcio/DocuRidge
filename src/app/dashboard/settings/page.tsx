@@ -1,4 +1,5 @@
 import { imageDataUrl } from '@/lib/signing/stored-image';
+import { savedMarkImage } from '@/lib/signing/account-defaults';
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { getSession } from '@/lib/auth/session';
@@ -151,6 +152,9 @@ async function SignaturesPanel({ userId }: { userId: string }) {
         },
       })
     : [];
+  // Read here, by the reader of image values: the panel is given something an <img> can show, or told there is none to use.
+  const defaultSignature = savedMarkImage(user?.defaultSignaturePngBase64);
+  const defaultInitials = savedMarkImage(user?.defaultInitialsPngBase64);
 
   return (
     <div>
@@ -160,7 +164,8 @@ async function SignaturesPanel({ userId }: { userId: string }) {
       </p>
       <DefaultSignaturePanel
         kind="SIGNATURE"
-        pngBase64={user?.defaultSignaturePngBase64 ?? null}
+        imageSrc={defaultSignature.src}
+        unusable={defaultSignature.unusable}
         typed={user?.defaultTypedSignature ?? null}
       />
       <h2 className="mt-8 text-[15px] font-semibold text-foreground">Default initials</h2>
@@ -169,7 +174,8 @@ async function SignaturesPanel({ userId }: { userId: string }) {
       </p>
       <DefaultSignaturePanel
         kind="INITIALS"
-        pngBase64={user?.defaultInitialsPngBase64 ?? null}
+        imageSrc={defaultInitials.src}
+        unusable={defaultInitials.unusable}
         typed={user?.defaultTypedInitials ?? null}
       />
 

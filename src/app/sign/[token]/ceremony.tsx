@@ -24,6 +24,7 @@ import {
 } from '@/components/ui/dialog';
 import { SIGNATURE_FONTS, DEFAULT_SIGNATURE_FONT, fontByKey, type SignatureFontKey } from '@/lib/signature-fonts';
 import { SIGNER_IMAGE_BOX, fitWithin, type ImageBox } from '@/lib/signing/image-sizes';
+import type { SavedMark } from '@/lib/signing/account-defaults';
 import { isSafeFieldPattern, MAX_PATTERNED_VALUE_LENGTH, patternedValueTooLongMessage } from '@/lib/fields/pattern';
 import { checkPatternOffThread, type ClientPatternResult } from '@/lib/fields/pattern-client';
 
@@ -79,8 +80,8 @@ interface Props {
   consentAlreadyGiven: boolean;
   isSignedIn: boolean;
   /** Pre-loaded saved signature (drawn or typed) from the recipient's User row, if any. */
-  defaultSignature?: { pngBase64: string | null; typed: string | null } | null;
-  defaultInitials?: { pngBase64: string | null; typed: string | null } | null;
+  defaultSignature?: SavedMark | null;
+  defaultInitials?: SavedMark | null;
   /** Server-loaded comment thread, oldest first. Both sides write to it. */
   comments?: Array<{
     id: string;
@@ -324,8 +325,8 @@ function SignStage(props: {
   documents: Array<{ id: string; title: string }>;
   fields: FieldDef[];
   onDone: (msg: string) => void;
-  defaultSignature: { pngBase64: string | null; typed: string | null } | null;
-  defaultInitials: { pngBase64: string | null; typed: string | null } | null;
+  defaultSignature: SavedMark | null;
+  defaultInitials: SavedMark | null;
   isSignedIn: boolean;
   comments: Array<{ id: string; authorName: string; isSender: boolean; isOwnPost: boolean; body: string; createdAt: string }>;
   onDeclineClick: () => void;
@@ -352,13 +353,19 @@ function SignStage(props: {
   // Tracking them as distinct slots keeps each adoption isolated.
   // Pre-load saved defaults from the recipient's User row (if any). Drawn
   // signatures take precedence over typed when both are saved.
-  const [signaturePng, setSignaturePng] = useState<string | null>(props.defaultSignature?.pngBase64 ?? null);
+  //
+  // `signaturePng` and `initialsPng` are always a `data:` URL: what the pads
+  // export, and what the server makes of a saved default (`imageSrc`). They
+  // are shown in an <img> and posted as they are. (The saved column itself,
+  // bare base64, used to be put here: it showed as a broken image until the
+  // signer adopted the mark again.)
+  const [signaturePng, setSignaturePng] = useState<string | null>(props.defaultSignature?.imageSrc ?? null);
   const [typedSignature, setTypedSignature] = useState(
-    props.defaultSignature?.pngBase64 ? '' : (props.defaultSignature?.typed ?? ''),
+    props.defaultSignature?.imageSrc ? '' : (props.defaultSignature?.typed ?? ''),
   );
-  const [initialsPng, setInitialsPng] = useState<string | null>(props.defaultInitials?.pngBase64 ?? null);
+  const [initialsPng, setInitialsPng] = useState<string | null>(props.defaultInitials?.imageSrc ?? null);
   const [typedInitials, setTypedInitials] = useState(
-    props.defaultInitials?.pngBase64 ? '' : (props.defaultInitials?.typed ?? ''),
+    props.defaultInitials?.imageSrc ? '' : (props.defaultInitials?.typed ?? ''),
   );
   // Cursive font keys chosen on the Type tab — sent through the action so
   // they get persisted alongside the typed text on the Signature row.

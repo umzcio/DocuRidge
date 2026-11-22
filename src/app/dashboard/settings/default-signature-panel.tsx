@@ -15,10 +15,13 @@ const initial: SavedSignatureActionState = { ok: false };
  * binding effect of saving a default.
  */
 export function DefaultSignaturePanel({
-  kind, pngBase64, typed,
+  kind, imageSrc, unusable, typed,
 }: {
   kind: 'SIGNATURE' | 'INITIALS';
-  pngBase64: string | null;
+  /** The saved image as a `data:` URL, made on the server by the reader of image values (signing/account-defaults.ts). */
+  imageSrc: string | null;
+  /** An image is saved, but not in a form a signature may be: it is not shown and not pre-filled. */
+  unusable: boolean;
   typed: string | null;
 }) {
   const [state, action] = useActionState(saveDefaultSignatureAction, initial);
@@ -34,19 +37,21 @@ export function DefaultSignaturePanel({
     return () => clearTimeout(t);
   }, [feedback]);
 
-  const hasSomething = !!pngBase64 || !!typed;
+  const hasSomething = !!imageSrc || unusable || !!typed;
   const label = kind === 'SIGNATURE' ? 'signature' : 'initials';
 
   return (
     <div className="mt-3 rounded-md border border-border bg-card p-4">
       <div className="flex items-center gap-4">
         <div className="flex-shrink-0 h-16 w-44 rounded border border-border bg-muted/30 flex items-center justify-center px-2 overflow-hidden">
-          {pngBase64 ? (
+          {imageSrc ? (
             <img
-              src={`data:image/png;base64,${pngBase64}`}
+              src={imageSrc}
               alt={`Saved ${label}`}
               className="max-h-12 max-w-full object-contain"
             />
+          ) : unusable ? (
+            <span className="text-[11px] font-mono text-destructive uppercase text-center">Saved image cannot be used</span>
           ) : typed ? (
             <span className="font-sig text-[24px] text-foreground truncate">{typed}</span>
           ) : (
@@ -54,7 +59,9 @@ export function DefaultSignaturePanel({
           )}
         </div>
         <div className="flex-1 text-[12.5px] text-muted-foreground leading-snug">
-          {hasSomething
+          {unusable
+            ? <>The saved {label} image was stored in a form DocuRidge no longer accepts, so it is not shown here and is not pre-filled when you sign{typed ? ' (your typed default is used instead)' : ''}. Clear it; the next {label} you adopt while signing, on a device that&apos;s signed in, takes its place.</>
+            : hasSomething
             ? <>Adopted from a previous signing session. {kind === 'SIGNATURE' ? 'Signature' : 'Initials'} fields will pre-fill with this whenever you open a new envelope addressed to your account email.</>
             : <>You&apos;ll see your default appear here the first time you adopt {kind === 'SIGNATURE' ? 'a signature' : 'initials'} during signing on a device that&apos;s signed in. There&apos;s nothing to set up here.</>}
         </div>
