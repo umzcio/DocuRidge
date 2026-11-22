@@ -296,33 +296,58 @@ let cached: Env | null = null;
 /** Every setting getEnv() knows, for tests that walk them. */
 export const ENV_NAMES: readonly string[] = Object.keys(Schema.shape);
 
-export function getEnv(): Env {
-  if (cached) return cached;
+export interface EnvironmentReport {
+  /** Settings the schema refuses: "NAME: reason". */
+  settings: string[];
+  /** Secrets that are missing or refused, each a sentence with its remedy. */
+  secrets: string[];
+  /** The environment as the app would use it; null when anything above is not empty. */
+  env: Env | null;
+}
+
+/**
+ * Everything that would keep the environment from loading, without throwing.
+ *
+ * `secretsToCome`: do not count a secret that is empty and has no stored
+ * value yet. That is the state of a container before the start that
+ * generates it (and of a release that kept generated secrets in memory), so
+ * a check made ahead of that start (`boot-secrets.cjs --check`) must not
+ * call it a fault. `getEnv()` never sets it: the app needs the value.
+ */
+export function inspectEnvironment(
+  source: Record<string, string | undefined> = process.env,
+  options: { secretsToCome?: boolean } = {},
+): EnvironmentReport {
   const input: Record<string, string | undefined> = {};
-  for (const [name, value] of Object.entries(process.env)) {
+  for (const [name, value] of Object.entries(source)) {
     if (value !== '') input[name] = value;
   }
-  const secretIssues: string[] = [];
+  const secrets: string[] = [];
   for (const spec of SECRET_SPECS) {
-    const secret = effectiveSecret(spec, process.env);
+    const secret = effectiveSecret(spec, source);
     const problem = describeProblem(secret);
+    const toCome = options.secretsToCome && secret.source === 'missing' && !secret.problem;
     // The bootstrap token is needed only while /setup is pending, which is
     // not known here. An unusable one reads as '' (never as its value), and
     // the two places that use it refuse: the entrypoint's bootstrap step and
     // setupAction. An instance whose setup is complete starts regardless.
-    if (problem && spec.name !== 'BOOTSTRAP_TOKEN') secretIssues.push(`  - ${problem}`);
+    if (problem && !toCome && spec.name !== 'BOOTSTRAP_TOKEN') secrets.push(problem);
     // '' also keeps zod from adding its own "Required" beside the line above.
     input[spec.name] = problem ? '' : (secret.value ?? '');
   }
   const parsed = Schema.safeParse(input);
-  if (!parsed.success || secretIssues.length > 0) {
-    const issues = [
-      ...(parsed.success ? [] : parsed.error.errors.map((e) => `  - ${e.path.join('.')}: ${e.message}`)),
-      ...secretIssues,
-    ].join('\n');
+  const settings = parsed.success ? [] : parsed.error.errors.map((e) => `${e.path.join('.')}: ${e.message}`);
+  return { settings, secrets, env: parsed.success && secrets.length === 0 ? parsed.data : null };
+}
+
+export function getEnv(): Env {
+  if (cached) return cached;
+  const report = inspectEnvironment();
+  if (!report.env) {
+    const issues = [...report.settings, ...report.secrets].map((line) => `  - ${line}`).join('\n');
     throw new Error(`Invalid environment configuration:\n${issues}`);
   }
-  cached = parsed.data;
+  cached = report.env;
   return cached;
 }
 

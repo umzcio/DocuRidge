@@ -26,10 +26,17 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
+const REQUIRED_SETTINGS = {
+  PUBLIC_URL: 'https://docuridge.example.com/DocuRidge',
+  DATABASE_URL: 'postgresql://user:pass@db.example.com:5432/docuridge',
+};
+
 function run(env: Record<string, string>, argv: string[] = []) {
   const out: string[] = [];
   const err: string[] = [];
-  const code = main(argv, { env: { ...env, SECRETS_DIR: dir }, out: (l) => out.push(l), err: (l) => err.push(l) });
+  // --check also loads the other settings, so the run is given the two a container always has.
+  const full = { ...REQUIRED_SETTINGS, ...env, SECRETS_DIR: dir };
+  const code = main(argv, { env: full, out: (l) => out.push(l), err: (l) => err.push(l) });
   return { code, out, err, text: [...out, ...err].join('\n') };
 }
 
@@ -166,8 +173,31 @@ describe('boot-secrets', () => {
       expect(run(env).code).toBe(0);
       const r = run(env, ['--check']);
       expect(r.code).toBe(0);
-      expect(r.out).toHaveLength(4);
+      expect(r.out).toHaveLength(5);
+      expect(r.out[4]).toBe('Other settings: ok');
       expect(r.out.join('\n')).toMatch(/JWS_SIGNING_TOKEN_SECRET: ok \(in use: the value stored in /);
+    });
+
+    // The check is run ahead of an upgrade, in the old container, where an
+    // empty secret has no stored value (the old release kept it in memory).
+    // That is not a fault: the next start generates it. The check reports,
+    // and never speaks of refusing to start.
+    it('passes with every secret empty and nothing stored, and says they will be generated', () => {
+      const r = run({ SESSION_SECRET: '', JWS_SIGNING_TOKEN_SECRET: '', JWS_RESET_TOKEN_SECRET: '', BOOTSTRAP_TOKEN: '' }, ['--check']);
+      expect(r.code).toBe(0);
+      expect(r.out.filter((l) => /: not set, and nothing is stored in .*: one is generated at the next start$/.test(l))).toHaveLength(4);
+      expect(r.out[4]).toBe('Other settings: ok');
+      expect(r.err).toEqual([]);
+      expect(r.text).not.toMatch(/refusing to start|is not valid/);
+      expect(() => readdirSync(dir)).toThrow();
+    });
+
+    it('reports a setting the start would refuse, as a finding', () => {
+      const r = run({ LOG_LEVEL: 'INFO', MAX_UPLOAD_BYTES: '25MB' }, ['--check']);
+      expect(r.code).toBe(1);
+      expect(r.out.join('\n')).toMatch(/Setting REFUSED\. LOG_LEVEL: /);
+      expect(r.out.join('\n')).toMatch(/Setting REFUSED\. MAX_UPLOAD_BYTES: /);
+      expect(r.text).not.toMatch(/refusing to start/);
     });
 
     it('flags template text and typed words', () => {
@@ -425,6 +455,21 @@ describe('boot-secrets.cjs', () => {
       expect(seen[0]!.stdout.split(' ')).toEqual(NAMES.map((n) => stored(n)));
     }
   }, 60_000);
+
+  it('--check in the old container (empty secrets, nothing stored) exits 0 and never says "refusing to start"', async () => {
+    const blank = { SESSION_SECRET: '', JWS_SIGNING_TOKEN_SECRET: '', JWS_RESET_TOKEN_SECRET: '', BOOTSTRAP_TOKEN: '' };
+    const { stdout, stderr } = await run(process.execPath, [bundle, '--check'], { env: { ...env(), ...blank } });
+    expect(stdout).toMatch(/JWS_SIGNING_TOKEN_SECRET: not set, and nothing is stored/);
+    expect(stdout).toMatch(/Other settings: ok/);
+    expect(stdout + stderr).not.toMatch(/refusing to start|is not valid/);
+    expect(() => readdirSync(dir)).toThrow();
+  });
+
+  it('--check exits 1 for a refused secret, with the reason and no boot wording', async () => {
+    const attempt = run(process.execPath, [bundle, '--check'], { env: { ...env(), SESSION_SECRET: 'our_session_secret_for_production_use' } });
+    await expect(attempt).rejects.toMatchObject({ code: 1, stdout: expect.stringMatching(/SESSION_SECRET: REFUSED\. .*reads as words/) });
+    await attempt.catch((e: { stdout: string; stderr: string }) => expect(e.stdout + e.stderr).not.toMatch(/refusing to start/));
+  });
 
   it('required, it runs nothing and hands out the shared reader', async () => {
     const mine = randomBytes(24).toString('base64url');

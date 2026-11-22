@@ -18,9 +18,13 @@ export { requireSecret } from '../src/lib/secret-store';
 if (require.main === module) {
   const argv = process.argv.slice(2);
   let code = main(argv);
-  // With the secrets in place, load every other setting once: one the app
-  // would refuse stops the boot here (src/lib/ops/boot-env.ts). Not for
-  // --check-env-file, which judges a file, not this environment.
-  if (code === 0 && !argv.includes('--check-env-file')) code = checkEnvironment();
+  // The boot itself: with the secrets in place, load every other setting
+  // once, so one the app would refuse stops the container here
+  // (src/lib/ops/boot-env.ts). Not for the two checks. `--check` reports
+  // the settings itself, as findings and without counting a secret the next
+  // start will generate as missing; `--check-env-file` judges a file, not
+  // this environment.
+  const boot = !argv.includes('--check') && !argv.includes('--check-env-file');
+  if (code === 0 && boot) code = checkEnvironment();
   process.exit(code);
 }

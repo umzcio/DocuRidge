@@ -54,10 +54,13 @@
  *     without sometimes refusing real base64url text: all that tells
  *     "correct-horse-battery" from a random value is that it is small
  *     letters, and one random base64url value of 32 characters in 10^7 is
- *     that too. Step 2 refuses such a value when it recognises the words
- *     (for six dictionary words joined by "-", all but a few in a million;
- *     run together in small letters, about one in four). The docs say not
- *     to use one, and the refusal message names the generators.
+ *     that too. Step 2 refuses such a value when it recognises the words.
+ *     Measured on a million random six-word passphrases of each spelling:
+ *     joined by "-", 100 to 160 in a million are ACCEPTED; with a capital
+ *     on each word and nothing between, about 2 in 100 are accepted; run
+ *     together in small letters, about 3 in 4 are accepted (73% to 89%,
+ *     by word list). Passphrases are not supported: the docs say not to
+ *     use one, and the refusal message names the generators.
  *
  * There is deliberately no switch to accept a refused value. The remedy is
  * always available (empty the line and one is generated).

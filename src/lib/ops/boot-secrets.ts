@@ -15,6 +15,7 @@ import {
   writeSync,
 } from 'node:fs';
 import path from 'node:path';
+import { inspectEnvironment } from '../env';
 import { SECRET_NAMES, SECRET_SPECS, secretProblem, type SecretSpec } from '../secret-check';
 import { describeProblem, describeSource, effectiveSecret, secretsDir, type EffectiveSecret } from '../secret-store';
 
@@ -329,8 +330,9 @@ function checkEnvFile(text: string, out: (line: string) => void): number {
  * `boot-secrets.cjs` (entrypoint): validate, generate what is empty, exit 1
  * with the reasons if anything is refused.
  * `boot-secrets.cjs --check` (operator, any time, also before an upgrade):
- * report which source each secret is taken from and whether it is usable;
- * changes nothing; exit 1 if a value would stop the start.
+ * report which source each secret is taken from and whether it is usable,
+ * and whether every other setting would load; changes nothing; exit 1 if a
+ * value would stop the start. Reports, never "refuses to start".
  * `boot-secrets.cjs --check-env-file <path|->`: the same judgment for the
  * values in an env file ("-": standard input), before it is put to use.
  */
@@ -369,8 +371,16 @@ export function main(argv: string[], io: BootSecretsIo = {}): number {
       } else out(`${s.name}: ok (in use: the value ${describeSource(s)})`);
       if (s.shadowsStored) out(`${s.name}: WARNING: ${shadowWarning(s)}`);
     }
+    // The start also loads every other setting and stops on one the app
+    // refuses, so the check reports those too. A secret that is still to be
+    // generated is not one of them: this check is run ahead of that start,
+    // also in the container of a release that never stored its secrets.
+    const settings = inspectEnvironment(env, { secretsToCome: true }).settings;
+    if (settings.length === 0) out('Other settings: ok');
+    for (const line of settings) out(`Setting REFUSED. ${line}`);
     if (refused.length > 0) err('If this instance has served requests with a refused value, read DEPLOYMENT.md §6.');
-    return refused.length === 0 ? 0 : 1;
+    if (settings.length > 0) err('A container will not start with a refused setting. Correct it in .env (DEPLOYMENT.md §6.6).');
+    return refused.length === 0 && settings.length === 0 ? 0 : 1;
   }
 
   if (refused.length > 0) {

@@ -355,7 +355,8 @@ is held to the same test, but stops the start only while `/setup` has not
 been completed. These will be refused:
 
 - an instance set up from the old `.env.example` with those lines left as shipped;
-- secrets someone typed, including passphrases of words;
+- secrets someone typed, including passphrases of words (passphrases are not
+  supported: most are refused, some are not, depending on their words);
 - a random secret that has punctuation or spaces in it, such as a password
   manager makes with symbols switched on. It is not weak, but it is not in an
   accepted form, and it will have to be replaced like the others.
@@ -384,7 +385,11 @@ docker rm docuridge_next
 docker exec docuridge_app node /tmp/boot-secrets.cjs --check
 ```
 
-Each of the four lines reads one of:
+Each of the four secret lines reads one of the following, and a last line
+says whether every other setting would load (`Other settings: ok`, or one
+`Setting REFUSED.` line per setting the new release will not start with; see
+6.6). The command exits 0 when nothing would stop the start, 1 otherwise. It
+only reports: it starts and stops nothing.
 
 | Line | Meaning |
 |---|---|
@@ -544,6 +549,60 @@ with the container stopped and starting again (a new one is generated), or
 by setting a value in `.env`. A value in `.env` wins over a stored one;
 `--check` warns while both exist and differ, because emptying the `.env`
 line again would bring the stored value back.
+
+### 6.6 Upgrade hazards in this release
+
+What can stop the container, lock users out or change what they see when an
+existing instance moves to this release. Check each before the deploy.
+
+**Stops the container at start**
+
+- [ ] **Secrets.** `SESSION_SECRET`, `JWS_SIGNING_TOKEN_SECRET` and
+  `JWS_RESET_TOKEN_SECRET` with a space or punctuation in them, typed words,
+  or text from the old template (also `BOOTSTRAP_TOKEN`, while `/setup` is
+  pending). The check in 6.1 finds them; 6.3 is the procedure.
+- [ ] **Settings are validated at start.** A value the app used to choke on
+  only when a request needed it now stops the container, for example
+  `SMTP_RELAY_ALLOW_INVALID_CERT=1` (must be `true` or `false`),
+  `MAX_UPLOAD_BYTES=25MB` (a number of bytes), `LOG_LEVEL=INFO` (small
+  letters). The check in 6.1 lists each as `Setting REFUSED.`; a setting
+  written empty (`NAME=`) means its default and is fine.
+
+**Locks users out if the proxy is not as the snippet has it**
+
+- [ ] **Client address.** The proxy must set BOTH `X-Real-IP` and
+  `X-Forwarded-For` (§1, `deploy/nginx/docuridge.conf`). With only one, or
+  with the two naming different addresses, every client is recorded as
+  `unknown` and all of them share one rate-limit bucket. The symptom is 429
+  on login and on signing for everybody at once. With no proxy at all, set
+  `TRUSTED_PROXY_HOPS=0`.
+
+**Works unchanged, but is not fully in force until nginx is changed**
+
+- [ ] **Request body limits (§7).** The app's own limits (1 MiB by default,
+  more on the builder, signing, bulk-send and AI routes) apply whether or not
+  nginx is changed, so nothing breaks if nginx still allows `50m` everywhere.
+  The per-address connection and request limits are nginx's, and are not in
+  force until the snippet's `limit_conn` / `limit_req` lines are added.
+
+**Defaults that changed**
+
+- [ ] `SEAL_MAX_IMAGE_PIXELS`: (placeholder: default under review; this line
+  will say the old and the new default and who is affected).
+
+**Limits users will notice**
+
+- [ ] At most 100 recipients on one envelope.
+- [ ] At most 20 forwards of one completed envelope in any 24 hours.
+- [ ] A field value is matched against its validation pattern only up to 256
+  characters (`.env.example`, pattern fields).
+- [ ] Bulk sends queue: a job that cannot start waits its turn (first come,
+  first served across organisations); a user has one job running or waiting
+  at a time, and a job is refused when the waiting places are full.
+- [ ] At most 10 webhook subscriptions per organisation
+  (`WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG`).
+- [ ] "Resend signing links": 3 times per envelope in 24 hours, sender or org
+  admin only (6.4).
 
 ## 7. Request body limits (2026-11)
 
