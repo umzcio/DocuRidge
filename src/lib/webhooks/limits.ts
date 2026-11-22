@@ -122,10 +122,10 @@ export const WEBHOOK_TAG_LEAD_MAX_S = 5;
  */
 export const WEBHOOK_ORG_SLOW_BACKLOG = 20;
 /**
- * Orgs whose record (lane time used, overruns, last successful delivery) is
- * remembered after their queue has emptied; least recently used forgotten
- * first. Several times `WEBHOOK_QUEUE_ORGS`, so that filling the table does
- * not by itself wipe the records that decide who keeps a place in it.
+ * Orgs whose record (lane time used, overruns) is remembered after their
+ * queue has emptied; least recently used forgotten first. Several times
+ * `WEBHOOK_QUEUE_ORGS`, so that many orgs passing through the table do not
+ * wipe the records of the others.
  */
 export const WEBHOOK_TRACKED_ORGS = 65_536;
 
@@ -162,12 +162,19 @@ export const WEBHOOK_ORG_FLOOR_BYTES = 8 * 1024;
  *   WEBHOOK_GLOBAL_QUEUE_BYTES + WEBHOOK_QUEUE_ORGS x WEBHOOK_ORG_FLOOR_BYTES
  *   = 16 MiB + 16384 x 8 KiB = 144 MiB,
  *
- * in at most 8000 + 16384 x 16 = 270144 events. When the table is full, an
- * arriving org takes the place of an org with nothing in flight whose last
- * successful delivery is older than its own (never, before any); an
- * arriving org with no successful delivery on record is refused.
+ * in at most 8000 + 16384 x 16 = 270144 events. An org has a place in the
+ * table for as long as it holds an event, a delivery in flight or an
+ * unwritten note, and no org is ever put out of it for another: that is
+ * what makes the floor a guarantee. So when the table is full, the events
+ * of an org that has no place are refused until one comes free. The
+ * refusals are counted per org, for up to `WEBHOOK_TURNED_AWAY_ORGS` orgs,
+ * and written to their history (`reportTurnedAway` in `dispatch.ts`);
+ * beyond that they are only logged.
  */
 export const WEBHOOK_QUEUE_ORGS = 16_384;
+export const WEBHOOK_TURNED_AWAY_ORGS = 4096;
+/** Orgs whose turned-away count is written to their history in one pass (one pass per `WEBHOOK_NOTE_INTERVAL_MS`). */
+export const WEBHOOK_TURNED_AWAY_PER_PASS = 64;
 /**
  * Counted notes (events dropped or skipped) are written to the history when
  * the org's queue goes quiet, and at least this often while it does not.
@@ -183,6 +190,16 @@ export const WEBHOOK_NOTE_INTERVAL_MS = 60_000;
 export const WEBHOOK_DELIVERY_TIMEOUT_MS = 5000;
 /** How long loading an org's subscriptions may hold a quick-lane slot before the event is dropped. */
 export const WEBHOOK_LOAD_TIMEOUT_MS = 5000;
+/**
+ * The read of a subscription's row made just before each send: how long one
+ * attempt may take, and how long the delivery waits (holding no slot, at
+ * the head of its org's queue) before each further attempt. After the last,
+ * the delivery is dropped with a counted note. So a database that does not
+ * answer delays a delivery by at most the waits (5.25 s) plus four attempts
+ * (8 s) before it is given up, and a blip shorter than that loses nothing.
+ */
+export const WEBHOOK_SUBSCRIPTION_READ_TIMEOUT_MS = 2000;
+export const WEBHOOK_SUBSCRIPTION_READ_RETRY_MS = [250, 1000, 4000] as const;
 
 /**
  * Receiver names are resolved with a c-ares resolver, which uses sockets

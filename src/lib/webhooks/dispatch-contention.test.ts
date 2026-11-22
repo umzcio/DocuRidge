@@ -55,6 +55,7 @@ import {
   _webhookOrgState,
   _webhookQueueStats,
   _webhookSubscriptionState,
+  _webhookTurnedAway,
 } from './dispatch';
 import { _clearWebhookDnsCache } from './dns-gate';
 import type { ResolvedAddress } from '../net/outbound';
@@ -79,7 +80,11 @@ import {
   WEBHOOK_SLOW_CONCURRENCY,
   WEBHOOK_STRUCK_AT,
   WEBHOOK_STRUCK_QUICK_SLOTS,
+  WEBHOOK_SUBSCRIPTION_READ_RETRY_MS,
+  WEBHOOK_SUBSCRIPTION_READ_TIMEOUT_MS,
   WEBHOOK_SUB_OVERRUN_DECAY_MS,
+  WEBHOOK_TURNED_AWAY_ORGS,
+  WEBHOOK_TURNED_AWAY_PER_PASS,
   WEBHOOK_SUSPEND_AFTER_FAILURES,
 } from './limits';
 
@@ -526,30 +531,64 @@ describe('SECURITY: every org has a floor that no other org can use up', () => {
     expect(_webhookQueueStats().floorEvents).toBe((50 + 1) * WEBHOOK_ORG_FLOOR_EVENTS + 2);
   });
 
-  it('SECURITY: the number of orgs holding queue state is bounded, which bounds the floors; an org with deliveries on record keeps its place', async () => {
+  it('SECURITY: the number of orgs holding queue state is bounded, which bounds the floors, and no org is put out of the table for another', async () => {
     orgsHold(1);
-    // An org that has delivered before, and has gone quiet.
+    behaviour = (org) => (org === 'quiet' ? { answer: 'never' } : { answer: 30 });
+    // An org that has delivered before, has fast receivers, and has gone quiet.
     expect(await timeToDeliver(eventFor('known'))).toBe(30);
     expect(_webhookQueueStats().orgs).toBe(0);
 
-    for (let o = 0; o < WEBHOOK_QUEUE_ORGS; o++) dispatchWebhooks(eventFor(`evil${o}`));
-    expect(_webhookQueueStats()).toMatchObject({ orgs: WEBHOOK_QUEUE_ORGS, floorEvents: WEBHOOK_QUEUE_ORGS });
+    // A quiet org with a few events in its floor, and then enough other orgs to fill the table.
+    for (let n = 0; n < 5; n++) dispatchWebhooks(eventFor('quiet', n));
+    for (let o = 1; o < WEBHOOK_QUEUE_ORGS; o++) dispatchWebhooks(eventFor(`other${o}`));
+    expect(_webhookQueueStats()).toMatchObject({ orgs: WEBHOOK_QUEUE_ORGS, floorEvents: WEBHOOK_QUEUE_ORGS + 4 });
 
-    // The table is full. An org that has never delivered is refused: it cannot displace one that is waiting to.
-    dispatchWebhooks(eventFor('fresh'));
-    expect(_webhookOrgState('fresh').held).toBe(0);
-    expect(_webhookQueueStats().orgs).toBe(WEBHOOK_QUEUE_ORGS);
-
-    // The org with a delivery on record takes the place of one that has none.
+    // The table is full. Was: the org with deliveries on record took the place of one without,
+    // whose floor events were dropped with nothing in its history.
     dispatchWebhooks(eventFor('known', 1));
-    expect(_webhookOrgState('known').held).toBe(1);
-    expect(_webhookQueueStats()).toMatchObject({ orgs: WEBHOOK_QUEUE_ORGS, floorEvents: WEBHOOK_QUEUE_ORGS });
+    dispatchWebhooks(eventFor('known', 2));
+    dispatchWebhooks(eventFor('fresh', 0));
+    expect(_webhookOrgState('known').held).toBe(0);
+    expect(_webhookOrgState('fresh').held).toBe(0);
+    expect(_webhookOrgState('quiet').held).toBe(5);
+    expect(_webhookQueueStats()).toMatchObject({ orgs: WEBHOOK_QUEUE_ORGS, floorEvents: WEBHOOK_QUEUE_ORGS + 4 });
+    expect(_webhookTurnedAway()).toEqual({ orgs: 2, uncounted: 0 });
 
     // The bound on what is held, whatever anyone sends.
     const stats = _webhookQueueStats();
     expect(stats.queuedBytes).toBeLessThanOrEqual(WEBHOOK_GLOBAL_QUEUE_BYTES + WEBHOOK_QUEUE_ORGS * WEBHOOK_ORG_FLOOR_BYTES);
-    await advance(5 * 60_000);
-    expect(historyOf('known_')).toEqual([200, 200]);
+
+    // Places come free as the others' events go out. An org turned away that then gets one
+    // has what it lost noted with its next delivery...
+    await advance(500);
+    expect(_webhookQueueStats().orgs).toBeLessThan(WEBHOOK_QUEUE_ORGS);
+    dispatchWebhooks(eventFor('fresh', 1));
+    expect(_webhookOrgState('fresh').held).toBe(1);
+    expect(_webhookTurnedAway()).toEqual({ orgs: 1, uncounted: 0 });
+    // ...and one that sends nothing more has it written to its history all the same, within the interval.
+    await advance(WEBHOOK_NOTE_INTERVAL_MS);
+    expect(historyOf('known_')).toEqual([
+      200,
+      'not delivered: 2 events dropped, too many organisations had deliveries queued',
+    ]);
+    expect(_webhookTurnedAway()).toEqual({ orgs: 0, uncounted: 0 });
+    await advance(60_000);
+    expect(historyOf('fresh_')).toEqual(['not delivered: 1 event dropped, delivery queue full', 200]);
+  });
+
+  it('turned-away events are counted per org for a bounded number of orgs; past that they are only logged', async () => {
+    orgsHold(1);
+    for (let o = 0; o < WEBHOOK_QUEUE_ORGS; o++) dispatchWebhooks(eventFor(`holder${o}`));
+    for (let o = 0; o < WEBHOOK_TURNED_AWAY_ORGS + 10; o++) dispatchWebhooks(eventFor(`late${o}`));
+    dispatchWebhooks(eventFor('late0', 1));
+    expect(_webhookTurnedAway()).toEqual({ orgs: WEBHOOK_TURNED_AWAY_ORGS, uncounted: 10 });
+
+    // One bounded pass per interval writes the oldest counts.
+    mocks.callCreate.mockClear();
+    await advance(WEBHOOK_NOTE_INTERVAL_MS + 100);
+    expect(_webhookTurnedAway().orgs).toBe(WEBHOOK_TURNED_AWAY_ORGS - WEBHOOK_TURNED_AWAY_PER_PASS);
+    expect(historyOf('late0_')).toEqual(['not delivered: 2 events dropped, too many organisations had deliveries queued']);
+    expect(historyOf('late').filter((what) => typeof what === 'string')).toHaveLength(WEBHOOK_TURNED_AWAY_PER_PASS);
   });
 });
 
@@ -618,16 +657,10 @@ describe('SECURITY: a queued delivery follows its webhook\'s current settings', 
     expect(historyOf('victim_')).toEqual(['not delivered: 1 event dropped, the webhook was paused or deleted']);
   });
 
-  it('a quick-lane delivery is checked too, and one read failing means nothing is sent', async () => {
+  it('a quick-lane delivery is checked too: one read by primary key per send, nothing wider', async () => {
     orgsHold(1);
-    mocks.findUnique.mockRejectedValueOnce(new Error('db down'));
     await timeToDeliver(eventFor('org', 0));
-    expect(requests).toHaveLength(0);
     await timeToDeliver(eventFor('org', 1));
-    expect(requests).toHaveLength(1);
-    await advance(100);
-    expect(historyOf('org_')).toEqual(['not delivered: 1 event dropped, the settings of the webhook could not be read', 200]);
-    // One read by primary key per send, nothing wider.
     expect(mocks.findUnique).toHaveBeenCalledTimes(2);
     expect(mocks.findUnique).toHaveBeenLastCalledWith(expect.objectContaining({ where: { id: 'org_sub_0' } }));
   });
@@ -924,5 +957,84 @@ describe('SECURITY: the gated system resolver (allowlisted names)', () => {
     expect(await timeToDeliver(eventFor('victim', 99))).toBe(1500 + 4000);
     expect(historyOf('victim_').at(-1)).toBe(200);
     for (const settle of stuck) settle(PUBLIC);
+  });
+});
+
+describe('SECURITY: a database blip does not cost deliveries', () => {
+  const DOWN = () => Promise.reject(new Error('db down'));
+  /** The reads fail `times` times, then answer as usual. */
+  function readsFail(times: number) {
+    for (let i = 0; i < times; i++) mocks.findUnique.mockImplementationOnce(DOWN);
+  }
+  const [FIRST_WAIT, SECOND_WAIT, THIRD_WAIT] = WEBHOOK_SUBSCRIPTION_READ_RETRY_MS;
+
+  it('one failed read: the delivery waits a moment and goes out (was: dropped for good)', async () => {
+    orgsHold(1);
+    readsFail(1);
+    expect(await timeToDeliver(eventFor('org'))).toBe(FIRST_WAIT + 30);
+    expect(requests).toHaveLength(1);
+    expect(historyOf('org_')).toEqual([200]);
+    expect(_webhookSubscriptionState('org_sub_0')).toMatchObject({ failures: 0, overruns: 0, lane: 'quick' });
+    expect(_webhookOrgState('org').overruns).toBe(0);
+  });
+
+  it('three failed reads: still delivered, after the three waits', async () => {
+    orgsHold(1);
+    readsFail(3);
+    expect(await timeToDeliver(eventFor('org'))).toBe(FIRST_WAIT + SECOND_WAIT + THIRD_WAIT + 30);
+    expect(historyOf('org_')).toEqual([200]);
+  });
+
+  it('four failed reads: only then is it given up, with a counted note; the next event is not affected', async () => {
+    orgsHold(1);
+    readsFail(4);
+    expect(await timeToDeliver(eventFor('org', 0))).toBe(FIRST_WAIT + SECOND_WAIT + THIRD_WAIT);
+    expect(requests).toHaveLength(0);
+    expect(await timeToDeliver(eventFor('org', 1))).toBe(30);
+    await advance(100);
+    expect(historyOf('org_')).toEqual([
+      'not delivered: 1 event dropped, the settings of the webhook could not be read',
+      200,
+    ]);
+  });
+
+  it('a read that hangs is given up after two seconds and tried again', async () => {
+    orgsHold(1);
+    mocks.findUnique.mockImplementationOnce(() => new Promise(() => undefined));
+    expect(await timeToDeliver(eventFor('org'))).toBe(WEBHOOK_SUBSCRIPTION_READ_TIMEOUT_MS + FIRST_WAIT + 30);
+    expect(historyOf('org_')).toEqual([200]);
+  });
+
+  it('SECURITY: while it waits the delivery keeps its place, holds no slot, and nothing is counted against anyone', async () => {
+    orgsHold(1);
+    behaviour = () => ({ answer: 30 });
+    // Three events for one webhook; the first one's read fails twice.
+    readsFail(1);
+    for (let n = 0; n < 3; n++) dispatchWebhooks(eventFor('org', n));
+    await advance(10);
+    // Waiting for its second read: no slot is held for it, and another org is served meanwhile.
+    expect(_webhookQueueStats()).toMatchObject({ active: 0 });
+    expect(await timeToDeliver(eventFor('other'))).toBe(30);
+    expect(requests.map((r) => r.org)).toEqual(['other']);
+
+    await advance(FIRST_WAIT + 200);
+    // In the order they were queued.
+    expect(requests.filter((r) => r.org === 'org').map((r) => r.envelopeId)).toEqual(['env_0', 'env_1', 'env_2']);
+    expect(historyOf('org_')).toEqual([200, 200, 200]);
+    expect(_webhookOrgState('org').overruns).toBe(0);
+  });
+
+  it('a database down for 4 seconds delays every org\'s deliveries and loses none', async () => {
+    orgsHold(2);
+    let down = true;
+    mocks.findUnique.mockImplementation(async (args: { where: { id: string } }) => {
+      if (down) throw new Error('db down');
+      return mocks.rows.get(args.where.id) ?? null;
+    });
+    setTimeout(() => (down = false), 4000);
+    for (let o = 0; o < 40; o++) dispatchWebhooks(eventFor(`org${o}`));
+    await advance(4000 + FIRST_WAIT + SECOND_WAIT + THIRD_WAIT + 1000);
+    expect(requests).toHaveLength(80);
+    expect(historyOf('org')).toEqual(Array.from({ length: 80 }, () => 200));
   });
 });

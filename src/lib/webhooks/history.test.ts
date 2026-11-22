@@ -30,6 +30,10 @@ describe('describeWebhookCall', () => {
       'Not delivered: 5 events dropped, the webhook was paused or deleted.',
     ],
     [
+      { error: 'not delivered: 2 events dropped, too many organisations had deliveries queued' },
+      'Not delivered: 2 events dropped, too many organisations had deliveries queued.',
+    ],
+    [
       { error: 'not delivered: 1 event dropped, the settings of the webhook could not be read' },
       'Not delivered: 1 event dropped, the settings of the webhook could not be read.',
     ],

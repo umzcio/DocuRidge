@@ -29,8 +29,10 @@
  *     is bounded, and so is the total; when an arrival would pass the total,
  *     room is made out of the org charged the most (`makeRoom`). Apart from
  *     that, every org has a small floor of its own that no other org can
- *     use up or take, and the number of orgs holding queue state is bounded
- *     (`admitOrg`), which bounds the floors.
+ *     use up or take. The number of orgs holding queue state is bounded
+ *     (`admitOrg`), which bounds the floors; no org is put out of that
+ *     table for another, so with it full an org without a place has its
+ *     events refused (counted, and noted in its history) until one is free.
  *   - A delivery is sent to the subscription as it is when it is sent, not
  *     as it was when the event was queued: paused or deleted since, it is
  *     not sent; with a new URL or secret, those are used (`currentSubscription`).
@@ -105,6 +107,8 @@ import {
   WEBHOOK_SLOW_CONCURRENCY,
   WEBHOOK_STRUCK_AT,
   WEBHOOK_STRUCK_QUICK_SLOTS,
+  WEBHOOK_SUBSCRIPTION_READ_RETRY_MS,
+  WEBHOOK_SUBSCRIPTION_READ_TIMEOUT_MS,
   WEBHOOK_SUB_OVERRUN_DECAY_MS,
   WEBHOOK_SUSPEND_AFTER_FAILURES,
   WEBHOOK_SUSPEND_BASE_MS,
@@ -112,6 +116,8 @@ import {
   WEBHOOK_TAG_LEAD_MAX_S,
   WEBHOOK_TRACKED_ORGS,
   WEBHOOK_TRACKED_SUBSCRIPTIONS,
+  WEBHOOK_TURNED_AWAY_ORGS,
+  WEBHOOK_TURNED_AWAY_PER_PASS,
   webhookMaxSubscriptionsPerOrg,
 } from './limits';
 
@@ -174,6 +180,9 @@ interface Job {
   deliveryId: string;
   /** Cut off in the quick lane: this delivery goes through the slow lane whatever its subscription's lane. */
   slowOnce: boolean;
+  /** Failed reads of its subscription's row so far, and until when it waits before the next (see `currentSubscription`). */
+  readFailures: number;
+  notBefore: number;
 }
 
 /** A count that drops by one per `decayMs` without an addition. */
@@ -202,8 +211,6 @@ interface OrgStanding {
   overruns: DecayingCount;
   /** Sequence number of its last start. Breaks ties: least recently served first. */
   lastServed: number;
-  /** When one of its deliveries last got a 2xx; 0 before any. Decides who keeps a place in a full table. */
-  deliveredAt: number;
 }
 
 interface OrgQueue {
@@ -344,9 +351,16 @@ interface DispatchState {
   heldBytes: number;
   floorHeld: number;
   floorBytes: number;
-  /** Arrivals refused because the table of orgs was full, since last logged. */
-  refusedOrgs: number;
-  refusedLoggedAt: number;
+  /**
+   * Events refused because the table of orgs was full: per org, until the
+   * count is written to that org's history or the org gets a place; and
+   * those that could not even be counted per org, since last logged.
+   */
+  turnedAway: Map<string, number>;
+  turnedAwayUncounted: number;
+  /** The timer for the next pass of `reportTurnedAway`, and whether a pass is running. */
+  turnedAwayTimer: NodeJS.Timeout | null;
+  turnedAwayReporting: boolean;
   /** Orgs by `units()`, for finding the one charged the most without a scan. Index 0 is unused. */
   byUnits: Array<Set<OrgQueue> | undefined>;
   /** No org is filed above this index. */
@@ -363,7 +377,7 @@ interface DispatchState {
 // Shared through globalThis for the reason given in `pdf-worker/runner.ts`:
 // a production build can hold several instances of this module, and these
 // are limits for the process.
-const STATE = Symbol.for('docuridge.webhooks.dispatch.v4');
+const STATE = Symbol.for('docuridge.webhooks.dispatch.v5');
 const state: DispatchState = ((globalThis as Record<symbol, unknown>)[STATE] ??= {
   orgs: new Map(),
   lanes: { quick: { active: 0, vtime: 0 }, slow: { active: 0, vtime: 0 } },
@@ -373,8 +387,10 @@ const state: DispatchState = ((globalThis as Record<symbol, unknown>)[STATE] ??=
   heldBytes: 0,
   floorHeld: 0,
   floorBytes: 0,
-  refusedOrgs: 0,
-  refusedLoggedAt: 0,
+  turnedAway: new Map(),
+  turnedAwayUncounted: 0,
+  turnedAwayTimer: null,
+  turnedAwayReporting: false,
   byUnits: [],
   topUnits: 0,
   seq: 0,
@@ -412,37 +428,19 @@ function healthOf(subscriptionId: string): SubscriptionHealth {
 /**
  * The org's queue state, made if it has none. The number of orgs with queue
  * state is bounded, because each has a floor (`WEBHOOK_QUEUE_ORGS` in
- * `limits.ts` gives the resulting bound). With the table full, the arriving
- * org takes the place of the org whose last successful delivery is oldest,
- * if that is older than its own and the org has nothing running; all that
- * org holds is dropped. Otherwise the arrival is refused (null), which is
- * always the case for an org with no successful delivery on record: an org
- * that has never delivered cannot displace one that is waiting to.
+ * `limits.ts` gives the resulting bound). An org keeps its place for as
+ * long as it holds anything, and none is ever put out for another: an org
+ * holding floor events must not lose them to make room, whoever is asking.
+ * So with the table full the arriving org is refused (null). The refusal is
+ * counted for it (`turnAway`), and when it does get a place the count goes
+ * with it into its history.
  */
 function admitOrg(orgId: string): OrgQueue | null {
   let org = state.orgs.get(orgId);
   if (!org) {
     if (state.orgs.size >= WEBHOOK_QUEUE_ORGS) {
-      // Not `remembered`: a refused org must not push anyone's record out of the map.
-      const deliveredAt = state.standing.get(orgId)?.deliveredAt ?? 0;
-      let place: OrgQueue | null = null;
-      if (deliveredAt > 0) {
-        for (const other of state.orgs.values()) {
-          if (other.loading || other.active.quick > 0 || other.active.slow > 0) continue;
-          if (other.standing.deliveredAt >= deliveredAt) continue;
-          if (!place || other.standing.deliveredAt < place.standing.deliveredAt) place = other;
-        }
-      }
-      if (!place) {
-        state.refusedOrgs++;
-        if (Date.now() - state.refusedLoggedAt >= WEBHOOK_NOTE_INTERVAL_MS) {
-          log.warn({ refused: state.refusedOrgs }, 'webhook events dropped: too many orgs hold queue state');
-          state.refusedOrgs = 0;
-          state.refusedLoggedAt = Date.now();
-        }
-        return null;
-      }
-      displaceOrg(place);
+      turnAway(orgId);
+      return null;
     }
     org = {
       id: orgId,
@@ -469,27 +467,94 @@ function admitOrg(orgId: string): OrgQueue | null {
         tag: { quick: 0, slow: 0 },
         overruns: { count: 0, at: 0 },
         lastServed: ++state.seq,
-        deliveredAt: 0,
       })),
     };
     state.orgs.set(orgId, org);
+    // What it was refused while it had no place is now its to have noted, like any other drop.
+    const refused = state.turnedAway.get(orgId);
+    if (refused) {
+      state.turnedAway.delete(orgId);
+      org.dropped = refused;
+      org.notesSince = Date.now();
+    }
   }
   return org;
 }
 
-/** Drop everything an org with nothing running holds, and its queue state with it. */
-function displaceOrg(org: OrgQueue): void {
-  log.warn({ orgId: org.id, lostEvents: org.held + org.floorHeld }, 'webhook queue state dropped to admit another org');
-  for (const event of org.events.splice(0)) finishEvent(event);
-  for (const lane of LANES) {
-    for (const job of org.jobs[lane].splice(0)) endJob(job);
-    org.waiting[lane].filed = false;
-    org.waiting[lane].version++;
+/**
+ * Count an event refused because the table of orgs is full. Per org while
+ * there is room to (a bounded map: an id and a number), so that the count
+ * can reach that org's history; otherwise in the log only.
+ */
+function turnAway(orgId: string): void {
+  const counted = state.turnedAway.get(orgId);
+  if (counted !== undefined) state.turnedAway.set(orgId, counted + 1);
+  else if (state.turnedAway.size < WEBHOOK_TURNED_AWAY_ORGS) state.turnedAway.set(orgId, 1);
+  else state.turnedAwayUncounted++;
+  if (state.turnedAwayTimer) return;
+  state.turnedAwayTimer = setTimeout(() => {
+    state.turnedAwayTimer = null;
+    void reportTurnedAway();
+  }, WEBHOOK_NOTE_INTERVAL_MS);
+  state.turnedAwayTimer.unref?.();
+}
+
+/**
+ * Write turned-away counts to the history of the orgs concerned: the oldest
+ * `WEBHOOK_TURNED_AWAY_PER_PASS` of them, one after another, one pass at a
+ * time and at most one per `WEBHOOK_NOTE_INTERVAL_MS`. It needs none of the
+ * org's queue state (the org has none): its subscription rows are in the
+ * database. Outside the lanes, because it is the lanes' orgs that are in
+ * the way; bounded by being one sequential pass.
+ */
+async function reportTurnedAway(): Promise<void> {
+  if (state.turnedAwayReporting) return;
+  state.turnedAwayReporting = true;
+  try {
+    if (state.turnedAwayUncounted > 0) {
+      log.warn({ events: state.turnedAwayUncounted }, 'webhook events dropped and not noted: too many orgs turned away');
+      state.turnedAwayUncounted = 0;
+    }
+    const batch = [...state.turnedAway.entries()].slice(0, WEBHOOK_TURNED_AWAY_PER_PASS);
+    for (const [orgId, refused] of batch) {
+      // Unless it has been given a place meanwhile, which took the count with it.
+      if (state.turnedAway.get(orgId) === undefined) continue;
+      state.turnedAway.delete(orgId);
+      log.warn({ orgId, refused }, 'webhook events dropped: too many orgs hold queue state');
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const subs = await Promise.race([
+          prisma.webhookSubscription.findMany({
+            where: { orgId, enabled: true },
+            orderBy: WEBHOOK_DELIVERY_ORDER,
+            take: webhookMaxSubscriptionsPerOrg(),
+            select: { id: true },
+          }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new LoadTimeoutError('loading subscriptions timed out')), WEBHOOK_LOAD_TIMEOUT_MS);
+          }),
+        ]);
+        for (const sub of subs) {
+          await recordCall(sub.id, {
+            error: `not delivered: ${refused} ${refused === 1 ? 'event' : 'events'} dropped, too many organisations had deliveries queued`,
+          }, null);
+        }
+      } catch {
+        // The database is not answering: the log line above is all there is.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  } finally {
+    state.turnedAwayReporting = false;
+    if (state.turnedAway.size > 0 && !state.turnedAwayTimer) {
+      state.turnedAwayTimer = setTimeout(() => {
+        state.turnedAwayTimer = null;
+        void reportTurnedAway();
+      }, WEBHOOK_NOTE_INTERVAL_MS);
+      state.turnedAwayTimer.unref?.();
+    }
   }
-  org.dropped = 0;
-  org.notes.clear();
-  org.notesSince = 0;
-  state.orgs.delete(org.id);
 }
 
 /** 0: good standing. 1 to `WEBHOOK_STRUCK_AT - 1`: has overrun lately. From `WEBHOOK_STRUCK_AT`: struck. */
@@ -812,8 +877,11 @@ function endJob(job: Job): void {
 /** Whether `org` has something it may start in `lane` now. */
 function isReady(org: OrgQueue, lane: Lane): boolean {
   if (org.active[lane] >= orgLaneCapacity(lane)) return false;
+  const next = org.jobs[lane][0];
+  // A delivery waiting to read its subscription's row again keeps its place, and the ones behind it wait with it.
+  if (next) return next.notBefore <= Date.now();
   // Loading is a database query of ours, not a receiver: it runs in the quick lane.
-  return org.jobs[lane].length > 0 || (lane === 'quick' && canLoad(org));
+  return lane === 'quick' && canLoad(org);
 }
 
 /** What `org` starts next in `lane`. Only for an org that `isReady` there. */
@@ -1040,7 +1108,9 @@ async function loadNextEvent(org: OrgQueue): Promise<void> {
     for (const sub of subs) {
       // Per-subscription event filter: empty array means "all events".
       if (sub.events.length > 0 && !sub.events.includes(event.type)) continue;
-      const job: Job = { sub, event, deliveryId: randomBytes(8).toString('hex'), slowOnce: false };
+      const job: Job = {
+        sub, event, deliveryId: randomBytes(8).toString('hex'), slowOnce: false, readFailures: 0, notBefore: 0,
+      };
       if (queueJob(org, job)) event.remaining++;
     }
     if (event.remaining === 0) finishEvent(event);
@@ -1096,7 +1166,8 @@ async function flushNotes(
  * lane's queue, a re-send), so the row is read again, by primary key, just
  * before every send: an admin who pauses or deletes a webhook, or changes
  * where it points or its secret, must not see the old one used afterwards.
- * If the row cannot be read, nothing is sent.
+ * If the row cannot be read ('unread'), nothing is sent on that attempt;
+ * `deliver` has the read tried again before giving the delivery up.
  */
 async function currentSubscription(job: Job): Promise<Subscription | 'stopped' | 'unread'> {
   let timer: NodeJS.Timeout | undefined;
@@ -1107,7 +1178,10 @@ async function currentSubscription(job: Job): Promise<Subscription | 'stopped' |
         select: { id: true, orgId: true, url: true, secret: true, enabled: true, events: true },
       }),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new LoadTimeoutError('reading the subscription timed out')), WEBHOOK_LOAD_TIMEOUT_MS);
+        timer = setTimeout(
+          () => reject(new LoadTimeoutError('reading the subscription timed out')),
+          WEBHOOK_SUBSCRIPTION_READ_TIMEOUT_MS,
+        );
       }),
     ]);
     if (!row || !row.enabled || row.orgId !== job.event.org.id) return 'stopped';
@@ -1213,12 +1287,34 @@ async function deliver(job: Job, slot: Slot): Promise<boolean> {
     return false;
   }
   const current = await currentSubscription(job);
-  if (current === 'stopped' || current === 'unread') {
-    addNote(org, job.sub.id, current);
+  if (current === 'unread') {
+    // A database that does not answer for a moment must not cost the
+    // delivery. It goes back to the head of its org's queue in this lane,
+    // so it keeps its place and holds no slot while it waits, and its
+    // receiver's clock has not started. Only after the last wait is it
+    // given up, with a counted note.
+    const wait = WEBHOOK_SUBSCRIPTION_READ_RETRY_MS[job.readFailures];
+    if (wait === undefined) {
+      addNote(org, job.sub.id, 'unread');
+      return false;
+    }
+    job.readFailures++;
+    job.notBefore = Date.now() + wait;
+    org.jobs[slot.lane].unshift(job);
+    const wake = setTimeout(() => {
+      reconsider(org);
+      pump();
+    }, wait);
+    wake.unref?.();
+    return true;
+  }
+  if (current === 'stopped') {
+    addNote(org, job.sub.id, 'stopped');
     // What else is queued for a webhook that is no more goes with it, in one counted note.
-    if (current === 'stopped') purgeWebhookSubscription(org.id, job.sub.id);
+    purgeWebhookSubscription(org.id, job.sub.id);
     return false;
   }
+  job.readFailures = 0;
   job.sub = current;
   const sub = current;
   if (suspended) health.probing = true;
@@ -1321,7 +1417,6 @@ async function deliver(job: Job, slot: Slot): Promise<boolean> {
   }
 
   if (failure === null) {
-    org.standing.deliveredAt = Date.now();
     health.failures = 0;
     health.suspendedUntil = 0;
     await recordCall(sub.id, { event: event.type, envelopeId: event.envelopeId }, health, status);
@@ -1469,6 +1564,15 @@ export function _resetWebhookHealth(): void {
   state.standing.clear();
   state.lanes.quick.vtime = 0;
   state.lanes.slow.vtime = 0;
+  state.turnedAway.clear();
+  state.turnedAwayUncounted = 0;
+  if (state.turnedAwayTimer) clearTimeout(state.turnedAwayTimer);
+  state.turnedAwayTimer = null;
+}
+
+/** Test-only: how many orgs have events counted as turned away, and how many events could not be counted per org. */
+export function _webhookTurnedAway(): { orgs: number; uncounted: number } {
+  return { orgs: state.turnedAway.size, uncounted: state.turnedAwayUncounted };
 }
 
 /** Test-only: replace `fetch` and the lookups (null restores the real ones). */
