@@ -10,13 +10,27 @@
  * (`cls`) and how many units it wants. Three things bound what it may take:
  *   - the capacity: units held in all;
  *   - reserves: units kept for one kind of work. Requests of another kind
- *     are admitted only while what would be left still holds every other
- *     kind's unused reserve, so no amount of one kind of work takes the
- *     units another kind is sure of;
+ *     are admitted while what would be left still holds every other kind's
+ *     unused reserve;
  *   - shares: units one caller may hold (`share`, per kind of work or over
  *     all of them, as the resource says). A caller that holds nothing may
  *     always have one request granted, whatever its size, so a share
  *     smaller than a request never refuses it for good.
+ *
+ * Reserves and shares decide between parties; they never leave units idle
+ * that nobody else is waiting for. Once every request has had what it is
+ * entitled to by the rules above, what is still free is given out past them:
+ *   - past its share, to a caller, while no other caller has a request
+ *     waiting that is within its own share. One organisation alone on a
+ *     deployment is held to nothing but the capacity;
+ *   - out of another kind's reserve (`lendReserves`), while no request of
+ *     that kind is waiting.
+ * Nothing granted is taken back, so what this costs the party a share or a
+ * reserve is for is a wait for ONE holding to end: from the moment its
+ * request waits, nothing more is given out past the share or out of the
+ * reserve, and what comes free next is its own. Where a holding can last
+ * long and that wait would be too much, the resource keeps its reserve
+ * unlent (`lendReserves` unset).
  *
  * Who is next. Each caller has a figure for what it has used lately:
  * units x the time it held them, what it holds now included up to now, with
@@ -28,8 +42,9 @@
  * among equals, the one that asked first), and each that fits its caller's
  * share, the reserves and the capacity is granted.
  *
- * So the property is: a waiting request is passed over only for a request
- * whose caller has used less than its own (or the same, and asked earlier),
+ * So the property is: a waiting request that is within its caller's share
+ * is passed over only for a request whose caller has used less than its own
+ * (or the same, and asked earlier),
  * or for one that fits where it does not (a smaller one, or one of a kind
  * with a reserve). How many requests other callers have waiting, how much
  * they hold and how often they give it back and return do not move them
@@ -53,8 +68,14 @@ export interface FairGateRules<C extends string> {
   capacity(): number;
   /** Units of `capacity` kept for each kind of work (a kind left out has none). */
   reserved(capacity: number): Partial<Record<C, number>>;
-  /** Units one share may hold of work of kind `cls`. */
+  /** Units one share may hold of work of kind `cls`, while another caller waits for them. */
   sharePerCaller(capacity: number, cls: C): number;
+  /**
+   * Lend a kind's unused reserve to other kinds while no request of that
+   * kind is waiting. The kind then waits for one holding to end when it
+   * comes back, so: only where a holding is short enough for that.
+   */
+  lendReserves?: boolean;
   /** Requests one share may have waiting; one more is refused at once. */
   maxWaitingPerShare: number;
   /** Requests waiting in all, a backstop on the list's length. */
@@ -190,22 +211,46 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
       }
       return use;
     };
-    // One pass in order of rank: a grant only ever leaves less room, so a
-    // request passed over stays passed over until something is given back.
-    const order = [...state.waiting].sort((a, b) => rank(a.key) - rank(b.key) || a.asked - b.asked);
-    for (const w of order) {
+    const withinShare = (w: Waiting): boolean => {
       const mine = byShare.get(w.share) ?? 0;
-      if (mine > 0 && mine + w.units > rules.sharePerCaller(capacity, w.cls as C)) continue;
+      return mine === 0 || mine + w.units <= rules.sharePerCaller(capacity, w.cls as C);
+    };
+    /** What is free for a request of kind `cls`, less the unused reserve of every other kind (of those in `lent`, nothing). */
+    const roomFor = (cls: string, lent?: (other: string) => boolean): number => {
       let room = capacity - total;
-      for (const [cls, kept] of reserved) {
-        if (cls !== w.cls) room -= Math.max(0, whole(kept) - (byClass.get(cls) ?? 0));
+      for (const [other, kept] of reserved) {
+        if (other !== cls && !lent?.(other)) room -= Math.max(0, whole(kept) - (byClass.get(other) ?? 0));
       }
-      if (w.units > room) continue;
+      return room;
+    };
+    const grant = (w: Waiting): void => {
       total += w.units;
       byClass.set(w.cls, (byClass.get(w.cls) ?? 0) + w.units);
-      byShare.set(w.share, mine + w.units);
+      byShare.set(w.share, (byShare.get(w.share) ?? 0) + w.units);
       state.waiting.splice(state.waiting.indexOf(w), 1);
       w.grant();
+    };
+    // In order of rank, and a grant only ever leaves less room, so a request
+    // passed over stays passed over until something is given back.
+    const order = [...state.waiting].sort((a, b) => rank(a.key) - rank(b.key) || a.asked - b.asked);
+    // First what each request is entitled to: within its caller's share,
+    // leaving every other kind its reserve.
+    let rest: Waiting[] = [];
+    for (const w of order) {
+      if (withinShare(w) && w.units <= roomFor(w.cls)) grant(w);
+      else rest.push(w);
+    }
+    // Then what nobody else is waiting for. Past its share: only while no
+    // other caller waits within its own (one that does is waiting for room,
+    // and what is free is the start of it). Out of a kind's reserve: only
+    // while no request of that kind waits at all.
+    for (const w of [...rest]) {
+      const others = rest.filter((o) => o !== w);
+      if (!withinShare(w) && others.some((o) => o.key !== w.key && withinShare(o))) continue;
+      const lent = rules.lendReserves ? (cls: string) => !others.some((o) => o.cls === cls) : undefined;
+      if (w.units > roomFor(w.cls, lent)) continue;
+      grant(w);
+      rest = others;
     }
   }
 

@@ -75,19 +75,48 @@ describe('fairGate', () => {
     await vi.advanceTimersByTimeAsync(2000);
   });
 
-  it('holds one caller to its share, and lets a caller that holds nothing have one request of any size', async () => {
+  it('holds a caller to its share once another caller waits, and lets a caller that holds nothing have one request of any size', async () => {
     make({ capacity: () => 10, reserved: () => ({}), sharePerCaller: () => 4 });
     // Larger than the share: granted, since the caller holds nothing.
     const big = await ask('a', { units: 6 });
-    const more = ask('a', { units: 1 });
+    // Another caller waits for more than is left.
+    const other = ask('b', { units: 5 });
+    // So `a`, past its share, is given no more, though one unit would fit:
+    // what is free is the start of what `b` waits for.
+    const more = ask('a', { units: 1, name: 'a-more' });
     await flush();
-    expect(gate.inFlight()).toEqual({ held: 6, waiting: 1 });
-    // Another caller has the rest.
-    const b = await ask('b', { units: 4 });
+    expect(gate.inFlight()).toEqual({ held: 6, waiting: 2 });
     big.resize(3);
+    const b = await other;
+    // Within its share again (3 + 1), `a` has its unit.
     (await more).release();
     b.release();
     big.release();
+  });
+
+  it('a caller alone is held to nothing but the capacity: a share leaves nothing idle that no one else waits for', async () => {
+    make({ capacity: () => 10, reserved: () => ({}), sharePerCaller: () => 4 });
+    const held = await Promise.all([ask('a', { units: 2 }), ask('a', { units: 6 }), ask('a', { units: 2 })]);
+    expect(gate.inFlight()).toEqual({ held: 10, waiting: 0 });
+    for (const h of held) h.release();
+  });
+
+  it('lends a kind\'s reserve only where the resource says so, and only while no request of that kind waits', async () => {
+    make({ capacity: () => 2, reserved: () => ({ seal: 1, other: 1 }), sharePerCaller: () => 1, lendReserves: true });
+    // Two of a kind in two units, the second in the other kind's.
+    const first = await ask('a');
+    const second = await ask('b');
+    const third = ask('c', { name: 'c', queueMs: 60_000 });
+    const seal = ask('d', { cls: 'seal', name: 'seal', queueMs: 60_000 });
+    await flush();
+    expect(gate.inFlight()).toEqual({ held: 2, waiting: 2 });
+    // Nothing is taken back; the first unit given back is the seal's, though `c` asked before it.
+    first.release();
+    await flush();
+    expect(granted).toEqual(['a', 'b', 'seal']);
+    second.release();
+    (await third).release();
+    (await seal).release();
   });
 
   it('keeps each kind of work its reserve: neither kind takes the units the other is sure of', async () => {
@@ -196,14 +225,19 @@ describe('fairGate', () => {
   it('counts a share under the name it is given, apart from the caller its rank goes by', async () => {
     make({ capacity: () => 4, reserved: () => ({}), sharePerCaller: () => 1 });
     const upload = await ask('org', { share: 'other\norg' });
-    // The same caller's other kind of work has a share of its own.
-    const seal = await ask('org', { share: 'seal\norg', cls: 'seal' });
-    const second = ask('org', { share: 'other\norg', name: 'second' });
+    // Another caller waits (for everything), so shares are in force.
+    const all = ask('x', { units: 4, name: 'x', queueMs: 60_000 });
+    // The same caller's other kind of work has a share of its own: within it.
+    const seal = await ask('org', { share: 'seal\norg', cls: 'seal', name: 'org-seal' });
+    // A second of the first kind is past that share.
+    const second = ask('org', { share: 'other\norg', name: 'second', queueMs: 60_000 });
     await flush();
-    expect(granted).not.toContain('second');
+    expect(granted).toEqual(['org', 'org-seal']);
+    // Within it again once the first is given back.
     upload.release();
     (await second).release();
     seal.release();
+    (await all).release();
   });
 
   it('a holding gives back once, and a resize after that changes nothing', async () => {

@@ -13,20 +13,32 @@
  * them a few accounts that kept previewing slow files held every slot,
  * and other organisations' uploads were refused and their envelopes left
  * unsealed. Now, with two slots or more:
- *   - one slot is kept for each kind. Seals never wait on uploads and
- *     previews for it, nor uploads on seals for theirs, whoever sends
- *     them and however many; slots beyond those two go to either kind;
- *   - one organisation holds at most all but one of the slots its kind of
- *     job can use (one, when that is all there is); the rest of its jobs
- *     wait, a bounded number of them, while another organisation has the
- *     slot it left;
+ *   - each kind is sure of one slot: once a job of a kind is waiting, no
+ *     job of the other kind is given the last slot that kind does not
+ *     hold. Slots beyond those two go to either kind;
+ *   - when another organisation is waiting for a slot, one organisation is
+ *     given no more than all but one of the slots its kind of job is sure
+ *     of or shares (one, when that is all there is);
  *   - a slot that comes free goes to the waiting job whose organisation
  *     has used the least slot time lately (job time, halving every
  *     PDF_WORKER_USE_HALF_LIFE_MS and remembered after its jobs end),
  *     then to the job that has waited longest. An organisation that keeps
- *     its jobs coming does not stand ahead of one that has had nothing:
- *     the wait of one that has used nothing is for one running job of its
- *     kind to end (at most that job's time limit), not for a line to clear.
+ *     its jobs coming does not stand ahead of one that has had nothing.
+ * None of that keeps a slot idle that nobody else is waiting for. While no
+ * job of the other kind waits, a kind uses that kind's slot too, and while
+ * no other organisation waits, an organisation runs past its share: one
+ * organisation alone runs PDF_WORKER_CONCURRENCY uploads at once, or as
+ * many seals, as it did before any of this.
+ *
+ * What a job waits for, then. Nothing is taken back from a job that has a
+ * slot, so a seal that arrives while uploads hold every slot, its own lent
+ * to them, waits for the first of them to end, and has that slot whatever
+ * the line: at most one upload job's time limit (PDF_JOB_TIMEOUT_UPLOAD_MS).
+ * An upload that arrives while seals hold every slot waits for the first
+ * seal to end: at most PDF_JOB_TIMEOUT_SEAL_MS, which by default is longer
+ * than the wait before a job is refused, so it can be refused once where
+ * two maximal seals began together. And another organisation's job waits
+ * for one running job to end, never for the jobs in line before it.
  * With one slot there is nothing to keep apart, and only the order holds.
  * What this does not do: tell one person from many (organisations nobody
  * has seen are served in the order they asked), or take a slot back from
@@ -234,6 +246,10 @@ const slots = fairGate<PdfWorkerWork>(
     capacity: () => positiveInt('PDF_WORKER_CONCURRENCY', DEFAULT_PDF_WORKER_CONCURRENCY),
     reserved: (concurrency) => (concurrency >= 2 ? { seal: 1, prepare: 1 } : {}),
     sharePerCaller: (concurrency) => Math.max(1, slotsForOneKind(concurrency) - 1),
+    // A job ends within its time limit, so a kind whose slot was lent waits
+    // that long at most for it; kept unlent, the default two slots ran one
+    // seal at a time on a process doing nothing else.
+    lendReserves: true,
     maxWaitingPerShare: PDF_WORKER_MAX_WAITING_PER_ORG,
     maxWaiting: PDF_WORKER_MAX_WAITING,
     useHalfLifeMs: PDF_WORKER_USE_HALF_LIFE_MS,

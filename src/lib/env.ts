@@ -279,9 +279,9 @@ const Schema = z.object({
    * fresh child process with this V8 heap cap and wall-clock limit; at most
    * PDF_WORKER_CONCURRENCY run at once, and a job waits at most
    * PDF_WORKER_QUEUE_MS for a slot before it is refused as busy. With two or
-   * more, one slot is kept for seals and one for everything else, and slots
-   * are shared out by organisation (see the runner). Read directly by the
-   * runner on every job.
+   * more, a waiting seal and a waiting upload are each sure of one slot, and
+   * slots are shared out by organisation when more than one waits (see the
+   * runner). Read directly by the runner on every job.
    */
   PDF_WORKER_HEAP_MB: z.coerce.number().int().positive().default(512),
   PDF_WORKER_CONCURRENCY: z.coerce.number().int().positive().default(2),

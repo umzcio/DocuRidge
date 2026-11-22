@@ -17,26 +17,33 @@
  * A reservation is held before the wait for a worker and through the job,
  * and accounts are free to open, so first come, first served let a few
  * accounts that kept asking hold the whole budget against everyone else:
- *   - one organisation (`who.caller`) holds at most
- *     1/RESIDENT_BYTES_ORG_SHARE of the budget, half, for its uploads,
- *     previews and sends. Holding nothing, it is always granted one
- *     reservation, however large (a builder's Save of a full envelope is
- *     half the default budget);
+ *   - once another organisation is waiting for room, one organisation
+ *     (`who.caller`) is given no more past 1/RESIDENT_BYTES_ORG_SHARE of
+ *     the budget, half, for its uploads, previews and sends. Holding
+ *     nothing, it is always granted one reservation, however large (a
+ *     builder's Save of a full envelope is half the default budget). While
+ *     nobody else waits it is held to no share: one organisation alone has
+ *     all the room uploads may have, as it did before there were shares (a
+ *     Save, and its colleagues' uploads beside it);
  *   - 1/RESIDENT_BYTES_SEAL_RESERVE of the budget (one copy, at the
  *     defaults) is kept for the checks a seal runs on its documents
  *     (`who.forSeal`): uploads and previews never take it, so a completed
  *     envelope's seal does not wait on them for room, its own
- *     organisation's included. An organisation's seals hold that much at
- *     most between them (one copy at a time), counted apart from its share
- *     above: two thirds of the budget is the most one organisation holds;
+ *     organisation's included. This reserve is never lent, unlike the
+ *     worker's slot for seals: a reservation can be held for minutes (a
+ *     Save of many documents), which is too long for a seal to wait out.
+ *     An organisation's seals hold that much between them when others wait
+ *     (one copy at a time), counted apart from its share above;
  *   - room that comes free goes to the waiting reservation whose
  *     organisation has held the least lately (bytes x time, halving every
- *     RESIDENT_BYTES_USE_HALF_LIFE_MS), then to the one that asked first.
- *     A reservation that does not fit yet does not hold back a smaller one
- *     that does.
- * What that does not do: several organisations, each within its share, can
- * still hold everything outside the seal reserve for as long as their
- * requests run. The next room freed then goes to whoever has held least.
+ *     RESIDENT_BYTES_USE_HALF_LIFE_MS), then to the one that asked first;
+ *     one within its organisation's share before any past it. A
+ *     reservation that does not fit yet does not hold back a smaller one
+ *     that does, unless that one is past its share.
+ * What that does not do: take back what is held. An organisation that was
+ * alone, or several each within their share, can hold everything outside
+ * the seal reserve for as long as their requests run; whoever waits then
+ * has the next room given back, before any of them has more.
  *
  * Every setting is read from `process.env` per call, like the worker's
  * (pdf-worker/runner.ts). Parent-side only.
@@ -46,7 +53,7 @@ import { fairGate, newFairGateState, type FairGateState } from './fair-gate';
 
 /** Default ceiling on reserved bytes: six copies at the default 128 MiB per-document cap. */
 export const DEFAULT_PDF_RESIDENT_BYTES = 768 * 1024 * 1024;
-/** The part of the budget one organisation may hold: 1/this. */
+/** The part of the budget one organisation is given no more past while another waits for room: 1/this. */
 export const RESIDENT_BYTES_ORG_SHARE = 2;
 /** The part of the budget kept for a seal's checks of its documents: 1/this. */
 export const RESIDENT_BYTES_SEAL_RESERVE = 6;

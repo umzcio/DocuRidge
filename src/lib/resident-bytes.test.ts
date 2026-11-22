@@ -116,9 +116,12 @@ describe('reserveResidentBytes', () => {
 
   it('counts reservations that name nobody together, as one caller', async () => {
     const a = await reserveResidentBytes(400, 10);
+    // Another organisation waits for more than is left, so shares are in force.
+    const other = reserveResidentBytes(700, 1000, org('other'));
     const b = reserveResidentBytes(400, 1000);
     expect(await settled(b)).toBe(false);
     a.release();
+    (await other).release();
     (await b).release();
   });
 });
@@ -127,29 +130,61 @@ describe('SECURITY: whose reservation fits', () => {
   // The finding: a reservation is held through the wait for a worker and
   // the job, six of them are the whole default budget, and they were
   // granted first come, first served to anyone.
-  it('one organisation holds half the budget at most, however many of its requests ask: the rest is there for another', async () => {
-    const mine: ResidentBytesLease[] = [];
-    const asked = Array.from({ length: 6 }, () => reserveResidentBytes(200, 200, org('greedy')).then((l) => mine.push(l), () => 'busy'));
-    await new Promise((r) => setTimeout(r, 5));
-    expect(residentBytesHeld()).toBe(600);
-    // Another organisation is admitted at once, where all 1200 used to be taken.
-    const other = await reserveResidentBytes(200, 10, org('other'));
+  it('once another organisation waits, one organisation is given no more past half the budget, however many of its requests ask, and what it gives back is the other\'s', async () => {
+    // Greedy has its half (600) and something of another's is in flight (200): 200 are free.
+    const mine = await Promise.all([1, 2, 3].map(() => reserveResidentBytes(200, 10, org('greedy'))));
+    const third = await reserveResidentBytes(200, 10, org('third'));
+    // Another organisation asks for a Save's worth, which does not fit yet.
+    let other: ResidentBytesLease | undefined;
+    void reserveResidentBytes(400, 5000, org('other')).then((l) => (other = l));
+    // Greedy's further requests fit the 200 that are free. They are not
+    // granted: it is past its share and those 200 are half of what the
+    // other waits for.
+    const more = Array.from({ length: 3 }, () => reserveResidentBytes(200, 150, org('greedy')).then((l) => l, () => 'busy' as const));
+    await new Promise((r) => setTimeout(r, 20));
     expect(residentBytesHeld()).toBe(800);
-    expect((await Promise.all(asked)).filter((r) => r === 'busy')).toHaveLength(3);
-    for (const lease of mine) lease.release();
-    other.release();
+    expect(other).toBeUndefined();
+    // One holding given back, and the other organisation has its room.
+    mine[0]!.release();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(other).toBeDefined();
+    expect(residentBytesHeld()).toBe(1000);
+    expect(await Promise.all(more)).toEqual(['busy', 'busy', 'busy']);
+    for (const lease of [mine[1]!, mine[2]!, third, other!]) lease.release();
   });
 
-  it('lets an organisation that holds nothing have one reservation larger than its share', async () => {
+  it('an organisation alone is held to the budget, not to its share: a Save while it holds anything else, and a colleague\'s upload during a Save', async () => {
+    // The default budget, in MiB as the app reserves them: 768, 640 of it for uploads, a share of 384.
+    const MiB = 1024 * 1024;
+    delete process.env.PDF_RESIDENT_BYTES;
+    // A colleague holds a stored copy being checked, resized to its 2 MiB...
+    const colleague = await reserveResidentBytes(128 * MiB, 10, org('a'));
+    colleague.resize(2 * MiB);
+    // ...and a Save of three documents or more reserves 384 MiB: 766 of 768 are free.
+    const save = await reserveResidentGroup(384 * MiB, 10, org('a'));
+    // During the Save, two more colleagues upload a document each.
+    const uploads = await Promise.all([reserveResidentBytes(128 * MiB, 10, org('a')), reserveResidentBytes(120 * MiB, 10, org('a'))]);
+    expect(residentBytesHeld()).toBe((2 + 384 + 128 + 120) * MiB);
+    // The seals' sixth is not theirs, alone or not: a seal's copy fits beside all that.
+    await expect(reserveResidentBytes(128 * MiB, 20, org('a'))).rejects.toBeInstanceOf(ResidentBytesBusyError);
+    const seal = await reserveResidentBytes(128 * MiB, 10, { caller: 'b', forSeal: true });
+    for (const lease of [colleague, ...uploads, seal]) lease.release();
+    save.release();
+  });
+
+  it('lets an organisation that holds nothing have one reservation larger than its share, whoever waits', async () => {
     // A budget at the least the sizing note allows: a full Save, plus one copy.
     process.env.PDF_RESIDENT_BYTES = '512';
-    const save = await reserveResidentGroup(384, 10, org('a'));
+    const held = await reserveResidentBytes(400, 10, org('b'));
+    const save = reserveResidentGroup(384, 1000, org('a'));
+    const waiting = reserveResidentBytes(300, 1000, org('c'));
+    expect(await settled(save)).toBe(false);
+    held.release();
+    // 384 of the 427 uploads may have, where its share is 256.
+    const group = await save;
     expect(residentBytesHeld()).toBe(384);
-    // Its next waits for that one, not for ever.
-    const next = reserveResidentBytes(10, 1000, org('a'));
-    expect(await settled(next)).toBe(false);
-    save.release();
-    (await next).release();
+    group.release();
+    (await waiting).release();
   });
 
   it('keeps room for a seal\'s checks that uploads and previews never take, the seal\'s own organisation\'s included', async () => {
@@ -224,14 +259,18 @@ describe('SECURITY: whose reservation fits', () => {
   });
 
   it('refuses at once the reservation of an organisation with a full line of its own, and nobody else\'s', async () => {
-    const held = await reserveResidentBytes(600, 10, org('a'));
+    const held = await reserveResidentBytes(1000, 10, org('a'));
     const line = Array.from({ length: RESIDENT_BYTES_MAX_WAITING_PER_ORG }, () =>
       reserveResidentBytes(100, 50, org('a')).then((l) => l.release(), () => 'busy'),
     );
     const started = Date.now();
     await expect(reserveResidentBytes(100, 5000, org('a'))).rejects.toBeInstanceOf(ResidentBytesBusyError);
     expect(Date.now() - started).toBeLessThan(40);
-    (await reserveResidentBytes(100, 10, org('b'))).release();
+    // Another organisation is not refused for that line: it waits, and has the room that comes free.
+    const other = reserveResidentBytes(100, 5000, org('b'));
+    expect(await settled(other)).toBe(false);
+    held.resize(900);
+    (await other).release();
     await Promise.all(line);
     held.release();
   });

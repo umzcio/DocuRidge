@@ -373,8 +373,7 @@ describe('runPdfJob lanes', () => {
 
   it('a lane job is not delayed by jobs holding every main slot (as seals do), nor are they by it', async () => {
     process.env.PDF_WORKER_CONCURRENCY = '2';
-    // One slot is the seals' and one is everything else's: both are held.
-    const seals = [spin({ timeoutMs: 4000, forSeal: true }), spin({ timeoutMs: 4000 })];
+    const seals = [spin({ timeoutMs: 4000, forSeal: true }), spin({ timeoutMs: 4000, forSeal: true })];
     await new Promise((r) => setTimeout(r, 200));
     // The main pool is full: a third main job, of either kind, waits out its queue and is refused...
     expect(await workerReason(runPdfJob('diagnostic', { op: 'pid' }, { queueMs: 300 }))).toBe('busy');
@@ -618,8 +617,9 @@ describe('SECURITY: whose job gets a main slot', () => {
       for (let i = 0; i < 6; i++) hammer(`attacker-${i}`, UPLOAD_MS);
       // Long enough for every account to have run and to be waiting again.
       await vi.advanceTimersByTimeAsync(5 * 60_000);
-      expect(pdfWorkerSlotsState().active).toBe(concurrency - 1);
-      expect(pdfWorkerSlotsState().waiting).toBeGreaterThanOrEqual(6 - (concurrency - 1));
+      // No seal is waiting, so the seals' slot is lent to them as well.
+      expect(pdfWorkerSlotsState().active).toBe(concurrency);
+      expect(pdfWorkerSlotsState().waiting).toBeGreaterThanOrEqual(6 - concurrency);
 
       // Victims arrive at every phase of the running jobs, each a new
       // organisation: the worst case, an instant after a job began, too.
@@ -644,27 +644,43 @@ describe('SECURITY: whose job gets a main slot', () => {
     },
   );
 
-  it('a completed envelope\'s seal gets its worker at once while uploads and previews hold every slot they can', async () => {
+  it('a completed envelope\'s seal, while uploads and previews hold every slot (its own lent to them): the next slot to come free is the seal\'s, whatever the line', async () => {
     process.env.PDF_WORKER_CONCURRENCY = '2';
     for (let i = 0; i < 6; i++) hammer(`attacker-${i}`, UPLOAD_MS);
     await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(pdfWorkerSlotsState()).toEqual({ active: 2, waiting: 4 });
+    const waits: Array<number | 'busy'> = [];
     for (let i = 0; i < 20; i++) {
       // The seal, and the check of an older stored copy that runs before it (`forSeal`).
-      const seal = waitFor('seal', `victim-${i}`, FENCED_QUEUE_MS, 3000);
-      await vi.advanceTimersByTimeAsync(3000 + i * 1777);
-      expect(await seal).toBe(0);
+      const seal = waitFor('seal', `victim-${i}`, QUEUE_MS, 3000);
+      await vi.advanceTimersByTimeAsync(UPLOAD_MS + 3000 + i * 1777);
+      waits.push(await seal);
     }
+    // Nothing is taken back from a job that has a slot, so the bound is one
+    // job: what is left of the upload or preview that ends first. Never the
+    // four in line, none of which gets a slot while the seal waits.
+    expect(waits).not.toContain('busy');
+    expect(Math.max(...(waits as number[]))).toBeLessThanOrEqual(UPLOAD_MS);
   });
 
-  it('seals that hold every slot they can do not keep an upload waiting either', async () => {
+  it('the other way round: seals that hold every slot keep an upload waiting for one seal to end, and no longer', async () => {
     process.env.PDF_WORKER_CONCURRENCY = '2';
-    for (let i = 0; i < 6; i++) hammer(`attacker-${i}`, DEFAULT_PDF_JOB_TIMEOUT_SEAL_MS, 'seal');
+    const SEAL_MS = DEFAULT_PDF_JOB_TIMEOUT_SEAL_MS;
+    for (let i = 0; i < 6; i++) hammer(`attacker-${i}`, SEAL_MS, 'seal');
     await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(pdfWorkerSlotsState().active).toBe(2);
+    const waits: Array<number | 'busy'> = [];
     for (let i = 0; i < 20; i++) {
-      const upload = waitFor('prepare', `victim-${i}`, QUEUE_MS, 3000);
-      await vi.advanceTimersByTimeAsync(3000 + i * 1777);
-      expect(await upload).toBe(0);
+      // Waiting as long as a seal may run, to measure the wait. (An upload
+      // gives up after PDF_WORKER_QUEUE_MS, half a seal's limit: one that
+      // asks in the first half of two maximal seals begun together is
+      // refused, and its retry is served. SECURITY.md says so.)
+      const upload = waitFor('prepare', `victim-${i}`, SEAL_MS, 3000);
+      await vi.advanceTimersByTimeAsync(SEAL_MS + 3000 + i * 1777);
+      waits.push(await upload);
     }
+    expect(waits).not.toContain('busy');
+    expect(Math.max(...(waits as number[]))).toBeLessThanOrEqual(SEAL_MS);
   });
 
   it('among seals too the next worker goes to the organisation that has had least: a victim\'s seal waits for one seal, not six', async () => {
@@ -681,8 +697,8 @@ describe('SECURITY: whose job gets a main slot', () => {
     delete process.env.PDF_RESIDENT_BYTES;
     forgetResidentBytesUse();
     const COPY = DEFAULT_PDF_RESIDENT_BYTES / 6; // PDF_MAX_SEAL_BYTES at the defaults
-    /** `prepareUploadedPdf`, or a seal's check of a stored copy: the times it waited, or 'busy'. */
-    const work = async (kind: 'seal' | 'prepare', caller: string, jobMs: number, queueMs = QUEUE_MS) => {
+    /** `prepareUploadedPdf`, or a seal's check of a stored copy: how long until it had room and a worker, or 'busy'. */
+    const work = async (kind: 'seal' | 'prepare', caller: string, jobMs: number) => {
       const asked = performance.now();
       let lease;
       try {
@@ -691,7 +707,7 @@ describe('SECURITY: whose job gets a main slot', () => {
         return 'busy' as const;
       }
       try {
-        const release = await acquirePdfWorkerSlot(kind, caller, queueMs);
+        const release = await acquirePdfWorkerSlot(kind, caller, QUEUE_MS);
         const waited = performance.now() - asked;
         await new Promise((r) => setTimeout(r, jobMs));
         release();
@@ -711,12 +727,15 @@ describe('SECURITY: whose job gets a main slot', () => {
     // Every byte uploads may have is reserved, by jobs running or in line.
     expect(residentBytesHeld()).toBe(5 * COPY);
     for (let i = 0; i < 12; i++) {
-      // A seal's check and its seal: room and a worker at once.
-      const seal = work('seal', `victim-${i}`, 3000, FENCED_QUEUE_MS);
+      // A seal's check and its seal: room at once (that reserve is never
+      // lent), and the next worker to come free.
+      const seal = work('seal', `victim-${i}`, 3000);
       // An upload: room when one of the six lets go, then the next worker.
       const upload = work('prepare', `victim-${i}`, 2000);
       await vi.advanceTimersByTimeAsync(2 * QUEUE_MS + 2000 + i * 1373);
-      expect(await seal).toBe(0);
+      const sealed = await seal;
+      expect(sealed).not.toBe('busy');
+      expect(sealed).toBeLessThanOrEqual(UPLOAD_MS);
       const waited = await upload;
       expect(waited).not.toBe('busy');
       expect(waited).toBeLessThanOrEqual(2 * QUEUE_MS);
@@ -726,35 +745,110 @@ describe('SECURITY: whose job gets a main slot', () => {
     expect(residentBytesHeld()).toBe(0);
   });
 
-  it('one organisation never holds every slot its kind of job can use when there is more than one', async () => {
-    process.env.PDF_WORKER_CONCURRENCY = '4';
-    // Three slots take uploads (one is the seals'): two of them for one organisation.
-    const [a, b] = await Promise.all([acquirePdfWorkerSlot('prepare', 'org-a', 1000), acquirePdfWorkerSlot('prepare', 'org-a', 1000)]);
-    const third = acquirePdfWorkerSlot('prepare', 'org-a', 1000);
-    const refused = third.then(() => 'granted', (err: PdfWorkerError) => err.reason);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(pdfWorkerSlotsState()).toEqual({ active: 2, waiting: 1 });
-    // The slot it may not have is another organisation's for the asking.
-    const other = await acquirePdfWorkerSlot('prepare', 'org-b', 1000);
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(await refused).toBe('busy');
-    // Its own seal is not counted with its uploads.
-    (await acquirePdfWorkerSlot('seal', 'org-a', 1000))();
-    a!();
-    b!();
-    other();
+  // What the first version of this got wrong: it kept a slot for each kind
+  // and held each organisation to its share whether or not anyone else
+  // wanted the slot, so the default two slots ran one seal at a time, and
+  // one upload at a time, on a process doing nothing else.
+  describe('nothing is kept idle that nobody else is waiting for', () => {
+    /** How many jobs of `work` for `caller` are given a slot at once, of `asked`. */
+    async function runsAtOnce(work: 'seal' | 'prepare', caller: string, asked: number): Promise<Array<() => void>> {
+      const releases: Array<() => void> = [];
+      for (let i = 0; i < asked; i++) {
+        void acquirePdfWorkerSlot(work, caller, 60_000).then((release) => releases.push(release), () => undefined);
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      return releases;
+    }
+
+    it.each([1, 2, 3, 4])('one organisation alone, %i slot(s): its uploads, or its seals, run in every slot', async (concurrency) => {
+      process.env.PDF_WORKER_CONCURRENCY = String(concurrency);
+      for (const work of ['prepare', 'seal'] as const) {
+        const running = await runsAtOnce(work, 'org-a', concurrency + 2);
+        expect(running).toHaveLength(concurrency);
+        expect(pdfWorkerSlotsState()).toEqual({ active: concurrency, waiting: 2 });
+        // And they all finish: the two that waited run as slots come free.
+        while (running.length > 0) {
+          running.pop()!();
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        expect(pdfWorkerSlotsState()).toEqual({ active: 0, waiting: 0 });
+      }
+    });
+
+    it('two slots, nothing else running: two completions at once both seal, of one organisation or of two', async () => {
+      process.env.PDF_WORKER_CONCURRENCY = '2';
+      const a = await acquirePdfWorkerSlot('seal', 'org-a', 150);
+      const b = await acquirePdfWorkerSlot('seal', 'org-b', 150);
+      a();
+      b();
+      const same = await runsAtOnce('seal', 'org-a', 2);
+      expect(same).toHaveLength(2);
+      for (const release of same) release();
+    });
+
+    it('a slot lent is not taken back: the kind it is kept for waits for one job to end, and has the first slot that comes free', async () => {
+      process.env.PDF_WORKER_CONCURRENCY = '2';
+      // Two uploads of one organisation, the second in the seals' slot; a third in line.
+      const first = await acquirePdfWorkerSlot('prepare', 'org-a', 60_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const second = await acquirePdfWorkerSlot('prepare', 'org-a', 60_000);
+      let third: (() => void) | undefined;
+      void acquirePdfWorkerSlot('prepare', 'org-a', 60_000).then((release) => (third = release));
+      await vi.advanceTimersByTimeAsync(1000);
+      // A seal arrives. It waits: nothing is taken from a job that has a slot.
+      let seal: (() => void) | undefined;
+      void acquirePdfWorkerSlot('seal', 'org-b', 60_000).then((release) => (seal = release));
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(seal).toBeUndefined();
+      // The first job to end frees a slot: the seal's, not the upload's that asked before it.
+      first();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seal).toBeDefined();
+      expect(third).toBeUndefined();
+      // While that seal runs, the upload in line is held to the slot uploads
+      // are sure of; once no seal runs or waits, it may have either.
+      second();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(third).toBeDefined();
+      seal!();
+      third!();
+    });
+
+    it('an organisation past its share is given no more once another waits: what comes free is the other\'s, however early the first asked', async () => {
+      process.env.PDF_WORKER_CONCURRENCY = '4';
+      // Alone, org-a has all four slots (its share, when another wants them, is two of the three uploads can use).
+      const mine = await runsAtOnce('prepare', 'org-a', 5);
+      expect(mine).toHaveLength(4);
+      let other: (() => void) | undefined;
+      void acquirePdfWorkerSlot('prepare', 'org-b', 60_000).then((release) => (other = release));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pdfWorkerSlotsState()).toEqual({ active: 4, waiting: 2 });
+      // One job to wait for, and the slot is org-b's: org-a's fifth asked first.
+      mine.pop()!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(other).toBeDefined();
+      expect(mine).toHaveLength(3);
+      // Still past its share with org-b served and nobody else waiting: its fifth runs when the next slot frees.
+      mine.pop()!();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mine).toHaveLength(3);
+      other!();
+      for (const release of mine) release();
+    });
   });
 
   it('refuses at once the job of an organisation that already has a full line of its own, and nobody else\'s', async () => {
     process.env.PDF_WORKER_CONCURRENCY = '2';
-    const held = await acquirePdfWorkerSlot('prepare', 'org-a', 1000);
+    const held = await Promise.all([acquirePdfWorkerSlot('prepare', 'org-a', 1000), acquirePdfWorkerSlot('prepare', 'org-a', 1000)]);
     const line = Array.from({ length: PDF_WORKER_MAX_WAITING_PER_ORG }, () =>
       acquirePdfWorkerSlot('prepare', 'org-a', 1000).then((release) => release(), () => 'busy'),
     );
     await expect(acquirePdfWorkerSlot('prepare', 'org-a', 1000)).rejects.toMatchObject({ reason: 'busy' });
     const other = acquirePdfWorkerSlot('prepare', 'org-b', 1000);
-    held();
+    held[0]!();
+    // The slot is org-b's, not one of the thirty-two before it.
     (await other)();
+    held[1]!();
     await vi.advanceTimersByTimeAsync(1000);
     await Promise.all(line);
   });
@@ -788,20 +882,24 @@ describe('the main slots, with real children', () => {
     // ...each with jobs that run to their limit, and more waiting behind.
     const slow = ['a', 'b', 'a', 'b'].map((who) => spin({ timeoutMs: 1500, caller: `attacker-${who}`, queueMs: 10_000 }));
     await new Promise((r) => setTimeout(r, 300));
-    // A seal is not behind them at all...
-    const started = Date.now();
-    const seal = await runPdfJob('diagnostic', { op: 'pid' }, { caller: 'victim', forSeal: true, queueMs: 700 });
+    // A seal waits for the first of the running jobs to end (1.5 s), not
+    // for the two in line before it as well (3 s, where it gives up after 2.5 s)...
+    const seal = await runPdfJob('diagnostic', { op: 'pid' }, { caller: 'victim', forSeal: true, queueMs: 2500 });
     expect(seal.pid).toEqual(expect.any(Number));
-    expect(Date.now() - started).toBeLessThan(700);
-    // ...and an upload waits for the one running job to end, not for the
-    // three in line before it (4.5 s of them, where it gives up after 2.5 s).
+    // ...and so does another organisation's upload.
     const upload = await runPdfJob('diagnostic', { op: 'pid' }, { caller: 'another-org', queueMs: 2500 });
     expect(upload.pid).toEqual(expect.any(Number));
     for (const job of await Promise.all(slow)) expect((job as PdfWorkerError).reason).toBe('timeout');
   }, 30_000);
 
-  it('ordinary use: jobs of one organisation, and jobs that name nobody, wait their turn and all finish', async () => {
+  it('ordinary use: two jobs of one organisation run at once in two slots, of either kind, and a burst of them all finish', async () => {
     process.env.PDF_WORKER_CONCURRENCY = '2';
+    for (const forSeal of [false, true]) {
+      const pair = [spin({ timeoutMs: 1200, caller: 'org-a', forSeal }), spin({ timeoutMs: 1200, caller: 'org-a', forSeal })];
+      await new Promise((r) => setTimeout(r, 300));
+      expect(pdfWorkerSlotsState()).toEqual({ active: 2, waiting: 0 });
+      for (const job of await Promise.all(pair)) expect((job as PdfWorkerError).reason).toBe('timeout');
+    }
     const jobs = [
       runPdfJob('diagnostic', { op: 'pid' }, { caller: 'org-a' }),
       runPdfJob('diagnostic', { op: 'pid' }, { caller: 'org-a' }),
