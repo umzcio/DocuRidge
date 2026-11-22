@@ -22,6 +22,8 @@ const mocks = vi.hoisted(() => ({
   footprintQueries: 0,
   recipients: 1,
   sealed: false,
+  /** The envelope's status, as the chain reads it. */
+  status: 'IN_PROGRESS',
   /** What getEnv() returns: the settings the budget reads through it. */
   env: {} as Record<string, unknown>,
 }));
@@ -54,7 +56,25 @@ function matches(row: Row, where: Record<string, unknown>): boolean {
 
 vi.mock('../prisma', () => {
   const text = (v: unknown) => (typeof v === 'string' ? Buffer.byteLength(v) : 0);
-  const select = (where: Record<string, unknown>) => mocks.rows.filter((r) => matches(r, where));
+  // The rows by type, brought up to date before each read: the store only
+  // grows, or is emptied, so a long chain's reads of one type stay quick.
+  const byType = { seen: 0, first: undefined as unknown, rows: new Map<string, Row[]>() };
+  const pool = (where: Record<string, unknown>): Row[] => {
+    const rows = mocks.rows;
+    if (rows.length < byType.seen || (byType.seen > 0 && rows[0] !== byType.first)) {
+      byType.seen = 0;
+      byType.rows.clear();
+    }
+    byType.first = rows[0];
+    for (; byType.seen < rows.length; byType.seen++) {
+      const row = rows[byType.seen]!;
+      const ofItsType = byType.rows.get(row.type);
+      if (ofItsType) ofItsType.push(row);
+      else byType.rows.set(row.type, [row]);
+    }
+    return typeof where.type === 'string' ? byType.rows.get(where.type) ?? [] : rows;
+  };
+  const select = (where: Record<string, unknown>) => pool(where).filter((r) => matches(r, where));
   const tx = {
     $executeRaw: async () => 0,
     $queryRaw: async (strings: TemplateStringsArray) => {
@@ -69,11 +89,16 @@ vi.mock('../prisma', () => {
       // A seeded head row stands for a chain as long as its `seq`.
       return [{ events: mocks.rows.at(-1)?.seq ?? 0, bytes: bytes + mocks.extraBytes }];
     },
-    envelope: { findUnique: async () => ({ orgId: 'org1' }) },
+    envelope: { findUnique: async () => ({ orgId: 'org1', status: mocks.status }) },
     recipient: { count: async () => mocks.recipients },
     sealedDocument: { findUnique: async () => (mocks.sealed ? { id: 'sealed1' } : null) },
     auditEvent: {
-      findFirst: async ({ where }: { where: Record<string, unknown> }) => select(where).at(-1) ?? null,
+      // The last match, as `orderBy: { seq: 'desc' }` gives it: rows are stored in `seq` order.
+      findFirst: async ({ where }: { where: Record<string, unknown> }) => {
+        const rows = pool(where);
+        for (let i = rows.length - 1; i >= 0; i--) if (matches(rows[i]!, where)) return rows[i]!;
+        return null;
+      },
       count: async ({ where }: { where: Record<string, unknown> }) => select(where).length,
       groupBy: async ({ where }: { where: Record<string, unknown> }) => {
         const groups = new Map<string, { actorRecipientId: unknown; type: string; n: number }>();
@@ -121,10 +146,14 @@ import {
   EnvelopeChainFullError,
   EnvelopeEventBudgetError,
   BULK_RESENDS_PER_DAY,
+  FORWARDS_MAX,
   FORWARDS_PER_DAY,
+  FORWARD_RETRIES,
   MAILS_RESERVED_PER_RECIPIENT,
   BULK_RESEND_FAILED_PER_DAY,
   SHARE_ADDRESSES_RECORDED,
+  SHARE_ADDRESSES_RECORDED_PER_ENVELOPE,
+  SHARE_REPEATS_RECORDED_PER_ENVELOPE,
   ONCE_EVENT_MAX_BYTES,
   OTHER_EVENT_MAX_BYTES,
   SEAL_FAILED_MAX,
@@ -137,6 +166,7 @@ import {
   assertChainSendable,
   assertSignerReserve,
   boundEventData,
+  envelopeEventRefusal,
   clampAuditText,
   eventMaxBytes,
   eventTextBytes,
@@ -179,6 +209,7 @@ beforeEach(() => {
   mocks.footprintQueries = 0;
   mocks.recipients = 1;
   mocks.sealed = false;
+  mocks.status = 'IN_PROGRESS';
   mocks.env = {};
   vi.unstubAllEnvs();
 });
@@ -411,6 +442,65 @@ describe('SECURITY: no actor can spend another actor\'s, or another artifact\'s,
     expect(longestSilence('envelope.downloaded')).toBeLessThanOrEqual(DAY + 20 * MINUTE);
   });
 
+  describe('SECURITY: a download the chain then says was not served', () => {
+    const notServed = (user: string, data: Record<string, unknown>) =>
+      record('envelope.download_not_served', { actorUserId: user, data: { ...data, reason: 'busy' } });
+    const downloadsOf = (user: string) => ofType('envelope.downloaded').filter((r) => r.actorUserId === user);
+
+    it.each([
+      ['the sealed file', undefined, { artifact: 'sealed' }],
+      ['an uploaded original', { itemId: 'item0', variant: 'original' }, { itemId: 'item0', variant: 'original' }],
+      ['the certificate', { artifact: 'completion_certificate' }, { artifact: 'completion_certificate' }],
+    ] as const)('records the next download of %s within the window, instead of thinning it against the withdrawn one', async (_what, data, artifact) => {
+      await download('viewer', data);
+      await notServed('viewer', artifact);
+      advance(MINUTE);
+      // The same user and file again, well inside the hour: served, so on record.
+      await download('viewer', data);
+      expect(downloadsOf('viewer')).toHaveLength(2);
+      // That one was not withdrawn: repeats of it are thinned as before.
+      await download('viewer', data);
+      advance(10 * MINUTE);
+      await download('viewer', data);
+      expect(downloadsOf('viewer')).toHaveLength(2);
+      expect(mocks.rows.map((r) => r.type)).toEqual(['envelope.downloaded', 'envelope.download_not_served', 'envelope.downloaded']);
+    });
+
+    it('is withdrawn only for its own user and file', async () => {
+      await download('viewer');
+      await download('viewer', { itemId: 'item0', variant: 'original' });
+      await download('owner');
+      await notServed('viewer', { itemId: 'item0', variant: 'canonical' });
+      await notServed('owner', { artifact: 'sealed' });
+      await download('viewer');
+      await download('viewer', { itemId: 'item0', variant: 'original' });
+      expect(downloadsOf('viewer')).toHaveLength(2);
+      await download('owner');
+      expect(downloadsOf('owner')).toHaveLength(2);
+    });
+
+    it('refuses the next download, instead of serving it unrecorded, when the chain has no room for it', async () => {
+      // The download and its correction take the chain to the signer floor.
+      seedChain(CHAIN_SIGNER_FLOOR - 2);
+      await download('viewer');
+      await notServed('viewer', { artifact: 'sealed' });
+      await expect(download('viewer')).rejects.toThrow(/cannot be recorded and is not served/);
+      expect(downloadsOf('viewer')).toHaveLength(1);
+    });
+
+    it('adds at most one download per recorded correction, and corrections are thinned', async () => {
+      // A download refused as busy, again and again, for a day.
+      for (let i = 0; i < 24 * 12; i++) {
+        await download('viewer');
+        await notServed('viewer', { artifact: 'sealed' });
+        advance(5 * MINUTE);
+      }
+      const corrections = ofType('envelope.download_not_served').length;
+      expect(corrections).toBeLessThanOrEqual(THIN_STEP * 2 + 2);
+      expect(downloadsOf('viewer').length).toBeLessThanOrEqual(corrections + 1);
+    });
+  });
+
   it('counts a recipient\'s comments per holder, and never the sender\'s', async () => {
     const comment = (actor: Partial<RecordEnvelopeEventArgs>) => record('comment.added', actor);
     for (let i = 0; i < 50; i++) await comment(alice);
@@ -532,6 +622,51 @@ describe('an unsealed chain at the signer floor', () => {
       .rejects.toThrow(/cannot be recorded and is not served/);
     await expect(record('envelope.verified', { actorUserId: 'u1' })).rejects.toBeInstanceOf(EnvelopeChainFullError);
     expect(mocks.rows).toHaveLength(1);
+  });
+
+  it.each(['VOIDED', 'DECLINED', 'EXPIRED'])(
+    'SECURITY: records a user\'s first download and export of a %s envelope, which will never be signed or sealed, under their windows',
+    async (status) => {
+      mocks.status = status;
+      await record('envelope.downloaded', { actorUserId: 'u1', data: { itemId: 'i1', variant: 'original' } });
+      await record('envelope.verified', { actorUserId: 'u1', data: { verification: { ok: true } } });
+      await record('envelope.downloaded', { actorUserId: 'u2' });
+      expect(mocks.rows.slice(1).map((r) => [r.type, r.actorUserId])).toEqual([
+        ['envelope.downloaded', 'u1'], ['envelope.verified', 'u1'], ['envelope.downloaded', 'u2'],
+      ]);
+      // Repeats are held to their windows, as on a sealed envelope.
+      await record('envelope.verified', { actorUserId: 'u1' });
+      expect(ofType('envelope.verified')).toHaveLength(1);
+      advance(HOUR);
+      await record('envelope.verified', { actorUserId: 'u1' });
+      expect(ofType('envelope.verified')).toHaveLength(2);
+      // And the export's check before it verifies anything says it would be taken.
+      await expect(envelopeEventRefusal({ envelopeId: 'env1', type: 'envelope.verified', actorUserId: 'u3' })).resolves.toBeNull();
+    },
+  );
+
+  it.each(['SENT', 'IN_PROGRESS', 'COMPLETED'])(
+    'still refuses a user\'s first download or export of a %s envelope, which a signer or its seal may still need the room for',
+    async (status) => {
+      mocks.status = status;
+      await expect(record('envelope.downloaded', { actorUserId: 'u1' })).rejects.toBeInstanceOf(EnvelopeChainFullError);
+      await expect(record('envelope.verified', { actorUserId: 'u1' })).rejects.toBeInstanceOf(EnvelopeChainFullError);
+      expect(mocks.rows).toHaveLength(1);
+    },
+  );
+
+  it('says, in its refusal, only what such an envelope can still reach', async () => {
+    const refusal = await envelopeEventRefusal({ envelopeId: 'env1', type: 'envelope.verified', actorUserId: 'u1' });
+    expect(refusal).toMatch(/cannot be recorded and is not served/);
+    expect(refusal).toMatch(/no longer out for signature: when it is sealed, or voided, declined or expired/);
+    // Deciding it wrote nothing.
+    expect(mocks.rows).toHaveLength(1);
+    // A first the chain would take, and a repeat it would leave out, are not refusals.
+    mocks.sealed = true;
+    await expect(envelopeEventRefusal({ envelopeId: 'env1', type: 'envelope.verified', actorUserId: 'u1' })).resolves.toBeNull();
+    await record('envelope.verified', { actorUserId: 'u1' });
+    await expect(envelopeEventRefusal({ envelopeId: 'env1', type: 'envelope.verified', actorUserId: 'u1' })).resolves.toBeNull();
+    expect(ofType('envelope.verified')).toHaveLength(1);
   });
 
   it('never refuses a clone, which is how a sender recovers such an envelope', async () => {
@@ -734,6 +869,140 @@ describe('forwards', () => {
   });
 });
 
+describe('SECURITY: what a sealed envelope\'s chain can gain from its forwards and their share links', () => {
+  beforeEach(() => {
+    mocks.sealed = true;
+    mocks.status = 'COMPLETED';
+  });
+  const SHARE_TYPES = ['envelope.share_viewed', 'envelope.share_downloaded'] as const;
+  const forward = (link: string) => record('envelope.forwarded', { actorUserId: 'sender', data: { shareId: link, recipientCount: 25 } });
+  const use = (type: (typeof SHARE_TYPES)[number], link: string, ipAddress: string) =>
+    record(type, { ipAddress, userAgent: 'curl/8.5', data: { shareId: link, viewCount: 1 } });
+  const flag = (r: Row, name: string) => (r.data as Record<string, unknown> | null)?.[name] === true;
+  const ofLink = (type: string, link: string) => ofType(type).filter((r) => (r.data as { shareId?: string }).shareId === link);
+  /** A fresh address in a /64 of its own, the cheapest kind to come by. */
+  let fresh = 0;
+  const freshAddress = () => `2001:db8:${(++fresh).toString(16)}::1`;
+
+  it('takes FORWARDS_MAX forwards in all, FORWARDS_PER_DAY a day, and refuses the next with nothing written', async () => {
+    for (let i = 0; i < FORWARDS_MAX; i++) {
+      await forward(`link${i}`);
+      if (i % FORWARDS_PER_DAY === FORWARDS_PER_DAY - 1) advance(DAY + MINUTE);
+    }
+    advance(30 * DAY);
+    await expect(forward('one-more')).rejects.toThrow(/forwarded 100 times, as often as one document can be/);
+    expect(ofType('envelope.forwarded')).toHaveLength(FORWARDS_MAX);
+    expect(mocks.rows).toHaveLength(FORWARDS_MAX);
+  });
+
+  it('records new addresses as such up to SHARE_ADDRESSES_RECORDED_PER_ENVELOPE over all links, then as one marked use a window', async () => {
+    // Eleven links, each used at once from as many fresh addresses as it records.
+    for (let l = 0; l < 11; l++) {
+      for (let a = 0; a < SHARE_ADDRESSES_RECORDED; a++) await use('envelope.share_viewed', `link${l}`, freshAddress());
+    }
+    const views = ofType('envelope.share_viewed');
+    expect(views.filter((r) => flag(r, 'newAddress'))).toHaveLength(SHARE_ADDRESSES_RECORDED_PER_ENVELOPE);
+    // The eleventh link's first use is still recorded (marked), the rest of that window's new addresses share it.
+    expect(ofLink('envelope.share_viewed', 'link10').map((r) => flag(r, 'beyondAddressCap'))).toEqual([true]);
+    advance(HOUR);
+    await use('envelope.share_viewed', 'link10', freshAddress());
+    expect(ofLink('envelope.share_viewed', 'link10')).toHaveLength(2);
+    // Downloads have a thousand of their own.
+    await use('envelope.share_downloaded', 'link0', freshAddress());
+    expect(ofType('envelope.share_downloaded').map((r) => flag(r, 'newAddress'))).toEqual([true]);
+  }, 60_000);
+
+  it('records at most SHARE_REPEATS_RECORDED_PER_ENVELOPE other uses over all links, and a link\'s first use whatever has been spent', async () => {
+    // A hundred links, each used every hour for three days from its own address.
+    for (let hour = 0; hour < 3 * 24; hour++) {
+      for (let l = 0; l < FORWARDS_MAX; l++) await use('envelope.share_viewed', `link${l}`, `198.51.${Math.floor(l / 250)}.${l % 250}`);
+      advance(HOUR);
+    }
+    const views = ofType('envelope.share_viewed');
+    const repeats = views.filter((r) => !flag(r, 'newAddress'));
+    expect(repeats).toHaveLength(SHARE_REPEATS_RECORDED_PER_ENVELOPE);
+    // Every link was recorded, and spaced as its own window widened, until the envelope's repeats ran out.
+    expect(views.filter((r) => flag(r, 'newAddress'))).toHaveLength(FORWARDS_MAX);
+    // A link nobody has used yet still has its first use recorded, from a new address or from none it can go by;
+    // a new address on a link that has been used, as such (the envelope's thousand are not spent).
+    await use('envelope.share_viewed', 'late-a', freshAddress());
+    await use('envelope.share_viewed', 'late-b', 'unknown');
+    await use('envelope.share_viewed', 'link0', freshAddress());
+    expect(ofType('envelope.share_viewed').slice(views.length).map((r) => [(r.data as { shareId: string }).shareId, flag(r, 'newAddress')])).toEqual([
+      ['late-a', true], ['late-b', false], ['link0', true],
+    ]);
+    // But no more repeats, on any link.
+    advance(2 * DAY);
+    await use('envelope.share_viewed', 'link1', '198.51.0.1');
+    await use('envelope.share_viewed', 'late-b', 'unknown');
+    expect(ofType('envelope.share_viewed')).toHaveLength(views.length + 3);
+  }, 120_000);
+
+  it('a year of forwards and share-link use at the most the rules admit stays far under what the export serves', async () => {
+    const before = mocks.rows.length;
+    const links: string[] = [];
+    // The days of forwarding, hour by hour: twenty forwards a day while they last, each one's mail failing
+    // and retried as often as it may be; and every link, from the hour it exists, viewed and downloaded
+    // from the address it always uses and from a fresh one, every hour (the shortest window there is).
+    const forwardingDays = FORWARDS_MAX / FORWARDS_PER_DAY;
+    /** Whether the envelope's numbers for uses of this kind are both spent: then a link that has been used can add nothing more. */
+    const spent = (type: string) => {
+      const uses = ofType(type);
+      const firsts = uses.filter((r) => flag(r, 'newAddress')).length;
+      return firsts >= SHARE_ADDRESSES_RECORDED_PER_ENVELOPE && uses.length - firsts >= SHARE_REPEATS_RECORDED_PER_ENVELOPE;
+    };
+    for (let hour = 0; hour < forwardingDays * 24; hour++) {
+      const created = links.length;
+      if (hour % 24 === 0) {
+        for (let i = 0; i < FORWARDS_PER_DAY && links.length < FORWARDS_MAX; i++) {
+          const link = `link${links.length}`;
+          await forward(link);
+          for (let attempt = 0; attempt <= FORWARD_RETRIES; attempt++) {
+            await record('email.failed', { actorUserId: 'sender', data: { forward: true, shareId: link, deliveredCount: 0, failedCount: 25 } });
+          }
+          links.push(link);
+        }
+      }
+      for (const type of SHARE_TYPES) {
+        // (Once a kind's numbers are spent only new links are used, to keep this test quick: the sweeps
+        // below try every link again and show that nothing more is recorded.)
+        const from = spent(type) ? created : 0;
+        for (const [l, link] of links.entries()) {
+          if (l < from) continue;
+          await use(type, link, `198.51.${Math.floor(l / 250)}.${l % 250}`);
+          await use(type, link, freshAddress());
+        }
+      }
+      advance(HOUR);
+    }
+    await expect(forward('one-more')).rejects.toBeInstanceOf(EnvelopeEventBudgetError);
+    const afterForwarding = mocks.rows.length;
+    // The rest of the year, a sweep every two months of every link in both ways. Every number the chain
+    // holds these to is spent by now and is a number for the envelope's life, not a rate, so nothing the
+    // sweeps could do more often would be recorded either: they add nothing.
+    for (let sweep = 0; sweep < 6; sweep++) {
+      advance(60 * DAY);
+      for (const [l, link] of links.entries()) {
+        for (const type of SHARE_TYPES) {
+          await use(type, link, `198.51.${Math.floor(l / 250)}.${l % 250}`);
+          await use(type, link, freshAddress());
+        }
+      }
+    }
+    expect(mocks.rows.length).toBe(afterForwarding);
+
+    const gained = mocks.rows.length - before;
+    const bound = FORWARDS_MAX * (2 + FORWARD_RETRIES)
+      + SHARE_TYPES.length * (FORWARDS_MAX + SHARE_ADDRESSES_RECORDED_PER_ENVELOPE + SHARE_REPEATS_RECORDED_PER_ENVELOPE);
+    expect(gained).toBeLessThanOrEqual(bound);
+    // Not a bound of its own making: the year comes close to it.
+    expect(gained).toBeGreaterThan(bound * 0.9);
+    // Well under the export's slice (the seal ceiling): a chain sealed at the ceiling itself and used like
+    // this for a year is exported in two slices (audit.json/route.test.ts serves one of three).
+    expect(gained).toBeLessThan(getChainSealMax().events / 2);
+  }, 300_000);
+});
+
 describe('a resend of the signing links of all pending signers', () => {
   const pending = ['r1', 'r2', 'r3'];
   /** One use, as the action makes it: the check, then one mail event per row it returned. */
@@ -810,14 +1079,16 @@ describe('SECURITY: what the chain records of a share link\'s views', () => {
   const views = (shareId = 'share-a') => ofType('envelope.share_viewed').filter((r) => (r.data as { shareId: string }).shareId === shareId);
   const marked = (flag: string) => views().filter((r) => (r.data as Record<string, unknown>)[flag] === true);
 
-  it('records a view in every window in which the link is viewed, however the views are spaced', async () => {
+  it('records a view in every window in which the link is viewed, however the views are spaced, the window widening to a day', async () => {
     // The spacing that silenced the page's old gate for good: back every 59 minutes.
     for (let i = 0; i < 30 * 24; i++) {
       await view('198.51.100.7');
       advance(59 * MINUTE);
     }
-    expect(views().length).toBeGreaterThanOrEqual(30 * 24 / 2 - 1);
-    expect(longestSilence('envelope.share_viewed')).toBeLessThanOrEqual(2 * 59 * MINUTE);
+    // Hourly at first, then every 2, 4, ... hours, then daily: at least one a day, never one an hour for a month.
+    expect(views().length).toBeGreaterThanOrEqual(30);
+    expect(views().length).toBeLessThan(30 + 5 * THIN_STEP);
+    expect(longestSilence('envelope.share_viewed')).toBeLessThanOrEqual(DAY + 59 * MINUTE);
   });
 
   it('records the first view from each address at once, marked, and a known address by the link\'s window', async () => {
@@ -873,10 +1144,10 @@ describe('SECURITY: what the chain records of a share link\'s views', () => {
       // The genuine viewer comes back: known by now, recorded by the link's window when it is free.
       if (hour % 12 === 5) await view('203.0.113.9');
     }
-    // The link was never silent, and every window shows a viewer beyond the cap.
-    // (The flood took ten minutes, all inside the window of its first marked view.)
-    expect(longestSilence('envelope.share_viewed')).toBeLessThanOrEqual(HOUR + 10 * MINUTE);
-    expect(marked('beyondAddressCap').length).toBeGreaterThanOrEqual(48);
+    // The link was never silent for longer than its window, which has widened from an hour to
+    // eight in two days (and never passes a day), and every window shows a viewer beyond the cap.
+    expect(longestSilence('envelope.share_viewed')).toBeLessThanOrEqual(8 * HOUR + 10 * MINUTE);
+    expect(marked('beyondAddressCap').length).toBeGreaterThanOrEqual(3 * THIN_STEP);
     // What all of that stored: the hundred, and at most two a window.
     expect(views().length).toBeLessThanOrEqual(SHARE_ADDRESSES_RECORDED + 2 * 50 + 2);
     // Another link on the envelope is untouched by all of it.
@@ -950,8 +1221,8 @@ describe('SECURITY: what the chain records of a share link\'s views', () => {
         advance(10 * MINUTE);
         await download('198.51.100.7');
       }
-      expect(downloads().length).toBeLessThanOrEqual(1 + 30 * 24);
-      expect(longestSilence('envelope.share_downloaded')).toBeLessThanOrEqual(HOUR + 10 * MINUTE);
+      expect(downloads().length).toBeLessThanOrEqual(1 + 30 + 5 * THIN_STEP);
+      expect(longestSilence('envelope.share_downloaded')).toBeLessThanOrEqual(DAY + 10 * MINUTE);
       // Rotating addresses: the link's hundred, then one marked download a window.
       for (let i = 0; i < 400; i++) await download(`2001:db8:0:${i.toString(16)}::1`);
       const marked = (flag: string) => downloads().filter((r) => (r.data as Record<string, unknown>)[flag] === true);

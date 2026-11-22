@@ -65,8 +65,15 @@ import type { EnvelopeEventType, RecordEnvelopeEventArgs } from './envelope';
  * storable (`boundEventData`), so the seal ceiling in bytes is the append
  * ceiling in bytes plus the seal ceiling in events at that size each.
  *
- * After the seal nothing depends on the chain's length, so thinned events
- * are no longer held to the thresholds: their windows alone bound them.
+ * Once the envelope is settled (sealed, or voided, declined or expired: it
+ * will never be signed or sealed again) nothing depends on the chain's
+ * length, so thinned events are no longer held to the thresholds: their
+ * windows alone bound them, and what a settled chain gains is read back in
+ * slices (the audit export). What a sealed envelope gains from its forwards
+ * and their share links, the one way anyone outside the organisation can
+ * grow it, has a number as well as windows (FORWARDS_MAX and the share
+ * caps below), so that a year of it adds a few thousand events, not
+ * millions.
  *
  * A chain over the seal ceiling anyway (grown before these rules) fails the
  * seal at once, from one aggregate query, having loaded nothing.
@@ -366,9 +373,13 @@ export class EnvelopeChainFullError extends Error {
   }
 }
 
-/** Why a first download or export is refused on a chain at the signer floor: it is not served unrecorded. */
+/**
+ * Why a first download or export is refused on a chain at the signer floor:
+ * it is not served unrecorded. Only an envelope still out for signature or
+ * awaiting its seal refuses one, and each of those can still settle.
+ */
 const ACCESS_NOT_RECORDABLE_MESSAGE =
-  "This document's audit trail is full, so this download cannot be recorded and is not served. It becomes available again once the document is sealed.";
+  "This document's audit trail is full, so this download cannot be recorded and is not served. It becomes available again once the document is no longer out for signature: when it is sealed, or voided, declined or expired.";
 
 /** An action was refused because its actor has already done it as often as one envelope records. Nothing was written. */
 export class EnvelopeEventBudgetError extends Error {
@@ -408,6 +419,8 @@ export type EventPolicy =
       limit?: { max: number; per: 'holder' | 'row'; message: string };
       /** How many of the type one envelope takes in any 24 hours. */
       perDay?: { max: number; message: string };
+      /** How many of the type one envelope takes in all. */
+      total?: { max: number; message: string };
       /** Not held to the append ceiling once the envelope is sealed: nothing depends on the chain's length any more. */
       sealedExempt?: true;
       bound: string;
@@ -422,6 +435,13 @@ export type EventPolicy =
       actor: 'recipient' | 'user' | 'anyone';
       /** A first that cannot be recorded (unsealed chain at the signer floor): refuse the request, or let it go on unrecorded. */
       unrecordable: 'refuse' | 'skip';
+      /**
+       * The type that withdraws a recorded event of this one, with the key
+       * that finds it for an event of this type: once the key's last
+       * recorded event is followed by one, the next is recorded as a first
+       * is (or refused), never thinned as a repeat of the event withdrawn.
+       */
+      correctedBy?: { type: EnvelopeEventType; key: ThinKey };
       bound: string;
     };
 
@@ -431,6 +451,14 @@ export const THIN_STEP = 6;
 export const SEAL_FAILED_MAX = 200;
 /** Forwards of one envelope in any 24 hours. */
 export const FORWARDS_PER_DAY = 20;
+/**
+ * Forwards of one envelope in all. Each makes a share link whose uses the
+ * chain records for the link's life (up to a year), sealed or not, so the
+ * number of links is what bounds what a completed envelope's chain can gain
+ * from outside: a link's mail goes to up to 25 people, so this is 2,500
+ * addresses' worth.
+ */
+export const FORWARDS_MAX = 100;
 /** Times a forward whose mail failed may be tried again on its own share, which does not count as another forward. */
 export const FORWARD_RETRIES = 5;
 /** How long after a forward a retry of the same addresses reuses its share. */
@@ -439,6 +467,18 @@ export const FORWARD_RETRY_WINDOW_MS = 30 * MINUTE;
 export const BULK_RESENDS_PER_DAY = 3;
 /** Distinct addresses whose first view of one share link is always recorded, over the link's life: four times the 25 people a link is mailed to at most. */
 export const SHARE_ADDRESSES_RECORDED = 100;
+/**
+ * Over all of one envelope's share links, for views and for downloads each:
+ * first uses from a new address recorded as such (ten links at their own
+ * hundred; past it a new address takes the marked one-a-window path), and
+ * repeats recorded (every use not marked `newAddress`: a link's window
+ * views and its marked views past its addresses). With FORWARDS_MAX links,
+ * whose first use each is always recorded, this is what bounds the share
+ * events of one envelope however long its links live: 2 x (1,000 + 1,000 +
+ * 100).
+ */
+export const SHARE_ADDRESSES_RECORDED_PER_ENVELOPE = 1_000;
+export const SHARE_REPEATS_RECORDED_PER_ENVELOPE = 1_000;
 /** Failed mails to one recipient row, in any 24 hours, after which a resend to all pending signers is refused until mail works again. */
 export const BULK_RESEND_FAILED_PER_DAY = 10;
 
@@ -468,6 +508,13 @@ const downloadKey: ThinKey = (a) => {
   }
   return { actorUserId: a.actorUserId, data: { equals: Prisma.AnyNull } };
 };
+/**
+ * The `envelope.download_not_served` events that withdraw a download: the
+ * same user and artifact, which the correction names as the download did,
+ * except the sealed file's (whose download has no data), which it names
+ * `artifact: 'sealed'` (documents/serve.ts).
+ */
+const notServedKey: ThinKey = (a) => downloadKey({ ...a, data: a.data ?? { artifact: 'sealed' } });
 
 /**
  * Every envelope event type, and what bounds it. A type cannot be added to
@@ -505,7 +552,7 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     kind: 'always',
     reserve: true,
     precheck: true,
-    bound: `one per mail: the invite at send or advance (recipient rows); a reassignment's or correction's invite (behind that change); a reminder or a resend to all pending signers, checked before it is mailed (assertReinviteAllowed, assertBulkResendAllowed): any number below the append ceiling, ${MAILS_RESERVED_PER_RECIPIENT} per recipient row above it (reserved), ${BULK_RESENDS_PER_DAY} resends to all a day and ${BULK_RESEND_FAILED_PER_DAY} failed ones per row; one per forward attempt that could not mail someone (${FORWARDS_PER_DAY} forwards a day, ${FORWARD_RETRIES} retries each)`,
+    bound: `one per mail: the invite at send or advance (recipient rows); a reassignment's or correction's invite (behind that change); a reminder or a resend to all pending signers, checked before it is mailed (assertReinviteAllowed, assertBulkResendAllowed): any number below the append ceiling, ${MAILS_RESERVED_PER_RECIPIENT} per recipient row above it (reserved), ${BULK_RESENDS_PER_DAY} resends to all a day and ${BULK_RESEND_FAILED_PER_DAY} failed ones per row; one per forward attempt that could not mail someone (${FORWARDS_PER_DAY} forwards a day and ${FORWARDS_MAX} in all, ${FORWARD_RETRIES} retries each)`,
   },
   'email.failed': { kind: 'always', reserve: true, precheck: true, bound: 'as email.sent: one or the other per mail' },
 
@@ -528,8 +575,12 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
   'envelope.forwarded': {
     kind: 'change',
     perDay: { max: FORWARDS_PER_DAY, message: `This document has been forwarded ${FORWARDS_PER_DAY} times in the last 24 hours. Try again tomorrow.` },
+    total: {
+      max: FORWARDS_MAX,
+      message: `This document has been forwarded ${FORWARDS_MAX} times, as often as one document can be. Download the sealed PDF and send it directly instead.`,
+    },
     sealedExempt: true,
-    bound: `recorded with the share it creates, before the share is mailed: ${FORWARDS_PER_DAY} in any 24 hours, counted under the chain lock, and the append ceiling while unsealed`,
+    bound: `recorded with the share it creates, before the share is mailed: ${FORWARDS_PER_DAY} in any 24 hours and ${FORWARDS_MAX} in all, counted under the chain lock, and the append ceiling while unsealed`,
   },
 
   // Records of something that happens anyway: first per key always, repeats by widening window.
@@ -552,8 +603,13 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     bound: 'first per user; repeats one per hour, widening to one per day (not recorded anywhere today)',
   },
   'envelope.downloaded': {
+    // A download the chain then says was not served is no record of the
+    // user having the file: the next one is recorded (or refused) as a
+    // first, so a file served after a correction is never served unrecorded
+    // as a "repeat" of a download that did not happen.
     kind: 'thinned', key: downloadKey, baseMs: HOUR, maxMs: DAY, actor: 'user', unrecordable: 'refuse',
-    bound: 'first per user and artifact always (refused, not served, if it cannot be recorded); repeats one per hour, widening to one per day',
+    correctedBy: { type: 'envelope.download_not_served', key: notServedKey },
+    bound: 'first per user and artifact always (refused, not served, if it cannot be recorded); repeats one per hour, widening to one per day; and one more after each recorded envelope.download_not_served of that user and artifact, which are thinned themselves',
   },
   'envelope.download_not_served': {
     // The follow-up to a recorded download that this server then failed to
@@ -579,31 +635,43 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
   'envelope.share_viewed': {
     // A rule of its own (`admitShareView`), which is the only one: the page
     // offers every view. Per link the chain records
+    //   - the link's first view of all;
     //   - the first view from each distinct address, for the first
-    //     SHARE_ADDRESSES_RECORDED addresses the link ever sees;
-    //   - a view in every base window in which the link is viewed at all;
-    //   - once that many addresses have been seen, one view per base window
+    //     SHARE_ADDRESSES_RECORDED addresses the link ever sees (and while
+    //     the envelope's links have seen fewer than
+    //     SHARE_ADDRESSES_RECORDED_PER_ENVELOPE between them);
+    //   - a view in every window in which the link is viewed at all, the
+    //     window starting at SHARE_VIEW_AUDIT_WINDOW_MINUTES and doubling
+    //     with every THIN_STEP recorded, up to a day, as other thinned
+    //     types' windows do;
+    //   - past those addresses, one view per window (widening the same way)
     //     from an address beyond them, marked `beyondAddressCap`.
     // A link is mailed to at most 25 people, and nothing identifies an
     // unauthenticated viewer but the address (which the event stores in any
     // case; an IPv6 address counts as its /64), so under the cap no viewer can keep another's first view off
     // the chain: only by spending all hundred addresses, which the chain
-    // then shows, and even then the link is never silent and new viewers
-    // still leave a marked view every window. An address counts only when
-    // it is one the proxy vouches for (`getClientIp`); otherwise the link's
-    // window alone applies. Stored per link: the hundred, plus two a window.
+    // then shows, and even then the link is never silent for longer than a
+    // day and new viewers still leave a marked view every window. An address
+    // counts only when it is one the proxy vouches for (`getClientIp`);
+    // otherwise the link's window alone applies. The repeats (every view not
+    // marked `newAddress`) of all the envelope's links together stop at
+    // SHARE_REPEATS_RECORDED_PER_ENVELOPE. So however long its links live
+    // and however they are used, one envelope stores at most FORWARDS_MAX
+    // firsts of a link, SHARE_ADDRESSES_RECORDED_PER_ENVELOPE firsts of an
+    // address and SHARE_REPEATS_RECORDED_PER_ENVELOPE repeats of these.
     kind: 'thinned',
     key: shareKey,
     baseMs: resolveShareViewWindowMs, maxMs: DAY, actor: 'anyone', unrecordable: 'skip',
-    bound: `per share link: the first view from each of its first ${SHARE_ADDRESSES_RECORDED} distinct addresses, one view per SHARE_VIEW_AUDIT_WINDOW_MINUTES (an hour) while it is viewed, and past those addresses one marked view per window from a new one; until the link expires (admitShareView)`,
+    bound: `per share link: its first view, the first view from each of its first ${SHARE_ADDRESSES_RECORDED} distinct addresses, one view per window (SHARE_VIEW_AUDIT_WINDOW_MINUTES, an hour, widening to a day) while it is viewed, and past those addresses one marked view per such window from a new one; per envelope, ${SHARE_ADDRESSES_RECORDED_PER_ENVELOPE} first views of an address and ${SHARE_REPEATS_RECORDED_PER_ENVELOPE} other views over all its links (admitShareView)`,
   },
   'envelope.share_downloaded': {
     // The sealed PDF served through a share link (share/access.ts), which
     // needs no view of the page first. The views' rule (`admitShareView`),
-    // counted apart from the views: per link, the first download from each
-    // of its first SHARE_ADDRESSES_RECORDED address blocks, a download in
-    // every base window in which it is downloaded at all, and past those
-    // addresses one marked download a window from a new one. Apart, so
+    // counted apart from the views: per link, its first download, the first
+    // download from each of its first SHARE_ADDRESSES_RECORDED address
+    // blocks, a download in every window (widening to a day) in which it is
+    // downloaded at all, and past those addresses one marked download a
+    // window from a new one; per envelope, the views' two numbers again. Apart, so
     // that a holder's views of the page (theirs or anyone's) never keep a
     // download off the chain, and a download is told from a view. Never
     // refused: the holder has the link, and the file with it. Stored per
@@ -611,7 +679,7 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     kind: 'thinned',
     key: shareKey,
     baseMs: resolveShareViewWindowMs, maxMs: DAY, actor: 'anyone', unrecordable: 'skip',
-    bound: `per share link, as its views and counted apart from them: the first download from each of its first ${SHARE_ADDRESSES_RECORDED} distinct addresses, one download per SHARE_VIEW_AUDIT_WINDOW_MINUTES (an hour) while it is downloaded, and past those addresses one marked download per window from a new one; until the link expires (admitShareView)`,
+    bound: `per share link, as its views and counted apart from them: its first download, the first download from each of its first ${SHARE_ADDRESSES_RECORDED} distinct addresses, one download per window (an hour, widening to a day) while it is downloaded, and past those addresses one marked download per such window from a new one; per envelope, ${SHARE_ADDRESSES_RECORDED_PER_ENVELOPE} first downloads of an address and ${SHARE_REPEATS_RECORDED_PER_ENVELOPE} other downloads over all its links (admitShareView)`,
   },
   'envelope.seal_failed': {
     kind: 'always',
@@ -624,6 +692,7 @@ type BudgetClient = Pick<Prisma.TransactionClient, '$queryRaw'> & {
   auditEvent: Pick<Prisma.TransactionClient['auditEvent'], 'count' | 'findFirst' | 'aggregate'>;
   recipient: Pick<Prisma.TransactionClient['recipient'], 'count'>;
   sealedDocument: Pick<Prisma.TransactionClient['sealedDocument'], 'findUnique'>;
+  envelope: Pick<Prisma.TransactionClient['envelope'], 'findUnique'>;
 };
 
 const replacedByTheSender: EventWhere = { type: 'envelope.corrected', ...dataIs('operation', 'replaceRecipient') };
@@ -650,8 +719,24 @@ async function atAppendCeiling(db: Pick<Prisma.TransactionClient, '$queryRaw'>, 
   return chain.bytes + bytes + EVENT_FIXED_BYTES > CHAIN_APPEND_MAX.bytes;
 }
 
-async function isSealed(tx: BudgetClient, envelopeId: string): Promise<boolean> {
+async function isSealed(tx: Pick<BudgetClient, 'sealedDocument'>, envelopeId: string): Promise<boolean> {
   return (await tx.sealedDocument.findUnique({ where: { envelopeId }, select: { id: true } })) !== null;
+}
+
+/** Statuses an envelope never leaves for one that awaits signatures (a void, decline or expiry is final). */
+const ENDED_STATUSES: ReadonlySet<string> = new Set(['VOIDED', 'DECLINED', 'EXPIRED']);
+
+/**
+ * Whether the envelope no longer awaits signatures or a seal: it is sealed,
+ * or it was voided, declined or expired, none of which is ever undone.
+ * Nothing will be sealed from its chain any more, so the room kept for
+ * signers and the seal is no longer needed. A COMPLETED envelope whose seal
+ * has not been stored still awaits it (a retry), so it is not settled.
+ */
+export async function isChainSettled(db: Pick<BudgetClient, 'sealedDocument' | 'envelope'>, envelopeId: string): Promise<boolean> {
+  const envelope = await db.envelope.findUnique({ where: { id: envelopeId }, select: { status: true } });
+  if (envelope && ENDED_STATUSES.has(envelope.status)) return true;
+  return isSealed(db, envelopeId);
 }
 
 async function admitChange(
@@ -662,6 +747,11 @@ async function admitChange(
   now: Date,
 ): Promise<boolean> {
   const { envelopeId, type } = args;
+  // The number for all time first: once it is spent, "try again tomorrow" would not be true.
+  if (policy.total) {
+    const all = await tx.auditEvent.count({ where: { envelopeId, type } });
+    if (all >= policy.total.max) throw new EnvelopeEventBudgetError(envelopeId, type, policy.total.message);
+  }
   if (policy.perDay) {
     const today = await tx.auditEvent.count({ where: { envelopeId, type, createdAt: { gt: new Date(now.getTime() - DAY) } } });
     if (today >= policy.perDay.max) throw new EnvelopeEventBudgetError(envelopeId, type, policy.perDay.message);
@@ -718,6 +808,9 @@ async function admitThinned(
   const key = policy.key(args);
   if (!key) return true;
   const where: EventWhere = { envelopeId, type, ...key };
+  if (policy.correctedBy && (await withdrawnSinceLast(tx, where, policy.correctedBy, args))) {
+    return underThresholds(tx, policy, args, chainEvents, true);
+  }
   const baseMs = typeof policy.baseMs === 'function' ? policy.baseMs() : policy.baseMs;
   const maxMs = Math.max(policy.maxMs, baseMs);
   const lastBase = { createdAt: { gt: new Date(now.getTime() - baseMs) } };
@@ -733,10 +826,33 @@ async function admitThinned(
 }
 
 /**
- * The thresholds of an unsealed chain, for a thinned event its window has
- * let through. Below the append ceiling, and after the seal, the window is
- * the only bound; from the ceiling on repeats are left out, and from the
- * signer floor on so is a first that is not a signer's (or it is refused).
+ * Whether the key's last recorded event (`where`) has been withdrawn since:
+ * an event of `correctedBy.type` for the same key follows it. Two reads of
+ * the key's rows, for the types that can be withdrawn only.
+ */
+async function withdrawnSinceLast(
+  tx: BudgetClient,
+  where: EventWhere,
+  correctedBy: NonNullable<Extract<EventPolicy, { kind: 'thinned' }>['correctedBy']>,
+  args: RecordEnvelopeEventArgs,
+): Promise<boolean> {
+  const correctionKey = correctedBy.key(args);
+  if (!correctionKey) return false;
+  const last = await tx.auditEvent.findFirst({ where, orderBy: { seq: 'desc' }, select: { seq: true } });
+  if (!last) return false;
+  const correction = await tx.auditEvent.findFirst({
+    where: { envelopeId: args.envelopeId, type: correctedBy.type, ...correctionKey, seq: { gt: last.seq } },
+    select: { id: true },
+  });
+  return correction !== null;
+}
+
+/**
+ * The thresholds of an unsettled chain, for a thinned event its window has
+ * let through. Below the append ceiling, and once the envelope is settled
+ * (`isChainSettled`), the window is the only bound; from the ceiling on
+ * repeats are left out, and from the signer floor on so is a first that is
+ * not a signer's (or it is refused).
  */
 async function underThresholds(
   tx: BudgetClient,
@@ -745,7 +861,7 @@ async function underThresholds(
   chainEvents: number,
   first: boolean,
 ): Promise<boolean> {
-  if (chainEvents < CHAIN_APPEND_MAX.events || (await isSealed(tx, args.envelopeId))) return true;
+  if (chainEvents < CHAIN_APPEND_MAX.events || (await isChainSettled(tx, args.envelopeId))) return true;
   if (!first) return false;
   if (policy.actor === 'recipient' || chainEvents < CHAIN_SIGNER_FLOOR) return true;
   if (policy.unrecordable === 'refuse') throw new EnvelopeChainFullError(args.envelopeId, ACCESS_NOT_RECORDABLE_MESSAGE);
@@ -758,10 +874,12 @@ async function underThresholds(
  * recorded and why). Returns what to add to the event's data when it is
  * recorded: `viewer` (the address's block) with `newAddress` for a block's
  * first view, or with `beyondAddressCap` for a new block past the link's
- * hundred.
+ * hundred (or the envelope's thousand).
  *
- * Cost: one or two reads of the link's rows by address or by window, and for
- * a new address one count of the link's first views.
+ * Cost: one or two reads of the link's rows by address or by window; for a
+ * new address two counts of first views (the link's, the envelope's); and
+ * once a base window has passed, two counts of the link's rows (for its
+ * widened window) and two of the envelope's (for its repeats).
  */
 async function admitShareView(
   tx: BudgetClient,
@@ -773,8 +891,21 @@ async function admitShareView(
   const { envelopeId, type } = args;
   const link: EventWhere = shareKey(args) ?? {};
   const baseMs = typeof policy.baseMs === 'function' ? policy.baseMs() : policy.baseMs;
-  const inWindow = { createdAt: { gt: new Date(now.getTime() - baseMs) } };
+  const maxMs = Math.max(policy.maxMs, baseMs);
+  const since = (ms: number): EventWhere => ({ createdAt: { gt: new Date(now.getTime() - ms) } });
   const seen = (extra: EventWhere) => tx.auditEvent.findFirst({ where: { envelopeId, type, AND: [link, extra] }, select: { id: true } });
+  /** This type's events on the link (or, with `scope` {}, on all the envelope's links) that `extra` picks out. */
+  const count = (extra: EventWhere, scope: EventWhere = link) => tx.auditEvent.count({ where: { envelopeId, type, AND: [scope, extra] } });
+  const newAddress = dataIs('newAddress', true);
+  /** Whether a repeat of the kind `extra` picks out is due on the link: none in the base window, nor in the window its `recorded` ones have widened it to. */
+  const repeatDue = async (extra: EventWhere, recorded: () => Promise<number>) => {
+    // Most repeats end here, on the rows of the last base window alone.
+    if (await seen({ ...extra, ...since(baseMs) })) return false;
+    const window = thinWindowMs(await recorded(), baseMs, maxMs);
+    return !(window > baseMs && (await seen({ ...extra, ...since(window) })));
+  };
+  /** Whether the envelope's links have room for another repeat of this type (every event not marked `newAddress`). */
+  const repeatsLeft = async () => (await count({}, {})) - (await count(newAddress, {})) < SHARE_REPEATS_RECORDED_PER_ENVELOPE;
 
   // An address the proxy does not vouch for says nothing about who is viewing.
   // One that it does counts as its block (`clientAddressBlock`): an IPv6
@@ -782,18 +913,28 @@ async function admitShareView(
   // viewers. The event keeps the full address; the block goes in its data.
   const viewer = args.ipAddress && args.ipAddress !== UNKNOWN_CLIENT_ADDRESS ? clientAddressBlock(args.ipAddress) : null;
   if (viewer && !(await seen(dataIs('viewer', viewer)))) {
-    const firsts = await tx.auditEvent.count({ where: { envelopeId, type, AND: [link, dataIs('newAddress', true)] } });
-    if (firsts < SHARE_ADDRESSES_RECORDED) {
+    if ((await count(newAddress)) < SHARE_ADDRESSES_RECORDED && (await count(newAddress, {})) < SHARE_ADDRESSES_RECORDED_PER_ENVELOPE) {
       return (await underThresholds(tx, policy, args, chainEvents, true)) ? { data: { viewer, newAddress: true } } : false;
     }
-    // Past the cap: new addresses share one marked view a window, apart from the link's own.
-    if (await seen({ ...dataIs('beyondAddressCap', true), ...inWindow })) return false;
-    return (await underThresholds(tx, policy, args, chainEvents, false)) ? { data: { viewer, beyondAddressCap: true } } : false;
+    // Past the cap: new addresses share one marked view a window, apart
+    // from the link's own, the window widening with the marks recorded.
+    // A link's first use of all is always offered, even here (past the envelope's thousand).
+    const beyond = dataIs('beyondAddressCap', true);
+    const due = (await repeatDue(beyond, () => count(beyond))) && (await repeatsLeft());
+    const linkFirst = !due && !(await seen({}));
+    if (!due && !linkFirst) return false;
+    return (await underThresholds(tx, policy, args, chainEvents, linkFirst)) ? { data: { viewer, beyondAddressCap: true } } : false;
   }
-  // A known address, or none to go by: one view of the link per window.
-  if (await seen(inWindow)) return false;
-  // The link's first view of all is a first, whatever is known of its viewer.
-  return underThresholds(tx, policy, args, chainEvents, !(await seen({})));
+  // A known address, or none to go by: one view of the link per window,
+  // widening with the link's recorded repeats as every other thinned
+  // type's does. The link's first view of all is a first, whatever is known
+  // of its viewer, and always offered (one per link: FORWARDS_MAX).
+  if (await seen(since(baseMs))) return false;
+  if (!(await seen({}))) return underThresholds(tx, policy, args, chainEvents, true);
+  const linkRepeats = async () => (await count({})) - (await count(newAddress));
+  // The envelope's number first: once it is spent, nothing of the link need be counted.
+  if (!(await repeatsLeft()) || !(await repeatDue({}, linkRepeats))) return false;
+  return underThresholds(tx, policy, args, chainEvents, false);
 }
 
 /**
@@ -825,7 +966,8 @@ async function admitSealFailure(tx: BudgetClient, args: RecordEnvelopeEventArgs,
  * over the envelope's rows when it has a limit of its own, and the byte sum
  * only on a chain longer than BYTES_UNMEASURED_UP_TO events; for a thinned
  * type, one read of the key's rows in the last base window and, when that
- * finds nothing, one aggregate over the envelope's rows of the type.
+ * finds nothing, one aggregate over the envelope's rows of the type (and,
+ * for a type that can be withdrawn, two reads of the key's rows first).
  */
 export async function admitEnvelopeEvent(
   tx: BudgetClient,
@@ -846,6 +988,26 @@ export async function admitEnvelopeEvent(
 async function chainLength(envelopeId: string): Promise<number> {
   const head = await prisma.auditEvent.findFirst({ where: { envelopeId }, orderBy: { seq: 'desc' }, select: { seq: true } });
   return head?.seq ?? 0;
+}
+
+/**
+ * The text the chain would refuse `args` with now, or null when it would
+ * take it or leave it out: the decision `admitEnvelopeEvent` makes under the
+ * chain lock, made here outside it and writing nothing. For a request that
+ * would otherwise spend seconds before an append it can already know is
+ * refused (the audit export verifies the whole chain first). The append
+ * still decides: a chain that moved in between can refuse it after all.
+ * Cost: what the append's admission costs, plus a read of the chain's head.
+ */
+export async function envelopeEventRefusal(args: RecordEnvelopeEventArgs): Promise<string | null> {
+  try {
+    await admitEnvelopeEvent(prisma, args, await chainLength(args.envelopeId));
+    return null;
+  } catch (err) {
+    const refused = chainRefusalMessage(err);
+    if (refused !== null) return refused;
+    throw err;
+  }
 }
 
 const MAIL_TYPES: EventWhere = { type: { in: ['email.sent', 'email.failed'] } };

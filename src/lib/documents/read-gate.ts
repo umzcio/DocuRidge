@@ -100,9 +100,14 @@ export class DocumentReadAbortedError extends Error {
   }
 }
 
-/** No slot for the read within its wait. */
+/**
+ * No slot for the read within its wait. `ownLoad`: what kept it out was its
+ * own caller's reads (the caller already had DOCUMENT_READ_MAX_WAITING_PER_KEY
+ * waiting, or still held its whole share when the wait ran out), not the
+ * server: the caller's concurrent requests alone can cause it.
+ */
 export class DocumentReadBusyError extends Error {
-  constructor() {
+  constructor(readonly ownLoad = false) {
     super('Too many documents are being read');
     this.name = 'DocumentReadBusyError';
   }
@@ -309,12 +314,10 @@ export function admitDocumentRead(key: string, signal?: AbortSignal): Promise<Do
     // share (admitWaiting runs whenever a slot or a share frees), so this
     // read jumps no one by taking the slot.
     if (hasRoom(key)) return granted();
-    if (
-      (gate.waitingPerKey.get(key) ?? 0) >= DOCUMENT_READ_MAX_WAITING_PER_KEY ||
-      gate.waiting.length >= DOCUMENT_READ_MAX_WAITING
-    ) {
-      return reject(new DocumentReadBusyError());
+    if ((gate.waitingPerKey.get(key) ?? 0) >= DOCUMENT_READ_MAX_WAITING_PER_KEY) {
+      return reject(new DocumentReadBusyError(true));
     }
+    if (gate.waiting.length >= DOCUMENT_READ_MAX_WAITING) return reject(new DocumentReadBusyError());
     const leave = (err: Error) => {
       clearTimeout(timer);
       signal?.removeEventListener('abort', aborted);
@@ -329,8 +332,10 @@ export function admitDocumentRead(key: string, signal?: AbortSignal): Promise<Do
         granted();
       },
     };
+    // A caller still holding its whole share when the wait runs out was kept
+    // out by its own reads (a read at its share is passed over whatever is free).
     const timer = setTimeout(
-      () => leave(new DocumentReadBusyError()),
+      () => leave(new DocumentReadBusyError((gate.perKey.get(key) ?? 0) >= DOCUMENT_READ_PER_KEY)),
       positiveInt('DOCUMENT_READ_QUEUE_MS', DEFAULT_DOCUMENT_READ_QUEUE_MS),
     );
     signal?.addEventListener('abort', aborted, { once: true });

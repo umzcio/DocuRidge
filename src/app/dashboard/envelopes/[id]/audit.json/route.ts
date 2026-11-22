@@ -7,7 +7,8 @@ import {
   ChainVerifyAbortedError,
   auditEventPages,
   recordEnvelopeEvent,
-  verifyEnvelopeChainPaged,
+  verifyEnvelopeChainSlice,
+  type ChainVerifyStep,
   type VerifiedChain,
 } from '@/lib/audit/envelope';
 import { exportStream } from '@/lib/audit/export';
@@ -15,11 +16,18 @@ import { ChainVerifyAbandonedError, ChainVerifyBusyError, withChainVerification 
 import { childLogger } from '@/lib/logger';
 import { getClientIp } from '@/lib/util';
 import { checkRateLimit } from '@/lib/ratelimit';
-import { CHAIN_SEND_MAX, chainRefusalMessage, envelopeChainFootprint, getChainSealMax } from '@/lib/audit/chain-budget';
+import {
+  CHAIN_SEND_MAX,
+  chainRefusalMessage,
+  envelopeChainFootprint,
+  envelopeEventRefusal,
+  getChainSealMax,
+  isChainSettled,
+} from '@/lib/audit/chain-budget';
 
-/** The answer for a chain over the seal ceiling: it is not read into this process to be exported. */
+/** The answer for an unsettled envelope's chain over the seal ceiling (one grown before the chain's bounds): it is not read to be exported. */
 const AUDIT_EXPORT_TOO_LARGE_MESSAGE =
-  "This document's audit trail is too large to export here. A sealed document carries its audit trail in the PDF itself; for this one, ask your administrator to raise AUDIT_CHAIN_SEAL_MAX_EVENTS and AUDIT_CHAIN_SEAL_MAX_BYTES.";
+  "This document's audit trail is too large to export while the document is out for signature or awaiting its seal. Ask your administrator to raise AUDIT_CHAIN_SEAL_MAX_EVENTS and AUDIT_CHAIN_SEAL_MAX_BYTES, or export it once the document is sealed, voided, declined or expired.";
 
 /** The answer for a draft whose chain is over the send ceiling. */
 const DRAFT_EXPORT_TOO_LARGE_MESSAGE =
@@ -32,17 +40,30 @@ const DRAFT_EXPORT_TOO_LARGE_MESSAGE =
  *
  * What it costs is bounded before anything of the chain is read:
  *
- *  - the chain is measured (one aggregate query), and one over the seal
- *    ceiling is not exported from here;
+ *  - the chain is measured (one aggregate query). Until the envelope is
+ *    settled (`isChainSettled`) the chain's bounds keep it under the seal
+ *    ceiling, and one over it anyway is not exported from here;
  *  - a DRAFT over the send ceiling is not exported either;
+ *  - an export whose `envelope.verified` the chain would refuse (a user's
+ *    first, on a chain that keeps its remaining room for signers) is refused
+ *    before the chain is read or verified;
  *  - the verification runs inside `withChainVerification`: two places
  *    process-wide, one per organisation, given to whoever has cost least
  *    lately; a line bounded per organisation with a deadline, which a
  *    request leaves when its client goes away (503 when there is no place);
- *  - the chain is verified a page at a time and then streamed a page at a
+ *  - the chain is verified in slices of at most the seal ceiling's events,
+ *    each in a place of its own that it gives up when it is done, so no
+ *    job in the gate costs more than one at the ceiling ever did (11 to
+ *    12 s of CPU for 10,000 full-size events, nearly all signature checks)
+ *    and the place goes back to the line between slices. A settled
+ *    envelope's chain is no longer held under the ceiling: its thinned
+ *    events are bounded by their windows, and a sealed one's share links
+ *    by their numbers (chain-budget.ts), so it can grow past it, slowly,
+ *    for as long as the document is used. Its export is served whatever
+ *    its length, one slice more for each ceiling's worth;
+ *  - each slice reads a page at a time, and the export streams a page at a
  *    time, so the request holds one page of events and their JSON whatever
- *    the chain's length. At the ceiling of 10,000 full-size events that is
- *    11 to 12 s of CPU (nearly all signature checks) for 26 MiB of output.
+ *    the chain's length (26 MiB of output at the ceiling).
  *
  * The verification's verdict comes before the events in the output, so the
  * chain is read twice: once to verify, once to write. Both reads stop at the
@@ -76,7 +97,7 @@ export async function GET(
 
   const ceiling = getChainSealMax();
   const footprint = await envelopeChainFootprint(prisma, env.id);
-  if (footprint.events > ceiling.events || footprint.bytes > ceiling.bytes) {
+  if ((footprint.events > ceiling.events || footprint.bytes > ceiling.bytes) && !(await isChainSettled(prisma, env.id))) {
     return new NextResponse(AUDIT_EXPORT_TOO_LARGE_MESSAGE, { status: 409 });
   }
   // A draft's chain is the cheap way to a long one (one builder save appends
@@ -86,17 +107,29 @@ export async function GET(
   if (env.status === 'DRAFT' && footprint.events > CHAIN_SEND_MAX.events) {
     return new NextResponse(DRAFT_EXPORT_TOO_LARGE_MESSAGE, { status: 409 });
   }
+  // The event this export records is decided now, before seconds of
+  // verification are spent on an answer that would then be refused. The
+  // append below still decides, and still refuses, should the chain move.
+  const refusal = await envelopeEventRefusal({ envelopeId: env.id, type: 'envelope.verified', actorUserId: ctx.userId });
+  if (refusal !== null) return new NextResponse(refusal, { status: 409 });
 
   let verified: VerifiedChain;
   try {
-    // The place is taken before any event is read; a request turned away has read none.
-    // The chain's length ranks the job: who has cost least lately goes first (verify-gate.ts).
-    verified = await withChainVerification(
-      { orgId: ctx.orgId, userId: ctx.userId },
-      req.signal,
-      () => verifyEnvelopeChainPaged(env.id, { signal: req.signal }),
-      footprint.events,
+    // Each slice takes its place before any of its events is read; a request turned away has read none.
+    // The slice's length ranks the job: who has cost least lately goes first (verify-gate.ts).
+    const slice = ceiling.events;
+    const inPlace = (events: number, work: () => Promise<ChainVerifyStep>) =>
+      withChainVerification({ orgId: ctx.orgId, userId: ctx.userId }, req.signal, work, Math.max(0, events));
+    let step = await inPlace(Math.min(slice, footprint.events), () =>
+      verifyEnvelopeChainSlice(env.id, { signal: req.signal, maxEvents: slice }),
     );
+    while (!step.done) {
+      const { resume } = step;
+      step = await inPlace(Math.min(slice, resume.head.seq - resume.afterSeq), () =>
+        verifyEnvelopeChainSlice(env.id, { signal: req.signal, maxEvents: slice, resume }),
+      );
+    }
+    verified = step.chain;
   } catch (err) {
     if (err instanceof ChainVerifyBusyError) {
       return new NextResponse(err.message, { status: 503, headers: { 'retry-after': '30' } });

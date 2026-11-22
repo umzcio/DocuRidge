@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * The audit JSON export: what it costs is decided before anything of the
@@ -18,6 +18,12 @@ const mocks = vi.hoisted(() => ({
   hold: null as null | Promise<void>,
   session: { user: { id: 'u1' }, orgId: 'org1', role: 'VIEWER' },
   status: 'IN_PROGRESS',
+  /** What the chain would refuse this export's `envelope.verified` with, decided before anything is verified. */
+  refusal: null as string | null,
+  /** Whether the envelope has its sealed copy. */
+  sealed: false,
+  /** Each verification slice: the `seq` it started after and the one it ran through, and whether it held a place in the gate. */
+  slices: [] as Array<{ after: number; through: number; inPlace: boolean }>,
 }));
 
 vi.mock('@/lib/auth/session', () => ({ getSession: async () => mocks.session }));
@@ -28,7 +34,9 @@ vi.mock('@/lib/prisma', () => ({
         id: 'env1', orgId: mocks.session.orgId, createdById: 'owner', title: 'Contract', status: mocks.status,
         routingMode: 'PARALLEL', createdAt: new Date('2026-01-05T09:00:00.000Z'), sentAt: null, completedAt: null, voidedAt: null, declinedAt: null,
       }),
+      findUnique: async () => ({ status: mocks.status }),
     },
+    sealedDocument: { findUnique: async () => (mocks.sealed ? { id: 'sealed1' } : null) },
     $queryRaw: async () => {
       mocks.log.push('measure');
       return [mocks.chain];
@@ -44,12 +52,23 @@ vi.mock('@/lib/prisma', () => ({
 vi.mock('@/lib/audit/envelope', () => ({
   recordEnvelopeEvent: mocks.recordEnvelopeEvent,
   ChainVerifyAbortedError: class ChainVerifyAbortedError extends Error {},
-  verifyEnvelopeChainPaged: async (_id: string, options: { signal?: AbortSignal }) => {
+  verifyEnvelopeChainSlice: async (
+    _id: string,
+    options: { signal?: AbortSignal; maxEvents?: number; resume?: { head: { seq: number; eventHash: string }; afterSeq: number } },
+  ) => {
     mocks.log.push('verify');
     if (mocks.hold) await mocks.hold;
     if (options.signal?.aborted) throw new (await import('@/lib/audit/envelope')).ChainVerifyAbortedError();
     const last = mocks.events.at(-1);
-    return { verification: mocks.verification, length: mocks.events.length, head: last ? { seq: last.seq, eventHash: last.eventHash } : null };
+    const head = options.resume?.head ?? (last ? { seq: last.seq as number, eventHash: last.eventHash as string } : null);
+    const after = options.resume?.afterSeq ?? 0;
+    const through = Math.min(head?.seq ?? 0, after + (options.maxEvents ?? Infinity));
+    const { chainVerificationsInFlight } = await import('@/lib/audit/verify-gate');
+    mocks.slices.push({ after, through, inPlace: chainVerificationsInFlight().active === 1 });
+    if (head && through < head.seq) {
+      return { done: false, resume: { length: mocks.events.length, head, afterSeq: through, prevHash: 'x', verified: through } };
+    }
+    return { done: true, chain: { verification: mocks.verification, length: mocks.events.length, head } };
   },
   auditEventPages: async function* (_id: string, throughSeq: number) {
     for (let at = 0; at < throughSeq; at += 2) {
@@ -62,6 +81,13 @@ vi.mock('@/lib/ratelimit', () => ({
   checkRateLimit: async () => ({ allowed: mocks.allowed, count: 11, limit: 10, retryAfterSeconds: 42 }),
 }));
 vi.mock('@/lib/env', () => ({ getEnv: () => ({}) }));
+vi.mock('@/lib/audit/chain-budget', async (actual) => ({
+  ...(await actual<typeof import('@/lib/audit/chain-budget')>()),
+  envelopeEventRefusal: async (args: { type: string }) => {
+    mocks.log.push(`would record ${args.type}`);
+    return mocks.refusal;
+  },
+}));
 
 import { GET } from './route';
 import { CHAIN_SEND_MAX, EnvelopeChainFullError, getChainSealMax } from '@/lib/audit/chain-budget';
@@ -95,6 +121,9 @@ beforeEach(async () => {
   mocks.verification = { ok: true };
   mocks.hold = null;
   mocks.status = 'IN_PROGRESS';
+  mocks.refusal = null;
+  mocks.sealed = false;
+  mocks.slices.length = 0;
   mocks.log.length = 0;
   mocks.session = { user: { id: 'u1' }, orgId: 'org1', role: 'VIEWER' };
   forgetChainVerificationUse();
@@ -146,10 +175,10 @@ describe('GET audit.json', () => {
     await chainOf(5);
     const res = await get();
     // No event is read before the verdict; then the stream reads ahead a page at most.
-    expect(mocks.log.slice(0, 3)).toEqual(['measure', 'verify', 'recipients']);
+    expect(mocks.log.slice(0, 4)).toEqual(['measure', 'would record envelope.verified', 'verify', 'recipients']);
     expect(mocks.log.filter((step) => step === 'page').length).toBeLessThanOrEqual(1);
     await res.text();
-    expect(mocks.log).toEqual(['measure', 'verify', 'recipients', 'page', 'page', 'page']);
+    expect(mocks.log).toEqual(['measure', 'would record envelope.verified', 'verify', 'recipients', 'page', 'page', 'page']);
   });
 
   it('answers 429 without appending to the chain once the rate limit is spent', async () => {
@@ -169,20 +198,94 @@ describe('GET audit.json', () => {
     expect(mocks.log).not.toContain('page');
   });
 
+  it('SECURITY: refuses an export the chain would not record before verifying or reading any of the chain', async () => {
+    mocks.refusal = "This document's audit trail is full, so this download cannot be recorded and is not served.";
+    const res = await get();
+    expect(res.status).toBe(409);
+    expect(await res.text()).toBe(mocks.refusal);
+    // Measured and decided; no place taken in the gate, nothing verified, read or recorded.
+    expect(mocks.log).toEqual(['measure', 'would record envelope.verified']);
+    expect(chainVerificationsInFlight()).toEqual({ active: 0, waiting: 0 });
+    expect(mocks.recordEnvelopeEvent).not.toHaveBeenCalled();
+  });
+
   it('still fails on any other error', async () => {
     mocks.recordEnvelopeEvent.mockRejectedValueOnce(new Error('database is down'));
     await expect(get()).rejects.toThrow('database is down');
   });
 
-  it('SECURITY: does not read a chain over the seal ceiling into the process: 409, nothing verified, read or recorded', async () => {
-    for (const chain of [{ events: getChainSealMax().events + 1, bytes: 1000 }, { events: 10, bytes: getChainSealMax().bytes + 1 }]) {
-      mocks.chain = chain;
+  it.each(['IN_PROGRESS', 'COMPLETED'])(
+    'SECURITY: does not read the chain of a %s envelope over the seal ceiling, which its bounds keep under it: 409, nothing verified, read or recorded',
+    async (status) => {
+      mocks.status = status;
+      for (const chain of [{ events: getChainSealMax().events + 1, bytes: 1000 }, { events: 10, bytes: getChainSealMax().bytes + 1 }]) {
+        mocks.chain = chain;
+        const res = await get();
+        expect(res.status).toBe(409);
+        expect(await res.text()).toMatch(/too large to export while the document is out for signature or awaiting its seal/);
+      }
+      expect(mocks.log).toEqual(['measure', 'measure']);
+      expect(mocks.recordEnvelopeEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  describe('SECURITY: a settled envelope\'s chain, which may grow past the seal ceiling, is exported whatever its length', () => {
+    const ceiling = getChainSealMax().events;
+    // Two ceilings' worth and one more event: what years of a sealed document's
+    // use can add to a chain that was already at the ceiling when it was sealed.
+    const LONG = 2 * ceiling + 1;
+    let long: Array<Record<string, unknown>> = [];
+    beforeAll(async () => {
+      await chainOf(LONG);
+      long = mocks.events;
+    }, 60_000);
+
+    it.each([
+      ['sealed', 'COMPLETED', true],
+      ['voided', 'VOIDED', false],
+      ['declined', 'DECLINED', false],
+      ['expired', 'EXPIRED', false],
+    ] as const)('serves a %s envelope\'s, verified in slices of the ceiling, each in a place of its own', async (_what, status, sealed) => {
+      mocks.status = status;
+      mocks.sealed = sealed;
+      mocks.events = long;
+      mocks.chain = { events: LONG, bytes: getChainSealMax().bytes * 2 };
       const res = await get();
-      expect(res.status).toBe(409);
-      expect(await res.text()).toMatch(/too large to export here/);
-    }
-    expect(mocks.log).toEqual(['measure', 'measure']);
-    expect(mocks.recordEnvelopeEvent).not.toHaveBeenCalled();
+      expect(res.status).toBe(200);
+      expect(mocks.slices).toEqual([
+        { after: 0, through: ceiling, inPlace: true },
+        { after: ceiling, through: 2 * ceiling, inPlace: true },
+        { after: 2 * ceiling, through: LONG, inPlace: true },
+      ]);
+      const body = JSON.parse(await res.text());
+      expect(body.chain).toMatchObject({ length: LONG, head: long.at(-1)!.eventHash, verification: { ok: true } });
+      expect(body.chain.events).toHaveLength(LONG);
+      expect(mocks.recordEnvelopeEvent).toHaveBeenCalledTimes(1);
+    }, 60_000);
+
+    it('gives its place back between slices: another organisation\'s export waiting for it runs in between', async () => {
+      mocks.status = 'COMPLETED';
+      mocks.sealed = true;
+      mocks.events = long;
+      mocks.chain = { events: LONG, bytes: 1000 };
+      // Hold the first slice, then queue another organisation's long export behind it.
+      let release!: () => void;
+      mocks.hold = new Promise<void>((resolve) => { release = resolve; });
+      const first = get();
+      while (mocks.slices.length === 0 && !mocks.log.includes('verify')) await new Promise((resolve) => setTimeout(resolve, 1));
+      mocks.session = { user: { id: 'u9' }, orgId: 'org2', role: 'ADMIN' };
+      const other = get();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(chainVerificationsInFlight()).toEqual({ active: 1, waiting: 1 });
+      mocks.hold = null;
+      release();
+      const [a, b] = await Promise.all([first, other]);
+      expect([a.status, b.status]).toEqual([200, 200]);
+      // Its first slice ran before this one's second: the place went back to the line between
+      // slices, and from there the two exports take turns, a slice each.
+      expect(mocks.slices.map((s) => s.after)).toEqual([0, 0, ceiling, ceiling, 2 * ceiling, 2 * ceiling]);
+      await Promise.all([a.text(), b.text()]);
+    }, 60_000);
   });
 
   describe('while another export of the same organisation is being verified', () => {
@@ -207,7 +310,7 @@ describe('GET audit.json', () => {
       expect(refused.status).toBe(503);
       expect(refused.headers.get('retry-after')).toBe('30');
       // Both measured the chain (one aggregate query); neither verified, read or recorded anything.
-      expect(mocks.log).toEqual(['measure', 'measure']);
+      expect(mocks.log).toEqual(['measure', 'would record envelope.verified', 'measure', 'would record envelope.verified']);
       expect(mocks.recordEnvelopeEvent).not.toHaveBeenCalled();
       await finishFirst();
       await (await waiting).text();
@@ -219,7 +322,7 @@ describe('GET audit.json', () => {
       await vi.advanceTimersByTimeAsync(CHAIN_VERIFY_WAIT_MS + 5);
       const res = await waiting;
       expect(res.status).toBe(503);
-      expect(mocks.log).toEqual(['measure']);
+      expect(mocks.log).toEqual(['measure', 'would record envelope.verified']);
       vi.useRealTimers();
       await finishFirst();
     });
@@ -232,7 +335,7 @@ describe('GET audit.json', () => {
       gone.abort();
       expect((await waiting).status).toBe(499);
       expect(chainVerificationsInFlight()).toEqual({ active: 1, waiting: 0 });
-      expect(mocks.log).toEqual(['measure']);
+      expect(mocks.log).toEqual(['measure', 'would record envelope.verified']);
       await finishFirst();
     });
 
