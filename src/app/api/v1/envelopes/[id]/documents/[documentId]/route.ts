@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { uploadedOriginalDisposition } from '@/lib/documents/original-download';
 import { prisma } from '@/lib/prisma';
 import { guardApiRequest, notFoundJson } from '@/lib/api/guard';
 import { resolveApiActor } from '@/lib/api/auth';
@@ -92,15 +93,18 @@ async function respond(req: NextRequest, { params }: RouteContext, head: boolean
     throw err;
   }
 
+  const variant = req.nextUrl.searchParams.get('original') === '1' ? 'original' : 'canonical';
   const ext = MIME_EXT[item.documentFile.mimeType] ?? '';
   const headers = {
     'content-type': item.documentFile.mimeType,
-    'content-disposition': `attachment; filename="${escapeFilename(item.title)}${ext}"`,
+    // The upload is named as such, never as the copy that is signed (documents/original-download.ts).
+    'content-disposition': variant === 'original'
+      ? uploadedOriginalDisposition(item.title)
+      : `attachment; filename="${escapeFilename(item.title)}${ext}"`,
     'cache-control': 'private, no-cache, no-store, must-revalidate',
   };
   if (head) return storedPdfHeadResponse(headers);
 
-  const variant = req.nextUrl.searchParams.get('original') === '1' ? 'original' : 'canonical';
   const reader = { key: `api:${guard.auth.token.id}`, limited: true, signal: req.signal };
   const refusal = (refused: DocumentRefusal) =>
     NextResponse.json(

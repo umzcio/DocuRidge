@@ -123,7 +123,11 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
       envelopeId: 'e1', type: 'envelope.downloaded', actorUserId: 'u1', data: { itemId: 'item1', variant: 'canonical' },
     });
 
-    const orig = Buffer.from(await (await get('?original=1')).arrayBuffer());
+    const originalResponse = await get('?original=1');
+    // Named as the upload, never as the copy that is signed.
+    expect(res.headers.get('content-disposition')).toBe('attachment; filename="Doc.pdf"');
+    expect(originalResponse.headers.get('content-disposition')).toBe('attachment; filename="Doc-uploaded-original-not-signed.pdf"');
+    const orig = Buffer.from(await originalResponse.arrayBuffer());
     expect(sha256(orig)).toBe(row.sha256);
     expect(state.audit).toHaveLength(2);
     expect(state.audit[1]).toMatchObject({
@@ -197,7 +201,9 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
       for (const res of responses) {
         expect(res.status).toBe(200);
         expect(res.headers.get('content-type')).toBe('application/pdf');
-        expect(res.headers.get('content-disposition')).toBe('attachment; filename="Doc.pdf"');
+        expect(res.headers.get('content-disposition')).toBe(
+          query ? 'attachment; filename="Doc-uploaded-original-not-signed.pdf"' : 'attachment; filename="Doc.pdf"',
+        );
         expect(res.body).toBeNull();
       }
       expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 });
