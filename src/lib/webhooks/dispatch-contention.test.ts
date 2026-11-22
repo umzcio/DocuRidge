@@ -1008,6 +1008,55 @@ describe('SECURITY: resolver latency and a single slow answer are not held again
   });
 });
 
+describe('SECURITY: no org with queued work waits for ever behind orgs of better standing', () => {
+  const ATTACKER_ANSWER_MS = 900;
+  const STRUCK_SUBS = 3;
+
+  /** Org `struck` with three overruns on record (each of its receivers overran once, so all are still in the quick lane). */
+  async function struckOrg() {
+    behaviour = () => ({ answer: 1500 });
+    await timeToDeliver(eventFor('struck', 0));
+    expect(_webhookOrgState('struck').overruns).toBeGreaterThanOrEqual(WEBHOOK_STRUCK_AT);
+    for (let s = 0; s < STRUCK_SUBS; s++) expect(_webhookSubscriptionState(`struck_sub_${s}`).lane).toBe('quick');
+  }
+
+  /** `prefix0..` orgs with one overrun each, full queues and ten receivers answering inside the quick lane's second. */
+  async function attackers(prefix: string, count: number) {
+    behaviour = (org, sub) => (org.startsWith(prefix) && sub === 0 ? { answer: 1500 } : { answer: 30 });
+    for (let o = 0; o < count; o++) await timeToDeliver(eventFor(`${prefix}${o}`, 0));
+    for (let o = 0; o < count; o++) expect(_webhookOrgState(`${prefix}${o}`).overruns).toBe(1);
+    behaviour = (org) => (org.startsWith(prefix) ? { answer: ATTACKER_ANSWER_MS } : { answer: 30 });
+    for (let o = 0; o < count; o++) {
+      for (let i = 1; i < WEBHOOK_ORG_QUEUE_EVENTS; i++) dispatchWebhooks(eventFor(`${prefix}${o}`, i));
+    }
+    // Under way: every slot they may have is taken, and they have hundreds of events still to go.
+    await advance(3 * ATTACKER_ANSWER_MS);
+  }
+
+  it.each([1, 2])(
+    'with %i org(s) at a count of 1 keeping the reserved slots busy, a struck org\'s event is loaded and delivered within a bounded number of turns (was: not while they had work)',
+    async (count) => {
+      orgsHold(10, { struck: STRUCK_SUBS });
+      await struckOrg();
+      await attackers('busy', count);
+      const before = requests.length;
+
+      const took = await timeToDeliver(eventFor('struck', 1));
+      // One load and three deliveries. Each is started within `count` turns of the
+      // longest-waiting rule, which comes every other start: so at most
+      // (2 x count + 1) starts of the busy orgs each, every one ending within its answer.
+      const tasks = 1 + STRUCK_SUBS;
+      const turns = tasks * (2 * count + 1);
+      expect(requests.length - before - STRUCK_SUBS).toBeLessThanOrEqual(turns);
+      expect(took).toBeLessThanOrEqual(turns * ATTACKER_ANSWER_MS);
+      expect(historyOf('struck_').slice(-STRUCK_SUBS)).toEqual(Array.from({ length: STRUCK_SUBS }, () => 200));
+      // The busy orgs still have most of their queues: this was not just waiting for them to finish.
+      for (let o = 0; o < count; o++) expect(_webhookOrgState(`busy${o}`).held).toBeGreaterThan(WEBHOOK_ORG_QUEUE_EVENTS / 2);
+      expect(_webhookOrgState('struck').overruns).toBeGreaterThanOrEqual(WEBHOOK_STRUCK_AT);
+    },
+  );
+});
+
 // ─── 4. An org's own slow receiver, and the gated system resolver ───────
 
 describe('an org\'s slow subscription', () => {

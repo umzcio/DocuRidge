@@ -46,7 +46,9 @@
  *     whatever their number.
  *   - ORDER. In the quick lane an org with no recent overrun is served
  *     before any org with one, and orgs with several ("struck") are held to
- *     a few reserved slots. Within the same standing, and in the slow lane,
+ *     a few reserved slots. Among orgs with overruns, fewer go first, but
+ *     every other start goes to the one that has waited longest, so none is
+ *     starved by another with fewer. Within the same standing, and in the slow lane,
  *     a free slot goes to the org that has used the least lane time
  *     (start-time fair queuing: an org that was idle starts level with the
  *     others, it banks no credit).
@@ -290,6 +292,12 @@ function before(a: Waiting, b: Waiting): boolean {
   return a.served < b.served;
 }
 
+/** The other order for orgs that have overrun: least recently served first, whatever the count. */
+function waitedLonger(a: Waiting, b: Waiting): boolean {
+  if (a.served !== b.served) return a.served < b.served;
+  return a.tag < b.tag;
+}
+
 /**
  * A binary heap of waiting orgs. With thousands of orgs holding work, the
  * next one to serve is found in logarithmic time, not by walking them all
@@ -298,6 +306,7 @@ function before(a: Waiting, b: Waiting): boolean {
  */
 class WaitingHeap {
   private items: Waiting[] = [];
+  constructor(private readonly before: (a: Waiting, b: Waiting) => boolean) {}
   get size(): number {
     return this.items.length;
   }
@@ -310,7 +319,7 @@ class WaitingHeap {
     items.push(entry);
     while (i > 0) {
       const parent = (i - 1) >> 1;
-      if (!before(entry, items[parent]!)) break;
+      if (!this.before(entry, items[parent]!)) break;
       items[i] = items[parent]!;
       i = parent;
     }
@@ -325,8 +334,8 @@ class WaitingHeap {
       for (;;) {
         let child = 2 * i + 1;
         if (child >= items.length) break;
-        if (child + 1 < items.length && before(items[child + 1]!, items[child]!)) child++;
-        if (!before(items[child]!, last)) break;
+        if (child + 1 < items.length && this.before(items[child + 1]!, items[child]!)) child++;
+        if (!this.before(items[child]!, last)) break;
         items[i] = items[child]!;
         i = child;
       }
@@ -345,8 +354,14 @@ interface DispatchState {
   lanes: Record<Lane, { active: number; vtime: number }>;
   /** Quick-lane slots held by tasks of orgs that had overrun lately when they started. */
   overrunActive: number;
-  /** Orgs ready to start something: the quick lane's in good standing and the rest, and the slow lane's. */
-  waiting: { good: WaitingHeap; overrun: WaitingHeap; slow: WaitingHeap };
+  /**
+   * Orgs ready to start something: the quick lane's in good standing and the
+   * rest, and the slow lane's. The rest are filed twice, by standing
+   * (`overrun`) and by how long they have waited (`overrunAged`), and the
+   * two take turns (`agedTurn`; see `pump`).
+   */
+  waiting: { good: WaitingHeap; overrun: WaitingHeap; overrunAged: WaitingHeap; slow: WaitingHeap };
+  agedTurn: boolean;
   held: number;
   heldBytes: number;
   floorHeld: number;
@@ -377,12 +392,18 @@ interface DispatchState {
 // Shared through globalThis for the reason given in `pdf-worker/runner.ts`:
 // a production build can hold several instances of this module, and these
 // are limits for the process.
-const STATE = Symbol.for('docuridge.webhooks.dispatch.v5');
+const STATE = Symbol.for('docuridge.webhooks.dispatch.v6');
 const state: DispatchState = ((globalThis as Record<symbol, unknown>)[STATE] ??= {
   orgs: new Map(),
   lanes: { quick: { active: 0, vtime: 0 }, slow: { active: 0, vtime: 0 } },
   overrunActive: 0,
-  waiting: { good: new WaitingHeap(), overrun: new WaitingHeap(), slow: new WaitingHeap() },
+  waiting: {
+    good: new WaitingHeap(before),
+    overrun: new WaitingHeap(before),
+    overrunAged: new WaitingHeap(waitedLonger),
+    slow: new WaitingHeap(before),
+  },
+  agedTurn: false,
   held: 0,
   heldBytes: 0,
   floorHeld: 0,
@@ -945,14 +966,17 @@ function reconsider(org: OrgQueue): void {
     waiting.overruns = overruns;
     waiting.version++;
     const clock = state.lanes[lane].vtime;
-    heapFor(lane, overruns).push({
+    const entry: Waiting = {
       org,
       lane,
       overruns,
       tag: Math.min(Math.max(org.standing.tag[lane], clock), clock + WEBHOOK_TAG_LEAD_MAX_S),
       served: org.standing.lastServed,
       version: waiting.version,
-    });
+    };
+    heapFor(lane, overruns).push(entry);
+    // The same entry: whichever heap it is started from, the other's copy is stale from then on.
+    if (lane === 'quick' && overruns > 0) state.waiting.overrunAged.push(entry);
   }
   if (isIdle(org)) state.orgs.delete(org.id);
 }
@@ -981,24 +1005,42 @@ function top(heap: WaitingHeap): Waiting | null {
 function pump(): void {
   while (state.lanes.quick.active < WEBHOOK_QUICK_CONCURRENCY) {
     const good = top(state.waiting.good);
-    const other = top(state.waiting.overrun);
-    // Orgs that have overrun lately (fewest overruns first) are sure of
-    // a few slots, so they are slowed and never starved; a struck org
-    // gets no other. Every further slot goes to an org in good standing
-    // if one is waiting. If none is, an org that has overrun but is not
-    // struck may take one, up to a fixed number for all such orgs
-    // together: the rest stay free, so an org in good standing never
-    // finds the lane full of orgs that are not.
+    // Among orgs that have overrun lately, every other start goes to the
+    // one that has waited longest, whatever its count, and the others to
+    // the one with the fewest overruns. By count alone an org with a lower
+    // count and work always ready (it is filed again the moment one of its
+    // tasks ends) would have every reserved slot for as long as it liked,
+    // and orgs with a higher count none. This way, with n such orgs
+    // waiting, each is started within about 2n of their starts. The heap
+    // started from is the last one `top` looked at, since the two share
+    // their entries.
+    const aged = state.agedTurn ? top(state.waiting.overrunAged) : null;
+    const heap = aged ? state.waiting.overrunAged : state.waiting.overrun;
+    const other = aged ?? top(state.waiting.overrun);
+    // Orgs that have overrun lately are sure of a few slots, so they are
+    // slowed and never starved; a struck org gets no other. Every further
+    // slot goes to an org in good standing if one is waiting. If none is,
+    // an org that has overrun but is not struck may take one, up to a
+    // fixed number for all such orgs together: the rest stay free, so an
+    // org in good standing never finds the lane full of orgs that are not.
+    // (On the longest-waiting turn with a struck org's due, that turn
+    // waits for a reserved slot rather than go to anyone else.)
     const struck = other !== null && other.overruns >= WEBHOOK_STRUCK_AT;
-    if (other && state.overrunActive < WEBHOOK_STRUCK_QUICK_SLOTS) start(state.waiting.overrun);
+    if (other && state.overrunActive < WEBHOOK_STRUCK_QUICK_SLOTS) startOverrun(heap);
     else if (good) start(state.waiting.good);
-    else if (other && !struck && state.overrunActive < WEBHOOK_OVERRUN_QUICK_SLOTS) start(state.waiting.overrun);
+    else if (other && !struck && state.overrunActive < WEBHOOK_OVERRUN_QUICK_SLOTS) startOverrun(heap);
     else break;
   }
   while (state.lanes.slow.active < WEBHOOK_SLOW_CONCURRENCY && top(state.waiting.slow)) start(state.waiting.slow);
   if (state.lanes.quick.active === 0 && state.lanes.slow.active === 0 && state.orgs.size === 0) {
     for (const wake of state.idleWaiters.splice(0)) wake();
   }
+}
+
+/** `start` for an org that has overrun lately, and the turn passes to the other order. */
+function startOverrun(heap: WaitingHeap): void {
+  start(heap);
+  state.agedTurn = !state.agedTurn;
 }
 
 /** Start the task of the org at the top of `heap` (which `top` has just vouched for). */
@@ -1593,6 +1635,7 @@ export function _resetWebhookHealth(): void {
   state.standing.clear();
   state.lanes.quick.vtime = 0;
   state.lanes.slow.vtime = 0;
+  state.agedTurn = false;
   state.turnedAway.clear();
   state.turnedAwayUncounted = 0;
   if (state.turnedAwayTimer) clearTimeout(state.turnedAwayTimer);

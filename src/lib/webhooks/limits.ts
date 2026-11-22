@@ -91,10 +91,16 @@ export const WEBHOOK_REQUICK_AFTER_MAX = 64;
  * `WEBHOOK_ORG_OVERRUN_DECAY_MS` and is capped at `WEBHOOK_ORG_OVERRUNS_MAX`:
  *
  *   - 0: good standing. Served before every org with a higher count.
- *   - 1 to `WEBHOOK_STRUCK_AT - 1`: served before any struck org. One or
+ *   - 1 to `WEBHOOK_STRUCK_AT - 1`: served before struck orgs. One or
  *     two slow answers cost a good org its place ahead of the orgs in good
  *     standing for a few minutes and nothing else.
  *   - `WEBHOOK_STRUCK_AT` or more: "struck".
+ *
+ * Among orgs with a count above 0 the lower count goes first on every
+ * other start, and the org that has waited longest (least recently served)
+ * on the rest, so an org with a lower count and work always ready cannot
+ * keep the others out: with n of them waiting, each is started within
+ * about 2n of their starts.
  *
  * All orgs with a count above 0 are sure of `WEBHOOK_STRUCK_QUICK_SLOTS`
  * of the lane's slots between them (slowed, never starved) and together
