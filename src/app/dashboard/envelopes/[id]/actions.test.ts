@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   voidEnvelope: vi.fn(),
   sendReminderToNextSigner: vi.fn(),
   retryEnvelopeSealing: vi.fn(),
+  expireEnvelope: vi.fn(),
   rateLimit: { allowed: true, retryAfterSeconds: 60 },
   rateLimitKeys: [] as string[],
   shareCreate: vi.fn(),
@@ -55,6 +56,7 @@ vi.mock('@/lib/envelopes/lifecycle', () => ({
   rebindRecipient: mocks.rebindRecipient,
   removePendingRecipient: mocks.removePendingRecipient,
   retryEnvelopeSealing: mocks.retryEnvelopeSealing,
+  expireEnvelope: mocks.expireEnvelope,
 }));
 vi.mock('@/lib/ratelimit', () => ({
   checkRateLimit: async (key: string, action: string) => {
@@ -214,6 +216,44 @@ describe('correctEnvelopeAction — ownership', () => {
       const result = await correctEnvelopeAction({ ok: false }, correctionForm(operation));
       expect(result).toMatchObject({ ok: true, corrected: true });
     });
+  });
+});
+
+// A correction that issues a signing link says what the invite did, and an
+// envelope past its deadline (not yet swept to EXPIRED) gets no new recipient:
+// the pin would refuse the link, and the sender must not be told it was sent.
+describe('correctEnvelopeAction — the invite a correction sends', () => {
+  const sent = { pinned: true, jti: 'j', previousJti: undefined, mail: 'accepted', recorded: true };
+
+  it.each([
+    ['delivered', sent, 'Added Mallory and sent the signing invite.'],
+    ['refused by the mail backend', { ...sent, mail: 'refused' }, 'Added Mallory, but the invitation email was not delivered. Use Send reminder to try again.'],
+    ['not pinned: the document closed meanwhile', { ...sent, pinned: false, jti: null, mail: 'none', recorded: false },
+      'Added Mallory, but no invitation was sent: the document stopped awaiting signature in the meantime.'],
+  ])('addRecipient, invite %s', async (_label, outcome, message) => {
+    mocks.dispatchSigningInvite.mockResolvedValue(outcome);
+    const result = await correctEnvelopeAction({ ok: false }, correctionForm('addRecipient'));
+    expect(result).toMatchObject({ ok: true, corrected: true, messageText: message });
+  });
+
+  it('replaceRecipient reports the invite the same way', async () => {
+    mocks.rebindRecipient.mockResolvedValue({ ...sent, mail: 'threw' });
+    const result = await correctEnvelopeAction({ ok: false }, correctionForm('replaceRecipient'));
+    expect(result.messageText).toBe(
+      'Replaced ada@example.com with mallory@example.com, but the invitation email was not delivered. Use Send reminder to try again.',
+    );
+    mocks.rebindRecipient.mockResolvedValue(sent);
+    expect((await correctEnvelopeAction({ ok: false }, correctionForm('replaceRecipient'))).messageText).toBe(
+      'Replaced ada@example.com with mallory@example.com and sent the signing invite.',
+    );
+  });
+
+  it.each(['addRecipient', 'replaceRecipient'])('%s on an envelope past its deadline: expired first, nothing written, nothing mailed', async (operation) => {
+    mocks.envelopeFindFirst.mockResolvedValue({ ...inFlightEnvelope(), expiresAt: new Date(Date.now() - 60_000) });
+    const result = await correctEnvelopeAction({ ok: false }, correctionForm(operation));
+    expect(result).toEqual({ ok: false, error: 'This envelope has expired, so its recipients can no longer be changed.' });
+    expect(mocks.expireEnvelope).toHaveBeenCalledWith('env_1');
+    expectNoSideEffects();
   });
 });
 

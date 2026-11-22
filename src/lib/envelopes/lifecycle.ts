@@ -443,7 +443,7 @@ export async function dispatchSigningInvite(
   args: DispatchArgs,
   expectedTokenJti?: string | null,
   audit?: InviteAudit,
-): Promise<void> {
+): Promise<InviteOutcome> {
   const minted = await mintSigningToken({
     envelopeId: args.envelopeId,
     recipientId: args.recipientId,
@@ -458,11 +458,11 @@ export async function dispatchSigningInvite(
   if (!pinned) {
     log.warn(
       { envelopeId: args.envelopeId, recipientId: args.recipientId },
-      'recipient changed before its invite was pinned; invite not sent',
+      'recipient or envelope changed before its invite was pinned; invite not sent',
     );
-    return;
+    return { pinned: false, jti: null, previousJti: expectedTokenJti, mail: 'none', recorded: false };
   }
-  await deliverSigningInvite(args, minted, audit);
+  return { ...(await deliverSigningInvite(args, minted, audit)), previousJti: expectedTokenJti };
 }
 
 export interface InviteAudit {
@@ -471,51 +471,86 @@ export interface InviteAudit {
 }
 
 /**
- * Pin a freshly minted signing token on a recipient, compare-and-set: the
- * write only applies while the row is still pending on this envelope, still
- * addressed to `expect.email` (the person the caller is about to hand the
- * link to) and, unless `expect.tokenJti` is undefined, still holds the jti
- * the caller read. Returns false, having written nothing, when a concurrent
- * sign, decline, reassignment, correction or re-pin won, so a stale caller
- * can neither undo a newer pin nor hand out a live link to someone else's row.
+ * Exactly what one invite did, so that a caller never has to guess it from
+ * the recipient row afterwards (which another request may have changed).
+ */
+export interface InviteOutcome {
+  /** This call replaced the recipient's link. False: the row or the envelope had changed, and nothing was written or mailed. */
+  pinned: boolean;
+  /** The jti this call pinned; null when it pinned nothing. */
+  jti: string | null;
+  /** The jti the pin was conditional on, and so replaced. Undefined when the caller did not name one. */
+  previousJti: string | null | undefined;
+  /** What the mail backend did with the invite: took it, refused it, or failed; 'none' when no mail was attempted. */
+  mail: 'accepted' | 'refused' | 'threw' | 'none';
+  /** The mail's `email.sent` / `email.failed` event is in the audit chain. */
+  recorded: boolean;
+}
+
+/** An envelope a signing link may be issued on: awaiting signature and not past its deadline. */
+export function openEnvelopeFilter(now: Date = new Date()): Prisma.EnvelopeWhereInput {
+  return { status: { in: ['SENT', 'IN_PROGRESS'] }, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] };
+}
+
+/**
+ * The one statement that puts a signing link on a recipient row, for every
+ * path that issues one: the invite at send and advance, a reminder, a resend,
+ * a correction's invite, a replacement or reassignment (`rebindRecipient`),
+ * the in-app "Sign now" link. Compare-and-set: the write only applies while
+ * the row is still pending on this envelope, still addressed to
+ * `expect.email` (the person the caller is about to hand the link to) and,
+ * unless `expect.tokenJti` is undefined, still holds the jti the caller read.
+ * Returns false, having written nothing, when a concurrent sign, decline,
+ * reassignment, correction or re-pin won, so a stale caller can neither undo
+ * a newer pin nor hand out a live link to someone else's row.
  *
  * The same statement requires the envelope to be open: awaiting signature
  * and not past its deadline. Voiding, a decline by another signer and expiry
  * close the envelope without touching its other recipient rows, which stay
- * NOT_SIGNED; without this, a reminder, an advance, a correction's invite or
- * a resend that was already under way would still pin a link and mail
- * "please sign" for a document that had just been closed.
+ * NOT_SIGNED; without this, a path that was already under way would still
+ * pin a link, and mail "please sign", for a document that had just been
+ * closed. Inside a transaction (`client`) the condition is evaluated in the
+ * serialised section, after any void or decline that committed before it.
+ *
+ * `minted: null` clears the link (a replacement that sends no invite).
  */
-async function pinSigningToken(args: {
+export async function pinSigningToken(args: {
+  client?: Prisma.TransactionClient;
   envelopeId: string;
   recipientId: string;
   expect: { email: string; tokenJti?: string | null };
-  minted: MintedSigningToken;
+  minted: Pick<MintedSigningToken, 'jti' | 'expiresAt'> | null;
   data?: Prisma.RecipientUpdateManyMutationInput;
 }): Promise<boolean> {
-  const { count } = await prisma.recipient.updateMany({
+  const { count } = await (args.client ?? prisma).recipient.updateMany({
     where: {
       id: args.recipientId,
       envelopeId: args.envelopeId,
       signingStatus: 'NOT_SIGNED',
       email: args.expect.email,
       ...(args.expect.tokenJti !== undefined ? { tokenJti: args.expect.tokenJti } : {}),
-      envelope: {
-        status: { in: ['SENT', 'IN_PROGRESS'] },
-        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
-      },
+      envelope: openEnvelopeFilter(),
     },
     data: {
       ...args.data,
-      tokenJti: args.minted.jti,
-      currentTokenExpiresAt: args.minted.expiresAt,
+      tokenJti: args.minted?.jti ?? null,
+      currentTokenExpiresAt: args.minted?.expiresAt ?? null,
     },
   });
   return count > 0;
 }
 
-/** Mail an invite for a token that is already pinned on the recipient. */
-async function deliverSigningInvite(args: DispatchArgs, minted: MintedSigningToken, audit?: InviteAudit) {
+/**
+ * Mail an invite for a token that is already pinned on the recipient, and
+ * say what happened. Never throws: once the mail backend has the message the
+ * link is out, and a failure to note that on the row or in the chain must
+ * not look like a failed mail to the caller.
+ */
+async function deliverSigningInvite(
+  args: DispatchArgs,
+  minted: MintedSigningToken,
+  audit?: InviteAudit,
+): Promise<Omit<InviteOutcome, 'previousJti'>> {
   const env = getEnv();
   const url = `${env.PUBLIC_URL}/sign/${encodeURIComponent(minted.token)}`;
   const tmpl = envelopeSentTemplate({
@@ -529,34 +564,59 @@ async function deliverSigningInvite(args: DispatchArgs, minted: MintedSigningTok
     brandColor: args.brandColor ?? undefined,
   });
   const subject = args.emailSubjectOverride?.trim() || tmpl.subject;
-  const result = await sendMail({
-    to: args.recipientEmail,
-    subject,
-    text: tmpl.text,
-    html: tmpl.html,
-    orgId: args.orgId,
-    envelopeId: args.envelopeId,
-    recipientId: args.recipientId,
-  });
+  let result: Awaited<ReturnType<typeof sendMail>> | null = null;
+  try {
+    result = await sendMail({
+      to: args.recipientEmail,
+      subject,
+      text: tmpl.text,
+      html: tmpl.html,
+      orgId: args.orgId,
+      envelopeId: args.envelopeId,
+      recipientId: args.recipientId,
+    });
+  } catch (err) {
+    log.error(
+      { envelopeId: args.envelopeId, recipientId: args.recipientId, err: err instanceof Error ? err.message : String(err) },
+      'signing invite could not be handed to the mail backend',
+    );
+  }
+  const delivered = result?.delivered === true;
 
   // The signing link must be pinned before dispatch, but SENT describes the
   // mail result. Keep failed delivery on the existing envelope so retrying
   // from its detail page cannot create another envelope or duplicate invites.
-  await prisma.recipient.update({
-    where: { id: args.recipientId },
-    data: result.delivered
-      ? { sendStatus: 'SENT', sentAt: new Date() }
-      : { sendStatus: 'FAILED' },
-  });
+  // Only while the row still holds this link: a newer pin's status is not ours to set.
+  try {
+    await prisma.recipient.updateMany({
+      where: { id: args.recipientId, tokenJti: minted.jti },
+      data: delivered ? { sendStatus: 'SENT', sentAt: new Date() } : { sendStatus: 'FAILED' },
+    });
+  } catch (err) {
+    log.error(
+      { envelopeId: args.envelopeId, recipientId: args.recipientId, err: err instanceof Error ? err.message : String(err) },
+      'signing invite mailed, but its send status could not be saved',
+    );
+  }
 
-  await recordEnvelopeEvent({
-    envelopeId: args.envelopeId,
-    type: result.delivered ? 'email.sent' : 'email.failed',
-    ...(audit ? { actorUserId: audit.actorUserId } : {}),
-    actorRecipientId: args.recipientId,
-    actorEmail: args.recipientEmail,
-    data: { ...audit?.data, messageId: result.messageId, refusedByAllowlist: result.refusedByAllowlist },
-  });
+  let recorded = false;
+  try {
+    await recordEnvelopeEvent({
+      envelopeId: args.envelopeId,
+      type: delivered ? 'email.sent' : 'email.failed',
+      ...(audit ? { actorUserId: audit.actorUserId } : {}),
+      actorRecipientId: args.recipientId,
+      actorEmail: args.recipientEmail,
+      data: { ...audit?.data, messageId: result?.messageId, refusedByAllowlist: result?.refusedByAllowlist },
+    });
+    recorded = true;
+  } catch (err) {
+    log.error(
+      { envelopeId: args.envelopeId, recipientId: args.recipientId, delivered, err: err instanceof Error ? err.message : String(err) },
+      'signing invite mail could not be recorded in the audit chain',
+    );
+  }
+  return { pinned: true, jti: minted.jti, mail: delivered ? 'accepted' : result ? 'refused' : 'threw', recorded };
 }
 
 /**
@@ -1814,6 +1874,13 @@ async function advanceOrComplete(
   // pending yet not complete means a recipient declined: nothing to route.)
   if (env.routingMode === 'SEQUENTIAL' && remaining.length > 0) {
     const nextRecipient = remaining[0]!;
+    // The pin below refuses a closed envelope; do not record an advance that
+    // hands nobody a link. (A deadline that passed during this signing.)
+    const stillOpen = await prisma.envelope.findFirst({ where: { id: env.id, ...openEnvelopeFilter() }, select: { id: true } });
+    if (!stillOpen) {
+      if (isPastDeadline(env.expiresAt)) await expireEnvelope(env.id);
+      return { envelopeStatus: 'IN_PROGRESS' };
+    }
     await recordEnvelopeEvent({
       envelopeId: env.id,
       type: 'envelope.advanced',
@@ -2480,7 +2547,8 @@ export async function mintFreshTokenForRecipient(args: {
  * caller acts through a signing link, still pinned to that link's
  * `from.tokenJti`; otherwise a concurrent sign, decline, reassignment,
  * removal or re-pin won, and this throws `RecipientChangedError` with nothing
- * written and no invite sent.
+ * written and no invite sent. The same when the envelope is no longer open
+ * (see `pinSigningToken`). Returns what the invite did; null when none follows.
  */
 export async function rebindRecipient(args: {
   recipientId: string;
@@ -2489,7 +2557,7 @@ export async function rebindRecipient(args: {
   data?: Prisma.RecipientUpdateManyMutationInput;
   event: RecordEnvelopeEventArgs;
   invite: Omit<DispatchArgs, 'recipientId' | 'recipientEmail' | 'recipientName'> | null;
-}): Promise<void> {
+}): Promise<InviteOutcome | null> {
   const minted = args.invite
     ? await mintSigningToken({
         envelopeId: args.invite.envelopeId,
@@ -2498,14 +2566,15 @@ export async function rebindRecipient(args: {
       })
     : null;
   await commitWithEnvelopeEvents(args.event.envelopeId, async (tx, record) => {
-    const { count } = await tx.recipient.updateMany({
-      where: {
-        id: args.recipientId,
-        envelopeId: args.event.envelopeId,
-        signingStatus: 'NOT_SIGNED',
-        email: args.from.email,
-        ...(args.from.tokenJti !== undefined ? { tokenJti: args.from.tokenJti } : {}),
-      },
+    // Through the one pin, inside the serialised section: a void, decline or
+    // expiry that committed before this is seen here, so a closed envelope
+    // gets no new holder, no link and no invite.
+    const pinned = await pinSigningToken({
+      client: tx,
+      envelopeId: args.event.envelopeId,
+      recipientId: args.recipientId,
+      expect: { email: args.from.email, tokenJti: args.from.tokenJti },
+      minted,
       data: {
         ...args.data,
         email: args.to.email,
@@ -2521,21 +2590,27 @@ export async function rebindRecipient(args: {
         accessCodeFailedAttempts: 0,
         accessCodeLockedUntil: null,
         accessCodeLockouts: 0,
-        tokenJti: minted?.jti ?? null,
-        currentTokenExpiresAt: minted?.expiresAt ?? null,
       },
     });
-    if (count === 0) throw new RecipientChangedError(RECIPIENT_CHANGED_MESSAGE);
+    if (!pinned) {
+      const open = await tx.envelope.findFirst({
+        where: { id: args.event.envelopeId, ...openEnvelopeFilter() },
+        select: { id: true },
+      });
+      throw new RecipientChangedError(open ? RECIPIENT_CHANGED_MESSAGE : ENVELOPE_CLOSED_MESSAGE);
+    }
     await record(args.event);
   });
-  if (args.invite && minted) {
-    await deliverSigningInvite({
+  if (!args.invite || !minted) return null;
+  return {
+    ...(await deliverSigningInvite({
       ...args.invite,
       recipientId: args.recipientId,
       recipientEmail: args.to.email,
       recipientName: args.to.name,
-    }, minted);
-  }
+    }, minted)),
+    previousJti: args.from.tokenJti,
+  };
 }
 
 /**

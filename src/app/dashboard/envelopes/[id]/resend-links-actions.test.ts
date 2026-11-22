@@ -32,7 +32,7 @@ function submit(envelopeId = 'env_1') {
   return resendLinksAction({ ok: false }, data);
 }
 
-const none = { sent: [], failed: [], recentlyMailed: [], changed: [], notRecordable: [], inProgress: [], notReached: [] };
+const none = { sent: [], failed: [], sentUnrecorded: [], recentlyMailed: [], changed: [], notRecordable: [], inProgress: [], notReached: [] };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -76,6 +76,13 @@ describe('resendLinksAction', () => {
     expect(result.ok).toBe(false);
     expect(result.error).toContain('The email to A, B was not delivered. No new link reached them');
     expect(result.error).not.toMatch(/already received/);
+  });
+
+  it('says a delivered mail was delivered even when it could not be recorded', async () => {
+    mocks.resend.mockResolvedValue({ ...none, sentUnrecorded: ['A'] });
+    const result = await submit();
+    expect(result.error ?? result.messageText).toContain('A new signing link was also delivered to A');
+    expect(result.error ?? result.messageText).not.toMatch(/not delivered/);
   });
 
   it("tells the sender what still works when the day's resends are used up", async () => {

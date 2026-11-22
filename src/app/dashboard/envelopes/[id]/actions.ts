@@ -12,6 +12,8 @@ import {
   rebindRecipient,
   removePendingRecipient,
   retryEnvelopeSealing,
+  expireEnvelope,
+  type InviteOutcome,
 } from '@/lib/envelopes/lifecycle';
 import { createDraft, addEnvelopeFile, addRecipient, addField } from '@/lib/envelopes/service';
 import { DOCUMENT_WORK_BUSY_MESSAGE, beginDocumentWork } from '@/lib/envelopes/document-work';
@@ -73,6 +75,17 @@ export async function voidEnvelopeAction(
     return { ok: false, error: message };
   }
   redirect(`/dashboard/envelopes/${parsed.data.envelopeId}`);
+}
+
+/**
+ * How a correction's success message ends: what the invite to the new
+ * recipient actually did. "Sent" is said only when the mail backend took it.
+ */
+function inviteSentence(invite: InviteOutcome | null): string {
+  if (!invite) return '.';
+  if (!invite.pinned) return ', but no invitation was sent: the document stopped awaiting signature in the meantime.';
+  if (invite.mail === 'accepted') return ' and sent the signing invite.';
+  return ', but the invitation email was not delivered. Use Send reminder to try again.';
 }
 
 export interface ReminderActionState {
@@ -805,6 +818,16 @@ export async function correctEnvelopeAction(
         : { ok: true, corrected: false, messageText: 'No changes to save.' };
     }
 
+    // Adding or replacing a recipient issues a signing link. An envelope past
+    // its deadline cannot have one (the pin refuses), so it is expired here,
+    // before anything is written, instead of gaining a recipient nobody mails.
+    if ((input.operation === 'addRecipient' || input.operation === 'replaceRecipient')
+        && env.expiresAt && env.expiresAt.getTime() <= Date.now()) {
+      await expireEnvelope(env.id);
+      revalidatePath(`/dashboard/envelopes/${env.id}`);
+      return { ok: false, error: 'This envelope has expired, so its recipients can no longer be changed.' };
+    }
+
     if (input.operation === 'addRecipient') {
       const maxOrder = env.recipients.reduce((m, r) => Math.max(m, r.signingOrder), 0);
       const recipient = await commitWithEnvelopeEvents(env.id, async (tx, record) => {
@@ -836,19 +859,19 @@ export async function correctEnvelopeAction(
       });
       // CC / VIEWER roles hold no signing turn — they're notified at
       // completion instead of getting an invite now.
-      if (isActionableRole(recipient.recipientRole)) {
-        await dispatchSigningInvite({
-          ...inviteArgs,
-          recipientId: recipient.id,
-          recipientEmail: recipient.email,
-          recipientName: recipient.name,
-        });
-      }
+      const invite = isActionableRole(recipient.recipientRole)
+        ? await dispatchSigningInvite({
+            ...inviteArgs,
+            recipientId: recipient.id,
+            recipientEmail: recipient.email,
+            recipientName: recipient.name,
+          })
+        : null;
       revalidatePath(`/dashboard/envelopes/${env.id}`);
       return {
         ok: true,
         corrected: true,
-        messageText: `Added ${recipient.name} and sent the signing invite.`,
+        messageText: `Added ${recipient.name}${inviteSentence(invite)}`,
       };
     }
 
@@ -861,7 +884,7 @@ export async function correctEnvelopeAction(
       const from = { name: recipient.name, email: recipient.email };
       const to = { name: input.name!, email: input.email!.toLowerCase() };
       // Non-actionable roles hold no signing link, so no invite follows.
-      await rebindRecipient({
+      const invite = await rebindRecipient({
         recipientId: recipient.id,
         from,
         to,
@@ -879,7 +902,7 @@ export async function correctEnvelopeAction(
       return {
         ok: true,
         corrected: true,
-        messageText: `Replaced ${from.email} with ${to.email}.`,
+        messageText: `Replaced ${from.email} with ${to.email}${inviteSentence(invite)}`,
       };
     }
 

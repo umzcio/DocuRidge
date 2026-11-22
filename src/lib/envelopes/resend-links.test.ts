@@ -35,6 +35,8 @@ const mocks = vi.hoisted(() => ({
   sendMail: vi.fn(),
   event: vi.fn(),
   minted: 0,
+  /** Runs inside the mint, which is after a recipient's claim and before its pin. */
+  onMint: null as null | ((recipientId: string) => void),
 }));
 
 type Where = Record<string, unknown>;
@@ -77,8 +79,15 @@ vi.mock('../prisma', () => ({
       },
       update: async ({ where, data }: { where: { id: string }; data: Partial<Row> }) =>
         Object.assign(mocks.rows.find((r) => r.id === where.id)!, data),
-      findUnique: async ({ where }: { where: { id: string } }) => mocks.rows.find((r) => r.id === where.id) ?? null,
-      findFirst: async ({ where }: { where: Where }) => mocks.rows.find((r) => rowMatches(r, where)) ?? null,
+      // Copies, as a database returns: a row read before a write does not change under the reader.
+      findUnique: async ({ where }: { where: { id: string } }) => {
+        const row = mocks.rows.find((r) => r.id === where.id);
+        return row ? { ...row } : null;
+      },
+      findFirst: async ({ where }: { where: Where }) => {
+        const row = mocks.rows.find((r) => rowMatches(r, where));
+        return row ? { ...row } : null;
+      },
     },
     user: { findUnique: async () => ({ name: 'Sam Sender' }) },
     organisation: { findUnique: async () => null },
@@ -100,6 +109,7 @@ vi.mock('../prisma', () => ({
 vi.mock('../signing/token', () => ({
   mintSigningToken: async ({ recipientId }: { recipientId: string }) => {
     mocks.minted++;
+    mocks.onMint?.(recipientId);
     return { token: `token-${recipientId}-${mocks.minted}`, jti: `jti-${recipientId}-${mocks.minted}`, expiresAt: new Date(Date.now() + 86_400_000) };
   },
 }));
@@ -149,7 +159,7 @@ function setEnvelope(routingMode: 'PARALLEL' | 'SEQUENTIAL', rows: Row[], over: 
   };
 }
 
-const empty: ResendLinksResult = { sent: [], failed: [], recentlyMailed: [], changed: [], notRecordable: [], inProgress: [], notReached: [] };
+const empty: ResendLinksResult = { sent: [], failed: [], sentUnrecorded: [], recentlyMailed: [], changed: [], notRecordable: [], inProgress: [], notReached: [] };
 const mailedTo = () => mocks.sendMail.mock.calls.map(([mail]) => mail.to as string);
 const delivered = { delivered: true, refusedByAllowlist: false, messageId: 'm' };
 
@@ -157,6 +167,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.useRealTimers();
   mocks.minted = 0;
+  mocks.onMint = null;
   mocks.chainSeq = 10;
   mocks.bulkToday = {};
   mocks.reservedUsed = {};
@@ -201,7 +212,14 @@ describe('resendSigningLinks', () => {
       actorUserId: 'u_owner',
       actorRecipientId: expect.stringMatching(/^r[12]$/),
       actorEmail: expect.stringMatching(/^signer[12]@example\.com$/),
-      data: { resend: true, resendId: expect.stringMatching(/^[A-Za-z0-9_-]{12}$/), bulkResend: true, messageId: 'm', refusedByAllowlist: false },
+      data: {
+        resend: true,
+        resendId: expect.stringMatching(/^[A-Za-z0-9_-]{12}$/),
+        resendStartedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT/),
+        bulkResend: true,
+        messageId: 'm',
+        refusedByAllowlist: false,
+      },
     });
     // One id for the run.
     expect(second.data.resendId).toBe(first.data.resendId);
@@ -461,6 +479,7 @@ describe('describeResend', () => {
     const text = describeResend({
       sent: ['Ann', 'Bo'],
       failed: ['Cy'],
+      sentUnrecorded: ['Jo'],
       recentlyMailed: ['Di'],
       changed: ['Ed'],
       notRecordable: ['Flo'],
@@ -472,7 +491,8 @@ describe('describeResend', () => {
     expect(text).toContain('The email to Gus is still being delivered.');
     expect(text).toContain('Hal, Ida: not mailed, because the mail server was not accepting mail. Their links are unchanged.');
     expect(text).toContain('Di: not mailed again, because an email with a signing link was sent to them in the last 10 minutes.');
-    expect(text).toContain('Ed: not mailed, because they signed, were replaced, or the document was closed in the meantime.');
+    expect(text).toContain('Ed: not mailed, because they signed, were replaced or opened the document themselves, or the document was closed, in the meantime.');
+    expect(text).toContain("A new signing link was also delivered to Jo, and their earlier links no longer work, but that email could not be written to this document's audit trail.");
     expect(text).toContain("Flo: not mailed, because this document's audit trail is full and cannot record another email to them. Their links are unchanged. If those links no longer work, void the document and send a new copy.");
     // Never the two claims that were false: that a failed signer "already
     // received a link", or that a link from before a rotation still works.
@@ -485,25 +505,158 @@ describe('describeResend', () => {
   });
 });
 
+// What a run does to a row is decided by what the invite itself reports and
+// by the row as it was at the claim, never by a snapshot from the start of
+// the run or by reading the row afterwards. Each case below changes the row
+// between the claim and the pin (the mint runs exactly there).
+describe('a row that changes under a run', () => {
+  it('A: replaced by a correction (or reassigned): the new person keeps their link, the old link stays dead, nobody is mailed by the run', async () => {
+    setEnvelope('PARALLEL', [recipient(1)]);
+    mocks.onMint = (id) => {
+      // rebindRecipient: new holder, their own fresh link, send state reset.
+      Object.assign(mocks.rows.find((r) => r.id === id)!, {
+        email: 'new@example.com', name: 'New Person', tokenJti: 'J3-rebind', sendStatus: 'NOT_SENT', sentAt: null, lastReminderSentAt: null,
+      });
+      mocks.onMint = null;
+    };
+    const result = await resendSigningLinks({ ctx: owner, envelopeId: 'env_1' });
+    expect(result).toEqual({ ...empty, changed: ['Signer 1'] });
+    expect(mocks.rows[0]).toMatchObject({ email: 'new@example.com', tokenJti: 'J3-rebind', sendStatus: 'NOT_SENT', lastReminderSentAt: null });
+    expect(mocks.sendMail).not.toHaveBeenCalled();
+    expect(mocks.event).not.toHaveBeenCalled();
+  });
+
+  it.each(['SENT', 'FAILED'])('B/C: "Sign now" re-pins the link (send status %s): not reported as sent, the live link is left alone, the cooldown is released', async (sendStatus) => {
+    setEnvelope('PARALLEL', [recipient(1, { sendStatus })]);
+    mocks.onMint = (id) => {
+      mocks.rows.find((r) => r.id === id)!.tokenJti = 'J3-signnow';
+      mocks.onMint = null;
+    };
+    const result = await resendSigningLinks({ ctx: owner, envelopeId: 'env_1' });
+    expect(result).toEqual({ ...empty, changed: ['Signer 1'] });
+    expect(mocks.rows[0]).toMatchObject({ tokenJti: 'J3-signnow', sendStatus, lastReminderSentAt: null });
+    expect(mocks.sendMail).not.toHaveBeenCalled();
+    expect(mocks.event).not.toHaveBeenCalled();
+  });
+
+  it('D: the mail is accepted and then its event cannot be written: the delivered link stays, and the sender is told it was delivered', async () => {
+    setEnvelope('PARALLEL', [recipient(1)]);
+    mocks.event.mockRejectedValueOnce(new Error('chain lock timeout'));
+    const result = await resendSigningLinks({ ctx: owner, envelopeId: 'env_1' });
+    expect(result).toEqual({ ...empty, sentUnrecorded: ['Signer 1'] });
+    const mailed = /token-r1-(\d+)/.exec(mocks.sendMail.mock.calls[0]![0].text)![1];
+    // The link in the mail is the one on the row.
+    expect(mocks.rows[0]).toMatchObject({ tokenJti: `jti-r1-${mailed}`, sendStatus: 'SENT' });
+    expect(describeResend(result)).toMatch(/A new signing link was also delivered to Signer 1/);
+  });
+
+  it('a mail that fails after the row changed hands does not put the old link back on it', async () => {
+    setEnvelope('PARALLEL', [recipient(1)]);
+    // The pin succeeds; while the mail is with the backend, a correction
+    // replaces the recipient; then the backend refuses the mail.
+    mocks.sendMail.mockImplementationOnce(async () => {
+      Object.assign(mocks.rows[0]!, { email: 'new@example.com', name: 'New Person', tokenJti: 'J3-rebind', lastReminderSentAt: null });
+      return { delivered: false, refusedByAllowlist: false };
+    });
+    const result = await resendSigningLinks({ ctx: owner, envelopeId: 'env_1' });
+    expect(result).toEqual({ ...empty, failed: ['Signer 1'] });
+    expect(mocks.rows[0]).toMatchObject({ email: 'new@example.com', tokenJti: 'J3-rebind', lastReminderSentAt: null });
+  });
+
+  it('works with the link the row holds at the claim, not the one the run read when it began', async () => {
+    setEnvelope('PARALLEL', [recipient(1)]);
+    // "Sign now" re-pins after the run has read the envelope and before the claim.
+    let calls = 0;
+    const clock = () => {
+      if (++calls === 2) mocks.rows[0]!.tokenJti = 'J3-signnow';
+      return new Date();
+    };
+    mocks.sendMail.mockResolvedValue({ delivered: false, refusedByAllowlist: false });
+    const result = await resendSigningLinks({ ctx: owner, envelopeId: 'env_1', now: clock });
+    expect(result).toEqual({ ...empty, failed: ['Signer 1'] });
+    // The failed mail's link is taken back, and what is put back is the link
+    // that was there at the claim, not the older one from the first read.
+    expect(mocks.rows[0]).toMatchObject({ tokenJti: 'J3-signnow', lastReminderSentAt: null });
+  });
+});
+
+describe('never more than RESEND_CONCURRENCY mails in flight', () => {
+  it('E: with one quick delivery and seven hung mails in every eight, the hung ones keep their places', async () => {
+    vi.useFakeTimers();
+    setEnvelope('PARALLEL', Array.from({ length: 40 }, (_, i) => recipient(i + 1)));
+    let inFlight = 0;
+    let most = 0;
+    let n = 0;
+    mocks.sendMail.mockImplementation(() => {
+      most = Math.max(most, ++inFlight);
+      const fast = n++ % RESEND_CONCURRENCY === 0;
+      return new Promise((resolve) => setTimeout(() => { inFlight--; resolve(delivered); }, fast ? 10 : 100_000));
+    });
+    const started = Date.now();
+    const run = resendSigningLinks({ ctx: owner, envelopeId: 'env_1' });
+    await vi.advanceTimersByTimeAsync(RESEND_BUDGET_MS + RESEND_MAIL_WAIT_MS + 10);
+    const result = await run;
+    expect(most).toBe(RESEND_CONCURRENCY);
+    expect(Date.now() - started).toBeLessThanOrEqual(RESEND_BUDGET_MS + RESEND_MAIL_WAIT_MS + 10);
+    // Everyone is accounted for exactly once.
+    const reported = [...result.sent, ...result.inProgress, ...result.notReached, ...result.failed];
+    expect(reported).toHaveLength(40);
+    expect(new Set(reported).size).toBe(40);
+    // Every place ends up held by a hung mail; nothing more is started behind them.
+    expect(result.inProgress).toHaveLength(RESEND_CONCURRENCY);
+    expect(mocks.sendMail.mock.calls.length).toBe(result.sent.length + RESEND_CONCURRENCY);
+    vi.useRealTimers();
+  });
+});
+
 describe('lastResend', () => {
   const at = (s: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, s));
-  const mail = (type: string, row: string, resendId: string | null, s: number) => ({
-    type, createdAt: at(s), actorUserId: 'u_owner', actorRecipientId: row, data: resendId ? { resend: true, resendId } : { reminder: true },
+  const mail = (type: string, row: string, run: { id: string; started: number } | null, s: number) => ({
+    type,
+    createdAt: at(s),
+    actorUserId: 'u_owner',
+    actorRecipientId: row,
+    data: run ? { resend: true, resendId: run.id, resendStartedAt: at(run.started).toISOString() } : { reminder: true },
   });
+  const runA = { id: 'run-a', started: 1 };
+  const runB = { id: 'run-b', started: 10 };
 
   it('is null when the envelope has never had one', () => {
     expect(lastResend([mail('email.sent', 'r1', null, 1), { ...mail('email.sent', 'r1', null, 2), type: 'envelope.sent' }])).toBeNull();
   });
 
-  it('reports the most recent run only: who was mailed and whose mail failed', () => {
+  it('reports the run that began last, and for each signer it mailed the latest email to them', () => {
     const events = [
-      mail('email.sent', 'r1', 'run-a', 1),
-      mail('email.sent', 'r2', 'run-a', 2),
-      mail('email.sent', 'r1', null, 3),
-      mail('email.sent', 'r1', 'run-b', 10),
-      mail('email.failed', 'r2', 'run-b', 11),
-      mail('email.sent', 'r3', 'run-b', 12),
+      mail('email.sent', 'r1', runA, 2),
+      mail('email.sent', 'r2', runA, 3),
+      mail('email.sent', 'r1', runB, 11),
+      mail('email.failed', 'r2', runB, 12),
+      mail('email.sent', 'r3', runB, 13),
     ];
-    expect(lastResend(events)).toEqual({ at: at(10), byUserId: 'u_owner', sent: ['r1', 'r3'], failed: ['r2'] });
+    expect(lastResend(events)).toEqual({ at: at(10), byUserId: 'u_owner', delivered: ['r1', 'r3'], undelivered: ['r2'] });
+  });
+
+  it('no longer calls a signer undelivered once a later reminder reached them', () => {
+    const events = [
+      mail('email.failed', 'r1', runB, 11),
+      mail('email.sent', 'r2', runB, 12),
+      // Send reminder, afterwards: no resendId.
+      mail('email.sent', 'r1', null, 40),
+    ];
+    expect(lastResend(events)).toEqual({ at: at(10), byUserId: 'u_owner', delivered: ['r1', 'r2'], undelivered: [] });
+  });
+
+  it('is not taken over by an earlier run whose slow mail was recorded last', () => {
+    const events = [
+      mail('email.sent', 'r1', runA, 2),
+      mail('email.sent', 'r1', runB, 11),
+      mail('email.sent', 'r2', runB, 12),
+      // Run A's hung mail to r3 finishes after run B is over.
+      mail('email.failed', 'r3', runA, 50),
+    ];
+    const last = lastResend(events)!;
+    expect(last.at).toEqual(at(10));
+    expect(last.delivered).toEqual(['r1', 'r2']);
+    expect(last.undelivered).toEqual([]);
   });
 });

@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { mintSigningToken } from '@/lib/signing/token';
-import { expireEnvelope } from '@/lib/envelopes/lifecycle';
+import { expireEnvelope, pinSigningToken } from '@/lib/envelopes/lifecycle';
 import { childLogger } from '@/lib/logger';
 
 export interface SignNowState {
@@ -78,17 +78,15 @@ export async function signNowAction(
   // Compare-and-set against the row as read above, so a reassignment,
   // correction, decline or other re-pin that landed meanwhile is neither
   // undone nor handed to this user as a live link to someone else's row.
-  const pinned = await prisma.recipient.updateMany({
-    where: {
-      id: myRecipient.id,
-      envelopeId: env.id,
-      signingStatus: 'NOT_SIGNED',
-      email: myRecipient.email,
-      tokenJti: myRecipient.tokenJti,
-    },
-    data: { currentTokenExpiresAt: minted.expiresAt, tokenJti: minted.jti },
+  // Through the one pin every path uses, which also requires the envelope to
+  // still be open (see pinSigningToken).
+  const pinned = await pinSigningToken({
+    envelopeId: env.id,
+    recipientId: myRecipient.id,
+    expect: { email: myRecipient.email, tokenJti: myRecipient.tokenJti },
+    minted,
   });
-  if (pinned.count === 0) {
+  if (!pinned) {
     return { ok: false, error: 'This document changed while it was opening. Reload and try again.' };
   }
   log.info({ envelopeId, recipientId: myRecipient.id }, 'in-app signing token minted');

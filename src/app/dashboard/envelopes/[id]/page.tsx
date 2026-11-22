@@ -226,17 +226,16 @@ export default async function EnvelopeDetailPage({
       </div>
 
       {resent && (env.status === 'SENT' || env.status === 'IN_PROGRESS') && (
-        <Banner tone={resent.failed.length > 0 ? 'error' : 'info'} role="status" className="mt-3">
+        <Banner tone={resent.undelivered.length > 0 ? 'error' : 'info'} role="status" className="mt-3">
           <div>
-            <p className="font-medium">
-              Signing links were resent on {fmtDate(resent.at)}: {resent.sent.length} delivered
-              {resent.failed.length > 0 ? `, ${resent.failed.length} not delivered` : ''}.
-            </p>
-            {resent.sent.length > 0 && <p>New links went to {resent.sent.map(recipientLabel).join(', ')}.</p>}
-            {resent.failed.length > 0 && (
+            <p className="font-medium">Signing links were resent on {fmtDate(resent.at)}.</p>
+            {resent.delivered.length > 0 && (
+              <p>The latest email to {resent.delivered.map(recipientLabel).join(', ')} was delivered.</p>
+            )}
+            {resent.undelivered.length > 0 && (
               <p>
-                Not delivered to {resent.failed.map(recipientLabel).join(', ')}: they have no new link. Use Send reminder to mail
-                each of them one.
+                The latest email to {resent.undelivered.map(recipientLabel).join(', ')} was not delivered: no new link has
+                reached them. Use Send reminder to mail each of them one.
               </p>
             )}
           </div>
