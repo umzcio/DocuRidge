@@ -626,17 +626,35 @@ nginx still reads and spools up to its limit before the app can refuse, so:
 2. Inside `location ^~ /DocuRidge/ { ... }`, add the four nested locations
    from the snippet (`= /DocuRidge/dashboard/envelopes/new` at `50m`,
    `^~ /DocuRidge/sign/` at `36m`, `^~ /DocuRidge/dashboard/bulk-send` at
-   `2m`, `= /DocuRidge/api/ai/field-suggestions` at `7m`), each with its own
-   `proxy_pass` line. Nested locations inherit the headers and timeouts.
-3. In `http { }`, add the `limit_conn_zone` and `limit_req_zone` lines, and
-   the `limit_conn` / `limit_req` lines in the locations as the snippet has
-   them. The signing page takes its 36 MiB without a login; these
-   per-address limits are what bound how much of that one client can send
-   at once. Tune the numbers to your users (an office behind one address
-   signs from one address).
+   `2m`, `= /DocuRidge/api/ai/field-suggestions` at `7m`). Nested locations
+   inherit the headers and timeouts, but **not** `proxy_pass` and **not** the
+   `set $docuridge_app ...` line: each must repeat both. Without the `set`,
+   the variable is empty there and every request to those paths (every
+   signing page among them) answers 500, although `nginx -t` passes.
+3. In `http { }`, add the `map $request_method $docuridge_upload_key` block
+   and the `limit_conn_zone` / `limit_req_zone` lines, and the `limit_conn` /
+   `limit_req` lines in the two upload locations as the snippet has them.
+   They count uploads (POSTs) only, per client address: 4 at once on the
+   builder and 6 on the signing page, 60 a minute with a burst of 30. The
+   signing page takes its 36 MiB without a login; these are what bound how
+   much of that one client can send at once (6 x 36 MiB spooled by nginx).
+   Page loads are deliberately not counted: a signing page fetches up to 25
+   documents at once, over HTTP/2 nginx counts each as a connection, and
+   several signers may share one office address. A signer posts only a
+   handful of times (consent, an access code, an attachment per upload
+   field, the submission). Tune the numbers to your users.
 4. Keep `proxy_request_buffering` at its default (on): nginx then always
    sends the app a `Content-Length`, which the app requires.
-5. `nginx -t`, then reload.
+5. Check it for real, not only with `nginx -t`:
+   `node deploy/nginx/check-snippet.mjs` (or, for your own copy of the
+   snippet's two sections in the same commented form,
+   `node deploy/nginx/check-snippet.mjs /path/to/copy`). It serves the
+   snippet from a private nginx on 127.0.0.1 with a stand-in upstream,
+   requests every location with GET and POST, sends a body just under and
+   just over each limit, loads a signing page's 25 documents at once, and
+   stops both servers. It needs `nginx` on the PATH and skips, saying so,
+   where there is none.
+6. `nginx -t`, then reload, then load a signing page and the builder.
 
 If you raise `SEAL_MAX_IMAGE_BYTES` or `MAX_ATTACHMENT_BYTES`, the app's
 limit for the signing page follows (up to 50 MiB); raise the `36m` to match.
