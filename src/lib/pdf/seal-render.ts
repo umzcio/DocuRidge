@@ -30,6 +30,7 @@ import {
 } from './content-digest';
 import { uiToPdf } from './coords';
 import { CopyCheckError, CopyCheckResourceError, assertCopyContentDrawsAlike, assertCopyResourcesDrawAlike, type CopyFault } from './copy-checks';
+import { nullDanglingReferences } from './dangling-references';
 import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } from './decode-limits';
 import { SEAL_IMAGE_DECODE_TOTAL_BYTES, type ImageDecodeBudget } from './resource-check';
 import { PDFJS_CONTENT_SEAL_MESSAGE } from './pdfjs-content-check';
@@ -308,6 +309,17 @@ export async function renderSealedEnvelope(
   // streams, an envelope of documents that each passed their own budget
   // could not be re-read under one. The v3 digest hashes streams as stored
   // and numbers objects canonically, so it is the same for both layouts.
+  //
+  // A copy may refer to an object it does not define (an upload did, and
+  // pdf-lib copies such a reference as it is; copies stored before
+  // canonicalization wrote them out as null hold them still). Each one is
+  // written here as the null it means, before the digest is taken: the
+  // digest cannot tell one missing object from another, so a number left
+  // free in a sealed file could be given an object after sealing
+  // (dangling-references.ts). Everything pending is embedded first, since a
+  // font or image not yet embedded is a reference to nothing as well.
+  await withPdfDecodeBudget(() => out.flush());
+  nullDanglingReferences(out);
   const bodyBytes = await withPdfDecodeBudget(() => out.save({ useObjectStreams: false }));
   const sealedContent = await sealedContentDigestFromBytes(bodyBytes, CURRENT_SEALED_CONTENT_DIGEST_VERSION);
 

@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as ed from '@noble/ed25519';
-import { PDFArray, PDFDocument, PDFName, PDFNumber, PDFRawStream, StandardFonts, decodePDFRawStream, degrees, type PDFPage } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream, PDFRef, StandardFonts, decodePDFRawStream, degrees, type PDFPage } from 'pdf-lib';
 
 // The render runs in the sandboxed PDF worker: it must not load the database,
 // the env loader, keys, the audit chain or the logger. Importing any of them
@@ -154,6 +154,31 @@ describe('renderSealedEnvelope', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]).toEqual(await sealedContentDigestFromBytes(bytes));
     expect(calls[0]).toMatchObject({ algorithm: 'sha256', digestVersion: 3, pageCount: 4 });
+  });
+
+  it('seals a stored copy that still refers to an object it does not define with that reference written as null', async () => {
+    // A copy as canonicalization wrote them before it wrote such references
+    // out: the page's /XObject names object 900, which the file does not hold.
+    const copy = await PDFDocument.load(await sourcePdf(1, 'dangling'), { updateMetadata: false });
+    copy.getPage(0).node.Resources()!.lookup(PDFName.of('XObject'), PDFDict).set(PDFName.of('Missing'), PDFRef.of(900, 0));
+    const stored = await copy.save({ useObjectStreams: false });
+    expect(Buffer.from(stored).toString('latin1')).toContain('/Missing 900 0 R');
+
+    const bytes = await renderSealedEnvelope(input([{ bytes: stored, fields: [field('SIGNATURE', 1), field('TEXT', 1, 'Hello')] }]), signer());
+
+    const result = await verifySealedPdf(bytes, { ...trust(), strict: true });
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+    // No reference in the sealed file names a number without an object, so
+    // there is none for an object added after sealing to answer to.
+    const text = Buffer.from(bytes).toString('latin1');
+    expect(text).toContain('/Missing null');
+    const defined = new Set([...text.matchAll(/(?:^|\n)(\d+) 0 obj\n/g)].map((m) => Number(m[1])));
+    const referenced = [...text.matchAll(/(\d+) 0 R\b/g)].map((m) => Number(m[1]));
+    expect(referenced.length).toBeGreaterThan(10);
+    expect(referenced.filter((n) => !defined.has(n))).toEqual([]);
+    // The stamps and the audit page, whose fonts and images are embedded at the last moment, are all there.
+    expect((await pdfJsView(bytes)).every((ops) => ops !== null && ops > 0)).toBe(true);
   });
 
   it.each(['missing_parent', 'stale_parent', 'root_count_high'] as const)(

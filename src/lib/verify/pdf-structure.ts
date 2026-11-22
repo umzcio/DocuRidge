@@ -29,8 +29,16 @@
  *                       that object's definition (or the wrong object-stream
  *                       slot), an object pdf-lib parsed that the table does
  *                       not list, a listed object the file does not define,
- *                       `startxref` not pointing at the table, or a `/Root`
- *                       other than the one pdf-lib uses
+ *                       `startxref` not pointing at the table, a `/Root`
+ *                       other than the one pdf-lib uses, or a reference in
+ *                       the document to an object stream or cross-reference
+ *                       stream: pdf-lib reads those as containers and holds
+ *                       no object at their numbers (so the digest reads the
+ *                       reference as one to nothing), while a viewer fetches
+ *                       the stream, a Form or Image XObject if its
+ *                       dictionary says so. A reference to a number the
+ *                       file defines nowhere is null to every reader, and
+ *                       is accepted
  *   pdf_structure       not parseable as a PDF without recovery
  *
  * Agreeing on WHICH bytes define each object is not enough: pdf-lib's lexer
@@ -68,7 +76,11 @@
  *                         up to the next offset; pdf-lib reads on), that
  *                         holds a stream, or that has anything but whitespace
  *                         between or after its objects (pdf.js reads one
- *                         token past each object and fails on it)
+ *                         token past each object and fails on it); one that
+ *                         holds no objects (its data is then read by
+ *                         nothing here), or any in a file with a classic
+ *                         table (pdf-lib writes object streams only with a
+ *                         cross-reference stream)
  *   stream_filter         an xref or object stream not encoded as pdf-lib
  *                         writes one (no /Filter, or a direct /FlateDecode,
  *                         and no /DecodeParms, /F, /DP, /FFilter or
@@ -760,6 +772,10 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
       inner.forEach((innerRef, index) => define(innerRef.objectNumber, { kind: 'objstm', stream: ref.objectNumber, index }));
       if (record.objectStream) {
         layout.objectStreams.push({ ...record.objectStream, stream: ref.objectNumber, dict: (topLevel as PDFRawStream).dict });
+      } else {
+        // pdf-lib took it for a container, so it holds no object for this
+        // number; unless its members were read, nothing here checks it.
+        problem('object_stream_layout', `Object stream ${ref.objectNumber} was not read as one.`);
       }
     } else if (type === PDFName.of('XRef')) {
       layout.xrefStreams.push({ ref, offset, stream: topLevel as PDFRawStream });
@@ -950,6 +966,11 @@ function objectStreamProblem(objectStream: ObjectStreamLayout): string | undefin
   const n = directInteger(objectStream.dict.get(PDFName.of('N')));
   const first = directInteger(objectStream.dict.get(PDFName.of('First')));
   if (n === undefined || first === undefined) return '/N or /First is not a direct non-negative integer';
+  // pdf-lib writes an object stream only for objects it has to put in one.
+  // With no members nothing below reads the data, which could then be
+  // anything: the content of the Form XObject the same stream claims to be,
+  // or object definitions for a raw-bytes repair to find.
+  if (n === 0) return 'it holds no objects';
   if (first > data.length) return '/First lies past the end of its data';
   const tokens = latin1(data, 0, first).split(new RegExp(`${PDF_WHITESPACE}+`)).filter((t) => t !== '');
   const header = tokens.every((t) => /^\d+$/.test(t)) && tokens.length === 2 * n && pairs.length === n &&
@@ -1155,6 +1176,16 @@ export async function checkPdfStructure(
     const problem = streamFilterProblem(stream.dict);
     if (problem) fail(`The cross-reference stream (object ${ref.objectNumber}) is not encoded as pdf-lib writes one (${problem}); pdf.js would decode different entries from it.`, 'stream_filter');
   }
+  // pdf-lib writes object streams only together with a cross-reference
+  // stream (`save()` with object streams), never under a classic table. One
+  // there is a container pdf-lib holds no object for, at a number a classic
+  // entry lets a viewer fetch as an ordinary stream.
+  if (layout.classicSections.length > 0 && layout.objectStreams.length > 0) {
+    fail(
+      `Object ${layout.objectStreams[0]!.stream} is an object stream in a file with a classic cross-reference table; pdf-lib writes object streams only with a cross-reference stream, and reads this one as a container where a viewer can fetch it as a stream.`,
+      'object_stream_layout',
+    );
+  }
   for (const objectStream of layout.objectStreams) {
     const problem = streamFilterProblem(objectStream.dict);
     if (problem) fail(`Object stream ${objectStream.stream} is not encoded as pdf-lib writes one (${problem}); pdf.js would decode different objects from it.`, 'stream_filter');
@@ -1209,6 +1240,24 @@ export async function checkPdfStructure(
   for (const n of layout.definitions.keys()) {
     if (resolved.has(n) || n === xrefStreamNumber) continue;
     fail(`Object ${n} is defined in the file but not resolved by the cross-reference table.`, 'xref_mismatch');
+  }
+  //    And every number the document refers to is either an object pdf-lib
+  //    holds or defined nowhere in the file. pdf-lib holds no object for an
+  //    object stream or a cross-reference stream (it reads them as
+  //    containers), while a viewer fetches the stream the table lists at
+  //    that number: a reference to one is nothing to pdf-lib and to the
+  //    digest, and a Form or Image XObject to a viewer when the container's
+  //    dictionary says so. A reference to a number the file does not define
+  //    is left alone: the table cannot list it in use (checked above), so
+  //    every reader takes it for null, and seals of uploads that held such a
+  //    reference carry it.
+  for (const n of reachableObjects(layout.context, xref.dict, true)) {
+    if (layout.definitions.has(n) && layout.context.lookup(PDFRef.of(n, 0)) === undefined) {
+      fail(
+        `Object ${n} is an object stream or a cross-reference stream, which pdf-lib reads as a container and not as an object, yet the document refers to it; a viewer would fetch the stream there, which the digest does not cover.`,
+        'xref_mismatch',
+      );
+    }
   }
 
   // 7. (Sealed PDFs only.) Nothing outside the signed document can stand in for it.
@@ -1266,6 +1315,16 @@ function reachableObjects(context: PDFContext, trailer: PDFDict, attachments: bo
   const root = trailer.get(PDFName.of('Root'));
   const catalog = root instanceof PDFRef ? context.lookup(root) : undefined;
   const stack: PDFObject[] = root ? [root] : [];
+  /**
+   * Queue the values that can lead anywhere. One at a time: an array of
+   * 150,000 numbers is an ordinary object, and spread into one push() call
+   * its elements overflow the call stack.
+   */
+  const pushAll = (values: PDFObject[]): void => {
+    for (const v of values) {
+      if (v instanceof PDFRef || v instanceof PDFDict || v instanceof PDFArray || v instanceof PDFRawStream) stack.push(v);
+    }
+  };
   /** Entries of `dict` other than `skip`, as values to visit. */
   const without = (dict: PDFDict, skip: string): PDFObject[] => dict.entries().filter(([k]) => k.asString() !== skip).map(([, v]) => v);
   while (stack.length > 0) {
@@ -1276,15 +1335,15 @@ function reachableObjects(context: PDFContext, trailer: PDFDict, attachments: bo
       const target = context.lookup(value);
       if (target) stack.push(target);
     } else if (value === catalog && value instanceof PDFDict && !attachments) {
-      stack.push(...without(value, '/AF').filter((v) => v !== value.get(PDFName.of('Names'))));
+      pushAll(without(value, '/AF').filter((v) => v !== value.get(PDFName.of('Names'))));
       const names = value.get(PDFName.of('Names'));
       if (names instanceof PDFRef) seen.add(names.objectNumber);
       const namesDict = names instanceof PDFRef ? context.lookup(names) : names;
-      if (namesDict instanceof PDFDict) stack.push(...without(namesDict, '/EmbeddedFiles'));
+      if (namesDict instanceof PDFDict) pushAll(without(namesDict, '/EmbeddedFiles'));
     } else if (value instanceof PDFDict) {
-      stack.push(...value.values());
+      pushAll(value.values());
     } else if (value instanceof PDFArray) {
-      stack.push(...value.asArray());
+      pushAll(value.asArray());
     } else if (value instanceof PDFRawStream) {
       stack.push(value.dict);
     }

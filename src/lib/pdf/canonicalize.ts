@@ -30,6 +30,7 @@ import { PdfDecodeLimitError, loadPdfWithDecodeLimits, withPdfDecodeBudget } fro
 import { flattenPdfFormAppearances } from './form-appearance';
 import { removeTransferFunctions, rewriteIccBasedColourSpaces } from './colour-check';
 import { CopyCheckError, CopyCheckResourceError, assertCopyContentDrawsAlike, assertCopyResourcesDrawAlike } from './copy-checks';
+import { nullDanglingReferences } from './dangling-references';
 import { isolatePageContents } from './page-content';
 import { pageTreeLeaves, sealedMaxParseObjects } from './page-tree';
 import { PdfComplexityError, assertSealCost, getPdfSealLimits, type PdfSealCost } from './seal-limits';
@@ -309,6 +310,12 @@ async function writeCanonical(source: PDFDocument): Promise<Uint8Array> {
   // lose their /OC and are drawn by every viewer.
   drawnAlike(() => assertOptionalContentAlike(out));
   stripXObjectOptionalContent(out);
+  // A reference to an object the upload did not define is written as the
+  // null it means, so the copy leaves no object number free for a file made
+  // from it to define later (dangling-references.ts). Nothing is pending in
+  // `out`, which holds only copied pages; flushed all the same.
+  await withPdfDecodeBudget(() => out.flush());
+  nullDanglingReferences(out);
   return withPdfDecodeBudget(() => out.save({ useObjectStreams: false }));
 }
 

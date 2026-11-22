@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeAll } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { PDFDict, PDFDocument, PDFName, PDFNumber, PDFRef } from 'pdf-lib';
 import { verifySealedPdf } from './sealed-pdf';
@@ -903,6 +905,125 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
       const appended = Buffer.concat([Buffer.from(writeClassic(objects, `${trailer} /Encrypt ${ENCRYPT} /ID ${ID}`)), Buffer.from('\n1 0 obj\n(x)\nendobj\n', 'latin1')]);
       expect((await verify(appended)).code).toBe('encrypted');
     });
+  });
+});
+
+/**
+ * pdf-lib holds no object for an object stream or a cross-reference stream:
+ * it reads them as containers. A viewer fetches whatever the
+ * cross-reference data lists at a number, the container's stream included.
+ * So a reference the sealed pages hold to a number nothing defined (copied
+ * from an upload that had it) could be given a meaning after sealing: define
+ * that number as a container that is also a Form XObject, list it, and the
+ * digest, which wrote the same token for "no such object" before and after,
+ * still matches, while the viewer draws the form.
+ */
+describe('verifySealedPdf — a reference the digest read as missing cannot be bound to a container', () => {
+  const FIXTURES = join(__dirname, '__fixtures__', 'released');
+  const fingerprint = readFileSync(join(FIXTURES, 'fingerprint.txt'), 'utf8').trim();
+  const verify = (bytes: Uint8Array) =>
+    verifySealedPdf(bytes, { trust: { publicKeys: [], fingerprints: [fingerprint], source: '--fingerprint' }, strict: true });
+  /** A seal of 2026-11-21 whose page resources hold `/Missing 11 0 R`; no object 11 is defined. */
+  const sealed = new Uint8Array(readFileSync(join(FIXTURES, 'digest-v3-classic-dangling.pdf')));
+  const MISSING = 11;
+  const FORM_KEYS = '/Subtype /Form /BBox [ 0 0 612 792 ] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>';
+  const DRAWS = 'BT /F1 40 Tf 60 400 Td (VOID - AMOUNT WAIVED) Tj ET';
+  let objects: ObjectBody[];
+  let trailer: string;
+  let memberNum: number;
+
+  beforeAll(async () => {
+    let doc: PDFDocument;
+    ({ doc, objects, trailer } = await objectBodies(sealed));
+    memberNum = (doc.context.trailerInfo.Info as PDFRef).objectNumber; // a plain dictionary, to be an object-stream member
+    expect(objects.some((o) => o.num === MISSING)).toBe(false);
+    expect(objects.some((o) => o.body.includes(`/Missing ${MISSING} 0 R`))).toBe(true);
+  });
+
+  /** The objects with the dangling reference pointed at object `num` instead. */
+  const missingAt = (num: number): ObjectBody[] =>
+    objects.map((o) => ({ num: o.num, body: Buffer.from(o.body.toString('latin1').replace(`/Missing ${MISSING} 0 R`, `/Missing ${num} 0 R`), 'latin1') }));
+  const highest = (): number => Math.max(MISSING, ...objects.map((o) => o.num));
+
+  it('the control: the seal still verifies rewritten by these helpers, its reference still naming nothing', async () => {
+    for (const bytes of [
+      writeClassic(objects, trailer),
+      writeWithObjectStream(objects.filter((o) => o.num !== memberNum), { num: highest() + 1, members: [objects.find((o) => o.num === memberNum)!] }, trailer),
+      // Renumbering the reference changes no digest: it is the same "no such object".
+      writeClassic(missingAt(highest() + 5), trailer),
+    ]) {
+      const result = await verify(bytes);
+      expect(result.reason).toBeUndefined();
+      expect(result.ok).toBe(true);
+    }
+  });
+
+  it('refuses an empty object stream that is also a Form XObject, defined at the missing number (classic layout)', async () => {
+    const container = { num: MISSING, body: streamBody(`<< /Type /ObjStm /N 0 /First 0 ${FORM_KEYS} /Length ${DRAWS.length} >>`, DRAWS) };
+    const forged = writeClassic([...objects, container], trailer);
+    // What is at stake: the digest is the genuine one, and pdf.js fetches the stream at that number.
+    expect(await sealedContentDigestFromBytes(forged)).toEqual(await sealedContentDigestFromBytes(sealed));
+    const result = await verify(forged);
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('object_stream_layout');
+    expect(result.reason).toMatch(/classic cross-reference table/);
+  });
+
+  it('refuses an object stream with no members in the object-stream layout too', async () => {
+    const container = { num: MISSING, body: streamBody(`<< /Type /ObjStm /N 0 /First 0 ${FORM_KEYS} /Length ${DRAWS.length} >>`, DRAWS) };
+    const forged = writeWithObjectStream(
+      [...objects.filter((o) => o.num !== memberNum), container],
+      { num: highest() + 1, members: [objects.find((o) => o.num === memberNum)!] }, trailer,
+    );
+    const result = await verify(forged);
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('object_stream_layout');
+    expect(result.reason).toMatch(/holds no objects/);
+  });
+
+  it('refuses a reference to an object stream that has members and is also a Form XObject', async () => {
+    const stream = highest() + 1;
+    const forged = writeWithObjectStream(
+      missingAt(stream).filter((o) => o.num !== memberNum),
+      { num: stream, members: [objects.find((o) => o.num === memberNum)!] }, trailer,
+      { objStmDict: (dict) => `${dict} ${FORM_KEYS}` },
+    );
+    expect(await sealedContentDigestFromBytes(forged)).toEqual(await sealedContentDigestFromBytes(sealed));
+    const result = await verify(forged);
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('xref_mismatch');
+    expect(result.reason).toMatch(new RegExp(`Object ${stream} is an object stream or a cross-reference stream`));
+  });
+
+  it('refuses a reference to the cross-reference stream, given the keys of an Image XObject', async () => {
+    const stream = highest() + 1;
+    const xref = stream + 1; // writeWithObjectStream numbers the xref stream after every other object
+    const forged = writeWithObjectStream(
+      missingAt(xref).filter((o) => o.num !== memberNum),
+      { num: stream, members: [objects.find((o) => o.num === memberNum)!] }, trailer,
+      { xrefDict: (dict) => `${dict} /Subtype /Image /Width 7 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8` },
+    );
+    expect(await sealedContentDigestFromBytes(forged)).toEqual(await sealedContentDigestFromBytes(sealed));
+    const result = await verify(forged);
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('xref_mismatch');
+    expect(result.reason).toMatch(new RegExp(`Object ${xref} is an object stream or a cross-reference stream`));
+  });
+
+  it('walks a document whose graph holds a very large array (the walk used to spread it into one call and overflow the stack)', async () => {
+    const big = await PDFDocument.create();
+    const page = big.addPage([612, 792]);
+    page.node.set(PDFName.of('Resources'), big.context.obj({ Big: big.context.register(big.context.obj(Array.from({ length: 150_000 }, (_, i) => 100000 + i))) }));
+    const bytes = await big.save({ useObjectStreams: false });
+    await expect(checkPdfStructure(bytes)).resolves.toBeUndefined();
+    await expect(checkPdfStructure(bytes, { unreferencedPayloads: true })).resolves.toBeUndefined();
+  });
+
+  it('does not refuse a container nothing refers to, nor the same files as canonical copies are checked', async () => {
+    const stream = highest() + 1;
+    const withStream = writeWithObjectStream(objects.filter((o) => o.num !== memberNum), { num: stream, members: [objects.find((o) => o.num === memberNum)!] }, trailer);
+    await expect(checkPdfStructure(withStream)).resolves.toBeUndefined();
+    await expect(checkPdfStructure(sealed)).resolves.toBeUndefined();
   });
 });
 

@@ -289,6 +289,39 @@ describe('canonicalizeUploadedPdf', () => {
     }
   });
 
+  it('writes a reference to an object the upload does not define as null: the copy leaves no number free to define later', async () => {
+    // A page that draws an XObject, and an ExtGState that names a soft mask,
+    // through references to objects 900 and 901, which the file does not hold.
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    page.node.set(PDFName.of('Resources'), doc.context.obj({
+      XObject: { Missing: PDFRef.of(900, 0) },
+      ExtGState: { GS0: { Type: 'ExtGState', SMask: PDFRef.of(901, 0) } },
+    }));
+    page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.flateStream('q /Missing Do Q\n')));
+    const upload = await doc.save({ useObjectStreams: false });
+    expect(Buffer.from(upload).toString('latin1')).toMatch(/\/Missing 900 0 R/);
+
+    const { bytes } = ok(await canonicalizeUploadedPdf(upload));
+
+    const copy = await PDFDocument.load(bytes, { updateMetadata: false });
+    const unresolved: string[] = [];
+    const visit = (value: PDFObject | undefined): void => {
+      if (value instanceof PDFRef) {
+        if (copy.context.lookup(value) === undefined) unresolved.push(String(value));
+      } else if (value instanceof PDFArray) value.asArray().forEach(visit);
+      else if (value instanceof PDFDict) value.values().forEach(visit);
+      else if (value instanceof PDFStream) visit(value.dict);
+    };
+    for (const [, object] of copy.context.enumerateIndirectObjects()) visit(object);
+    expect(unresolved).toEqual([]);
+    expect(Buffer.from(bytes).toString('latin1')).toContain('/Missing null');
+    // Still a fixed point, with every object reachable, as any other copy.
+    const { reachable, defined } = await reachability(bytes);
+    expect(reachable).toBe(defined);
+    await expect(checkPdfStructure(bytes)).resolves.toBeUndefined();
+  });
+
   it('dropped annotations and the original content stream are not in the file', async () => {
     const { bytes } = ok(await canonicalizeUploadedPdf(await linkAndPlainContentPdf()));
     const raw = Buffer.from(bytes).toString('latin1');
