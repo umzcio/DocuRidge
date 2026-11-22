@@ -463,6 +463,26 @@ function readTable(bytes: Uint8Array, at: number, read: XrefRead): PDFDict {
   return dict;
 }
 
+/**
+ * pdf.js's reading of the classic table that follows the `xref` keyword
+ * ending at `at`: every entry with the object number pdf.js gives it, in
+ * the order read, or undefined when pdf.js cannot read the table (it then
+ * rebuilds its index from the raw bytes). pdf.js numbers a subsection's
+ * entries on from its header, except that a subsection starting at object 1
+ * whose first entry is free is numbered from 0 (`readTable`). Exported for
+ * the sealed-file structure check (verify/pdf-structure.ts), so that it and
+ * the upload check read a table by the same code.
+ */
+export function pdfJsClassicTable(bytes: Uint8Array, at: number): { num: number; offset: number; gen: number; free: boolean }[] | undefined {
+  const read: XrefRead = { entries: [], all: new Map(), highest: -1, dicts: [], sections: [], current: -1 };
+  try {
+    readTable(bytes, at, read);
+  } catch {
+    return undefined;
+  }
+  return [...read.all].flatMap(([num, entries]) => entries.map((e) => ({ num, offset: e.offset, gen: e.gen, free: e.free === true })));
+}
+
 function readStream(stream: PDFRawStream, read: XrefRead): PDFDict {
   const dict = stream.dict;
   const [tw, ow, gw] = numbersOf(direct(dict, 'W'));

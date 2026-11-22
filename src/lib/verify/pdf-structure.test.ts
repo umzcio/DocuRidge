@@ -1093,6 +1093,160 @@ describe('verifySealedPdf — the end of the file and the trailer dictionary', (
 });
 
 /**
+ * pdf.js numbers the entries of a classic subsection on from its header,
+ * except that a subsection starting at object 1 whose first entry is free is
+ * numbered from 0. pdf-lib numbers every subsection from its header. So a
+ * genuine seal renumbered to leave object 1 free, its table written as
+ * `0 1` and `1 N` with that free entry first, is the genuine document to
+ * pdf-lib and the digest, while pdf.js looks for every object one entry
+ * off, fails to fetch the catalog and rebuilds its index from the raw bytes.
+ * pdf-lib writes no free entry but object 0's (after a gap it starts a new
+ * subsection), so none is accepted, and the table is read with the upload
+ * check's own emulation of pdf.js as well.
+ */
+describe('verifySealedPdf — cross-reference entries pdf-lib would not write', () => {
+  const FIXTURES = join(__dirname, '__fixtures__', 'released');
+  const fingerprint = readFileSync(join(FIXTURES, 'fingerprint.txt'), 'utf8').trim();
+  const verify = (bytes: Uint8Array) =>
+    verifySealedPdf(bytes, { trust: { publicKeys: [], fingerprints: [fingerprint], source: '--fingerprint' }, strict: true });
+  const classic = new Uint8Array(readFileSync(join(FIXTURES, 'digest-v3-classic.pdf')));
+  const latin = (bytes: Uint8Array): string => Buffer.from(bytes).toString('latin1');
+  let objects: ObjectBody[];
+  let trailer: string;
+  let max: number;
+  /** The seal's objects with object 1 moved to a new number, every reference following it: the same document, object 1 unused. */
+  let freed: { objects: ObjectBody[]; trailer: string };
+
+  beforeAll(async () => {
+    ({ objects, trailer } = await objectBodies(classic));
+    max = Math.max(...objects.map((o) => o.num));
+    const renumber = (text: string): string => text.replace(/\b1 0 R\b/g, `${max + 1} 0 R`);
+    freed = {
+      objects: objects.map((o) => ({ num: o.num === 1 ? max + 1 : o.num, body: Buffer.from(renumber(o.body.toString('latin1')), 'latin1') })),
+      trailer: renumber(trailer),
+    };
+  });
+
+  /** `bytes` (written by writeClassic) with its table's text rewritten; the table is the last thing before the trailer, so no offset moves. */
+  const withTable = (bytes: Uint8Array, fn: (table: string) => string): Uint8Array => {
+    const text = latin(bytes);
+    const start = text.lastIndexOf('\nxref\n') + 1;
+    const end = text.indexOf('trailer\n', start);
+    return Buffer.from(text.slice(0, start) + fn(text.slice(start, end)) + text.slice(end), 'latin1');
+  };
+
+  async function pdfJsShows(bytes: Uint8Array): Promise<string> {
+    const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise;
+    try {
+      const page = await pdf.getPage(1);
+      return (await page.getTextContent()).items.map((item) => ('str' in item ? item.str : '')).join('|');
+    } finally {
+      await pdf.destroy();
+    }
+  }
+
+  it('the control: the renumbered seal verifies when its table is written as pdf-lib writes one (a new subsection after the gap)', async () => {
+    const bytes = writeClassic(freed.objects, freed.trailer);
+    expect(latin(bytes)).toMatch(/\nxref\n0 1\n0000000000 65535 f \n2 \d+\n/);
+    expect(await sealedContentDigestFromBytes(bytes)).toEqual(await sealedContentDigestFromBytes(classic));
+    const result = await verify(bytes);
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+  });
+
+  it('refuses a subsection starting at object 1 with a free first entry, which pdf.js numbers from 0', async () => {
+    const forged = withTable(writeClassic(freed.objects, freed.trailer), (table) =>
+      table.replace(/^xref\n0 1\n0000000000 65535 f \n2 (\d+)\n/, (_m, n: string) => `xref\n0 1\n0000000000 65535 f \n1 ${Number(n) + 1}\n0000000000 00001 f \n`));
+    expect(latin(forged)).toMatch(/\n1 \d+\n0000000000 00001 f \n/);
+    // The digest is the genuine one; pdf.js cannot use the table (it finds no catalog through it).
+    expect(await sealedContentDigestFromBytes(forged)).toEqual(await sealedContentDigestFromBytes(classic));
+    const result = await verify(forged);
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('xref_malformed');
+    expect(result.checks).toEqual([]);
+    expect(result.reason).toMatch(/pdf\.js numbers its entries differently from pdf-lib/);
+  });
+
+  it('pdf.js, sent to its repair by that table, draws an object hidden where the repair looks (what the rule prevents)', async () => {
+    const { doc } = await objectBodies(classic);
+    const draws = 'BT /F1 30 Tf 60 400 Td (VOID) Tj ET';
+    const content = pageContentRef(doc).objectNumber;
+    // Hidden in the data of a stream nothing refers to: found only by a reader of the raw bytes.
+    const hidden = `${content === 1 ? max + 1 : content} 0 obj\n<< /Length ${draws.length} >>\nstream\n${draws}\nendstream\nendobj\nnull null null\n`;
+    const carrier = { num: max + 2, body: streamBody(`<< /Length ${hidden.length} >>`, hidden) };
+    const plain = writeClassic([...freed.objects, carrier], freed.trailer);
+    expect(await pdfJsShows(plain)).not.toContain('VOID');
+    const forged = withTable(plain, (table) =>
+      table.replace(/^xref\n0 1\n0000000000 65535 f \n2 (\d+)\n/, (_m, n: string) => `xref\n0 1\n0000000000 65535 f \n1 ${Number(n) + 1}\n0000000000 00001 f \n`));
+    expect(await pdfJsShows(forged)).toContain('VOID');
+    // Refused for the table alone, before the scan for such carriers.
+    await expect(checkPdfStructure(forged)).rejects.toMatchObject({ code: 'xref_malformed' });
+  });
+
+  it('refuses a free entry for an unused object number inside a subsection (pdf-lib would start a new subsection)', async () => {
+    const forged = withTable(writeClassic(freed.objects, freed.trailer), (table) =>
+      table.replace(/^xref\n0 1\n0000000000 65535 f \n2 (\d+)\n/, (_m, n: string) => `xref\n0 ${Number(n) + 2}\n0000000000 65535 f \n0000000000 00001 f \n`));
+    const result = await verify(forged);
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('xref_malformed');
+    expect(result.reason).toMatch(/object 1 is listed as free/);
+  });
+
+  it('refuses a free entry after the last object', async () => {
+    const forged = withTable(writeClassic(objects, trailer), (table) =>
+      `${table.replace(/^xref\n0 (\d+)\n/, (_m, n: string) => `xref\n0 ${Number(n) + 1}\n`)}0000000000 00001 f \n`);
+    const result = await verify(Buffer.from(latin(forged).replace(/\/Size (\d+)/, (_m, n: string) => `/Size ${Number(n) + 1}`), 'latin1'));
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('xref_malformed');
+  });
+
+  describe('in a cross-reference stream', () => {
+    /** The file with its /Info dictionary (a plain object) in an object stream, the rest top-level, under a cross-reference stream. */
+    const build = (from: { objects: ObjectBody[]; trailer: string }, opts: Parameters<typeof writeWithObjectStream>[3] = {}): Uint8Array => {
+      const info = Number(/\/Info (\d+) 0 R/.exec(from.trailer)![1]);
+      return writeWithObjectStream(from.objects.filter((o) => o.num !== info), { num: max + 5, members: [from.objects.find((o) => o.num === info)!] }, from.trailer, opts);
+    };
+
+    it('the control: a gap is written as pdf-lib writes it, with /Index, and verifies; so do narrower fields', async () => {
+      const bytes = build(freed);
+      expect(latin(bytes)).toMatch(/\/Index \[0 1 2 \d+/);
+      for (const file of [bytes, build({ objects, trailer }, { w: [1, 2, 2] }), build({ objects, trailer }, { w: [1, 3, 2] })]) {
+        const result = await verify(file);
+        expect(result.reason).toBeUndefined();
+        expect(result.ok).toBe(true);
+      }
+    });
+
+    it('refuses a free entry for an unused number: its offset and generation bytes are bound to nothing', async () => {
+      const result = await verify(build(freed, { freeRows: true }));
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe('xref_malformed');
+      expect(result.reason).toMatch(/object 1 is listed as free/);
+    });
+
+    it('refuses an offset field wider than 4 bytes: the bytes shifted out of a 32-bit offset are free text in the file', async () => {
+      const forged = build({ objects, trailer }, { w: [1, 12, 2], offsetPad: '7 0 obj ' });
+      expect(latin(forged)).toContain('7 0 obj ');
+      const result = await verify(forged);
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe('xref_malformed');
+      expect(result.reason).toMatch(/\/W/);
+    });
+
+    it.each([
+      ['a generation field wider than 2 bytes', [1, 4, 6]],
+      ['no type field (every entry then reads as in use)', [0, 4, 2]],
+      ['a type field of 2 bytes', [2, 4, 2]],
+    ] as [string, [number, number, number]][])('refuses %s', async (_name, w) => {
+      const result = await verify(build({ objects, trailer }, { w }));
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe('xref_malformed');
+      expect(result.reason).toMatch(/\/W/);
+    });
+  });
+});
+
+/**
  * pdf-lib holds no object for an object stream or a cross-reference stream:
  * it reads them as containers. A viewer fetches whatever the
  * cross-reference data lists at a number, the container's stream included.

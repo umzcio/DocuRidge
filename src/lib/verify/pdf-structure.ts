@@ -59,9 +59,20 @@
  *                         subsection count that is not the number of entries
  *                         that follow (pdf-lib ignores the count), an entry
  *                         that is not 20 bytes, an object 0 that is not
- *                         `0000000000 65535 f`, a /Size not above every listed
+ *                         `0000000000 65535 f`, any other free entry (pdf-lib
+ *                         writes none: after an unused number it starts a new
+ *                         subsection; pdf.js numbers a classic subsection
+ *                         that starts at object 1 with a free entry from 0,
+ *                         so every entry names the object before the one
+ *                         pdf-lib means, and a free entry's fields are bound
+ *                         to nothing), a classic table the upload check's
+ *                         emulation of pdf.js numbers otherwise than pdf-lib,
+ *                         a /Size not above every listed
  *                         object, a /W or /Index that does not describe the
- *                         stream's decoded length exactly, an entry type
+ *                         stream's decoded length exactly, a /W field wider
+ *                         than pdf-lib writes (1, 4 and 2 bytes: the bytes
+ *                         above a field's low four are shifted out unread)
+ *                         or no type field, an entry type
  *                         other than 0, 1 or 2; a first object carrying
  *                         /Linearized (pdf.js then reads the xref after it);
  *                         or an end of file not spelled as pdf-lib writes it
@@ -191,7 +202,7 @@ import {
 } from 'pdf-lib';
 import { inflateSync } from 'node:zlib';
 import { PdfDecodeLimitError, withPdfDecodeBudget } from '../pdf/decode-limits';
-import { pdfJsStartXrefValue } from '../pdf/upload-xref';
+import { pdfJsClassicTable, pdfJsStartXrefValue } from '../pdf/upload-xref';
 import { assertParseObjectCeiling, withParseObjectCeiling } from '../pdf/object-ceiling';
 import { sealedMaxParseObjects } from '../pdf/page-tree';
 import { PdfComplexityError } from '../pdf/seal-limits';
@@ -904,7 +915,19 @@ function classicXrefProblem(bytes: Uint8Array, offset: number, entries: XRefEntr
     const parsed = entries[i]!;
     return parsed.ref.objectNumber === e.num && parsed.ref.generationNumber === e.gen && parsed.offset === e.offset && parsed.deleted === e.free;
   });
-  return same ? undefined : 'pdf-lib numbers its entries differently from the subsection headers';
+  if (!same) return 'pdf-lib numbers its entries differently from the subsection headers';
+  // And pdf.js gives every entry the number pdf-lib gives it. It numbers a
+  // subsection that starts at object 1 with a free first entry from 0
+  // instead, so each of its entries would name the object before the one
+  // pdf-lib means. Read with the upload check's emulation of pdf.js's table
+  // reader (upload-xref.ts), not a second one here.
+  const viewer = pdfJsClassicTable(bytes, offset + 'xref'.length);
+  if (!viewer) return 'pdf.js cannot read it';
+  const agrees = viewer.length === read.length && viewer.every((e, i) => {
+    const mine = read[i]!;
+    return e.num === mine.num && e.offset === mine.offset && e.gen === mine.gen && e.free === mine.free;
+  });
+  return agrees ? undefined : 'pdf.js numbers its entries differently from pdf-lib (a subsection that starts at object 1 with a free entry is numbered from 0)';
 }
 
 /**
@@ -920,6 +943,14 @@ function xrefStreamProblem(dict: PDFDict, data: Uint8Array): string | undefined 
   const widths = w instanceof PDFArray && w.size() === 3 ? w.asArray().map(directInteger) : [];
   if (widths.length !== 3 || widths.some((x) => x === undefined)) return '/W is not a direct array of three non-negative integers';
   const [typeWidth, offsetWidth, genWidth] = widths as [number, number, number];
+  // pdf-lib writes the fewest bytes its values need: one for the type, up
+  // to four for an offset or stream number, up to two for a generation or
+  // index. Both readers build a field in 32 bits, so the bytes of a wider
+  // one above the low four are shifted out unread: text of any kind, in the
+  // file, bound to no entry. Without a type field every entry is in use.
+  if (typeWidth !== 1 || offsetWidth < 1 || offsetWidth > 4 || genWidth < 1 || genWidth > 2) {
+    return '/W is not three field widths pdf-lib writes (1 byte, 1 to 4 bytes, 1 or 2 bytes)';
+  }
   const size = directInteger(dict.get(PDFName.of('Size')));
   if (size === undefined) return '/Size is not a direct non-negative integer';
   const index = dict.get(PDFName.of('Index'));
@@ -957,6 +988,13 @@ function xrefShapeProblem(bytes: Uint8Array, layout: ParsedLayout, xref: XRefSec
   if (!zero || !zero.deleted || zero.ref.generationNumber !== 65535 || zero.offset !== 0) {
     return 'object 0 is not listed as the free-list head (0 65535 f)';
   }
+  // pdf-lib lists no other object as free: after an unused number it starts
+  // a new subsection (or /Index pair). A free entry is what makes pdf.js
+  // renumber a classic subsection, and its offset and generation fields are
+  // bound to nothing, so in a cross-reference stream they are bytes of the
+  // file that no check reads.
+  const free = xref.entries.find((e) => e.deleted && e.ref.objectNumber !== 0);
+  if (free) return `object ${free.ref.objectNumber} is listed as free; pdf-lib lists no free object but object 0`;
   const size = directInteger(xref.dict.get(PDFName.of('Size')));
   const highest = xref.entries.reduce((max, e) => Math.max(max, e.ref.objectNumber), 0);
   // Only a value this check read as a number is shown. pdf-lib writes any

@@ -163,9 +163,11 @@ function indirect(o: WrittenObject): Buffer {
 
 /**
  * One revision with a classic xref table: `objects` in the order given, then
- * one subsection `0 <size>` listing every number (gaps as free entries).
- * `xrefHeader` replaces that subsection header and `objectZero` the object-0
- * entry line; `size` overrides the trailer /Size (a string is written as it is).
+ * the table as pdf-lib writes it (object 0, and a subsection for each run of
+ * consecutive numbers). `xrefHeader` writes one subsection under that header
+ * instead, listing every number up to the highest (an unused one as a free
+ * entry); `objectZero` replaces the object-0 entry line; `size` overrides
+ * the trailer /Size (a string is written as it is).
  */
 export function writeClassic(
   objects: WrittenObject[],
@@ -182,10 +184,25 @@ export function writeClassic(
     length += chunk.length;
   }
   const size = Math.max(...objects.map((o) => o.num)) + 1;
-  let xref = `xref\n${opts.xrefHeader ?? `0 ${size}`}\n${opts.objectZero ?? '0000000000 65535 f '}\n`;
-  for (let n = 1; n < size; n++) {
+  const line = (n: number): string => {
     const entry = offsets.get(n);
-    xref += entry === undefined ? '0000000000 00001 f \n' : `${String(entry[0]).padStart(10, '0')} ${String(entry[1]).padStart(5, '0')} n \n`;
+    return entry === undefined ? '0000000000 00001 f \n' : `${String(entry[0]).padStart(10, '0')} ${String(entry[1]).padStart(5, '0')} n \n`;
+  };
+  let xref = 'xref\n';
+  if (opts.xrefHeader !== undefined) {
+    xref += `${opts.xrefHeader}\n${opts.objectZero ?? '0000000000 65535 f '}\n`;
+    for (let n = 1; n < size; n++) xref += line(n);
+  } else {
+    // As pdf-lib writes a table: object 0, then each run of consecutive
+    // numbers under a header of its own (no free entry for an unused number).
+    const listed = [0, ...[...offsets.keys()].sort((a, b) => a - b)];
+    for (let i = 0; i < listed.length;) {
+      let j = i;
+      while (j + 1 < listed.length && listed[j + 1] === listed[j]! + 1) j++;
+      xref += `${listed[i]} ${j - i + 1}\n`;
+      for (let k = i; k <= j; k++) xref += listed[k] === 0 ? `${opts.objectZero ?? '0000000000 65535 f '}\n` : line(listed[k]!);
+      i = j + 1;
+    }
   }
   xref += `trailer\n<< /Size ${opts.size ?? size} ${trailer} >>\nstartxref\n${length}\n%%EOF\n`;
   parts.push(Buffer.from(xref, 'latin1'));
@@ -205,7 +222,18 @@ export function writeWithObjectStream(
   top: WrittenObject[],
   stream: { num: number; gen?: number; members: (ObjectBody & { offset?: number; after?: string })[] },
   trailer: string,
-  opts: { xrefDict?: (dict: string) => string; objStmDict?: (dict: string) => string; flate?: boolean; trailing?: { objStm?: Buffer; xref?: Buffer } } = {},
+  opts: {
+    xrefDict?: (dict: string) => string;
+    objStmDict?: (dict: string) => string;
+    flate?: boolean;
+    trailing?: { objStm?: Buffer; xref?: Buffer };
+    /** List unused numbers as free rows under one `/Index [0 size]`, as pdf-lib never does. */
+    freeRows?: boolean;
+    /** The /W field widths (default 1, 4, 2). */
+    w?: [number, number, number];
+    /** With an offset field wider than 4 bytes: text for the bytes above the low four of each row's field. */
+    offsetPad?: string;
+  } = {},
 ): Uint8Array {
   const filter = opts.flate ? ' /Filter /FlateDecode' : '';
   const encode = (data: Buffer): Buffer => (opts.flate ? deflateSync(data) : data);
@@ -235,15 +263,30 @@ export function writeWithObjectStream(
   const xrefNum = Math.max(...entries.keys()) + 1;
   entries.set(xrefNum, [1, length, 0]);
   const size = xrefNum + 1;
-  const plainRows = Buffer.alloc(size * 7);
-  for (let n = 0; n < size; n++) {
-    const [type, field2, field3] = entries.get(n) ?? [0, 0, n === 0 ? 65535 : 0];
-    plainRows.writeUInt8(type, n * 7);
-    plainRows.writeUInt32BE(field2, n * 7 + 1);
-    plainRows.writeUInt16BE(field3, n * 7 + 5);
+  entries.set(0, [0, 0, 65535]);
+  // As pdf-lib writes one: a row for object 0 and for each object, with an
+  // /Index pair for each run of consecutive numbers. `freeRows` lists every
+  // number up to the highest instead, an unused one as a free (type 0) row.
+  const listed = opts.freeRows ? Array.from({ length: size }, (_, n) => n) : [...entries.keys()].sort((a, b) => a - b);
+  const index: number[] = [];
+  for (let i = 0; i < listed.length;) {
+    let j = i;
+    while (j + 1 < listed.length && listed[j + 1] === listed[j]! + 1) j++;
+    index.push(listed[i]!, j - i + 1);
+    i = j + 1;
   }
+  const [tw, ow, gw] = opts.w ?? [1, 4, 2];
+  const be = (value: number, width: number, pad = ''): Buffer => {
+    const out = Buffer.alloc(width);
+    for (let i = 0; i < width; i++) out[width - 1 - i] = i < 4 ? (value >>> (8 * i)) & 0xff : (pad.charCodeAt(width - 1 - i) || 0);
+    return out;
+  };
+  const plainRows = Buffer.concat(listed.map((n) => {
+    const [type, field2, field3] = entries.get(n) ?? [0, 0, 0];
+    return Buffer.concat([be(type, tw), be(field2, ow, opts.offsetPad), be(field3, gw)]);
+  }));
   const rows = Buffer.concat([encode(plainRows), opts.trailing?.xref ?? Buffer.alloc(0)]);
-  const dict = `<< /Type /XRef /Size ${size} /W [1 4 2] /Index [0 ${size}] ${trailer}${filter}`;
+  const dict = `<< /Type /XRef /Size ${size} /W [${tw} ${ow} ${gw}] /Index [${index.join(' ')}] ${trailer}${filter}`;
   parts.push(Buffer.concat([
     Buffer.from(`${xrefNum} 0 obj\n`, 'latin1'),
     streamBody(`${opts.xrefDict ? opts.xrefDict(dict) : dict} /Length ${rows.length} >>`, rows),
