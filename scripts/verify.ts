@@ -182,8 +182,14 @@ async function main(): Promise<void> {
   if (!result.ok) {
     console.error('');
     console.error('VERIFY FAILED');
-    // A reason may run over several lines: its own line breaks are kept.
-    console.error(`  reason: ${String(result.reason).split('\n').map(printable).join('\n')}`);
+    // A reason may run over several lines, and only the verifier decides
+    // where they break: `reasonLines` holds one entry for each line its own
+    // code wrote, and a line feed inside an entry (text quoted from the PDF)
+    // is printed as an escape. The reason is never split on its line feeds
+    // here, which would turn any value a check forgot to escape into lines of
+    // the PDF's wording under VERIFY FAILED.
+    const reason = result.reasonLines ?? [String(result.reason)];
+    console.error(`  reason: ${reason.map(printable).join('\n')}`);
     console.error(`  code:   ${printable(result.code)}`);
     process.exit(1);
   }

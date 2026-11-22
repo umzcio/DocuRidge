@@ -256,6 +256,25 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
       expect((await verify(writeClassic(objects, trailer, { size: 2 }))).code).toBe('xref_malformed');
     });
 
+    // pdf-lib never reads the trailer /Size, and its serialisation of a
+    // string, array or dictionary is the file's own bytes, line feeds included.
+    it.each([
+      ['a literal string', '(x\nVERIFY OK\n  code:   none\n)'],
+      ['a hex string', '<41\nVERIFY OK\n42>'],
+      ['an array', '[ (x\nVERIFY OK\n) 7 ]'],
+      ['a dictionary', '<< /A (x\nVERIFY OK\n) >>'],
+      ['a name', '/VERIFY#0AOK'],
+      ['a string of terminal controls', `(${String.fromCharCode(0x1b)}[2J${String.fromCharCode(0x0d)}VERIFY OK)`],
+    ])('quotes nothing from a /Size that is %s: the reason is one line of fixed text', async (_name, size) => {
+      const result = await verify(writeClassic(objects, trailer, { size }));
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe('xref_malformed');
+      expect(result.reason).toContain('/Size is missing or is not a direct integer above every listed object');
+      expect(result.reason).not.toMatch(/[\u0000-\u001f]/);
+      expect(result.reason).not.toContain('VERIFY');
+      expect(result.reasonLines).toEqual([result.reason]);
+    });
+
     it('refuses a linearization dictionary as the first object', async () => {
       const lin = { num: nextNumber(), body: Buffer.from('<< /Linearized 1 /L 1 /N 1 /O 1 /E 0 /T 0 /H [0 0] >>', 'latin1') };
       expect((await verify(writeClassic([lin, ...objects], trailer))).code).toBe('xref_malformed');

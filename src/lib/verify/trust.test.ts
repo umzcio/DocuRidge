@@ -8,7 +8,7 @@ import { normalizeFingerprint, parsePublicKeyFile, verifySealedPdf } from './sea
 import { buildSealedPdf, makeTestKey, type TestKey } from './__fixtures__/sealed-pdf';
 import { canonicalJson, hexToBytes, sha256Hex } from '../audit/canonical';
 import * as ed from '@noble/ed25519';
-import { appendIncrementalUpdate, forgedContentStream, pageContentRef, serialize } from './__fixtures__/pdf-surgery';
+import { appendIncrementalUpdate, forgedContentStream, objectBodies, pageContentRef, serialize, writeClassic } from './__fixtures__/pdf-surgery';
 import { publicKeyFromPem } from '../audit/canonical';
 
 /**
@@ -170,6 +170,13 @@ describe('npm run verify (CLI) exit codes', () => {
     const chainedSignature = Buffer.from(await ed.signAsync(hexToBytes(chainedSha), orgKey.privateKey)).toString('hex');
     writeFileSync(join(dir, 'escapes-chain.pdf'), await pdfWithManifest({ ...chained, manifestSha256: chainedSha, manifestSignature: chainedSignature }));
 
+    // A genuine seal's objects under a trailer whose /Size is not a number but
+    // text of the attacker's: line feeds, blank lines and a fake verdict.
+    const { objects, trailer } = await objectBodies(genuineBytes);
+    const fakeVerdict = `x\n\n\n\nVERIFY OK\n  code:   none\n`;
+    writeFileSync(join(dir, 'size-string.pdf'), writeClassic(objects, trailer, { size: `(${fakeVerdict})` }));
+    writeFileSync(join(dir, 'size-array.pdf'), writeClassic(objects, trailer, { size: `[ 7 (${fakeVerdict}) << /A (${fakeVerdict}) >> ]` }));
+
     // Manifests missing what the report prints, or holding it in the wrong shape.
     writeFileSync(join(dir, 'malformed-empty.pdf'), await pdfWithManifest({}));
     writeFileSync(join(dir, 'malformed-shapes.pdf'), await pdfWithManifest({
@@ -302,6 +309,23 @@ describe('npm run verify (CLI) exit codes', () => {
     expect(out).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
     expect(out).toContain('\\u001b[2J');
     expect(out).toContain('\\u009b\\u007f\\u202e');
+  });
+
+  it('keeps the line breaks the verifier wrote in a reason, each value on its own line', () => {
+    const { out } = run(['--fingerprint', orgKey.fingerprint, join(dir, 'escapes-hash.pdf')]);
+    expect(out).toMatch(/^ {2}reason: Manifest content hash mismatch\.\n {2}reported: 0{8}.*\n {2}recomputed: [0-9a-f]{64}\n {2}code: {3}manifest_hash$/m);
+  });
+
+  it('prints no line a trailer /Size wrote: a /Size holding line feeds and VERIFY OK stays inside one reason line', () => {
+    for (const file of ['size-string.pdf', 'size-array.pdf']) {
+      const { code, out } = run(['--fingerprint', orgKey.fingerprint, join(dir, file)]);
+      expect(code, out).toBe(1);
+      expect(out).not.toMatch(/^VERIFY OK/m);
+      expect(out).not.toMatch(/^\s*VERIFY OK/m);
+      expect(out.match(/^VERIFY /gm)).toEqual(['VERIFY ']);
+      // VERIFY FAILED, one reason line, the code line, and nothing after.
+      expect(out).toMatch(/\nVERIFY FAILED\n {2}reason: [^\n]*\n {2}code: {3}xref_malformed\n$/);
+    }
   });
 
   it('reports a manifest missing, or misshaping, what it prints as VERIFY FAILED, not an unexpected error', () => {

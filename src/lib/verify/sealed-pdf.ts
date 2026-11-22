@@ -131,8 +131,15 @@ export interface VerifyResult {
   ok: boolean;
   /** Failure code (stable, documented in README/SECURITY.md). */
   code?: string;
-  /** Every value it quotes from the PDF is `printable`. */
+  /** `reasonLines` joined by line feeds: the only line breaks in it are ones this module's code wrote. */
   reason?: string;
+  /**
+   * The reason, line by line, each line `printable` (no line break and no
+   * control character). A reason has more than one line only where the
+   * check that failed gave its lines as a list; no text from the PDF, and
+   * no message forwarded from another module, can start a line.
+   */
+  reasonLines?: string[];
   /**
    * The manifest as the PDF holds it, set before any check: unverified
    * unless `ok`, and any field may be missing or of another type. Print its
@@ -161,13 +168,28 @@ export interface VerifyResult {
 }
 
 class VerifyFailure extends Error {
-  constructor(message: string, readonly code: string) {
-    super(message);
+  constructor(readonly lines: string[], readonly code: string) {
+    super(lines.join('\n'));
   }
 }
 
-function fail(message: string, code: string): never {
-  throw new VerifyFailure(message, code);
+/**
+ * Fail a check. `reason` is one line, or a list of lines for a reason that
+ * shows values under one another. A string is always ONE line, whatever it
+ * holds: `reasonLines` escapes its line feeds with every other control
+ * character. So a message that quotes the PDF without escaping it (here, or
+ * forwarded from the structure check, the page-tree walk or pdf-lib) can
+ * garble its own line and nothing else; it cannot put a line of the PDF's
+ * wording, a fake verdict say, under the real one. The lines of a list are
+ * the verifier's own: the PDF never decides how many there are.
+ */
+function fail(reason: string | string[], code: string): never {
+  throw new VerifyFailure(typeof reason === 'string' ? [reason] : reason, code);
+}
+
+/** Each line made `printable`: applied to every reason, in one place, whoever wrote it. */
+function reasonLines(lines: string[]): string[] {
+  return lines.map((line) => printable(line));
 }
 
 export async function verifySealedPdf(bytes: Uint8Array, options: VerifyOptions = {}): Promise<VerifyResult> {
@@ -183,18 +205,21 @@ export async function verifySealedPdf(bytes: Uint8Array, options: VerifyOptions 
     await runChecks(bytes, options, result);
     result.ok = true;
   } catch (err) {
+    let lines: string[];
     if (err instanceof VerifyFailure) {
       result.code = err.code;
-      result.reason = err.message;
+      lines = err.lines;
     } else if (err instanceof PdfDecodeLimitError) {
       result.code = 'decode_limit';
-      result.reason = `PDF exceeds the decode limits: ${err.message}`;
+      lines = [`PDF exceeds the decode limits: ${err.message}`];
     } else if (err instanceof PdfComplexityError && err.limit === 'parse_objects') {
       result.code = 'sealed_content_too_complex';
-      result.reason = `The file holds more objects than a sealed PDF may (${err.message}).`;
+      lines = [`The file holds more objects than a sealed PDF may (${err.message}).`];
     } else {
       throw err;
     }
+    result.reasonLines = reasonLines(lines);
+    result.reason = result.reasonLines.join('\n');
   }
   return result;
 }
@@ -256,7 +281,7 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
   result.embeddedFingerprint = embeddedFingerprint;
   if (String(manifest.signedBy.fingerprint).toLowerCase() !== embeddedFingerprint) {
     fail(
-      `Manifest signedBy.fingerprint does not match its embedded public key.\n  declared ${printable(manifest.signedBy.fingerprint)}\n  computed ${embeddedFingerprint}`,
+      [`Manifest signedBy.fingerprint does not match its embedded public key.`, `  declared ${printable(manifest.signedBy.fingerprint)}`, `  computed ${embeddedFingerprint}`],
       'fingerprint_mismatch',
     );
   }
@@ -281,7 +306,7 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
   const reportedSha = manifest.manifestSha256;
   const recomputedSha = await sha256Hex(canonicalJson({ ...manifest, manifestSha256: undefined, manifestSignature: undefined }));
   if (recomputedSha !== reportedSha) {
-    fail(`Manifest content hash mismatch.\n  reported: ${printable(reportedSha)}\n  recomputed: ${recomputedSha}`, 'manifest_hash');
+    fail([`Manifest content hash mismatch.`, `  reported: ${printable(reportedSha)}`, `  recomputed: ${recomputedSha}`], 'manifest_hash');
   }
   result.checks.push('manifest content hash matches');
 
@@ -293,7 +318,7 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
   let prev = GENESIS_PREV_HASH;
   for (const e of manifest.auditChain.events) {
     if (e.prevHash !== prev) {
-      fail(`Chain broken at seq ${printable(e.seq)}: prevHash mismatch.\n  expected ${prev}\n  got      ${printable(e.prevHash)}`, 'chain_prev_hash');
+      fail([`Chain broken at seq ${printable(e.seq)}: prevHash mismatch.`, `  expected ${prev}`, `  got      ${printable(e.prevHash)}`], 'chain_prev_hash');
     }
     const expectedHash = await hashAuditEventBody({
       envelopeId: manifest.envelope.id,
@@ -310,7 +335,7 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
     });
     const event = `Event ${printable(e.seq)} (${printable(e.type)})`;
     if (expectedHash !== e.eventHash) {
-      fail(`${event} eventHash mismatch.\n  expected ${expectedHash}\n  got      ${printable(e.eventHash)}`, 'event_hash');
+      fail([`${event} eventHash mismatch.`, `  expected ${expectedHash}`, `  got      ${printable(e.eventHash)}`], 'event_hash');
     }
     if (!e.signature) fail(`${event} is unsigned.`, 'event_unsigned');
     const sigOk = await verifyHexSignature({ publicKey, hexHash: e.eventHash, hexSignature: e.signature });
@@ -363,13 +388,13 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
     throw err;
   }
   if (recomputed.pageCount !== declared.pageCount) {
-    fail(`Sealed content page count mismatch.\n  expected ${printable(declared.pageCount)}\n  got      ${recomputed.pageCount}`, 'sealed_content_pages');
+    fail([`Sealed content page count mismatch.`, `  expected ${printable(declared.pageCount)}`, `  got      ${recomputed.pageCount}`], 'sealed_content_pages');
   }
   for (let i = 0; i < declared.pageDigests.length; i++) {
     const expected = declared.pageDigests[i]!;
     const got = recomputed.pageDigests[i]!;
     if (expected !== got) {
-      fail(`Page ${i + 1} content digest mismatch.\n  expected ${printable(expected)}\n  got      ${got}`, 'sealed_content_digest');
+      fail([`Page ${i + 1} content digest mismatch.`, `  expected ${printable(expected)}`, `  got      ${got}`], 'sealed_content_digest');
     }
   }
   result.checks.push(`${printable(declared.pageDigests.length)} page content digest(s) verified (digest version ${version})`);

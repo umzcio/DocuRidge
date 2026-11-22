@@ -165,12 +165,12 @@ function indirect(o: WrittenObject): Buffer {
  * One revision with a classic xref table: `objects` in the order given, then
  * one subsection `0 <size>` listing every number (gaps as free entries).
  * `xrefHeader` replaces that subsection header and `objectZero` the object-0
- * entry line; `size` overrides the trailer /Size.
+ * entry line; `size` overrides the trailer /Size (a string is written as it is).
  */
 export function writeClassic(
   objects: WrittenObject[],
   trailer: string,
-  opts: { xrefHeader?: string; objectZero?: string; size?: number } = {},
+  opts: { xrefHeader?: string; objectZero?: string; size?: number | string } = {},
 ): Uint8Array {
   const parts: Buffer[] = [Buffer.from(HEADER, 'latin1')];
   let length = parts[0]!.length;

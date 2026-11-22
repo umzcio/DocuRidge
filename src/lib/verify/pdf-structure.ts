@@ -921,7 +921,11 @@ function xrefShapeProblem(bytes: Uint8Array, layout: ParsedLayout, xref: XRefSec
   }
   const size = directInteger(xref.dict.get(PDFName.of('Size')));
   const highest = xref.entries.reduce((max, e) => Math.max(max, e.ref.objectNumber), 0);
-  if (size === undefined || size <= highest) return `/Size (${xref.dict.get(PDFName.of('Size')) ?? 'missing'}) is not above every listed object (up to ${highest})`;
+  // Only a value this check read as a number is shown. pdf-lib writes any
+  // other /Size (a string, an array, a dictionary) back as the file's own
+  // bytes, line feeds included, and this text goes to a terminal.
+  if (size === undefined) return `/Size is missing or is not a direct integer above every listed object (up to ${highest})`;
+  if (size <= highest) return `/Size (${size}) is not above every listed object (up to ${highest})`;
   const first = layout.firstObject instanceof PDFRawStream ? layout.firstObject.dict : layout.firstObject;
   if (first instanceof PDFDict && first.has(PDFName.of('Linearized'))) {
     return 'the first object is a linearization dictionary, which points viewers at other cross-reference data';
@@ -1079,8 +1083,9 @@ export async function checkPdfStructure(
     }
   });
   if (!parsed.layout) {
+    // pdf-lib's own message, which may quote bytes of the file.
     const detail = parsed.error instanceof Error ? parsed.error.message : String(parsed.error);
-    fail(`The file is not a well-formed PDF (${detail}).`, 'pdf_structure');
+    fail(`The file is not a well-formed PDF (${printable(detail.length > 300 ? `${detail.slice(0, 300)}...` : detail)}).`, 'pdf_structure');
   }
   const layout = parsed.layout;
 
