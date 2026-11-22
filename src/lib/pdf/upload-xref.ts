@@ -932,6 +932,18 @@ function startXref(bytes: Uint8Array, start: number, record: UploadParseRecord):
     while (bytes[pos] === 0x20 || bytes[pos] === 0x09 || bytes[pos] === 0x0d || bytes[pos] === 0x0a) pos++;
     return pos - start;
   }
+  return pdfJsStartXrefValue(bytes);
+}
+
+/**
+ * pdf.js's `startXRef` for a file that is not linearized: the number after
+ * the last `startxref`, before which it skips only space, tab, CR and LF
+ * (not NUL or form feed, which are PDF whitespace too), or 0 when no digits
+ * follow. Exported for the sealed-file structure check
+ * (verify/pdf-structure.ts), which must read the end of a file as pdf.js
+ * does, by this same code.
+ */
+export function pdfJsStartXrefValue(bytes: Uint8Array): number {
   // pdf.js's backwards scan runs to byte 0, before the header too; the
   // value is still read from the header.
   const at = findLast(bytes, 'startxref');

@@ -198,13 +198,14 @@ export function writeClassic(
  * the stream's header; `after` replaces the newline that follows it). The
  * object stream is written with generation `gen` (default 0). `xrefDict` and
  * `objStmDict` may rewrite the two streams' dictionary text (before /Length);
- * `flate` compresses both streams' data with /FlateDecode, as pdf-lib does.
+ * `flate` compresses both streams' data with /FlateDecode, as pdf-lib does;
+ * `trailing` appends bytes to a stream's stored data, after that.
  */
 export function writeWithObjectStream(
   top: WrittenObject[],
   stream: { num: number; gen?: number; members: (ObjectBody & { offset?: number; after?: string })[] },
   trailer: string,
-  opts: { xrefDict?: (dict: string) => string; objStmDict?: (dict: string) => string; flate?: boolean } = {},
+  opts: { xrefDict?: (dict: string) => string; objStmDict?: (dict: string) => string; flate?: boolean; trailing?: { objStm?: Buffer; xref?: Buffer } } = {},
 ): Uint8Array {
   const filter = opts.flate ? ' /Filter /FlateDecode' : '';
   const encode = (data: Buffer): Buffer => (opts.flate ? deflateSync(data) : data);
@@ -214,7 +215,7 @@ export function writeWithObjectStream(
     header += `${m.num} ${m.offset ?? data.length} `;
     data = Buffer.concat([data, m.body, Buffer.from(m.after ?? '\n', 'latin1')]);
   }
-  const raw = encode(Buffer.concat([Buffer.from(header, 'latin1'), data]));
+  const raw = Buffer.concat([encode(Buffer.concat([Buffer.from(header, 'latin1'), data])), opts.trailing?.objStm ?? Buffer.alloc(0)]);
   const objStmDict = `<< /Type /ObjStm /N ${stream.members.length} /First ${header.length}${filter}`;
   const objStm: WrittenObject = {
     num: stream.num,
@@ -241,7 +242,7 @@ export function writeWithObjectStream(
     plainRows.writeUInt32BE(field2, n * 7 + 1);
     plainRows.writeUInt16BE(field3, n * 7 + 5);
   }
-  const rows = encode(plainRows);
+  const rows = Buffer.concat([encode(plainRows), opts.trailing?.xref ?? Buffer.alloc(0)]);
   const dict = `<< /Type /XRef /Size ${size} /W [1 4 2] /Index [0 ${size}] ${trailer}${filter}`;
   parts.push(Buffer.concat([
     Buffer.from(`${xrefNum} 0 obj\n`, 'latin1'),

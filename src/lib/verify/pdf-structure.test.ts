@@ -909,6 +909,190 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
 });
 
 /**
+ * pdf.js finds the cross-reference data by the number after the last
+ * `startxref`, skipping only space, tab, CR and LF before it: any other
+ * byte there (NUL and form feed are PDF whitespace, which pdf-lib skips)
+ * leaves it no digits, it takes offset 0, fails to read a table there and
+ * rebuilds its index from the raw bytes, where object definitions hidden in
+ * an unsigned string win over the genuine ones. Both halves are closed: the
+ * end of the file must be spelled as pdf-lib writes it, and the trailer
+ * dictionary, which no digest covers, may hold nothing but what the sealer
+ * writes there.
+ */
+describe('verifySealedPdf — the end of the file and the trailer dictionary', () => {
+  const FIXTURES = join(__dirname, '__fixtures__', 'released');
+  const fingerprint = readFileSync(join(FIXTURES, 'fingerprint.txt'), 'utf8').trim();
+  const verify = (bytes: Uint8Array) =>
+    verifySealedPdf(bytes, { trust: { publicKeys: [], fingerprints: [fingerprint], source: '--fingerprint' }, strict: true });
+  const classic = new Uint8Array(readFileSync(join(FIXTURES, 'digest-v3-classic.pdf')));
+  const withStreams = new Uint8Array(readFileSync(join(FIXTURES, 'digest-v3-objstm.pdf')));
+  const latin = (bytes: Uint8Array): string => Buffer.from(bytes).toString('latin1');
+  /** `bytes` with its tail (from the last `startxref`) rewritten by `fn`. */
+  const withTail = (bytes: Uint8Array, fn: (tail: string, offset: string) => string): Uint8Array => {
+    const text = latin(bytes);
+    const at = text.lastIndexOf('startxref');
+    const tail = text.slice(at);
+    const offset = /^startxref\n(\d+)\n%%EOF$/.exec(tail);
+    expect(offset, 'the fixture ends as pdf-lib writes it').not.toBeNull();
+    return Buffer.from(text.slice(0, at) + fn(tail, offset![1]!), 'latin1');
+  };
+  const NUL = String.fromCharCode(0);
+  const FF = String.fromCharCode(0x0c);
+
+  /** What pdf.js draws as page 1's text. */
+  async function pdfJsText(bytes: Uint8Array): Promise<string> {
+    const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise;
+    try {
+      const page = await pdf.getPage(1);
+      return (await page.getTextContent()).items.map((item) => ('str' in item ? item.str : '')).join('|');
+    } finally {
+      await pdf.destroy();
+    }
+  }
+
+  /** A replacement for the first page's content stream, hidden in a trailer string after the bytes `startxref`. */
+  async function hiddenInTrailer(): Promise<{ objects: ObjectBody[]; trailer: string; hidden: string }> {
+    const { doc, objects, trailer } = await objectBodies(classic);
+    const draws = 'BT /F1 30 Tf 60 400 Td (VOID) Tj ET';
+    const hidden = `startxref\n${pageContentRef(doc).objectNumber} 0 obj\n<< /Length ${draws.length} >>\nstream\n${draws}\nendstream\nendobj\nnull null null\n`;
+    return { objects, trailer, hidden };
+  }
+
+  it('the control: both layouts end as pdf-lib writes a file, and verify', async () => {
+    for (const bytes of [classic, withStreams]) {
+      expect(latin(bytes)).toMatch(/startxref\n\d+\n%%EOF$/);
+      expect((await verify(bytes)).ok).toBe(true);
+    }
+    // A final line end, which tools add and no reader minds, is still accepted.
+    expect((await verify(withTail(classic, (tail) => `${tail}\n`))).ok).toBe(true);
+    expect((await verify(withTail(classic, (tail) => `${tail}\r\n`))).ok).toBe(true);
+  });
+
+  it('pdf.js draws a hidden trailer object once a NUL follows startxref (what the two rules below prevent)', async () => {
+    const { objects, trailer, hidden } = await hiddenInTrailer();
+    const carrier = writeClassic(objects, `${trailer} /X (${hidden})`);
+    expect(await pdfJsText(carrier)).not.toContain('VOID');
+    const forged = withTailOf(carrier, (tail) => tail.replace('startxref\n', `startxref${NUL}`));
+    expect(await sealedContentDigestFromBytes(forged)).toEqual(await sealedContentDigestFromBytes(classic));
+    expect(await pdfJsText(forged)).toContain('VOID');
+    expect((await verify(forged)).ok).toBe(false);
+  });
+  /** As `withTail`, for a file the test helpers wrote (they end it with a line feed). */
+  const withTailOf = (bytes: Uint8Array, fn: (tail: string) => string): Uint8Array => {
+    const text = latin(bytes);
+    const at = text.lastIndexOf('startxref');
+    return Buffer.from(text.slice(0, at) + fn(text.slice(at)), 'latin1');
+  };
+
+  for (const [name, byte] of [['NUL', NUL], ['form feed', FF]] as const) {
+    for (const layout of ['classic', 'object-stream'] as const) {
+      const file = (): Uint8Array => (layout === 'classic' ? classic : withStreams);
+      it(`refuses a ${name} right after startxref (${layout} layout): pdf.js reads offset 0 there`, async () => {
+        const result = await verify(withTail(file(), (_tail, offset) => `startxref${byte}${offset}\n%%EOF`));
+        expect(result.ok).toBe(false);
+        expect(result.code).toBe('xref_malformed');
+        expect(result.checks).toEqual([]);
+      });
+
+      it.each([
+        ['between startxref and its line end', (offset: string) => `startxref${byte}\n${offset}\n%%EOF`],
+        ['before the offset', (offset: string) => `startxref\n${byte}${offset}\n%%EOF`],
+        ['after the offset', (offset: string) => `startxref\n${offset}${byte}%%EOF`],
+        ['after %%EOF', (offset: string) => `startxref\n${offset}\n%%EOF${byte}`],
+        ['after the line end that follows %%EOF', (offset: string) => `startxref\n${offset}\n%%EOF\n${byte}`],
+      ])(`refuses a ${name} %s (${layout} layout)`, async (_where, tail) => {
+        const result = await verify(withTail(file(), (_tail, offset) => tail(offset)));
+        expect(result.ok).toBe(false);
+        expect(result.code).toBe('xref_malformed');
+      });
+    }
+  }
+
+  it.each([
+    ['a space instead of the line feed after startxref', (offset: string) => `startxref ${offset}\n%%EOF`],
+    ['a tab before the offset', (offset: string) => `startxref\n\t${offset}\n%%EOF`],
+    ['a blank line before %%EOF', (offset: string) => `startxref\n${offset}\n\n%%EOF`],
+    ['a space after %%EOF', (offset: string) => `startxref\n${offset}\n%%EOF `],
+  ])('refuses %s: not how pdf-lib ends a file', async (_name, tail) => {
+    const result = await verify(withTail(classic, (_tail, offset) => tail(offset)));
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('xref_malformed');
+  });
+
+  it('still reports data after %%EOF as post_seal_revision', async () => {
+    const result = await verify(withTail(classic, (tail) => `${tail}\n1 0 obj\n(x)\nendobj\n`));
+    expect(result.code).toBe('post_seal_revision');
+  });
+
+  describe('the classic trailer dictionary', () => {
+    it('refuses object definitions hidden in a trailer string, with no other change to the file', async () => {
+      const { objects, trailer, hidden } = await hiddenInTrailer();
+      const result = await verify(writeClassic(objects, `${trailer} /X (${hidden})`));
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe('unreferenced_payload');
+      expect(result.reason).toMatch(/trailer dictionary/);
+    });
+
+    it.each([
+      ['a key the sealer never writes, holding nothing a repair reads', '/X (harmless)'],
+      ['a key holding a reference', '/X 1 0 R'],
+      ['/ID that is not two strings', '/ID [ (a) (b) (c) ]'],
+      ['/ID holding object syntax', '/ID [ (7 0 obj) (endobj) ]'],
+      ['/ID holding the bytes startxref', '/ID [ (startxref) <00> ]'],
+      ['/ID holding a dictionary', '/ID [ << /A 1 >> <00> ]'],
+    ])('refuses %s', async (_name, extra) => {
+      const { objects, trailer } = await objectBodies(classic);
+      const result = await verify(writeClassic(objects, `${trailer} ${extra}`));
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe('unreferenced_payload');
+      expect(result.reason).toMatch(/trailer dictionary/);
+    });
+
+    it('accepts the keys pdf-lib writes there: /Size, /Root, /Info and an /ID of two strings', async () => {
+      const { objects, trailer } = await objectBodies(classic);
+      const result = await verify(writeClassic(objects, `${trailer} /ID [ <0123456789ABCDEF0123456789ABCDEF> <0123456789ABCDEF0123456789ABCDEF> ]`));
+      expect(result.reason).toBeUndefined();
+      expect(result.ok).toBe(true);
+    });
+
+    it('is not applied to a canonical copy, which is our own output and is checked without these scans', async () => {
+      const { objects, trailer } = await objectBodies(classic);
+      await expect(checkPdfStructure(writeClassic(objects, `${trailer} /X (harmless)`))).resolves.toBeUndefined();
+    });
+  });
+
+  describe('bytes after the compressed data of an object or cross-reference stream', () => {
+    // pdf-lib's inflater stops at the end of the zlib stream; what follows it
+    // in the stored data is read by nothing, and is in the file as written.
+    const HIDDEN = Buffer.from('\n7 0 obj\n<< /Forged true >>\nendobj\n', 'latin1');
+    const build = async (trailing: { objStm?: Buffer; xref?: Buffer }, flate = true): Promise<Uint8Array> => {
+      const { doc, objects, trailer } = await objectBodies(classic);
+      const member = (doc.context.trailerInfo.Info as PDFRef).objectNumber;
+      return writeWithObjectStream(
+        objects.filter((o) => o.num !== member),
+        { num: Math.max(...objects.map((o) => o.num)) + 1, members: [objects.find((o) => o.num === member)!] },
+        trailer, { flate, trailing },
+      );
+    };
+
+    it('the control: the same file without them verifies, compressed or not', async () => {
+      for (const flate of [true, false]) {
+        const result = await verify(await build({}, flate));
+        expect(result.reason).toBeUndefined();
+        expect(result.ok).toBe(true);
+      }
+    });
+
+    it.each([['an object stream', { objStm: HIDDEN }], ['the cross-reference stream', { xref: HIDDEN }]])('refuses them in %s', async (_name, trailing) => {
+      const result = await verify(await build(trailing));
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe('stream_filter');
+      expect(result.reason).toMatch(/after the end of its compressed data/);
+    });
+  });
+});
+
+/**
  * pdf-lib holds no object for an object stream or a cross-reference stream:
  * it reads them as containers. A viewer fetches whatever the
  * cross-reference data lists at a number, the container's stream included.

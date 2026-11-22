@@ -62,8 +62,13 @@
  *                         `0000000000 65535 f`, a /Size not above every listed
  *                         object, a /W or /Index that does not describe the
  *                         stream's decoded length exactly, an entry type
- *                         other than 0, 1 or 2; or a first object carrying
- *                         /Linearized (pdf.js then reads the xref after it)
+ *                         other than 0, 1 or 2; a first object carrying
+ *                         /Linearized (pdf.js then reads the xref after it);
+ *                         or an end of file not spelled as pdf-lib writes it
+ *                         (`startxref`, LF, the offset, LF, `%%EOF`, then at
+ *                         most line ends): pdf.js skips only space, tab, CR
+ *                         and LF before the offset, so after a NUL or form
+ *                         feed, which pdf-lib skips, it reads offset 0
  *   name_encoding         a name not spelled exactly as pdf-lib writes it,
  *                         e.g. a lower-case or needless `#xx` escape (pdf-lib
  *                         decodes only upper-case escapes, pdf.js decodes
@@ -88,7 +93,11 @@
  *                         the abbreviated keys, pdf.js applies the predictor
  *                         and reads /F and /DP in place of /Filter and
  *                         /DecodeParms, so the two decode different entries
- *                         or objects (and pdf.js may reject and repair)
+ *                         or objects (and pdf.js may reject and repair); or
+ *                         one whose /FlateDecode data is not one complete
+ *                         zlib stream with nothing after it (pdf-lib's
+ *                         inflater stops at its end, so bytes after it are
+ *                         read by nothing and covered by nothing)
  *   object_framing        an object not closed by `endobj`, an `obj` run into
  *                         the object (pdf.js reads `obj0.95` as one word and
  *                         the object as 0), a comment inside
@@ -148,7 +157,12 @@
  *                         whose decoded data does), or such syntax in an
  *                         object or xref stream's dictionary: a carrier whose
  *                         hidden copies a raw-bytes repair would take for the
- *                         document's objects
+ *                         document's objects. Likewise a classic trailer
+ *                         dictionary holding such syntax, any key but /Size,
+ *                         /Root, /Info and /ID, or an /ID that is not two
+ *                         strings: pdf.js's repair resumes at the first
+ *                         `startxref` bytes after `trailer`, a string in the
+ *                         trailer included
  *   trailer_info          a trailer /Info that is not one dictionary of
  *                         plain values (it is not signed, so nothing may
  *                         hang off it)
@@ -162,6 +176,7 @@ import {
   PDFBool,
   PDFContext,
   PDFDict,
+  PDFHexString,
   PDFName,
   PDFNull,
   PDFNumber,
@@ -170,10 +185,13 @@ import {
   PDFParser,
   PDFRawStream,
   PDFRef,
+  PDFString,
   PDFXRefStreamParser,
   decodePDFRawStream,
 } from 'pdf-lib';
+import { inflateSync } from 'node:zlib';
 import { PdfDecodeLimitError, withPdfDecodeBudget } from '../pdf/decode-limits';
+import { pdfJsStartXrefValue } from '../pdf/upload-xref';
 import { assertParseObjectCeiling, withParseObjectCeiling } from '../pdf/object-ceiling';
 import { sealedMaxParseObjects } from '../pdf/page-tree';
 import { PdfComplexityError } from '../pdf/seal-limits';
@@ -265,6 +283,8 @@ interface ObjectStreamRead {
 interface ObjectStreamLayout extends ObjectStreamRead {
   stream: number;
   dict: PDFDict;
+  /** Its data as stored in the file (before any /FlateDecode). */
+  stored: Uint8Array;
 }
 
 type Extent = { start: number; end: number };
@@ -298,6 +318,8 @@ interface ParsedLayout {
 
 const PDF_WHITESPACE = '[\\x00\\x09\\x0a\\x0c\\x0d\\x20]';
 const TAIL = new RegExp(`startxref${PDF_WHITESPACE}+(\\d+)${PDF_WHITESPACE}+%%EOF${PDF_WHITESPACE}*$`);
+/** The end of a file exactly as pdf-lib writes it; line ends, which tools add and no reader minds, may follow. */
+const WRITTEN_TAIL = /^startxref\n\d+\n%%EOF[\r\n]*$/;
 const OBJECT_HEADER = new RegExp(`^(\\d+)${PDF_WHITESPACE}+(\\d+)${PDF_WHITESPACE}+obj`);
 const CR = 0x0d;
 const LF = 0x0a;
@@ -771,7 +793,7 @@ async function parseLayout(bytes: Uint8Array): Promise<ParsedLayout> {
     if (type === PDFName.of('ObjStm')) {
       inner.forEach((innerRef, index) => define(innerRef.objectNumber, { kind: 'objstm', stream: ref.objectNumber, index }));
       if (record.objectStream) {
-        layout.objectStreams.push({ ...record.objectStream, stream: ref.objectNumber, dict: (topLevel as PDFRawStream).dict });
+        layout.objectStreams.push({ ...record.objectStream, stream: ref.objectNumber, dict: (topLevel as PDFRawStream).dict, stored: (topLevel as PDFRawStream).contents });
       } else {
         // pdf-lib took it for a container, so it holds no object for this
         // number; unless its members were read, nothing here checks it.
@@ -1006,6 +1028,32 @@ function streamFilterProblem(dict: PDFDict): string | undefined {
 }
 
 /**
+ * The stored data of a /FlateDecode object or xref stream is one complete
+ * zlib stream, checksum included, with nothing after it, and inflates to
+ * what pdf-lib decoded (`decoded`). pdf-lib's inflater stops at the end of
+ * the compressed data and checks no checksum, so bytes after it are read by
+ * nothing, yet they are in the file as written: object definitions there are
+ * found by a viewer that rebuilds the file from its raw bytes. pdf-lib
+ * writes exactly one zlib stream (pako). An unfiltered stream has no such
+ * room: its data is the entries or the objects themselves, measured by the
+ * checks of each. Returns what is wrong, or undefined.
+ */
+function storedDataProblem(dict: PDFDict, stored: Uint8Array, decoded: Uint8Array): string | undefined {
+  if (dict.get(PDFName.of('Filter'), true) === undefined) return undefined;
+  try {
+    const inflated = inflateSync(Buffer.from(stored.buffer, stored.byteOffset, stored.byteLength), { info: true, maxOutputLength: decoded.length + 1 }) as unknown as {
+      buffer: Buffer;
+      engine: { bytesWritten: number };
+    };
+    if (inflated.engine.bytesWritten !== stored.length) return 'its data holds bytes after the end of its compressed data';
+    if (!inflated.buffer.equals(Buffer.from(decoded.buffer, decoded.byteOffset, decoded.byteLength))) return 'its data inflates to other bytes than pdf-lib read';
+  } catch {
+    return 'its data is not one complete zlib stream';
+  }
+  return undefined;
+}
+
+/**
  * Every byte outside the objects, the cross-reference table and trailer, and
  * the final `startxref`/`%%EOF` is whitespace, with at least one byte of it
  * after each `endobj` and before `startxref`; before the first object, only
@@ -1205,6 +1253,26 @@ export async function checkPdfStructure(
   if (startxref !== Number(tail[1]) || startxref !== xref.offset) {
     fail(`startxref (${startxref}) does not point at the cross-reference section (offset ${xref.offset}).`, 'xref_mismatch');
   }
+  // The end of the file is spelled as pdf-lib writes it, and pdf.js reads
+  // the same offset from it. pdf-lib skips any PDF whitespace around the
+  // number after `startxref`; pdf.js skips only space, tab, CR and LF
+  // there, so after a NUL or a form feed it finds no digits, takes offset
+  // 0, fails to read a table there and rebuilds its index from the raw
+  // bytes. `pdfJsStartXrefValue` is the upload check's own reading of
+  // pdf.js (upload-xref.ts), so the two cannot drift.
+  if (!WRITTEN_TAIL.test(tail[0]) || pdfJsStartXrefValue(bytes) !== startxref) {
+    fail(
+      'The end of the file is not written as pdf-lib writes it (startxref, a line feed, the offset, a line feed, %%EOF): pdf.js skips fewer bytes than pdf-lib before the offset and reads another one, so a viewer would look for the cross-reference section elsewhere and rebuild it from the raw bytes.',
+      'xref_malformed',
+    );
+  }
+  for (const container of [
+    ...layout.objectStreams.map((s) => ({ label: `Object stream ${s.stream}`, dict: s.dict, stored: s.stored, decoded: s.data })),
+    ...(xref.streamData ? layout.xrefStreams.map((s) => ({ label: `The cross-reference stream (object ${s.ref.objectNumber})`, dict: s.stream.dict, stored: s.stream.contents, decoded: xref.streamData! })) : []),
+  ]) {
+    const problem = storedDataProblem(container.dict, container.stored, container.decoded);
+    if (problem) fail(`${container.label} is not encoded as pdf-lib writes one (${problem}); those bytes are in the file for a viewer rebuilding it to read, and no check or digest covers them.`, 'stream_filter');
+  }
   const shape = xrefShapeProblem(bytes, layout, xref);
   if (shape) {
     fail(`The cross-reference section is not one pdf.js reads as pdf-lib does (${shape}); a viewer would rebuild it from the raw bytes.`, 'xref_malformed');
@@ -1264,7 +1332,7 @@ export async function checkPdfStructure(
   if (options.unreferencedPayloads) {
     const info = trailerInfoProblem(layout.context, xref.dict);
     if (info) fail(`The trailer /Info ${info}; it may hold only plain values.`, 'trailer_info');
-    const payload = await withPdfDecodeBudget(async () => unreferencedPayloadProblem(bytes, layout, xref.dict));
+    const payload = classicTrailerProblem(bytes, layout) ?? await withPdfDecodeBudget(async () => unreferencedPayloadProblem(bytes, layout, xref.dict));
     if (payload) {
       fail(`${payload}; a viewer that rebuilt the file from its raw bytes could take it for part of the document.`, 'unreferenced_payload');
     }
@@ -1302,6 +1370,42 @@ function trailerInfoProblem(context: PDFContext, trailer: PDFDict): string | und
   const dict = info instanceof PDFRef ? context.lookup(info) : info;
   if (!(dict instanceof PDFDict)) return 'is not a dictionary';
   return holdsReference(dict) ? 'refers to other objects' : undefined;
+}
+
+/** The trailer keys pdf-lib writes (`PDFWriter.createTrailerDict`; /Encrypt, the fifth, is refused before this). */
+const TRAILER_KEYS = new Set(['/Size', '/Root', '/Info', '/ID']);
+
+/**
+ * What a classic trailer dictionary holds that the sealer never writes
+ * there, described; or undefined (also for a file with a cross-reference
+ * stream, whose dictionary `unreferencedPayloadProblem` scans). No digest
+ * covers the trailer, and pdf-lib reads only its /Root, /Info, /Encrypt and
+ * /ID, so anything else in it is carried along unseen: a string holding
+ * `startxref` and then `N G obj` definitions is where pdf.js's raw-bytes
+ * repair resumes after the `trailer` keyword, and its definitions replace
+ * the genuine objects of the same numbers. So it may hold only /Size, /Root,
+ * /Info and an /ID of two strings, and its bytes none of the tokens that
+ * repair acts on (the /Info and /ID values included, when written there).
+ */
+function classicTrailerProblem(bytes: Uint8Array, layout: ParsedLayout): string | undefined {
+  const [section] = layout.classicSections;
+  const [dict] = layout.trailerDicts;
+  const [end] = layout.trailerEnds;
+  if (!section || !dict || end === undefined) return undefined;
+  const extra = dict.keys().map((k) => k.asString()).filter((k) => !TRAILER_KEYS.has(k));
+  if (extra.length > 0) return `The trailer dictionary holds ${extra.slice(0, 5).map(shownName).join(', ')}, which the sealer never writes there`;
+  const id = dict.get(PDFName.of('ID'), true);
+  if (id !== undefined && !(id instanceof PDFArray && id.size() === 2 && id.asArray().every((v) => v instanceof PDFHexString || v instanceof PDFString))) {
+    return 'The trailer dictionary holds an /ID that is not two strings';
+  }
+  // The table's entries are digits, `f` and `n` (checked with the table), so
+  // the first `trailer` after it is the keyword; what follows is the dictionary.
+  const text = latin1(bytes, section.offset, end);
+  const keyword = text.indexOf('trailer');
+  if (keyword < 0 || RECOVERY_TOKEN.test(text.slice(keyword + 'trailer'.length))) {
+    return 'The trailer dictionary holds object or cross-reference syntax';
+  }
+  return undefined;
 }
 
 /**
