@@ -18,7 +18,7 @@ import { PdfComplexityError } from '../pdf/seal-limits';
 import { assertParseObjectCeiling } from '../pdf/object-ceiling';
 import { sealedContentDigestFromBytes } from '../pdf/content-digest';
 import { canonicalJson } from '../audit/canonical';
-import { buildSealedPdf, makeTestKey, type TestKey } from './__fixtures__/sealed-pdf';
+import { buildSealedPdf, makeTestKey, manifestChain, type TestKey } from './__fixtures__/sealed-pdf';
 
 /** The source page, embedded by the sealer as a Form XObject on the sealed page. */
 function embeddedForm(doc: PDFDocument): { form: PDFStream; formRes: PDFDict } {
@@ -688,6 +688,70 @@ describe('verifySealedPdf — seals made with the legacy v1 digest', () => {
   it('fail on a root /Pages /Annots, which version 1 does not sign', async () => {
     const result = await verifySealedPdf(await tamper(legacy, UNSIGNED_PAGE_TREE_KEYS[0]![1]));
     expect(result.code).toBe('sealed_content_page_tree');
+  });
+});
+
+describe('verifySealedPdf — event times (body version 2)', () => {
+  let key: TestKey;
+  beforeAll(async () => {
+    key = await makeTestKey();
+  });
+  const trust = () => ({ trust: { publicKeys: [], fingerprints: [key.fingerprint], source: 'test' } });
+  const T = (n: number) => new Date(Date.UTC(2026, 4, 5, 9, 0, n)).toISOString();
+  const SPECS = [
+    { type: 'envelope.created', createdAt: T(0), userId: 'u1' },
+    { type: 'envelope.sent', createdAt: T(1), userId: 'u1', data: { routingMode: 'PARALLEL', recipientCount: 1 } },
+    { type: 'recipient.signed', createdAt: T(2), recipientId: 'r1', data: { hasDrawnSignature: true } },
+    { type: 'envelope.completed', createdAt: T(3) },
+  ];
+
+  it('REGRESSION: a file sealed before event times were signed (every event version 1) verifies exactly as before', async () => {
+    const events = await manifestChain(key, SPECS.map((e) => ({ ...e, timeSigned: false })));
+    const result = await verifySealedPdf(await buildSealedPdf({ key, events }), { ...trust(), strict: true });
+    expect(result).toMatchObject({ ok: true, keyTrusted: true, eventTimesSigned: 0 });
+    expect(result.checks).toContain('4 audit event hash(es) verified');
+    expect(result.checks).toContain('4 audit event signature(s) verified');
+    expect(result.checks).toContain('chain head matches declared head');
+  });
+
+  it('REGRESSION: a chain begun before the change and finished after it (version 1 then version 2 events) verifies', async () => {
+    const events = await manifestChain(key, SPECS.map((e, i) => ({ ...e, timeSigned: i >= 2 })));
+    const result = await verifySealedPdf(await buildSealedPdf({ key, events }), trust());
+    expect(result).toMatchObject({ ok: true, eventTimesSigned: 2 });
+  });
+
+  it('verifies a chain whose events all sign their time', async () => {
+    const events = await manifestChain(key, SPECS);
+    const result = await verifySealedPdf(await buildSealedPdf({ key, events }), trust());
+    expect(result).toMatchObject({ ok: true, eventTimesSigned: 4 });
+    expect(result.checks).toContain("4 audit event time(s) covered by the event's own signature");
+  });
+
+  it('SECURITY: fails when the manifest lists another time for an event than the one it was signed with', async () => {
+    // What a seal made after a stored `createdAt` was moved looks like: every
+    // field of the event as signed, the manifest hash and signature genuine,
+    // and only the listed time different.
+    const events = await manifestChain(key, SPECS);
+    events[2] = { ...events[2]!, createdAt: T(40) };
+    const result = await verifySealedPdf(await buildSealedPdf({ key, events }), trust());
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('event_hash');
+    expect(result.reason).toContain('Event 3 (recipient.signed) eventHash mismatch');
+  });
+
+  it('SECURITY: a version-2 event cannot be passed off as a version-1 event to free its time', async () => {
+    const events = await manifestChain(key, SPECS);
+    // The time is dropped altogether: the hash then matches neither rule.
+    events[1] = { ...events[1]!, createdAt: undefined as never };
+    const result = await verifySealedPdf(await buildSealedPdf({ key, events }), trust());
+    expect(result).toMatchObject({ ok: false, code: 'event_hash' });
+  });
+
+  it('a version-1 event still fails on any other changed field, as it always did', async () => {
+    const events = await manifestChain(key, SPECS.map((e) => ({ ...e, timeSigned: false })));
+    events[2] = { ...events[2]!, ipAddress: '198.51.100.1' };
+    const result = await verifySealedPdf(await buildSealedPdf({ key, events }), trust());
+    expect(result).toMatchObject({ ok: false, code: 'event_hash' });
   });
 });
 

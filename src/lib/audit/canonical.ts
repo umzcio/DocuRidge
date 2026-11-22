@@ -47,10 +47,42 @@ export interface AuditEventBodyInput {
   userAgent: string | null;
   data: unknown;
   prevHash: string;
+  /**
+   * The event's instant, as `auditEventTime` writes it. Present: the body is
+   * version 2 and the hash covers it. Absent: version 1, see
+   * `buildAuditEventBody`.
+   */
+  createdAt?: string;
 }
 
+/**
+ * The body version every event recorded now is hashed and signed in. Version
+ * 1 (events recorded before 2026-11-21) left the event's time out, so the
+ * time of such an event is covered by nothing until a seal's manifest copies
+ * it. Version 2 adds `createdAt` and `v`.
+ */
+export const AUDIT_EVENT_BODY_VERSION = 2;
+export type AuditEventBodyVersion = 1 | 2;
+
+/** An event's instant as its body carries it: UTC, to the millisecond (what the row stores and the manifest prints). */
+export function auditEventTime(at: Date): string {
+  return at.toISOString();
+}
+
+/**
+ * The body an event's hash is taken over. Two versions exist, and a stored
+ * event keeps the one it was signed in for good: nothing rewrites it.
+ *
+ *   1: the eleven fields below, no time.
+ *   2: the same, plus `createdAt` (the instant the application fixed before
+ *      hashing) and `v: 2`.
+ *
+ * No version-1 body has a `v` or `createdAt` key, so no body is valid under
+ * both rules, and a reader does not need to be told which one an event was
+ * signed in (`auditEventHashVersion`).
+ */
 export function buildAuditEventBody(input: AuditEventBodyInput): Record<string, unknown> {
-  return {
+  const body: Record<string, unknown> = {
     envelopeId: input.envelopeId,
     seq: input.seq,
     type: input.type,
@@ -63,10 +95,53 @@ export function buildAuditEventBody(input: AuditEventBodyInput): Record<string, 
     data: input.data ?? null,
     prevHash: input.prevHash,
   };
+  if (input.createdAt !== undefined) {
+    body.v = AUDIT_EVENT_BODY_VERSION;
+    body.createdAt = input.createdAt;
+  }
+  return body;
 }
 
 export async function hashAuditEventBody(input: AuditEventBodyInput): Promise<string> {
   return sha256Hex(canonicalJson(buildAuditEventBody(input)));
+}
+
+/**
+ * Which body version `eventHash` is the hash of, for an event read back with
+ * the time `createdAt` (a stored row's, or a manifest's): 2 when the hash
+ * covers that time, 1 when it is the hash of the body without any time (an
+ * event recorded before times were signed), null when it is neither, which
+ * is what a changed field, or a changed time on a version-2 event, gives.
+ *
+ * The hash is what the org key signed, so this decides nothing an attacker
+ * could choose: reading a version-2 event as version 1 yields another hash,
+ * not the signed one.
+ */
+export async function auditEventHashVersion(
+  body: Omit<AuditEventBodyInput, 'createdAt'>,
+  createdAt: unknown,
+  eventHash: unknown,
+): Promise<AuditEventBodyVersion | null> {
+  if (typeof createdAt === 'string' && (await hashAuditEventBody({ ...body, createdAt })) === eventHash) return 2;
+  if ((await hashAuditEventBody({ ...body, createdAt: undefined })) === eventHash) return 1;
+  return null;
+}
+
+/** A stored event row's hashed fields, without its time (`auditEventHashVersion` takes that apart). */
+export function storedAuditEventBody(e: Omit<AuditEventBodyInput, 'createdAt' | 'data'> & { data?: unknown }): Omit<AuditEventBodyInput, 'createdAt'> {
+  return {
+    envelopeId: e.envelopeId,
+    seq: e.seq,
+    type: e.type,
+    actorUserId: e.actorUserId,
+    actorRecipientId: e.actorRecipientId,
+    actorEmail: e.actorEmail,
+    actorName: e.actorName,
+    ipAddress: e.ipAddress,
+    userAgent: e.userAgent,
+    data: e.data ?? null,
+    prevHash: e.prevHash,
+  };
 }
 
 export function publicKeyFromPem(pem: string): Uint8Array {

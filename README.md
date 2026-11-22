@@ -295,8 +295,8 @@ The chain is the heart of DocuRidge. Every audit event is a row:
   actor: string,
   ipAddress: string,
   userAgent: string,
-  timestamp: Date,
-  eventHash: string,           // sha256 of (prevHash + canonical(data) + ...)
+  createdAt: Date,             // fixed by the app before hashing; part of the hashed body (events since 2026-11-21)
+  eventHash: string,           // sha256 of (prevHash + canonical(data) + createdAt + ...)
   signature: string,           // ed25519 signature of eventHash with the org key
 }
 ```
@@ -326,7 +326,7 @@ The verifier:
 - Re-extracts the JSON manifest from the PDF attachment, and requires the attachment to be stored exactly as the sealer stores it (`manifest_encoding` otherwise): an embedded-file stream with the keys pdf-lib's `attach()` writes and no others (one direct `/Filter /FlateDecode`; no `/DecodeParms`, `/DP`, `/F`, `/FFilter` or `/FDecodeParms`; `/Params /Size` equal to the file's length), holding one complete zlib stream and nothing after it, whose inflated bytes are byte for byte `JSON.stringify` of the manifest they parse to. So the file a PDF viewer saves from the attachment pane is the text that was checked: no filter a viewer applies and `verify` does not, no duplicate member name, no extra whitespace or other spelling of a value
 - Checks that the manifest's signing key matches the trusted fingerprint/key, and that its declared fingerprint matches the embedded key
 - Verifies the manifest's own signature against that key
-- Re-walks every event and recomputes `eventHash` from `prevHash + data`
+- Re-walks every event and recomputes `eventHash` from `prevHash + data` and the event's listed time. Events recorded before 2026-11-21 were hashed without their time and are checked by that rule, so files sealed earlier verify as before; for every later event, a manifest that lists another time than the signed one fails with `event_hash`
 - Verifies each event's signature
 - Requires the manifest to be the only embedded file, for every version: the manifest is the single `/Names /EmbeddedFiles` entry named exactly `docuridge-manifest.json` (two such entries fail with `manifest_ambiguous`); any other entry, any catalog `/AF` item other than the manifest's file specification, or a manifest file specification carrying anything besides the manifest stream (e.g. a second stream under `/EF /UF`) fails with `unexpected_attachment`
 - Walks the page tree strictly, for every digest version: each kid must be an indirect `/Type /Page` or `/Type /Pages` object whose `/Parent` is the node listing it, every `/Count` must match the pages below it, and nothing may be listed twice. Otherwise it fails with `sealed_content_page_tree`, because viewers and pdf-lib could disagree on which pages exist. For digest versions 1 and 2, which do not sign `/Pages` nodes, any key on one other than `/Type`, `/Kids`, `/Count` and `/Parent` also fails with `sealed_content_page_tree`: viewers inherit such keys onto pages (pdf.js paints a root `/Annots` on every page without its own), and the sealer never wrote any

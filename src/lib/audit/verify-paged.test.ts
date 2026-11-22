@@ -52,7 +52,12 @@ import { GENESIS_PREV_HASH, hashAuditEventBody, hexToBytes } from './canonical';
 
 const privateKey = ed.utils.randomPrivateKey();
 
-async function seed(length: number, sign = false) {
+/**
+ * `timeSignedFrom`: events from this `seq` on are hashed as events are now
+ * (body version 2: the time is in the body). Those before it, all of them by
+ * default, as every event was before 2026-11-21 (version 1).
+ */
+async function seed(length: number, sign = false, timeSignedFrom = Infinity) {
   mocks.rows.length = 0;
   let prev = GENESIS_PREV_HASH;
   for (let seq = 1; seq <= length; seq++) {
@@ -63,9 +68,10 @@ async function seed(length: number, sign = false) {
       ipAddress: '203.0.113.9', userAgent: 'Mozilla/5.0',
       data: seq % 5 ? { fieldId: `f${seq}`, nested: { list: [1, 'two', null], empty: {} } } : null, prevHash: prev,
     };
-    const eventHash = await hashAuditEventBody(body);
+    const createdAt = new Date(1_700_000_000_000 + seq * 1000);
+    const eventHash = await hashAuditEventBody(seq >= timeSignedFrom ? { ...body, createdAt: createdAt.toISOString() } : body);
     const signature = sign ? Buffer.from(await ed.signAsync(hexToBytes(eventHash), privateKey)).toString('hex') : '';
-    mocks.rows.push({ ...body, id: `e${seq}`, eventHash, signature, signedByKeyId: 'k', createdAt: new Date(1_700_000_000_000 + seq * 1000) });
+    mocks.rows.push({ ...body, id: `e${seq}`, eventHash, signature, signedByKeyId: 'k', createdAt });
     prev = eventHash;
   }
 }
@@ -96,6 +102,38 @@ beforeEach(() => {
   mocks.largestRead = 0;
   mocks.reads = 0;
   mocks.key = null;
+});
+
+describe('SECURITY: event times and the chain (body versions 1 and 2)', () => {
+  beforeEach(async () => {
+    mocks.key = { publicKey: await ed.getPublicKeyAsync(privateKey) };
+  });
+
+  it('REGRESSION: a chain recorded entirely before times were signed verifies as before', async () => {
+    await seed(40, true);
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: true });
+  });
+
+  it('REGRESSION: a chain that mixes old events and new ones verifies', async () => {
+    await seed(40, true, 26);
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: true });
+  });
+
+  it('reports a broken chain at the event whose stored createdAt is not the signed one', async () => {
+    await seed(40, true, 1);
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: true });
+    mocks.rows[29] = { ...mocks.rows[29]!, createdAt: new Date((mocks.rows[29]!.createdAt as Date).getTime() + 1) };
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: false, brokenAtSeq: 30, reason: 'eventHash mismatch' });
+  });
+
+  it('in a mixed chain, catches a moved time on a new event; an old event\'s time was never signed and cannot be checked', async () => {
+    await seed(40, true, 26);
+    // An event from before the change: nothing it signed says when it happened.
+    mocks.rows[9] = { ...mocks.rows[9]!, createdAt: new Date(1_600_000_000_000) };
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: true });
+    mocks.rows[30] = { ...mocks.rows[30]!, createdAt: new Date(1_600_000_000_000) };
+    await expect(verifyEnvelopeChain('env1')).resolves.toEqual({ ok: false, brokenAtSeq: 31, reason: 'eventHash mismatch' });
+  });
 });
 
 describe('verifyEnvelopeChainPaged', () => {
@@ -233,8 +271,8 @@ describe('SECURITY: exportStream holds the rows it writes to the head that was v
     }
   }
   /** Start an export of the chain as verified now, then change the rows before they are read. */
-  async function exportAfter(length: number, tamper: () => void | Promise<void>) {
-    await seed(length);
+  async function exportAfter(length: number, tamper: () => void | Promise<void>, timeSignedFrom = Infinity) {
+    await seed(length, false, timeSignedFrom);
     const body = payload();
     const whole = JSON.stringify({ ...body, chain: { ...body.chain, events: [] } }, null, 2);
     const changes: Array<{ seq: number | null; reason: string }> = [];
@@ -270,6 +308,20 @@ describe('SECURITY: exportStream holds the rows it writes to the head that was v
     expect(() => JSON.parse(result.out)).toThrow();
     // Nothing of the page with the changed row was written.
     if (seq !== null && seq > CHAIN_PAGE_EVENTS) expect(result.out).not.toContain(`"seq": ${CHAIN_PAGE_EVENTS + 1},`);
+  });
+
+  it('SECURITY: fails the stream when the time of an event that signs its time was moved between the verdict and the write', async () => {
+    const moveTime = (index: number) => () => {
+      mocks.rows[index] = { ...mocks.rows[index]!, createdAt: new Date(1_600_000_000_000) };
+    };
+    const result = await exportAfter(30, moveTime(19), 11);
+    expect(result.error).toBeInstanceOf(AuditExportChangedError);
+    expect(result.changes).toEqual([{ seq: 20, reason: 'eventHash mismatch' }]);
+    expect(() => JSON.parse(result.out)).toThrow();
+    // Control: a mixed chain nobody touched is written whole.
+    const untouched = await exportAfter(30, () => undefined, 11);
+    expect(untouched.error).toBeNull();
+    expect(JSON.parse(untouched.out).chain.events).toHaveLength(30);
   });
 
   it('fails when every row is gone, and passes an empty chain that was verified empty', async () => {

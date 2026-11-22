@@ -261,6 +261,7 @@ describe('what a request can put into one event', () => {
       envelopeId: 'env1', seq: 1, type: 'recipient.opened', actorUserId: null, actorRecipientId: 'r1',
       actorEmail: 'alice@example.com', actorName: null, ipAddress: '203.0.113.9',
       userAgent: 'A'.repeat(AUDIT_USER_AGENT_MAX_BYTES), data: null, prevHash: GENESIS_PREV_HASH,
+      createdAt: row!.createdAt.toISOString(),
     });
     expect(row!.eventHash).toBe(expected);
   });
@@ -971,6 +972,7 @@ describe('SECURITY: what the chain records of a share link\'s views', () => {
       expect(row.eventHash).toBe(await hashAuditEventBody({
         envelopeId: 'env1', seq: 1, type: 'envelope.share_downloaded', actorUserId: null, actorRecipientId: null, actorEmail: null,
         actorName: null, ipAddress: '198.51.100.7', userAgent: 'curl/8.5', data: row.data as Record<string, unknown>, prevHash: GENESIS_PREV_HASH,
+        createdAt: row.createdAt.toISOString(),
       }));
     });
 
@@ -1002,6 +1004,7 @@ describe('SECURITY: what the chain records of a share link\'s views', () => {
     expect(row.eventHash).toBe(await hashAuditEventBody({
       envelopeId: 'env1', seq: 1, type: 'envelope.share_viewed', actorUserId: null, actorRecipientId: null, actorEmail: null,
       actorName: null, ipAddress: '198.51.100.7', userAgent: 'Mozilla/5.0', data: row.data as Record<string, unknown>, prevHash: GENESIS_PREV_HASH,
+      createdAt: row.createdAt.toISOString(),
     }));
   });
 });
@@ -1119,7 +1122,7 @@ describe('SECURITY: the size the byte arithmetic gives each event is enforced wh
     expect(row.eventHash).toBe(await hashAuditEventBody({
       envelopeId: 'env1', seq: 1, type: 'recipient.field_filled', actorUserId: null, actorRecipientId: 'r1',
       actorEmail: 'alice@example.com', actorName: null, ipAddress: null, userAgent: row.userAgent as string,
-      data: row.data as Record<string, unknown>, prevHash: GENESIS_PREV_HASH,
+      data: row.data as Record<string, unknown>, prevHash: GENESIS_PREV_HASH, createdAt: row.createdAt.toISOString(),
     }));
   });
 

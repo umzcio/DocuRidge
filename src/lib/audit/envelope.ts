@@ -18,8 +18,11 @@ import {
 } from './chain-budget';
 import {
   GENESIS_PREV_HASH,
+  auditEventHashVersion,
+  auditEventTime,
   hashAuditEventBody,
   sha256Hex,
+  storedAuditEventBody,
   verifyHexSignature,
 } from './canonical';
 
@@ -33,6 +36,8 @@ export { canonicalJson } from './canonical';
  *   - has a monotonic `seq` per envelope (advisory lock to avoid races)
  *   - carries `prevHash` = previous event's `eventHash` (genesis = 64 zeros)
  *   - has `eventHash` = SHA-256 of the canonical-JSON event body including prevHash
+ *     and, since body version 2, the event's own time (`createdAt`), which
+ *     this process fixes before hashing (canonical.ts)
  *   - has `signature` = '' for now; Phase 4 sets to Ed25519(eventHash)
  *
  * The chain is verifiable already even without signatures: tampering with
@@ -138,6 +143,9 @@ export interface AppendedEnvelopeEvent {
  *    has made too often, throws, failing the caller's transaction with
  *    nothing written.
  *  - eventHash is SHA-256 of canonical JSON of the event body + prevHash.
+ *    The body carries the event's instant, taken from this process's clock
+ *    with the lock held and stored as the row's `createdAt`, so the time is
+ *    signed with the rest and is not the database's to assign.
  *  - Every string is cut to its fixed length and made storable first (see
  *    `storableEventArgs`) so input text can never make the insert fail or
  *    one event arbitrarily large, and the hash covers exactly what is
@@ -178,12 +186,14 @@ export async function appendEnvelopeEvent(
     orderBy: { seq: 'desc' },
     select: { seq: true, eventHash: true },
   });
+  // The event's instant: what its thinning windows are counted from, and what its body signs.
+  const now = new Date();
   // `seq` counts from 1 and nothing is ever deleted, so the head's is the chain's length.
-  const admission = await admitEnvelopeEvent(tx, storable, prior?.seq ?? 0);
+  const admission = await admitEnvelopeEvent(tx, storable, prior?.seq ?? 0, now);
   if (!admission) return null;
   // The chain may mark what it records (a share link's first view from an address).
   const args = admission === true ? storable : boundEventData({ ...storable, data: { ...storable.data, ...admission.data } });
-  const event = await chainedEvent(orgKey, prior, args);
+  const event = await chainedEvent(orgKey, prior, args, now);
 
   await tx.auditEvent.create({ data: eventRowData(event) });
 
@@ -213,12 +223,17 @@ export interface PreparedEnvelopeEvent {
   createdAt: Date;
 }
 
-/** Hash and sign `args` as the event after `prior` (null: the first event). */
+/**
+ * Hash and sign `args` as the event after `prior` (null: the first event),
+ * at the instant `createdAt`: part of the signed body, and the time its row
+ * is stored with.
+ */
 async function chainedEvent(
   key: OrgKeyMaterial,
   prior: { seq: number; eventHash: string } | null,
   args: RecordEnvelopeEventArgs,
-): Promise<Omit<PreparedEnvelopeEvent, 'createdAt'>> {
+  createdAt: Date,
+): Promise<PreparedEnvelopeEvent> {
   const body = {
     envelopeId: args.envelopeId,
     seq: (prior?.seq ?? 0) + 1,
@@ -232,12 +247,12 @@ async function chainedEvent(
     data: args.data ?? null,
     prevHash: prior?.eventHash ?? GENESIS_PREV_HASH,
   };
-  const eventHash = await hashAuditEventBody(body);
+  const eventHash = await hashAuditEventBody({ ...body, createdAt: auditEventTime(createdAt) });
   const signature = await signHexWithKey(key, eventHash);
-  return { ...body, eventHash, signature, signedByKeyId: key.keyId };
+  return { ...body, eventHash, signature, signedByKeyId: key.keyId, createdAt };
 }
 
-function eventRowData(event: Omit<PreparedEnvelopeEvent, 'createdAt'> & { createdAt?: Date }): Prisma.AuditEventUncheckedCreateInput {
+function eventRowData(event: PreparedEnvelopeEvent): Prisma.AuditEventUncheckedCreateInput {
   return {
     envelopeId: event.envelopeId,
     seq: event.seq,
@@ -253,7 +268,8 @@ function eventRowData(event: Omit<PreparedEnvelopeEvent, 'createdAt'> & { create
     eventHash: event.eventHash,
     signature: event.signature,
     signedByKeyId: event.signedByKeyId,
-    ...(event.createdAt ? { createdAt: event.createdAt } : {}),
+    // Never the column's default: the row must hold the instant that was signed.
+    createdAt: event.createdAt,
   };
 }
 
@@ -270,7 +286,7 @@ export async function prepareEnvelopeEvent(args: {
   createdAt: Date;
   event: RecordEnvelopeEventArgs;
 }): Promise<PreparedEnvelopeEvent> {
-  return { ...(await chainedEvent(args.key, args.prior, storableEventArgs(args.event))), createdAt: args.createdAt };
+  return chainedEvent(args.key, args.prior, storableEventArgs(args.event), args.createdAt);
 }
 
 /**
@@ -705,7 +721,8 @@ export interface VerifiedChain {
 
 /**
  * Verify the chain end-to-end for a single envelope: every event's
- * eventHash matches its body and prevHash, the chain is unbroken by
+ * eventHash matches its body and prevHash (and, for an event recorded since
+ * body version 2, its stored time), the chain is unbroken by
  * sequential prevHash references, and every event carries a valid signature
  * by the org's key (hashes only, with a softer reason text, while the org
  * has no key registered).
@@ -755,20 +772,11 @@ export async function verifyEnvelopeChainPaged(
       if (++done % VERIFY_YIELD_EVERY === 0) await eventLoopTurn();
       if (options.signal?.aborted) throw new ChainVerifyAbortedError();
       if (e.prevHash !== prev) return broken(e, 'prevHash mismatch');
-      const expectedHash = await hashAuditEventBody({
-        envelopeId: e.envelopeId,
-        seq: e.seq,
-        type: e.type,
-        actorUserId: e.actorUserId,
-        actorRecipientId: e.actorRecipientId,
-        actorEmail: e.actorEmail,
-        actorName: e.actorName,
-        ipAddress: e.ipAddress,
-        userAgent: e.userAgent,
-        data: e.data ?? null,
-        prevHash: e.prevHash,
-      });
-      if (expectedHash !== e.eventHash) return broken(e, 'eventHash mismatch');
+      // Either body version: an event keeps the one it was signed in. A
+      // version-2 event whose stored time is not the signed one matches neither.
+      if (!(await auditEventHashVersion(storedAuditEventBody(e), auditEventTime(e.createdAt), e.eventHash))) {
+        return broken(e, 'eventHash mismatch');
+      }
       if (verifier) {
         if (!e.signature) return broken(e, 'event signature missing');
         const sigOk = await verifyHexSignature({

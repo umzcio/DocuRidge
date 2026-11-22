@@ -4,6 +4,8 @@ import {
   canonicalJson,
   buildAuditEventBody,
   hashAuditEventBody,
+  auditEventHashVersion,
+  auditEventTime,
   publicKeyFromPem,
   verifyHexSignature,
   hexToBytes,
@@ -249,5 +251,48 @@ describe('hexToBytes', () => {
     const hex = '00ff10a5';
     const bytes = hexToBytes(hex);
     expect(Buffer.from(bytes).toString('hex')).toBe(hex);
+  });
+});
+
+describe('audit event body versions', () => {
+  const body: AuditEventBodyInput = {
+    envelopeId: 'env_1', seq: 3, type: 'recipient.signed', actorUserId: null, actorRecipientId: 'rec_1',
+    actorEmail: null, actorName: null, ipAddress: '203.0.113.9', userAgent: 'Mozilla/5.0',
+    data: { hasDrawnSignature: true }, prevHash: 'ab'.repeat(32),
+  };
+  // The body of that event exactly as every release before 2026-11-21 serialized it, written out by hand.
+  const V1_CANONICAL =
+    '{"actorEmail":null,"actorName":null,"actorRecipientId":"rec_1","actorUserId":null,"data":{"hasDrawnSignature":true},' +
+    `"envelopeId":"env_1","ipAddress":"203.0.113.9","prevHash":"${'ab'.repeat(32)}","seq":3,"type":"recipient.signed","userAgent":"Mozilla/5.0"}`;
+
+  it('REGRESSION: version 1 (no time) is byte for byte the body old events were hashed over', async () => {
+    expect(canonicalJson(buildAuditEventBody(body))).toBe(V1_CANONICAL);
+    const { createHash } = await import('node:crypto');
+    expect(await hashAuditEventBody(body)).toBe(createHash('sha256').update(V1_CANONICAL, 'utf8').digest('hex'));
+    // An explicit `createdAt: undefined` is version 1 too.
+    expect(canonicalJson(buildAuditEventBody({ ...body, createdAt: undefined }))).toBe(V1_CANONICAL);
+  });
+
+  it('version 2 adds the time and the version, and nothing else', () => {
+    const at = auditEventTime(new Date(Date.UTC(2026, 10, 21, 8, 30, 15, 42)));
+    expect(at).toBe('2026-11-21T08:30:15.042Z');
+    expect(canonicalJson(buildAuditEventBody({ ...body, createdAt: at }))).toBe(
+      V1_CANONICAL.replace('"data":', '"createdAt":"2026-11-21T08:30:15.042Z","data":').replace(/}$/, ',"v":2}'),
+    );
+  });
+
+  it('SECURITY: tells which rule a hash was made under, and matches neither once the time differs', async () => {
+    const at = '2026-11-21T08:30:15.042Z';
+    const v1 = await hashAuditEventBody(body);
+    const v2 = await hashAuditEventBody({ ...body, createdAt: at });
+    expect(v2).not.toBe(v1);
+    expect(await auditEventHashVersion(body, at, v2)).toBe(2);
+    // A version-1 event matches whatever time is stored for it: its time was never signed.
+    expect(await auditEventHashVersion(body, at, v1)).toBe(1);
+    expect(await auditEventHashVersion(body, '1999-01-01T00:00:00.000Z', v1)).toBe(1);
+    // A version-2 event matches only with the time it was signed with.
+    expect(await auditEventHashVersion(body, '2026-11-21T08:30:15.043Z', v2)).toBeNull();
+    expect(await auditEventHashVersion(body, null, v2)).toBeNull();
+    expect(await auditEventHashVersion({ ...body, seq: 4 }, at, v2)).toBeNull();
   });
 });

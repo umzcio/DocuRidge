@@ -22,6 +22,7 @@ import { inflateSync } from 'node:zlib';
 import { PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream, PDFString } from 'pdf-lib';
 import {
   GENESIS_PREV_HASH,
+  auditEventHashVersion,
   canonicalJson,
   hashAuditEventBody,
   publicKeyFromPem,
@@ -162,6 +163,12 @@ export interface VerifyResult {
    * other way, which some viewers read differently, matches it as well.
    */
   legacyDigest: boolean;
+  /**
+   * How many of the chain's events sign their own time (body version 2);
+   * the rest were recorded before 2026-11-21 and their times are covered by
+   * the manifest signature only. Set once the chain has been walked.
+   */
+  eventTimesSigned?: number;
   /** True only when the signing key matched a trust anchor supplied by the caller. */
   keyTrusted: boolean;
   /** Where the key the signatures were checked against came from. */
@@ -319,11 +326,12 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
 
   // 2. Audit chain integrity + signatures.
   let prev = GENESIS_PREV_HASH;
+  let timeSigned = 0;
   for (const e of manifest.auditChain.events) {
     if (e.prevHash !== prev) {
       fail([`Chain broken at seq ${printable(e.seq)}: prevHash mismatch.`, `  expected ${prev}`, `  got      ${printable(e.prevHash)}`], 'chain_prev_hash');
     }
-    const expectedHash = await hashAuditEventBody({
+    const body = {
       envelopeId: manifest.envelope.id,
       seq: e.seq,
       type: e.type,
@@ -335,11 +343,28 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
       userAgent: e.userAgent ?? null,
       data: e.data ?? null,
       prevHash: e.prevHash,
-    });
+    };
     const event = `Event ${printable(e.seq)} (${printable(e.type)})`;
-    if (expectedHash !== e.eventHash) {
-      fail([`${event} eventHash mismatch.`, `  expected ${expectedHash}`, `  got      ${printable(e.eventHash)}`], 'event_hash');
+    // An event keeps the body version it was signed in. Version 2 signs the
+    // event's time, so a manifest that lists another time for it matches
+    // neither rule; version 1 (events recorded before times were signed)
+    // leaves the time to the manifest signature alone.
+    const version = await auditEventHashVersion(body, e.createdAt, e.eventHash);
+    if (!version) {
+      // Every line starts with the verifier's own words; the hashes it
+      // computed are hex, and what the manifest holds comes last on its line.
+      const timed = typeof e.createdAt === 'string' ? await hashAuditEventBody({ ...body, createdAt: e.createdAt }) : null;
+      fail(
+        [
+          `${event} eventHash mismatch.`,
+          `  expected ${timed ?? '(no time listed)'} (with the listed time, as events are signed now)`,
+          `  or       ${await hashAuditEventBody(body)} (without it, as events recorded before times were signed)`,
+          `  got      ${printable(e.eventHash)}`,
+        ],
+        'event_hash',
+      );
     }
+    if (version === 2) timeSigned += 1;
     if (!e.signature) fail(`${event} is unsigned.`, 'event_unsigned');
     const sigOk = await verifyHexSignature({ publicKey, hexHash: e.eventHash, hexSignature: e.signature });
     if (!sigOk) fail(`${event} signature is invalid.`, 'event_signature');
@@ -347,6 +372,8 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
   }
   result.checks.push(`${printable(manifest.auditChain.length)} audit event hash(es) verified`);
   result.checks.push(`${printable(manifest.auditChain.length)} audit event signature(s) verified`);
+  result.eventTimesSigned = timeSigned;
+  result.checks.push(`${timeSigned} audit event time(s) covered by the event's own signature`);
 
   // 3. Chain head consistency.
   if (manifest.auditChain.head && manifest.auditChain.head !== prev) {

@@ -38,9 +38,9 @@ vi.mock('../crypto/org-key', () => ({
 }));
 vi.mock('../webhooks/dispatch', () => ({ dispatchWebhooks: mocks.dispatchWebhooks }));
 
-import { recordEnvelopeEvent } from './envelope';
+import { prepareEnvelopeEvent, recordEnvelopeEvent } from './envelope';
 import { toStorableText } from '../storable-text';
-import { hashAuditEventBody } from './canonical';
+import { auditEventHashVersion, hashAuditEventBody } from './canonical';
 
 beforeEach(() => {
   mocks.created.length = 0;
@@ -56,6 +56,49 @@ describe('toStorableText', () => {
     expect(toStorableText('x\uD83D')).toBe('x\uFFFD');
     expect(toStorableText('\uDE00y')).toBe('\uFFFDy');
     expect(toStorableText('ok \uD83D\uDE00')).toBe('ok \uD83D\uDE00');
+  });
+});
+
+describe('SECURITY: an event\'s time is part of what is signed', () => {
+  const stored = async () => {
+    await recordEnvelopeEvent({ envelopeId: 'env1', type: 'recipient.consent_given', actorRecipientId: 'r1', data: { consent: true } });
+    const row = mocks.created.at(-1)!;
+    const body = {
+      envelopeId: 'env1', seq: row.seq as number, type: 'recipient.consent_given', actorUserId: null, actorRecipientId: 'r1',
+      actorEmail: null, actorName: null, ipAddress: null, userAgent: null, data: row.data, prevHash: row.prevHash as string,
+    };
+    return { row, body };
+  };
+
+  it('fixes the instant in this process, stores it as the row\'s createdAt, and hashes it', async () => {
+    const before = Date.now();
+    const { row, body } = await stored();
+    // Not left to the column's default: the row holds the very instant that was hashed.
+    expect(row.createdAt).toBeInstanceOf(Date);
+    const at = row.createdAt as Date;
+    expect(at.getTime()).toBeGreaterThanOrEqual(before);
+    expect(at.getTime()).toBeLessThanOrEqual(Date.now());
+    expect(await auditEventHashVersion(body, at.toISOString(), row.eventHash)).toBe(2);
+    // The hash is not the one the event had before times were signed.
+    expect(await hashAuditEventBody(body)).not.toBe(row.eventHash);
+  });
+
+  it('a row whose createdAt was moved no longer matches its signed hash, under either rule', async () => {
+    const { row, body } = await stored();
+    const moved = new Date((row.createdAt as Date).getTime() - 86_400_000).toISOString();
+    expect(await auditEventHashVersion(body, moved, row.eventHash)).toBeNull();
+  });
+
+  it('a prepared event signs the instant it was prepared for', async () => {
+    const completedAt = new Date('2026-11-21T10:11:12.345Z');
+    const event = await prepareEnvelopeEvent({
+      key: { keyId: 'k1' } as never, prior: { seq: 4, eventHash: 'ab'.repeat(32) }, createdAt: completedAt,
+      event: { envelopeId: 'env1', type: 'envelope.completed' },
+    });
+    expect(event.createdAt).toBe(completedAt);
+    const { eventHash, signature: _s, signedByKeyId: _k, createdAt: _c, ...body } = event;
+    expect(await auditEventHashVersion(body, '2026-11-21T10:11:12.345Z', eventHash)).toBe(2);
+    expect(await auditEventHashVersion(body, '2026-11-21T10:11:12.346Z', eventHash)).toBeNull();
   });
 });
 
@@ -87,6 +130,7 @@ describe('recordEnvelopeEvent', () => {
       userAgent: row.userAgent as string,
       data: row.data,
       prevHash: row.prevHash as string,
+      createdAt: (row.createdAt as Date).toISOString(),
     });
     expect(rehash).toBe(row.eventHash);
     expect(mocks.dispatchWebhooks).toHaveBeenCalledWith(

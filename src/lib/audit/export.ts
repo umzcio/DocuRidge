@@ -1,4 +1,4 @@
-import { GENESIS_PREV_HASH, hashAuditEventBody } from './canonical';
+import { GENESIS_PREV_HASH, auditEventHashVersion, auditEventTime, storedAuditEventBody } from './canonical';
 import type { StoredAuditEvent } from './envelope';
 
 /**
@@ -47,7 +47,8 @@ const EVENT_INDENT = '      ';
  * `verified`: the export says its chain verified, and that verdict was
  * reached on an earlier read of the rows. So the rows are checked again as
  * they are written, against the head that verdict covered: each event's
- * hash is recomputed from the event as read now, each `prevHash` must be
+ * hash is recomputed from the event as read now (its time included, where
+ * the event's body signs it), each `prevHash` must be
  * the hash before it (the first follows the genesis hash), `seq` must run
  * from 1 without a gap, and the last hash must be `headHash`. Signatures
  * are over those hashes, and were checked with the verdict. A row changed,
@@ -95,12 +96,10 @@ export function exportStream(
           if (verified) {
             if (event.seq !== written + 1) throw changed(event.seq, 'an event is missing or out of order');
             if (event.prevHash !== prevHash) throw changed(event.seq, 'prevHash mismatch');
-            const hash = await hashAuditEventBody({
-              envelopeId: event.envelopeId, seq: event.seq, type: event.type, actorUserId: event.actorUserId,
-              actorRecipientId: event.actorRecipientId, actorEmail: event.actorEmail, actorName: event.actorName,
-              ipAddress: event.ipAddress, userAgent: event.userAgent, data: event.data ?? null, prevHash: event.prevHash,
-            });
-            if (hash !== event.eventHash) throw changed(event.seq, 'eventHash mismatch');
+            // As the verification did: the time too, for an event whose body signs it.
+            if (!(await auditEventHashVersion(storedAuditEventBody(event), auditEventTime(event.createdAt), event.eventHash))) {
+              throw changed(event.seq, 'eventHash mismatch');
+            }
             prevHash = event.eventHash;
           }
           chunk += written === 0 ? '"events": [\n' : ',\n';

@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { crc32, deflateSync } from 'node:zlib';
 import * as ed from '@noble/ed25519';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-import { canonicalJson, hexToBytes, sha256Hex } from '../../audit/canonical';
+import { GENESIS_PREV_HASH, canonicalJson, hashAuditEventBody, hexToBytes, sha256Hex } from '../../audit/canonical';
 import { appendUprightPage } from '../../pdf/upright-page';
 import {
   CURRENT_SEALED_CONTENT_DIGEST_VERSION,
@@ -68,6 +68,51 @@ async function buildSource(): Promise<PDFDocument> {
   return PDFDocument.load(await doc.save());
 }
 
+export interface ManifestChainEvent {
+  seq: number;
+  type: string;
+  createdAt: string;
+  actor: { userId: string | null; recipientId: string | null; email: string | null; name: string | null };
+  ipAddress: string | null;
+  userAgent: string | null;
+  data: unknown;
+  prevHash: string;
+  eventHash: string;
+  signature: string;
+  signedByKeyId: string;
+}
+
+/**
+ * A signed audit chain as a manifest lists it, for the fixture's envelope
+ * (`env_test`). `timeSigned: false` hashes an event the way every event was
+ * hashed before 2026-11-21 (body version 1: no time in the body), which is
+ * how the chains of all files sealed until then were made; the default is the
+ * current rule (version 2).
+ */
+export async function manifestChain(
+  key: TestKey,
+  specs: Array<{ type: string; createdAt: string; timeSigned?: boolean; recipientId?: string | null; userId?: string | null; data?: unknown }>,
+): Promise<ManifestChainEvent[]> {
+  const events: ManifestChainEvent[] = [];
+  let prevHash = GENESIS_PREV_HASH;
+  for (const [i, spec] of specs.entries()) {
+    const actor = { userId: spec.userId ?? null, recipientId: spec.recipientId ?? null, email: null, name: null };
+    const eventHash = await hashAuditEventBody({
+      envelopeId: 'env_test', seq: i + 1, type: spec.type, actorUserId: actor.userId, actorRecipientId: actor.recipientId,
+      actorEmail: null, actorName: null, ipAddress: '203.0.113.9', userAgent: 'vitest', data: spec.data ?? null, prevHash,
+      ...(spec.timeSigned === false ? {} : { createdAt: spec.createdAt }),
+    });
+    events.push({
+      seq: i + 1, type: spec.type, createdAt: spec.createdAt, actor, ipAddress: '203.0.113.9', userAgent: 'vitest',
+      data: spec.data ?? null, prevHash, eventHash,
+      signature: Buffer.from(await ed.signAsync(hexToBytes(eventHash), key.privateKey)).toString('hex'),
+      signedByKeyId: 'key_test',
+    });
+    prevHash = eventHash;
+  }
+  return events;
+}
+
 export async function buildSealedPdf(opts: {
   key: TestKey;
   digestVersion?: SealedContentDigestVersion;
@@ -81,6 +126,10 @@ export async function buildSealedPdf(opts: {
   documents?: Array<Record<string, unknown>>;
   /** Edit the sealed body before its digest is taken (what the sealer itself might have written). */
   beforeDigest?: (doc: PDFDocument) => void;
+  /** The manifest's audit chain (default empty), e.g. from `manifestChain`. */
+  events?: ManifestChainEvent[];
+  /** The manifest's `recipients` (default none). */
+  recipients?: Array<Record<string, unknown>>;
 }): Promise<Uint8Array> {
   const source = await buildSource();
   const out = await PDFDocument.create();
@@ -113,8 +162,8 @@ export async function buildSealedPdf(opts: {
     signedBy: { keyId: 'key_test', fingerprint: opts.key.fingerprint, algorithm: 'ed25519', publicKeyPem: opts.key.publicKeyPem },
     documents: opts.documents ?? [],
     ...(opts.legacyManifest ? {} : { sealedContent }),
-    recipients: [],
-    auditChain: { head: null, length: 0, events: [] },
+    recipients: opts.recipients ?? [],
+    auditChain: { head: opts.events?.at(-1)?.eventHash ?? null, length: opts.events?.length ?? 0, events: opts.events ?? [] },
   };
   const manifestSha256 = await sha256Hex(canonicalJson({ ...manifest, manifestSha256: undefined, manifestSignature: undefined }));
   const manifestSignature = Buffer.from(await ed.signAsync(hexToBytes(manifestSha256), opts.key.privateKey)).toString('hex');
