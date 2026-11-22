@@ -250,6 +250,41 @@ describe.skipIf(!TEST_DATABASE_URL)('the audit chain against Postgres', () => {
     expect(await admitted('envelope.downloaded', { actorUserId: userId, data: { itemId: 'i3', variant: 'original' } }, new Date())).toBe(true);
   });
 
+  it('finds the correction of a download (envelope.download_not_served) with the JSON filters Postgres runs, for its user and artifact only', async () => {
+    // Each artifact as the download names it, and as its correction does (documents/serve.ts: the
+    // download's data, or `artifact: 'sealed'` for the sealed file, whose download has none; plus `reason`).
+    const artifacts: Array<{ download: Partial<RecordEnvelopeEventArgs>; notServed: Record<string, unknown> }> = [
+      { download: {}, notServed: { artifact: 'sealed' } },
+      { download: { data: { artifact: 'completion_certificate' } }, notServed: { artifact: 'completion_certificate' } },
+      { download: { data: { itemId: 'i1', variant: 'original' } }, notServed: { itemId: 'i1', variant: 'original' } },
+      { download: { data: { itemId: 'i1', variant: 'canonical' } }, notServed: { itemId: 'i1', variant: 'canonical' } },
+    ];
+    const now = () => new Date();
+    for (const a of artifacts) await record('envelope.downloaded', { actorUserId: userId, ...a.download });
+    // A repeat now is thinned, for every artifact.
+    for (const a of artifacts) expect(await admitted('envelope.downloaded', { actorUserId: userId, ...a.download }, now())).toBe(false);
+
+    // Corrections that are not this user's, or not this artifact's, withdraw nothing.
+    await record('envelope.download_not_served', { actorUserId: 'another-user', data: { artifact: 'sealed', reason: 'busy' } });
+    await record('envelope.download_not_served', { actorUserId: userId, data: { itemId: 'i1', variant: 'derived', reason: 'busy' } });
+    await record('envelope.download_not_served', { actorUserId: userId, data: { itemId: 'i2', variant: 'original', reason: 'busy' } });
+    for (const a of artifacts) expect(await admitted('envelope.downloaded', { actorUserId: userId, ...a.download }, now())).toBe(false);
+
+    // Each artifact's own correction makes its next download a first again, and only its.
+    for (const [i, a] of artifacts.entries()) {
+      await record('envelope.download_not_served', { actorUserId: userId, data: { ...a.notServed, reason: 'gone' } });
+      expect(await rows('envelope.download_not_served')).toHaveLength(4 + i);
+      for (const [j, b] of artifacts.entries()) {
+        expect(await admitted('envelope.downloaded', { actorUserId: userId, ...b.download }, now())).toBe(j <= i);
+      }
+    }
+    // The corrected download recorded again: a repeat after it is thinned once more (the correction preceded it).
+    await record('envelope.downloaded', { actorUserId: userId, ...artifacts[0]!.download });
+    expect(await rows('envelope.downloaded')).toHaveLength(artifacts.length + 1);
+    expect(await admitted('envelope.downloaded', { actorUserId: userId, ...artifacts[0]!.download }, now())).toBe(false);
+    expect(await admitted('envelope.downloaded', { actorUserId: userId, ...artifacts[1]!.download }, now())).toBe(true);
+  });
+
   it('keys a signing-link view by the holder of the recipient row', async () => {
     for (let i = 0; i < 3; i++) {
       await record('recipient.opened', alice);
