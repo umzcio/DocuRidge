@@ -17,8 +17,15 @@ type ExistingField = { page: number; type: string; x: number; y: number; w: numb
 type Recipient = { clientId: string; name: string; email: string; role: string };
 const labelFor = (type: string) => type.toLowerCase().replaceAll('_', ' ');
 
-export function FieldSuggestionsDialog({ file, pageCount, existingFields, recipients, activeRecipientId, onApply, onClose, onAddSigner }: {
-  file: File; pageCount: number; existingFields: ExistingField[]; recipients: Recipient[]; activeRecipientId?: string | null;
+/**
+ * `file` is what is shown and looked at (the canonical copy, a picture of
+ * each page); `textFile`, the uploaded original, is where the text hints are
+ * read from, since a flattened copy has no text. Its positions are fractions
+ * of each page as displayed, as the copy lays pages out. Without it, or when
+ * it does not open with the same page count, the hints are read from `file`.
+ */
+export function FieldSuggestionsDialog({ file, textFile, pageCount, existingFields, recipients, activeRecipientId, onApply, onClose, onAddSigner }: {
+  file: File; textFile?: File; pageCount: number; existingFields: ExistingField[]; recipients: Recipient[]; activeRecipientId?: string | null;
   onApply: (fields: ReviewedSuggestion[]) => void; onClose: () => void;
   onAddSigner?: (name: string, email: string) => string;
 }) {
@@ -53,9 +60,17 @@ export function FieldSuggestionsDialog({ file, pageCount, existingFields, recipi
     setBusy(true); setError(''); setFailed([]);
     const failures: number[] = [];
     let pdf: PDFDocumentProxy | undefined;
+    let textPdf: PDFDocumentProxy | null = null;
     let added = 0;
     try {
       pdf = await openBrowserPdf(file);
+      if (textFile) {
+        textPdf = await openBrowserPdf(textFile).catch(() => null);
+        if (textPdf && textPdf.numPages !== pageCount) {
+          await textPdf.destroy();
+          textPdf = null;
+        }
+      }
       const todo = Array.from({ length: pageCount }, (_, i) => i + 1).filter(p => !completed.includes(p));
       for (const pageNumber of todo) {
         if (abort.signal.aborted) break;
@@ -74,12 +89,15 @@ export function FieldSuggestionsDialog({ file, pageCount, existingFields, recipi
           abort.signal.addEventListener('abort', cancelRender, { once: true });
           try { await render.promise; } finally { abort.signal.removeEventListener('abort', cancelRender); }
           if (abort.signal.aborted) break;
-          const content = await source.getTextContent();
+          const textSource = textPdf ? await textPdf.getPage(pageNumber) : source;
+          const textBase = textSource.getViewport({ scale: 1 });
+          const content = await textSource.getTextContent();
           const text = content.items.filter(item => 'str' in item).map(item => {
             if (!('str' in item)) return '';
-            const [x, y] = base.convertToViewportPoint(item.transform[4]!, item.transform[5]!);
-            return `[x=${(x! / base.width).toFixed(3)},y=${(y! / base.height).toFixed(3)}] ${item.str}`;
+            const [x, y] = textBase.convertToViewportPoint(item.transform[4]!, item.transform[5]!);
+            return `[x=${(x! / textBase.width).toFixed(3)},y=${(y! / textBase.height).toFixed(3)}] ${item.str}`;
           }).join('\n').slice(0, 24000);
+          if (textSource !== source) textSource.cleanup();
           const image = canvas.toDataURL('image/jpeg', 0.8);
           const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
           const signingLines = detectSigningLines(pixels);
@@ -114,6 +132,7 @@ export function FieldSuggestionsDialog({ file, pageCount, existingFields, recipi
       if (mounted.current && !abort.signal.aborted) setError(err instanceof Error ? err.message : 'Could not read the PDF.');
     } finally {
       await pdf?.destroy();
+      await textPdf?.destroy();
       if (mounted.current) setBusy(false);
     }
   }

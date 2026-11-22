@@ -138,7 +138,11 @@ describe('GET /dashboard/envelopes/[id]/document', () => {
 
     // Previews are not recorded; the original's download is.
     expect(state.audit).toHaveLength(0);
-    const up = await body(await get('?upload=1'));
+    expect(res.headers.get('content-disposition')).toBeNull();
+    const upload = await get('?upload=1');
+    // Always a download, named as the upload and not the signed record.
+    expect(upload.headers.get('content-disposition')).toBe('attachment; filename="df1-uploaded-original-not-signed.pdf"');
+    const up = await body(upload);
     expect(sha256(up)).toBe(row.sha256);
     expect(state.audit).toEqual([expect.objectContaining({
       envelopeId: 'e1', type: 'envelope.downloaded', actorUserId: 'u1', data: { itemId: 'item-df1', variant: 'original' },

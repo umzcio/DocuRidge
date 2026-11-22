@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { fetchDocumentBytes } from '@/lib/documents/fetch-document';
 import { DOCUMENT_LOAD_FAILED_MESSAGE } from '@/lib/documents/messages';
+import { ORIGINAL_DOWNLOAD_LABEL, ORIGINAL_DOWNLOAD_NOTE } from '@/lib/documents/original-download';
 
 interface PageDims {
   width: number;
@@ -48,6 +49,8 @@ export function DocumentView({
   const documentUrl = `/DocuRidge/sign/${encodeURIComponent(token)}/document${
     itemId ? `?item=${encodeURIComponent(itemId)}` : ''
   }`;
+  // The uploaded file, for its text: a download, labelled as not the signed record.
+  const originalUrl = `${documentUrl}${itemId ? '&' : '?'}upload=1`;
   // Read through a ref so a parent re-render does not refetch the document.
   const onUnavailableRef = useRef(onUnavailable);
   onUnavailableRef.current = onUnavailable;
@@ -128,6 +131,12 @@ export function DocumentView({
           Open in new tab →
         </a>
       </div>
+      <p className="mb-2 px-1 text-[11.5px] text-faint">
+        <a href={originalUrl} download className="text-primary font-medium hover:text-primary-deep">
+          {ORIGINAL_DOWNLOAD_LABEL}
+        </a>{' '}
+        {ORIGINAL_DOWNLOAD_NOTE}
+      </p>
       <div
         ref={containerRef}
         role="region"

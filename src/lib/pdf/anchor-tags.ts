@@ -10,6 +10,13 @@
  * document. The marker glyphs themselves are not stripped from the sealed
  * PDF; that is a (deliberate) sender responsibility, mirroring DocuSign's
  * behavior for anchor-tag autoplace.
+ *
+ * Scan the ORIGINAL upload, not its canonical copy: since version 7 the
+ * copy is pictures of the pages, with no text to find. Positions are
+ * mapped through the page's viewport (its crop box and /Rotate), so they
+ * are fractions of the page as displayed, which is how the flattened copy
+ * lays each page out (flatten/flatten.ts): a tag on a rotated or cropped
+ * page lands where it shows.
  */
 import * as pdfjs from 'pdfjs-dist';
 
@@ -66,14 +73,19 @@ export interface AnchorMatch {
 
 const MARKER_RE = /\{\{(sig|ini|date|text|num|check|name|email|title|phone|addr|company)(?::(\d+))?\}\}/gi;
 
+/** What a scan found, and how many pages pdf.js read in the file. */
+export interface AnchorScan {
+  pageCount: number;
+  matches: AnchorMatch[];
+}
+
 /**
  * Scan one PDF's text for anchor markers and return their type, recipient,
- * and on-page position. The `pdfjs` arg is passed in so the caller controls
- * worker setup (the builder loads pdfjs once and reuses it).
+ * and on-page position, as fractions of the page as displayed.
  */
 export async function scanAnchorTags(
   arrayBuffer: ArrayBuffer,
-): Promise<AnchorMatch[]> {
+): Promise<AnchorScan> {
   const doc = await pdfjs.getDocument({ data: arrayBuffer }).promise;
   const matches: AnchorMatch[] = [];
   try {
@@ -99,7 +111,8 @@ export async function scanAnchorTags(
           if (!fieldType) continue;
 
           // pdfjs item.transform = [a, b, c, d, e, f]; e,f is the baseline
-          // origin in PDF user-space (bottom-left coordinate system).
+          // origin in PDF user space (bottom-left, before the page's
+          // rotation and crop).
           const tx = item.transform;
           const itemX = tx[4]!;
           const baselineY = tx[5]!;
@@ -114,8 +127,12 @@ export async function scanAnchorTags(
           const markerOffset = m.index / totalLen;
           const xPdf = itemX + markerOffset * itemWidth;
 
-          // Convert PDF (bottom-up) y to top-down y.
-          const yPdfTop = pageH - baselineY - itemHeight;
+          // The marker's box in user space, mapped to the displayed page
+          // (top-down): its top-left there is the corner nearest the origin.
+          const [ax, ay] = viewport.convertToViewportPoint(xPdf, baselineY) as [number, number];
+          const [bx, by] = viewport.convertToViewportPoint(xPdf, baselineY + itemHeight) as [number, number];
+          const left = Math.min(ax, bx);
+          const top = Math.min(ay, by);
 
           const [defW, defH] = DEFAULTS_BY_TYPE[fieldType] ?? [0.20, 0.035];
 
@@ -123,8 +140,8 @@ export async function scanAnchorTags(
             page: p,
             type: fieldType,
             recipientOrder,
-            x: clamp01(xPdf / pageW),
-            y: clamp01(yPdfTop / pageH),
+            x: clamp01(left / pageW),
+            y: clamp01(top / pageH),
             w: defW,
             h: defH,
             marker: m[0]!,
@@ -132,10 +149,10 @@ export async function scanAnchorTags(
         }
       }
     }
+    return { pageCount: doc.numPages, matches };
   } finally {
     await doc.destroy();
   }
-  return matches;
 }
 
 function clamp01(n: number): number {

@@ -4,19 +4,24 @@ import {
   documentRefusalResponse,
   isHeadRequest,
   serveCanonicalDocument,
+  serveStoredPdf,
   storedPdfHeadResponse,
   storedPdfResponse,
 } from '@/lib/documents/serve';
+import { uploadedOriginalDisposition } from '@/lib/documents/original-download';
 
 /**
  * Serve one of the envelope's PDFs for a signing session. Auth: signing token,
  * recipient bound, plus the access-code unlock proof when the recipient has a
  * code. `?item=<envelope item id>` picks the document; without it, the first.
- * A signer is only ever shown the canonical copy (what the seal starts from),
- * never the uploaded original; if it cannot be shown, nothing is served.
- * Each request counts against the recipient's `document_read` limit and the
- * process-wide limit on reads in flight, and the file is streamed, never
- * held whole (documents/serve.ts).
+ * A signer is shown the canonical copy (what the seal starts from); if it
+ * cannot be shown, nothing is served. `?upload=1` downloads the file as it
+ * was uploaded instead, for its text (a flattened copy has none): always as
+ * an attachment named as the uploaded file and not the signed record
+ * (documents/original-download.ts), never in the signing view, and never
+ * what is sealed. Each request, either kind, counts against the recipient's
+ * `document_read` limit and the process-wide limit on reads in flight, and
+ * the file is streamed, never held whole (documents/serve.ts).
  * Intentionally separate from the sender-facing sealed-PDF download route.
  */
 export function GET(req: NextRequest, ctx: { params: Promise<{ token: string }> }) {
@@ -47,12 +52,20 @@ async function respond(
     ? session.envelope.items.find((i) => i.id === itemId)
     : session.envelope.items[0];
   if (!item) return new NextResponse('No document', { status: 404 });
+  const reader = { key: `sign:${session.recipient.id}`, signal: req.signal };
+  if (new URL(req.url).searchParams.get('upload') === '1') {
+    const original = {
+      'content-type': 'application/pdf',
+      'cache-control': 'private, max-age=60',
+      'content-disposition': uploadedOriginalDisposition(item.title),
+    };
+    if (head) return storedPdfHeadResponse(original);
+    const served = await serveStoredPdf('upload', item.documentFile.storagePath, reader);
+    return served.ok ? storedPdfResponse(served.body, original) : documentRefusalResponse(served);
+  }
   const headers = { 'content-type': 'application/pdf', 'cache-control': 'private, max-age=60' };
   if (head) return storedPdfHeadResponse(headers);
-  const served = await serveCanonicalDocument(item.documentFileId, {
-    key: `sign:${session.recipient.id}`,
-    signal: req.signal,
-  });
+  const served = await serveCanonicalDocument(item.documentFileId, reader);
   if (!served.ok) return documentRefusalResponse(served);
   return storedPdfResponse(served.body, headers);
 }

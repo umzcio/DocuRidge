@@ -16,6 +16,7 @@ import {
   type RecordedDownload,
 } from '@/lib/documents/serve';
 import { prisma } from '@/lib/prisma';
+import { uploadedOriginalDisposition } from '@/lib/documents/original-download';
 import { getClientIp } from '@/lib/util';
 import { checkRateLimit } from '@/lib/ratelimit';
 
@@ -25,7 +26,9 @@ import { checkRateLimit } from '@/lib/ratelimit';
  * "Open in new tab" reflects what the recipient actually signed. Pass
  * ?original=1 to force the pre-seal document, which is the canonical copy
  * (what signers saw). Pass ?upload=1 for the bytes as uploaded, sealed or
- * not; that download is recorded as `envelope.downloaded` with
+ * not, for their text (canonical copies are flattened), always as an
+ * attachment named as the uploaded file and not the signed record
+ * (documents/original-download.ts); that download is recorded as `envelope.downloaded` with
  * `variant: 'original'` (ordinary previews are not recorded), so it is
  * rate-limited per user and envelope. The chain thins that record
  * (`EVENT_POLICY`, audit/chain-budget.ts): a user's first download of each
@@ -84,7 +87,9 @@ async function respond(
   const itemIdx = Math.max(0, parseInt(req.nextUrl.searchParams.get('item') ?? '0', 10));
   const item = env.items[itemIdx] ?? env.items[0];
   if (!item) return new NextResponse('No document', { status: 404 });
-  if (head) return storedPdfHeadResponse(headers);
+  if (head) {
+    return storedPdfHeadResponse(wantsUpload ? { ...headers, 'content-disposition': uploadedOriginalDisposition(item.title) } : headers);
+  }
 
   if (!wantsUpload) {
     const served = await serveCanonicalDocument(item.documentFileId, reader);
@@ -130,5 +135,6 @@ async function respond(
     serveStoredPdf('upload', item.documentFile.storagePath, { ...reader, limited: true }),
   );
   if (!served.ok) return documentRefusalResponse(served);
-  return storedPdfResponse(served.body, headers);
+  // Saved under a name that says what it is: the upload, not the signed record.
+  return storedPdfResponse(served.body, { ...headers, 'content-disposition': uploadedOriginalDisposition(item.title) });
 }

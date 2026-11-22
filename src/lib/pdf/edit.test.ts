@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { PDFDocument, PDFName, PDFNumber, StandardFonts, degrees } from 'pdf-lib';
 import { getDocument, OPS } from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { applyPdfEdits, remapFieldsForPages } from './edit';
+import { UNEDITABLE_PDF_MESSAGE, applyPdfEdits, remapFieldsForPages } from './edit';
+import { encryptedPdf } from './__fixtures__/encrypted-pdf';
 
 async function fixture(rotation = 0, crop = false) {
   const doc = await PDFDocument.create();
@@ -95,6 +96,21 @@ describe('applyPdfEdits', () => {
     const annotation = doc.context.obj({ Type: 'Annot', Subtype: 'Text', Rect: [10, 10, 30, 30] });
     doc.getPage(0).node.addAnnot(doc.context.register(annotation));
     await expect(applyPdfEdits(await doc.save(), [{ sourcePage: 1, rotation: 0 }])).rejects.toThrow(/annotation/i);
+  });
+
+  it('drops what PDFium draws nothing for: a link without an appearance, a hidden annotation', async () => {
+    const doc = await PDFDocument.load(await fixture());
+    const link = doc.context.obj({ Type: 'Annot', Subtype: 'Link', Rect: [10, 10, 30, 30], Border: [0, 0, 1] });
+    const hidden = doc.context.obj({ Type: 'Annot', Subtype: 'Text', Rect: [10, 10, 30, 30], F: 2 });
+    doc.getPage(0).node.addAnnot(doc.context.register(link));
+    doc.getPage(0).node.addAnnot(doc.context.register(hidden));
+    const edited = await PDFDocument.load(await applyPdfEdits(await doc.save(), [{ sourcePage: 1, rotation: 0 }]));
+    expect(edited.getPage(0).node.Annots()?.size() ?? 0).toBe(0);
+  });
+
+  it('refuses an upload pdf-lib cannot open (an encrypted one) with a plain message', async () => {
+    await expect(applyPdfEdits(await encryptedPdf('rc4'), [{ sourcePage: 1, rotation: 0 }]))
+      .rejects.toThrow(UNEDITABLE_PDF_MESSAGE);
   });
 
   it('rejects orphaned form widgets rather than silently discarding their appearance', async () => {

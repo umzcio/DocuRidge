@@ -3,8 +3,10 @@ import React, { act, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// The builder must show, count, scan and suggest from the server's canonical
-// copy of each upload (previewDocumentAction), never from the local file.
+// The builder must show and count the server's canonical copy of each upload
+// (previewDocumentAction), never the local file. The copy is flattened
+// (pictures of the pages), so what needs text reads the upload: anchor tags,
+// the text hints of field suggestions, and page edits.
 
 const mocks = vi.hoisted(() => ({
   preview: vi.fn(),
@@ -12,7 +14,7 @@ const mocks = vi.hoisted(() => ({
   opened: [] as string[],
   scanned: [] as string[],
   editorProps: [] as Array<{ file: File; onApply: (file: File, pages: unknown[]) => Promise<void> }>,
-  suggestionProps: [] as Array<{ file: File; onAddSigner: (name: string, email: string) => string }>,
+  suggestionProps: [] as Array<{ file: File; textFile?: File; onAddSigner: (name: string, email: string) => string }>,
   toastError: vi.fn(),
 }));
 
@@ -29,7 +31,7 @@ vi.mock('pdfjs-dist', () => ({
 vi.mock('@/lib/pdf/anchor-tags', () => ({
   scanAnchorTags: async (buf: ArrayBuffer) => {
     mocks.scanned.push(Buffer.from(buf).toString('latin1'));
-    return [{ page: 1, type: 'SIGNATURE', recipientOrder: 1, x: 0.1, y: 0.1, w: 0.3, h: 0.06, marker: '{{sig:1}}' }];
+    return { pageCount: 1, matches: [{ page: 1, type: 'SIGNATURE', recipientOrder: 1, x: 0.1, y: 0.1, w: 0.3, h: 0.06, marker: '{{sig:1}}' }] };
   },
 }));
 // next/dynamic: load the (mocked) module and render it.
@@ -81,7 +83,7 @@ beforeEach(() => {
 afterEach(async () => { await act(() => root.unmount()); root = createRoot(host); });
 
 describe('the envelope builder and the canonical copy', () => {
-  it('asks the server for the canonical copy when a file is added, and renders, edits, scans and suggests from it', async () => {
+  it('asks the server for the canonical copy when a file is added and renders from it; edits, tags and text hints read the upload', async () => {
     mocks.preview.mockResolvedValue(canonicalFor('%PDF-CANONICAL'));
     await act(async () => root.render(<NewEnvelopeForm />));
     await addFile(new File(['%PDF-ORIGINAL'], 'contract.pdf', { type: 'application/pdf' }));
@@ -98,9 +100,10 @@ describe('the envelope builder and the canonical copy', () => {
     const documents = JSON.parse(document.querySelector<HTMLInputElement>('input[name=documents]')!.value);
     expect(documents).toEqual([expect.objectContaining({ filename: 'contract.pdf', pageCount: 1, canonicalSha256: SHA })]);
 
+    // Page edits apply to the upload, and the server flattens the result.
     await act(async () => button('Edit PDF').click());
     await settle();
-    expect(await text(mocks.editorProps.at(-1)!.file)).toBe('%PDF-CANONICAL');
+    expect(await text(mocks.editorProps.at(-1)!.file)).toBe('%PDF-ORIGINAL');
 
     await act(async () => button(/Continue to prepare/).click());
     await settle();
@@ -111,13 +114,15 @@ describe('the envelope builder and the canonical copy', () => {
     await act(async () => button('AI: Suggest fields').click());
     await settle();
     const suggestions = mocks.suggestionProps.at(-1)!;
+    // The page images are the copy's; the text hints are the upload's.
     expect(await text(suggestions.file)).toBe('%PDF-CANONICAL');
+    expect(await text(suggestions.textFile!)).toBe('%PDF-ORIGINAL');
 
-    // Anchor tags are read from the canonical copy too.
+    // Anchor tags are text: read from the upload.
     await act(async () => { suggestions.onAddSigner('Alice', 'alice@example.com'); });
     await act(async () => button(/Auto-detect anchor tags/).click());
     await settle();
-    expect(mocks.scanned).toEqual(['%PDF-CANONICAL']);
+    expect(mocks.scanned).toEqual(['%PDF-ORIGINAL']);
   });
 
   it('applies an edit by asking for the edited file\'s canonical copy and submitting its sha256', async () => {
@@ -134,9 +139,10 @@ describe('the envelope builder and the canonical copy', () => {
     expect(await text((mocks.preview.mock.calls[1]![0] as FormData).get('document') as File)).toBe('%PDF-EDITED');
     const documents = JSON.parse(document.querySelector<HTMLInputElement>('input[name=documents]')!.value);
     expect(documents).toEqual([expect.objectContaining({ canonicalSha256: 'e'.repeat(64) })]);
+    // The next edit starts from the edited upload.
     await act(async () => button('Edit PDF').click());
     await settle();
-    expect(await text(mocks.editorProps.at(-1)!.file)).toBe('%PDF-EDITED-CANONICAL');
+    expect(await text(mocks.editorProps.at(-1)!.file)).toBe('%PDF-EDITED');
   });
 
   it('shows the server\'s refusal as soon as the file is added, and keeps the file out', async () => {

@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { fetchDocumentBytes } from '@/lib/documents/fetch-document';
 import { DOCUMENT_LOAD_FAILED_MESSAGE } from '@/lib/documents/messages';
+import { ORIGINAL_DOWNLOAD_LABEL, ORIGINAL_DOWNLOAD_NOTE } from '@/lib/documents/original-download';
 
 /**
  * Sender-side document preview. Fetches the envelope's first PDF and renders
@@ -77,6 +78,16 @@ export function DocumentPreview({ envelopeId, title }: { envelopeId: string; tit
           Open in new tab →
         </a>
       </div>
+      <p className="mb-3 text-[12px] text-faint">
+        <a
+          href={`/DocuRidge/dashboard/envelopes/${encodeURIComponent(envelopeId)}/document?upload=1`}
+          download
+          className="text-primary font-medium hover:text-primary-deep"
+        >
+          {ORIGINAL_DOWNLOAD_LABEL}
+        </a>{' '}
+        {ORIGINAL_DOWNLOAD_NOTE}
+      </p>
       {error ? (
         <div role="alert" className="rounded-md border border-destructive-border bg-destructive-bg px-3 py-2 text-[12.5px] text-destructive">
           {error}

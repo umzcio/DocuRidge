@@ -61,12 +61,18 @@ const FIELD_DEFAULTS: Record<FieldType, FieldDefaults> = {
 
 interface DocumentDef {
   clientId: string;
-  /** The bytes uploaded on save: the sender's file, or its edited copy. Never rendered. */
+  /**
+   * The bytes uploaded on save: the sender's file, or its edited copy. Never
+   * rendered for placing fields. Its text is read here (the canonical copy,
+   * a picture of each page, has none): anchor tags and the text hints of
+   * field suggestions come from it, and page edits apply to it, before the
+   * server flattens the result again.
+   */
   file: File;
   /**
    * The canonical copy the server will store for `file` (previewDocumentAction):
-   * what signers see and the seal is built from. Every render, page count,
-   * anchor-tag scan and field suggestion here uses these bytes.
+   * what signers see and the seal is built from. Every render and page count
+   * here uses these bytes, and the image field suggestion reads.
    */
   canonical: File;
   /** sha256 of `canonical`, sent on save; the server refuses a stored copy with other bytes. */
@@ -414,10 +420,18 @@ export function NewEnvelopeForm() {
       await loadPdfjs();
       const newFields: FieldDef[] = [];
       let unmatched = 0;
+      let unreadable = 0;
       for (const d of documents) {
-        const buf = await d.canonical.arrayBuffer();
-        const matches = await scanAnchorTags(buf);
-        for (const m of matches) {
+        // The tags are text, which only the upload has; their positions are
+        // fractions of the displayed page, as the canonical copy lays it out.
+        const scan = await scanAnchorTags(await d.file.arrayBuffer()).catch(() => null);
+        // A file whose pages pdf.js counts otherwise than the server did
+        // cannot say which page a tag is on: its tags are not placed.
+        if (!scan || scan.pageCount !== d.pageCount) {
+          unreadable += 1;
+          continue;
+        }
+        for (const m of scan.matches) {
           const recipient = recipients[m.recipientOrder - 1];
           if (!recipient || recipient.role === 'CC' || recipient.role === 'APPROVER') {
             unmatched += 1;
@@ -441,7 +455,9 @@ export function NewEnvelopeForm() {
         toast.error(
           unmatched > 0
             ? `Found ${unmatched} tag${unmatched === 1 ? '' : 's'} but no recipient matched the signing order. Add recipients in order.`
-            : 'No anchor tags found. Use {{sig:1}}, {{date:1}}, {{text:1}}, etc. in your PDF.',
+            : unreadable > 0
+              ? 'Could not read anchor tags from this PDF. Place the fields by hand.'
+              : 'No anchor tags found. Use {{sig:1}}, {{date:1}}, {{text:1}}, etc. in your PDF.',
         );
         return;
       }
@@ -603,10 +619,10 @@ export function NewEnvelopeForm() {
         />
       )}
 
-      {editingDocument && <PdfEditor file={editingDocument.canonical} pageCount={editingDocument.pageCount}
+      {editingDocument && <PdfEditor file={editingDocument.file} pageCount={editingDocument.pageCount}
         fields={fields.filter(f => f.documentClientId === editingDocument.clientId)}
         onApply={(file, pages) => applyDocumentEdits(editingDocument.clientId, file, pages)} onClose={() => setEditingId(null)} />}
-      {suggestingDocument && <FieldSuggestionsDialog file={suggestingDocument.canonical} pageCount={suggestingDocument.pageCount}
+      {suggestingDocument && <FieldSuggestionsDialog file={suggestingDocument.canonical} textFile={suggestingDocument.file} pageCount={suggestingDocument.pageCount}
         existingFields={fields.filter(f => f.documentClientId === suggestingDocument.clientId)} recipients={recipients}
         activeRecipientId={activeRecipientId} onApply={suggestions => applySuggestions(suggestingDocument.clientId, suggestions)} onClose={() => setSuggestingId(null)}
         onAddSigner={(name, email) => addRecipient(name, email, 'SIGNER')} />}

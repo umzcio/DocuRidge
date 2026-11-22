@@ -213,6 +213,27 @@ describe('GET /sign/[token]/document', () => {
     expect(streams).not.toContain('Alice');
   });
 
+  it('?upload=1 downloads the uploaded original, named as not the signed record, under the same gate and limits', async () => {
+    const original = await pdf('uploaded');
+    const row = seedLegacyDocument(state.rows, uploadsDir, 'df1', original);
+    await storeCanonicalCopy(row, original);
+    state.session = sessionFor('df1');
+    (state.session.envelope as { items: Array<Record<string, unknown>> }).items[0]!.title = 'Lease agreement.pdf';
+
+    const res = await get('?upload=1');
+    expect(res.status).toBe(200);
+    expect(sha256(Buffer.from(await res.arrayBuffer()))).toBe(row.sha256);
+    expect(res.headers.get('content-disposition')).toBe('attachment; filename="Lease-agreement-uploaded-original-not-signed.pdf"');
+    // Counted against the recipient's read limit, like the copy.
+    expect(state.limited).toEqual([['doc:sign:r1', 'document_read']]);
+
+    // HEAD names it the same, and the gate holds.
+    const head = await HEAD(new NextRequest('http://localhost/sign/tok/document?upload=1', { method: 'HEAD' }), routeParams);
+    expect(head.headers.get('content-disposition')).toMatch(/uploaded-original-not-signed\.pdf"$/);
+    state.session = { ok: false };
+    expect((await get('?upload=1')).status).toBe(403);
+  });
+
   it('streams a large copy in small chunks with its length declared, never as one buffer', async () => {
     const bytes = randomBytes(3 * 1024 * 1024 + 123);
     const row = seedCanonicalBytes('big', bytes);
