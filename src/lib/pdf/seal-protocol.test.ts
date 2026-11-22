@@ -156,12 +156,15 @@ describe('buildSealedEnvelope as the parent of the seal job', () => {
 
     const current = envelope();
     current.auditEvents[0]!.data = { visibility: 1 } as never;
+    // A field's default goes with it: the earlier rule reads a source with nothing stored as its default.
+    (current.fields[0] as Record<string, unknown>).defaultValue = 'preset';
     mocks.envelopeFind.mockResolvedValue(current);
     mocks.run.mockClear();
     await sealWith(honest);
     const marked = mocks.run.mock.calls[0]![1] as SealRenderInput;
     expect(marked.recipients[0]).toMatchObject({ recipientRole: 'SIGNER', signingOrder: 1 });
     expect(marked.recipients[0]!.legacyVisibility).toBeUndefined();
+    expect(marked.items[0]!.fields[0]!.defaultValue).toBe('preset');
   });
 
   it('answers one signing request; a second one fails the job as crashed', async () => {

@@ -80,4 +80,31 @@ describe('legacy signings', () => {
     expect(states.isVisible('nameIs')).toBe(true);
     expect(states.isVisible('theirs')).toBe(false);
   });
+
+  it('read a source as that page held it: a FORMULA empty, nothing stored as the default, NAME as the recipient\'s name', () => {
+    const states = resolveFieldStates({
+      fields: [
+        f('qty', 'NUMBER', { value: '2' }),
+        f('total', 'FORMULA', { meta: { formula: '{qty} * 2' }, value: '4' }),
+        f('ifEmpty', 'TEXT', { meta: when('total', '') }),
+        f('ifFour', 'TEXT', { meta: when('total', '4') }),
+        f('hiddenSrc', 'TEXT', { meta: when('qty', '9'), defaultValue: 'yes' }),
+        f('ifYes', 'TEXT', { meta: when('hiddenSrc', 'yes') }),
+        f('typed', 'TEXT', { value: 'no', defaultValue: 'yes' }),
+        f('ifTypedYes', 'TEXT', { meta: when('typed', 'yes') }),
+        f('nm', 'NAME'),
+        f('ifPat', 'TEXT', { meta: when('nm', 'Pat') }),
+      ],
+      recipients: [{ ...me, legacy: true }],
+      routingMode: 'SEQUENTIAL',
+    });
+    expect(states.isVisible('ifEmpty')).toBe(true);
+    expect(states.isVisible('ifFour')).toBe(false);
+    expect(states.isVisible('hiddenSrc')).toBe(false);
+    expect(states.isVisible('ifYes')).toBe(true);
+    expect(states.isVisible('ifTypedYes')).toBe(false);
+    expect(states.isVisible('ifPat')).toBe(true);
+    // What these fields give the current rules is unchanged: the FORMULA is worked out again.
+    expect(states.valueOf('total')).toBe('4');
+  });
 });

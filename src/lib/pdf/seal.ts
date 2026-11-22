@@ -284,7 +284,7 @@ interface SealSource {
     id: string; type: string; envelopeItemId: string; page: number; recipientId: string;
     x: { toString(): string } | number; y: { toString(): string } | number;
     w: { toString(): string } | number; h: { toString(): string } | number;
-    value: string | null; meta?: unknown; required?: boolean;
+    value: string | null; meta?: unknown; required?: boolean; defaultValue?: string | null;
     recipient: { name: string } | null;
     attachment: { filename: string; sha256: string; sizeBytes: number } | null;
   }>;
@@ -473,6 +473,8 @@ function renderField(f: SealSource['fields'][number]): SealRenderField {
     recipientId: f.recipientId,
     meta: f.meta ?? null,
     required: f.required,
+    // Only where there is one: a legacy signer's condition may read it.
+    ...(f.defaultValue ? { defaultValue: f.defaultValue } : {}),
   };
 }
 

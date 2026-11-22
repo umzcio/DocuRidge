@@ -64,6 +64,8 @@ export interface SealRenderField {
   meta?: unknown;
   /** The field's `required`; read only for an empty DATE (`stampField`). */
   required?: boolean;
+  /** The sender's default: read only where a recipient who signed under the earlier field rule names it (fields/visibility.ts). */
+  defaultValue?: string | null;
 }
 
 export interface SealRenderRecipient {
@@ -542,6 +544,7 @@ function shownFields(input: SealRenderInput): Set<SealRenderField> {
   const states = resolveFieldStates({
     fields: all.map((field, i) => ({
       id: ids[i]!, type: field.type, recipientId: field.recipientId, meta: field.meta, value: field.value,
+      defaultValue: field.defaultValue,
     })),
     recipients: input.recipients.map((r) => ({
       id: r.id, name: r.name, email: r.email, recipientRole: r.recipientRole, signingOrder: r.signingOrder,

@@ -41,7 +41,9 @@ export async function loadReferencedFields(
     for (const id of pending) asked.add(id);
     const rows = await prisma.field.findMany({
       where: { envelopeId, id: { in: pending } },
-      select: { id: true, type: true, recipientId: true, value: true, meta: true },
+      // The default too: a field of a recipient who signed under the earlier
+      // rule reads its source as that signing page held it (fields/visibility.ts).
+      select: { id: true, type: true, recipientId: true, value: true, defaultValue: true, meta: true },
     });
     for (const row of rows) loaded.set(row.id, row);
     pending = [...referencedFieldIds(rows)].filter((id) => !exclude.has(id) && !asked.has(id));

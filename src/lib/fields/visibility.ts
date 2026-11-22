@@ -36,14 +36,26 @@
  * marker their `recipient.signed` event lacks: FIELD_VISIBILITY_VERSION)
  * keep, at the seal and wherever their fields are read later, the rule the
  * signing page showed them their fields under: a field is shown when the
- * stored value of its source, one of their own fields, equals the
+ * value that page held for its source, one of their own fields, equals the
  * condition's `equals` exactly (that page held no other recipient's
- * values, so a source of another recipient read as empty). The values a
- * page posts for its own shown fields are what was stored, so this is what
- * they were shown: a field they were not shown is not drawn, and one they
- * filled is not dropped. (The server then compared other recipients' stored
- * values where the page did not; a field it held shown that the page hid
- * was never filled, and is not drawn.)
+ * values, so a source of another recipient read as empty). What the page
+ * held is worked out from the rows as it was built:
+ *   - NAME and EMAIL: the recipient's name and email, which it started them
+ *     with and which could not be changed;
+ *   - FORMULA: empty (or the sender's default, which it started every field
+ *     with): its result was kept apart from the values conditions read, and
+ *     only the server stored one;
+ *   - anything else: the stored value, which is what the page posted for a
+ *     field it showed; with nothing stored, the sender's default, which the
+ *     page started the field with and which a field it hid (never posted)
+ *     kept. A signer who cleared a defaulted field, or typed into one the
+ *     page then hid, left no trace of it; the default is the best reading.
+ * (The page also started some fields from the signer's account profile,
+ * which the rows do not keep.) So this is what they were shown: a field
+ * they were not shown is not drawn, and one they filled is not dropped.
+ * (The server then compared other recipients' stored values where the page
+ * did not; a field it held shown that the page hid was never filled, and is
+ * not drawn.)
  *
  * Pure and dependency-light (the formula evaluator only): the signing page
  * imports it.
@@ -84,6 +96,8 @@ export interface RuleField {
   recipientId: string;
   meta?: unknown;
   value?: string | null;
+  /** The sender's default: read only for a recipient who signed under the earlier rule (module comment). */
+  defaultValue?: string | null;
 }
 
 /** A recipient as these rules read it. A missing role counts as a signer. */
@@ -223,11 +237,20 @@ export function resolveFieldStates(args: {
   // The references each field's result rests on, among `fields`: the
   // condition's source and a formula's refs, where they count.
   const isLegacy = (f: RuleField) => recipientById.get(f.recipientId)?.legacy === true;
-  // The earlier rule: a source of the field's own recipient by its stored
-  // value, any other as empty, compared exactly.
+  // The earlier rule: a source of the field's own recipient by the value that
+  // signing page held for it (module comment), any other as empty, compared
+  // exactly.
+  const legacyPageValue = (src: RuleField): string => {
+    const owner = recipientById.get(src.recipientId);
+    if (src.type === 'NAME' && owner?.name !== undefined) return owner.name;
+    if (src.type === 'EMAIL' && owner?.email !== undefined) return owner.email;
+    // Its result was held apart from the values conditions read.
+    if (src.type === 'FORMULA') return src.defaultValue || '';
+    return src.value || src.defaultValue || '';
+  };
   const legacyVisible = (f: RuleField, cond: FieldCondition): boolean => {
     const src = byId.get(cond.whenFieldId);
-    const raw = src && src.recipientId === f.recipientId ? src.value ?? '' : '';
+    const raw = src && src.recipientId === f.recipientId ? legacyPageValue(src) : '';
     return raw === cond.equals;
   };
 

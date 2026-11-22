@@ -850,4 +850,43 @@ describe('SECURITY: the seal draws nothing for a field its condition hid', () =>
     expect((await rendered([box(false), dep], legacy({ legacyVisibility: true }))).images).toBe(0);
     expect((await rendered([box(false), dep], legacy({}))).images).toBe(1);
   });
+
+  const legacySigner = { recipients: [{ ...input([]).recipients[0]!, legacyVisibility: true }] };
+  const signedWhen = (whenFieldId: string, equals: string) =>
+    ({ ...field('SIGNATURE', 1, null), id: 'sig', y: 0.6, meta: { condition: { whenFieldId, equals } } });
+
+  it('reads a FORMULA source as that signing page did, which never held its result: empty', async () => {
+    // The old server stored the formula's result; the page compared the empty value it held.
+    const qty = { ...field('NUMBER', 1, '2'), id: 'qty', y: 0.3 };
+    const total = { ...field('FORMULA', 1, '4'), id: 'total', y: 0.4, meta: { formula: '{qty} * 2' } };
+    // Shown on that page, so signed: drawn.
+    expect((await rendered([qty, total, signedWhen('total', '')], legacySigner)).images).toBe(1);
+    // Hidden on that page (it never read '4'), so never signed: not drawn.
+    expect((await rendered([qty, total, signedWhen('total', '4')], legacySigner)).images).toBe(0);
+    // A signer under the current rules reads the result worked out again.
+    expect((await rendered([qty, total, signedWhen('total', '4')])).images).toBe(1);
+  });
+
+  it('reads a source with nothing stored as its default, which that signing page started it with', async () => {
+    // `answer` was itself hidden on that page (its box unticked), so it was never posted or stored,
+    // but the page held its default and showed the signature that named it.
+    const answer = {
+      ...field('TEXT', 1, null), id: 'answer', y: 0.3, defaultValue: 'yes',
+      meta: { condition: { whenFieldId: 'cb', equals: 'true' } },
+    };
+    expect((await rendered([box(false), answer, signedWhen('answer', 'yes')], legacySigner)).images).toBe(1);
+    expect((await rendered([box(false), answer, signedWhen('answer', '')], legacySigner)).images).toBe(0);
+    // What was stored is what the page posted, and wins over the default.
+    const stored = { ...answer, value: 'no', meta: null };
+    expect((await rendered([box(false), stored, signedWhen('answer', 'yes')], legacySigner)).images).toBe(0);
+    expect((await rendered([box(false), stored, signedWhen('answer', 'no')], legacySigner)).images).toBe(1);
+  });
+
+  it("reads a NAME or EMAIL source as the recipient's name or email, as that signing page did", async () => {
+    // Hidden on the page (never stored), yet the page held the recipient's name.
+    const hiddenName = { ...field('NAME', 1, null), id: 'nm', y: 0.3, meta: { condition: { whenFieldId: 'cb', equals: 'true' } } };
+    expect((await rendered([box(false), hiddenName, signedWhen('nm', 'Alice Signer')], legacySigner)).images).toBe(1);
+    const hiddenEmail = { ...hiddenName, type: 'EMAIL', id: 'em' };
+    expect((await rendered([box(false), hiddenEmail, signedWhen('em', 'alice@example.com')], legacySigner)).images).toBe(1);
+  });
 });

@@ -166,7 +166,7 @@ describe('completeRecipientSigning', () => {
     const valueReads = db.fieldFindMany.mock.calls.map((c) => c[0]);
     expect(valueReads[0]).toEqual({
       where: { envelopeId: 'env1', id: { in: ['a-answer', 'a-count'] } },
-      select: { id: true, type: true, recipientId: true, value: true, meta: true },
+      select: { id: true, type: true, recipientId: true, value: true, defaultValue: true, meta: true },
     });
     // The condition on Alice's answer held, and the formula used her count.
     const written = Object.fromEntries(db.fieldUpdate.mock.calls.map((c) => [c[0].where.id, c[0].data.value]));
@@ -174,7 +174,7 @@ describe('completeRecipientSigning', () => {
     // Routing reads only the field a pending recipient's condition names.
     expect(valueReads[1]).toEqual({
       where: { envelopeId: 'env1', id: { in: ['b-num'] } },
-      select: { id: true, type: true, recipientId: true, value: true, meta: true },
+      select: { id: true, type: true, recipientId: true, value: true, defaultValue: true, meta: true },
     });
     expect(db.envelopeFindUnique.mock.calls[0]![0].include.fields).toBeUndefined();
   });
