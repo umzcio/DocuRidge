@@ -34,7 +34,19 @@ describe('GET /readyz', () => {
     const res = await GET();
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: 'ready', database: 'ok', pdfWorker: 'ok' });
+    // A job in each bundle: the main one, and the flatten one, which starts PDFium.
     expect(mocks.runPdfJob).toHaveBeenCalledWith('ping', {}, expect.any(Object));
+    expect(mocks.runPdfJob).toHaveBeenCalledWith('flattenPing', {}, expect.any(Object));
+  });
+
+  it('reports failed when the flatten bundle cannot start PDFium', async () => {
+    mocks.runPdfJob.mockImplementation(async (kind: string) => {
+      if (kind === 'flattenPing') throw new PdfWorkerError('crashed');
+      return 'pong';
+    });
+    const res = await GET();
+    expect(res.status).toBe(503);
+    expect(mocks.logError).toHaveBeenCalledWith(expect.objectContaining({ job: 'flattenPing' }), 'PDF worker smoke test failed');
   });
 
   it('is not ready when the pdf worker entry cannot be resolved', async () => {
@@ -69,20 +81,21 @@ describe('GET /readyz', () => {
 
   it('runs the smoke job once and reuses a success for later probes', async () => {
     for (let i = 0; i < 3; i++) expect((await GET()).status).toBe(200);
-    expect(mocks.runPdfJob).toHaveBeenCalledTimes(1);
+    expect(mocks.runPdfJob).toHaveBeenCalledTimes(2);
   });
 
   it('shares one smoke job between concurrent probes', async () => {
     const statuses = await Promise.all([GET(), GET(), GET()]);
     expect(statuses.map((r) => r.status)).toEqual([200, 200, 200]);
-    expect(mocks.runPdfJob).toHaveBeenCalledTimes(1);
+    expect(mocks.runPdfJob).toHaveBeenCalledTimes(2);
   });
 
   it('a busy worker is inconclusive: ready, and not cached', async () => {
     mocks.runPdfJob.mockRejectedValueOnce(new PdfWorkerError('busy'));
     expect((await GET()).status).toBe(200);
     expect((await GET()).status).toBe(200);
-    expect(mocks.runPdfJob).toHaveBeenCalledTimes(2);
+    // The busy first probe stopped at its first job; the second ran both.
+    expect(mocks.runPdfJob).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -105,10 +118,10 @@ describe('pdfWorkerSmokeTest caching', () => {
     mocks.runPdfJob.mockResolvedValue('pong');
     now += 1;
     expect(await pdfWorkerSmokeTest(clock)).toBe('ok');
-    expect(mocks.runPdfJob).toHaveBeenCalledTimes(2);
+    expect(mocks.runPdfJob).toHaveBeenCalledTimes(3);
 
     now += 10 * PDF_WORKER_SMOKE_RETRY_MS;
     expect(await pdfWorkerSmokeTest(clock)).toBe('ok');
-    expect(mocks.runPdfJob).toHaveBeenCalledTimes(2);
+    expect(mocks.runPdfJob).toHaveBeenCalledTimes(3);
   });
 });

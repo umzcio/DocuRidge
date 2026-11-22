@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { NextRequest } from 'next/server';
 import { PDFDocument } from 'pdf-lib';
 import { generatedTextFormPdf } from '@/lib/pdf/__fixtures__/hostile-form-pdf';
-import { opaqueSquareOverText } from '@/lib/pdf/__fixtures__/policy-pdfs';
+import { font, textPdf } from '@/lib/flatten/__fixtures__/flatten-pdfs';
 import {
   seedLegacyDocument,
   sha256,
@@ -121,7 +121,7 @@ afterAll(() => {
 });
 
 function envelopeOf(...ids: string[]) {
-  return { id: 'e1', items: ids.map((id) => ({ id: `item-${id}`, documentFileId: id, documentFile: state.rows.get(id) })) };
+  return { id: 'e1', items: ids.map((id) => ({ id: `item-${id}`, title: `${id}.pdf`, documentFileId: id, documentFile: state.rows.get(id) })) };
 }
 
 describe('GET /dashboard/envelopes/[id]/document', () => {
@@ -168,7 +168,7 @@ describe('GET /dashboard/envelopes/[id]/document', () => {
 
   it('?item=N picks the item, and a refused document answers 409 instead of the original', async () => {
     const good = await generatedTextFormPdf({ text: 'Bob' });
-    const refused = Buffer.from(await (await opaqueSquareOverText()).doc.save({ useObjectStreams: false }));
+    const refused = Buffer.from(textPdf(font('Calibri')));
     seedLegacyDocument(state.rows, uploadsDir, 'dfa', good);
     seedLegacyDocument(state.rows, uploadsDir, 'dfb', refused);
     state.env = envelopeOf('dfa', 'dfb');

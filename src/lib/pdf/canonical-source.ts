@@ -27,9 +27,9 @@ import { reviveError } from '../pdf-worker/errors';
 import { isSerializedError, serializeError, type SerializedError } from '../pdf-worker/protocol';
 
 // The canonicalizer version, defined beside the check that the worker
-// reports it (canonical-result.ts).
-import { CURRENT_CANONICAL_VERSION } from './canonical-result';
-export { CURRENT_CANONICAL_VERSION };
+// reports it (canonical-result.ts), and the versions the seal reads.
+import { COPY_CHECKS_VERSION, CURRENT_CANONICAL_VERSION, FIRST_FLATTENED_CANONICAL_VERSION } from './canonical-result';
+export { COPY_CHECKS_VERSION, CURRENT_CANONICAL_VERSION, FIRST_FLATTENED_CANONICAL_VERSION };
 
 export interface CanonicalDocument {
   documentFileId: string;
@@ -38,6 +38,21 @@ export interface CanonicalDocument {
   sha256: string;
   pageCount: number;
   sealCost: PdfSealCost;
+  /**
+   * The row's `canonicalVersion` as read with the copy: FIRST_FLATTENED_CANONICAL_VERSION
+   * or later for a flattened copy, which the seal holds to the flattener's shape
+   * (seal-render.ts) instead of the draw-alike checks.
+   */
+  canonicalVersion?: number | null;
+}
+
+/**
+ * Whether a row's copy needs no `checkCopy` job before it is sent or sealed:
+ * a flattened copy (version 7 and later), or an older one that passed the
+ * draw-alike checks of COPY_CHECKS_VERSION.
+ */
+function needsNoCopyCheck(version: number | null): boolean {
+  return version !== null && version >= COPY_CHECKS_VERSION;
 }
 
 /** The canonicalizer refused this document; the refusal is stored and never retried on demand. */
@@ -117,6 +132,7 @@ function settled(row: Row): CanonicalDocument | null {
     sha256: row.canonicalSha256,
     pageCount: row.canonicalPageCount,
     sealCost,
+    canonicalVersion: row.canonicalVersion,
   };
 }
 
@@ -293,10 +309,10 @@ async function copyFaultOf(bytes: Buffer, who: PdfWorkFor): Promise<CopyFault | 
     throw err;
   }
   const answer = (typeof output === 'object' && output !== null ? output : {}) as Record<string, unknown>;
-  if (answer.version !== CURRENT_CANONICAL_VERSION) {
+  if (answer.version !== COPY_CHECKS_VERSION) {
     throw new PdfWorkerError(
       'unavailable',
-      `The PDF worker runs canonicalizer version ${String(answer.version)}, not ${CURRENT_CANONICAL_VERSION}; rebuild and restart it`,
+      `The PDF worker runs copy checks version ${String(answer.version)}, not ${COPY_CHECKS_VERSION}; rebuild and restart it`,
     );
   }
   if (answer.ok === true) return null;
@@ -425,7 +441,7 @@ function storedCopyCheck(row: NotedRow): StoredCopyCheck | null {
   const cost = jsonObject(row.canonicalSealCost);
   if (!cost || !Object.prototype.hasOwnProperty.call(cost, 'copyCheck')) return null;
   const note = jsonObject(cost.copyCheck);
-  if (!note || note.version !== CURRENT_CANONICAL_VERSION || row.canonicalSha256 === null || note.sha256 !== row.canonicalSha256) {
+  if (!note || note.version !== COPY_CHECKS_VERSION || row.canonicalSha256 === null || note.sha256 !== row.canonicalSha256) {
     return null;
   }
   const { version, sha256 } = note as { version: number; sha256: string };
@@ -483,13 +499,13 @@ async function recordCopyCheck(
     if (!held) return null;
     const written = await prisma.documentFile.updateMany({
       where: { id, canonicalSha256: sha256, canonicalVersion: version, canonicalSealCost: { equals: held as Prisma.InputJsonObject } },
-      data: { canonicalSealCost: { ...held, copyCheck: { version: CURRENT_CANONICAL_VERSION, sha256, ...note } } as Prisma.InputJsonObject },
+      data: { canonicalSealCost: { ...held, copyCheck: { version: COPY_CHECKS_VERSION, sha256, ...note } } as Prisma.InputJsonObject },
     });
     if (written.count > 0) return null;
     const now = await prisma.documentFile.findUnique({ where: { id }, select: ROW_SELECT });
     // Another copy now, or none: the answer was of bytes the row no longer names.
     if (!now || now.canonicalSha256 !== sha256) return null;
-    if (now.canonicalVersion === CURRENT_CANONICAL_VERSION) return 'passed';
+    if (needsNoCopyCheck(now.canonicalVersion)) return 'passed';
     if (now.canonicalVersion !== version) return null;
     const newer = storedCopyCheck(now);
     if ('unfinished' in note && newer) {
@@ -568,17 +584,20 @@ async function checkStoredCopyHeld(doc: CanonicalDocument, who: PdfWorkFor): Pro
  * The canonical copy of one stored document, made now if the row has none
  * (`ensureCanonicalDocument`), and known to pass the current copy checks.
  *
- * A copy the current canonicalizer wrote passed them when it was written.
- * A copy an earlier one wrote is held to them at the seal, which comes
- * after the last signer has signed: too late to find out that it fails, and
- * a seal of several such copies ran every check on every one of them inside
- * one job's time. So such a copy is checked here, once, in a job of its
- * own: when an envelope that holds it is sent, and before one that was
- * already sent is sealed. One that passes has its row's `canonicalVersion`
- * set to the current version, which now says "these bytes passed this
- * version's checks", whether that version wrote them or read them: the seal
- * then takes the copy as checked, as it takes a new one, and no later send
- * or seal runs the job again. Which version wrote them is kept beside it
+ * The current copy checks are the draw-alike checks of COPY_CHECKS_VERSION
+ * (6). A flattened copy (version 7) is not held to them: it is our own
+ * shape, checked as such at upload and at the seal. A copy version 6 wrote
+ * passed them when it was written. A copy an earlier one wrote is held to
+ * them at the seal, which comes after the last signer has signed: too late
+ * to find out that it fails, and a seal of several such copies ran every
+ * check on every one of them inside one job's time. So such a copy is
+ * checked here, once, in a job of its own: when an envelope that holds it
+ * is sent, and before one that was already sent is sealed. One that passes
+ * has its row's `canonicalVersion` set to COPY_CHECKS_VERSION, which now
+ * says "these bytes passed those checks", whether version 6 wrote them or
+ * read them (never to CURRENT_CANONICAL_VERSION, which would make the copy
+ * a flattened one to the seal): the seal then takes the copy as checked,
+ * and no later send or seal runs the job again. Which version wrote them is kept beside it
  * (`canonicalWriterVersion`), for the backfill. The copy itself is never changed (its sha256
  * is what was shown to signers). One that fails throws
  * `CanonicalCopyFaultError`.
@@ -640,7 +659,7 @@ export async function ensureCanonicalChecked(
   const existing = settled(row);
   // No copy yet: the one made now is this version's own.
   if (!existing) return { document: await ensureCanonicalDocument(documentFileId, { forSeal: options.forSeal }), rechecked: false };
-  if (row.canonicalVersion === CURRENT_CANONICAL_VERSION) return { document: existing, rechecked: false };
+  if (needsNoCopyCheck(row.canonicalVersion)) return { document: existing, rechecked: false };
   const retry = options.retry === true;
   const anonymous = options.anonymous === true && !retry;
   const noted = storedCopyCheck(row);
@@ -695,7 +714,7 @@ export async function ensureCanonicalChecked(
       await prisma.documentFile.updateMany({
         where: { id: row.id, canonicalSha256: existing.sha256, canonicalVersion: row.canonicalVersion },
         data: {
-          canonicalVersion: CURRENT_CANONICAL_VERSION,
+          canonicalVersion: COPY_CHECKS_VERSION,
           canonicalSealCost: { ...existing.sealCost, writtenBy: canonicalWriterVersion(row) },
         },
       });

@@ -1,30 +1,38 @@
 import { describe, expect, it } from 'vitest';
 import { getPdfSealLimits } from './seal-limits';
 import { PdfWorkerError } from '../pdf-worker/errors';
+import { deflateSync } from 'node:zlib';
 import {
   CANONICAL_GROWTH_MESSAGE,
   CANONICAL_REFUSAL_MESSAGES,
   CURRENT_CANONICAL_VERSION,
   canonicalRefusalUploadCode,
   parseCanonicalizeResult,
+  unembeddedFontMessage,
   type CanonicalRefusalKey,
 } from './canonical-result';
+import { readFlattenedCopy, writeFlattenedCopy, type FlattenedPage } from '../flatten/writer';
+import { FLATTEN_MIN_BYTES, flattenedCopyCost } from '../flatten/limits';
 
 /** As the worker sends it: with the version it was built with. */
 const v = (x: Record<string, unknown>) => ({ ...x, version: CURRENT_CANONICAL_VERSION });
 
-const pdfBytes = (size = 64) => {
-  const bytes = new Uint8Array(size);
-  bytes.set(Buffer.from('%PDF-1.7\n', 'latin1'));
-  return bytes;
-};
+/** A flattened copy (version 7) of `pages` small pages, as the flattener writes one. */
+const flattened = (pages = 2, over: Partial<FlattenedPage> = {}) => writeFlattenedCopy(Array.from({ length: pages }, () => ({
+  widthPt: 612, heightPt: 792, width: 2, height: 2, gray: true, predictor: false, data: deflateSync(Buffer.alloc(4, 255)), ...over,
+})));
 
-const result = () => ({ ok: true, bytes: pdfBytes(), pageCount: 2, sealCost: { pages: 2, objects: 40, bytes: 1000 } });
+const result = () => {
+  const bytes = flattened();
+  return { ok: true, bytes, pageCount: 2, sealCost: flattenedCopyCost(readFlattenedCopy(bytes, { maxPages: 10 }).pages) };
+};
 const valid = () => v(result());
 
 describe('parseCanonicalizeResult', () => {
-  it('passes a valid result', () => {
+  it('passes a valid result, with the seal cost computed from its pages', () => {
     expect(parseCanonicalizeResult(valid())).toEqual(result());
+    // The worker's own seal cost is not taken: a claim that understates it changes nothing.
+    expect(parseCanonicalizeResult({ ...valid(), sealCost: { pages: 2, objects: 1, bytes: 1 } })).toEqual(result());
   });
 
   it.each([
@@ -55,23 +63,22 @@ describe('parseCanonicalizeResult', () => {
   });
 
   it.each([
-    ['a missing %PDF- header', { bytes: new Uint8Array(64) }],
-    ['oversize bytes', { bytes: pdfBytes(getPdfSealLimits().maxSealBytes + 1) }],
+    ['bytes that are not a flattened copy', { bytes: new Uint8Array(Buffer.from('%PDF-1.7\n' + ' '.repeat(64), 'latin1')) }],
+    ['a flattened copy with a byte added', { bytes: new Uint8Array([...flattened(), 0x0a]) }],
+    ['oversize bytes', { bytes: new Uint8Array(getPdfSealLimits().maxSealBytes + 1) }],
     ['empty bytes', { bytes: new Uint8Array(0) }],
-    ['bytes that are not a Uint8Array', { bytes: Array.from(pdfBytes()) }],
-    ['a pageCount of 0', { pageCount: 0, sealCost: { pages: 0, objects: 40, bytes: 1000 } }],
-    ['a pageCount over the cap', {
-      pageCount: getPdfSealLimits().maxPages + 1,
-      sealCost: { pages: getPdfSealLimits().maxPages + 1, objects: 40, bytes: 1000 },
-    }],
+    ['bytes that are not a Uint8Array', { bytes: Array.from(flattened()) }],
+    ['a pageCount of 0', { pageCount: 0 }],
+    ['a pageCount over the cap', { pageCount: getPdfSealLimits().maxPages + 1 }],
     ['a fractional pageCount', { pageCount: 1.5 }],
-    ['a sealCost.pages mismatch', { sealCost: { pages: 3, objects: 40, bytes: 1000 } }],
-    ['a sealCost over the object cap', { sealCost: { pages: 2, objects: getPdfSealLimits().maxSealObjects + 1, bytes: 1000 } }],
-    ['a sealCost over the byte cap', { sealCost: { pages: 2, objects: 40, bytes: getPdfSealLimits().maxSealBytes + 1 } }],
-    ['a negative sealCost', { sealCost: { pages: 2, objects: -1, bytes: 1000 } }],
-    ['a missing sealCost', { sealCost: undefined }],
+    ['a pageCount other than the copy holds', { pageCount: 3 }],
   ])('refuses %s as pdf_too_complex', (_name, patch) => {
     expect(parseCanonicalizeResult({ ...valid(), ...patch })).toEqual({ ok: false, key: 'pdf_too_complex' });
+  });
+
+  it('refuses a copy past its byte budget', () => {
+    const big = flattened(1, { data: Buffer.concat([deflateSync(Buffer.alloc(4)), Buffer.alloc(FLATTEN_MIN_BYTES)]) });
+    expect(parseCanonicalizeResult(v({ ok: true, bytes: big, pageCount: 1 }))).toEqual({ ok: false, key: 'pdf_too_complex' });
   });
 
   it.each([null, undefined, 'ok', 7, v({}), v({ ok: 'true' })])('refuses the malformed answer %j as pdf_too_complex', (x) => {
@@ -83,8 +90,20 @@ describe('parseCanonicalizeResult', () => {
     expect(parseCanonicalizeResult(v({ ok: false, key: 'toString' }))).toEqual({ ok: false, key: 'pdf_too_complex' });
   });
 
-  it.each([...Object.keys(CANONICAL_REFUSAL_MESSAGES), 'encrypted'])('accepts the known key %s', (key) => {
+  it.each([...Object.keys(CANONICAL_REFUSAL_MESSAGES).filter((key) => key !== 'unembedded_font'), 'encrypted'])('accepts the known key %s', (key) => {
     expect(parseCanonicalizeResult(v({ ok: false, key }))).toEqual({ ok: false, key });
+  });
+
+  it('names the font on unembedded_font only when its name is plain, and never shows the worker\'s text otherwise', () => {
+    expect(parseCanonicalizeResult(v({ ok: false, key: 'unembedded_font', font: 'ABCDEF+Calibri-Bold' }))).toEqual({
+      ok: false, key: 'unembedded_font', message: unembeddedFontMessage('Calibri-Bold'),
+    });
+    expect(unembeddedFontMessage('Calibri-Bold')).toContain('(Calibri-Bold)');
+    for (const font of ['<script>', 'a'.repeat(65), '', undefined, 7, 'Font\u0000Name']) {
+      expect(parseCanonicalizeResult(v({ ok: false, key: 'unembedded_font', font }))).toEqual({
+        ok: false, key: 'unembedded_font', message: CANONICAL_REFUSAL_MESSAGES.unembedded_font,
+      });
+    }
   });
 
   it('drops a child message on a hidden_layers refusal', () => {
@@ -114,6 +133,8 @@ describe('canonical refusal table', () => {
       unreadable_pdf: 'unreadable_pdf',
       pdf_too_complex: 'pdf_too_complex',
       password_protected: 'password_protected',
+      xfa_form: 'unsupported_form',
+      unembedded_font: 'unsupported_content',
     };
     for (const [key, code] of Object.entries(codes)) {
       expect(canonicalRefusalUploadCode(key as CanonicalRefusalKey)).toBe(code);

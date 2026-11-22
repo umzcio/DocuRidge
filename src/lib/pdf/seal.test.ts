@@ -120,32 +120,35 @@ describe('buildSealedEnvelope decode budget', () => {
     expect(sealed.getPageCount()).toBe(paths.length + 1); // + audit page
   });
 
-  // The caps hold at seal time for a stored document that never went through
-  // them: one from before canonical copies is canonicalized under them, and a
-  // refusal fails the seal as a document to replace.
-  it('still refuses a legacy document whose pages decode past one budget', async () => {
-    // Two 3 MiB pages in one file: the upload check refuses it, and so must sealing.
+  // A stored document that never had a canonical copy is flattened at seal
+  // time, under the flattener's limits (the version 6 decode budgets were
+  // the version 6 canonicalizer's, which no longer runs): a refusal fails
+  // the seal as a document to replace.
+  it('flattens a legacy document whose pages decode past the version 6 budget, and seals it', async () => {
     const bytes = await pdfWithHeavyPages(2, 3 * MiB);
     await expect(loadPdfWithDecodeLimits(bytes, { decodePageContents: true })).rejects.toBeInstanceOf(PdfDecodeLimitError);
     const row = seedLegacyDocument(mocks.rows, mocks.uploadsDir, 'big.pdf', bytes);
     mocks.envelopeFind.mockResolvedValue(envelopeWith(['big.pdf']));
 
-    const err = await seal().catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(SealedContentStructureError);
-    expect(row.canonicalRefusal).toBe('pdf_too_complex');
-    expect(mocks.sealed).not.toHaveBeenCalled();
+    await expect(seal()).resolves.toBeUndefined();
+    expect(row.canonicalVersion).toBe(7);
+    expect(mocks.sealed).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps the per-stream cap at seal time', async () => {
-    process.env.PDF_MAX_DECODED_TOTAL_BYTES = String(64 * MiB);
-    const bytes = await pdfWithHeavyPages(1, 5 * MiB);
-    await expect(loadPdfWithDecodeLimits(bytes, { decodePageContents: true })).rejects.toMatchObject({ limit: 'stream' });
-    const row = seedLegacyDocument(mocks.rows, mocks.uploadsDir, 'wide.pdf', bytes);
-    mocks.envelopeFind.mockResolvedValue(envelopeWith(['wide.pdf']));
+  it('refuses, for good, a legacy document the flattener refuses as too complex', async () => {
+    vi.stubEnv('PDF_MAX_PAGES', '1');
+    try {
+      const bytes = await pdfWithHeavyPages(2, 16);
+      const row = seedLegacyDocument(mocks.rows, mocks.uploadsDir, 'long.pdf', bytes);
+      mocks.envelopeFind.mockResolvedValue(envelopeWith(['long.pdf']));
 
-    const err = await seal().catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(SealedContentStructureError);
-    expect(row.canonicalRefusal).toBe('pdf_too_complex');
+      const err = await seal().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(SealedContentStructureError);
+      expect(row.canonicalRefusal).toBe('pdf_too_complex');
+      expect(mocks.sealed).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
 

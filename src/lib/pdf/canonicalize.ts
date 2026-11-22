@@ -45,6 +45,13 @@ import { assertParseObjectCeiling, getParseObjectCeiling, withParseObjectCeiling
 import { CANONICAL_GROWTH_MESSAGE } from './canonical-result';
 import { ResourceDrawError, assertOptionalContentAlike, stripXObjectOptionalContent } from './resource-check';
 
+/**
+ * Why an upload has no canonical copy. The keys before `xfa_form` are this
+ * version 6 canonicalizer's, still shown for the rows it refused; the
+ * flattener (version 7, src/lib/flatten) refuses with `unreadable_pdf`,
+ * `no_pages`, `pdf_too_complex`, `password_protected` (through the parent's
+ * qpdf), and its own two.
+ */
 export type CanonicalRefusalKey =
   | 'need_appearances'
   | 'visible_annotations'
@@ -54,7 +61,11 @@ export type CanonicalRefusalKey =
   | 'no_pages'
   | 'unreadable_pdf'
   | 'pdf_too_complex'
-  | 'password_protected';
+  | 'password_protected'
+  /** An XFA form (version 7): PDFium draws only its AcroForm fallback, if any. */
+  | 'xfa_form'
+  /** Text in a font the PDF does not embed and PDFium has no standard face for (version 7, font-check.ts). */
+  | 'unembedded_font';
 
 /**
  * The version of this canonicalizer, which the worker reports with every
@@ -66,8 +77,11 @@ export const CANONICALIZER_VERSION = 6;
 
 export type CanonicalizeResult =
   | { ok: true; bytes: Uint8Array; pageCount: number; sealCost: PdfSealCost }
-  /** `message` only on `unsupported_form` (the flattener's own "flattened PDF" text) and CANONICAL_GROWTH_MESSAGE. */
-  | { ok: false; key: CanonicalRefusalKey | 'encrypted'; message?: string };
+  /**
+   * `message` only on `unsupported_form` (the form flattener's own "flattened PDF" text) and CANONICAL_GROWTH_MESSAGE;
+   * `font` only on `unembedded_font`, the name the PDF gives the font (the parent shows it only once sanitised).
+   */
+  | { ok: false; key: CanonicalRefusalKey | 'encrypted'; message?: string; font?: string };
 
 /** Stops the pipeline with a refusal. */
 class Refusal extends Error {

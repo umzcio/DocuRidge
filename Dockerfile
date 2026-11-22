@@ -51,6 +51,13 @@ COPY --from=build --chown=docuridge:docuridge /app/public ./public
 # and world-readable on purpose (no --chown): a compromised child running as
 # docuridge must not be able to rewrite the bundle that later jobs run.
 COPY --from=build /app/dist/pdf-worker.cjs ./pdf-worker.cjs
+# Flatten worker child (src/lib/pdf-worker/flatten-child.ts, built by
+# scripts/build-pdf-flatten-worker.mjs): draws uploads with the pinned PDFium,
+# whose WebAssembly it embeds. Root-owned like the bundle above. PDFium's
+# licence and those of what it compiles in ship beside it.
+COPY --from=build /app/dist/pdf-flatten-worker.cjs ./pdf-flatten-worker.cjs
+COPY --from=build /app/vendor/pdfium/LICENSE.pdfium /app/vendor/pdfium/LICENSE.hyzyla-pdfium ./licenses/pdfium/
+COPY --from=build /app/vendor/pdfium/licenses ./licenses/pdfium/third_party
 # Canonical-documents backfill (esbuild bundle of scripts/canonical-backfill.ts;
 # the image has no tsx). Run from /app: see DEPLOYMENT.md. Root-owned like the
 # worker bundle, mode 0644.

@@ -289,6 +289,13 @@ const Schema = z.object({
   PDF_JOB_TIMEOUT_UPLOAD_MS: z.coerce.number().int().positive().default(30000),
   PDF_JOB_TIMEOUT_SEAL_MS: z.coerce.number().int().positive().default(60000),
   /**
+   * The cap on PDFium's WebAssembly memory in the flatten worker, in MiB
+   * (src/lib/flatten/canonicalize-job.ts; read there, in the child, on every
+   * job; outside 64 to 2048 the default is used). An upload PDFium cannot
+   * draw within it is refused as too complex.
+   */
+  PDF_FLATTEN_WASM_MB: z.coerce.number().int().positive().default(512),
+  /**
    * Serving stored PDFs (src/lib/documents/read-gate.ts): at most
    * DOCUMENT_READ_CONCURRENCY responses stream a stored file at once, and a
    * request waits at most DOCUMENT_READ_QUEUE_MS for its turn before it is

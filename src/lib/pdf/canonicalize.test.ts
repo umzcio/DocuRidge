@@ -27,7 +27,7 @@ import { checkPdfStructure } from '../verify/pdf-structure';
 import { parseCanonicalizeResult } from './canonical-result';
 import { CANONICALIZER_VERSION, canonicalizeUploadedPdf, type CanonicalizeResult } from './canonicalize';
 import { assertSealCost } from './seal-limits';
-import { runPdfJob } from '../pdf-worker/runner';
+import { PdfWorkerError, runPdfJob } from '../pdf-worker/runner';
 
 const SAVED_ENV = { ...process.env };
 function restoreEnv(): void {
@@ -412,23 +412,23 @@ describe('canonicalizeUploadedPdf', () => {
     expect(Math.random).toBe(original);
   });
 
-  it('every result passes parseCanonicalizeResult unchanged', async () => {
+  it('is no longer what the canonicalize job runs: the parent refuses a version 6 answer as a stale worker', async () => {
     const result = await canonicalizeUploadedPdf(await textPdf(2));
-    expect(parseCanonicalizeResult({ ...result, version: CANONICALIZER_VERSION })).toEqual(result);
+    expect(() => parseCanonicalizeResult({ ...result, version: CANONICALIZER_VERSION })).toThrow(PdfWorkerError);
   });
 });
 
 describe('the canonicalize job', () => {
   afterEach(restoreEnv);
 
-  it('the canonicalize job runs in a real child', async () => {
+  it('the canonicalize job flattens, in a real child of the flatten bundle, to the same bytes as inline', async () => {
     const input = await generatedTextFormPdf({ text: 'Alice' });
-    const inline = ok(await canonicalizeUploadedPdf(input));
+    const inline = ok(parseCanonicalizeResult(await runPdfJob('canonicalize', { bytes: input })));
     process.env.PDF_WORKER_MODE = 'process';
     const output = parseCanonicalizeResult(await runPdfJob('canonicalize', { bytes: input }));
     const child = ok(output);
     expect(child.pageCount).toBe(1);
-    // Same bytes as in this process: the seeded names do not depend on the process.
+    // Same bytes as in this process: the flattener depends on nothing of the process.
     expect(Buffer.from(child.bytes).equals(Buffer.from(inline.bytes))).toBe(true);
     expect(child.sealCost).toEqual(inline.sealCost);
   }, 30_000);

@@ -1083,6 +1083,7 @@ describe('the bundled worker under the permission model', () => {
   beforeAll(() => {
     try {
       execFileSync('npm', ['run', '--silent', 'build:pdf-worker'], { stdio: 'pipe' });
+      execFileSync('npm', ['run', '--silent', 'build:pdf-flatten-worker'], { stdio: 'pipe' });
     } catch (err) {
       buildError = String((err as { stderr?: unknown }).stderr ?? err);
     }
@@ -1180,21 +1181,23 @@ describe('the bundled worker under the permission model', () => {
     expect(stored.ok && Buffer.from(stored.bytes.subarray(1, 4)).toString('latin1')).toBe('PNG');
   }, 20_000);
 
-  it('runs pdf.js\'s evaluator over a canonical copy in the sandbox, without reading files', async () => {
-    const { EVALUATOR_STOP, evaluatorStopPdf } = await import('../pdf/__fixtures__/divergence-pdf');
-    const square = '0 g 100 100 200 200 re f';
-    const control = await runPdfJob('canonicalize', { bytes: await evaluatorStopPdf(`${EVALUATOR_STOP.control} ${square}`) });
-    expect(control.ok).toBe(true);
-    const attack = await runPdfJob('canonicalize', {
-      bytes: await evaluatorStopPdf(`${EVALUATOR_STOP.attacks['`EI` without an inline image']} ${square}`),
-    });
-    expect(attack).toEqual({ ok: false, key: 'unreadable_pdf', version: expect.any(Number) });
+  it('flattens an upload with the embedded PDFium in the flatten bundle\'s sandbox, without reading files', async () => {
+    const { parseCanonicalizeResult } = await import('../pdf/canonical-result');
+    const { contentPdf, font, textPdf } = await import('../flatten/__fixtures__/flatten-pdfs');
+    const { resolvePdfWorkerEntry } = await import('./entry');
+    // The sibling of PDF_WORKER_ENTRY, run under the same permission model.
+    expect(resolvePdfWorkerEntry('flatten')).toMatchObject({ file: path.resolve('dist/pdf-flatten-worker.cjs'), sandboxed: true });
+    const drawn = parseCanonicalizeResult(await runPdfJob('canonicalize', { bytes: contentPdf('0 g 100 100 200 200 re f') }));
+    expect(drawn).toMatchObject({ ok: true, pageCount: 1 });
+    const refused = await runPdfJob('canonicalize', { bytes: textPdf(font('Calibri')) });
+    expect(refused).toEqual({ ok: false, key: 'unembedded_font', font: 'Calibri', version: expect.any(Number) });
   }, 20_000);
 
-  it('answers the ping smoke job in production, with diagnostics off', async () => {
+  it('answers the ping smoke jobs in production, with diagnostics off', async () => {
     (process.env as Record<string, string>).NODE_ENV = 'production';
     delete process.env.PDF_WORKER_DIAGNOSTICS;
     expect(await runPdfJob('ping', {})).toBe('pong');
+    expect(await runPdfJob('flattenPing', {})).toBe('pong');
   }, 10_000);
 
   it.skipIf(process.platform !== 'linux')('raises the child\'s oom_score_adj to 1000', async () => {

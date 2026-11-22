@@ -7,7 +7,9 @@ import { buildBombPdf, doubleFlate } from './pdf/__fixtures__/bomb-pdf';
 import { sharedImagePdf } from './pdf/__fixtures__/shared-resource-pdf';
 import { sharedAnnotsPdf, sharedKidsFormPdf, wideFormPdf } from './pdf/__fixtures__/hostile-form-pdf';
 import { encryptedPdf } from './pdf/__fixtures__/encrypted-pdf';
-import { opaqueSquareOverText } from './pdf/__fixtures__/policy-pdfs';
+import { font, textPdf as flattenTextPdf } from './flatten/__fixtures__/flatten-pdfs';
+/** An upload the flattener refuses: text in a font it does not embed. */
+const unembedded = () => Buffer.from(flattenTextPdf(font('Calibri')));
 import { CURRENT_CANONICAL_VERSION } from './pdf/canonical-result';
 
 const uploadsDir = mkdtempSync(join(tmpdir(), 'docuridge-storage-test-'));
@@ -27,7 +29,8 @@ vi.mock('./pdf-worker/runner', async (orig) => {
 });
 
 const { CanonicalIntegrityError, CanonicalUnavailableError, prepareUploadedPdf, readCanonicalPdf, saveUploadedPdf, UploadValidationError, writeCanonicalPdf } = await import('./storage');
-const { canonicalizeUploadedPdf } = await import('./pdf/canonicalize');
+const { canonicalizeByFlattening } = await import('./flatten/canonicalize-job');
+const { unembeddedFontMessage } = await import('./pdf/canonical-result');
 const { runPdfJob, PdfWorkerError } = await import('./pdf-worker/runner');
 const { residentBytesHeld, reserveResidentBytes } = await import('./resident-bytes');
 const { createHash } = await import('node:crypto');
@@ -46,16 +49,21 @@ describe('saveUploadedPdf decode limits', () => {
     rmSync(uploadsDir, { recursive: true, force: true });
   });
 
-  for (const where of ['objstm', 'contents'] as const) {
-    it(`rejects a nested-FlateDecode ${where} bomb as pdf_too_complex and stores nothing`, async () => {
-      const bomb = buildBombPdf(where, doubleFlate(8 * MiB));
+  // PDFium decodes what it draws, inside its memory cap (flatten/pdfium.ts):
+  // the version 6 decode budgets were pdf-lib's and no longer apply.
+  it('rejects a page whose nested-FlateDecode contents decode past PDFium\'s memory cap as pdf_too_complex, and stores nothing', async () => {
+    vi.stubEnv('PDF_FLATTEN_WASM_MB', '128');
+    try {
+      const bomb = buildBombPdf('contents', doubleFlate(256 * MiB));
       const err = await saveUploadedPdf({ orgId: 'org1', buffer: bomb, declaredMime: 'application/pdf' })
         .catch((e: unknown) => e);
       expect(err).toBeInstanceOf(UploadValidationError);
       expect((err as InstanceType<typeof UploadValidationError>).code).toBe('pdf_too_complex');
       expect(readdirSync(uploadsDir)).toEqual([]);
-    });
-  }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('accepts an ordinary PDF', async () => {
     const doc = await PDFDocument.create();
@@ -74,22 +82,31 @@ describe('saveUploadedPdf seal-time form caps', () => {
     return saveUploadedPdf({ orgId: 'org2', buffer, declaredMime: 'application/pdf' }).catch((e: unknown) => e);
   }
 
-  it.each([
-    ['a /Fields graph of shared /Kids', () => sharedKidsFormPdf(24)],
-    ['many pages sharing one huge /Annots array', () => sharedAnnotsPdf(500, 50)],
-  ])('refuses %s as pdf_too_complex', async (_name, build) => {
-    const err = await uploadError(await build());
+  // PDFium reads a form however it is built; what bounds a hostile one is
+  // the job's time limit (refused as too complex at upload) and the page cap.
+  it('refuses a document past the page cap, sharing one /Annots array, as pdf_too_complex before drawing it', async () => {
+    vi.stubEnv('PDF_MAX_PAGES', '100');
+    try {
+      const err = await uploadError(await sharedAnnotsPdf(500, 50));
+      expect(err).toBeInstanceOf(UploadValidationError);
+      expect((err as InstanceType<typeof UploadValidationError>).code).toBe('pdf_too_complex');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('refuses a form whose fields take PDFium past the job\'s time limit as pdf_too_complex', async () => {
+    vi.mocked(runPdfJob).mockRejectedValueOnce(new PdfWorkerError('timeout'));
+    const err = await uploadError(await sharedKidsFormPdf(16));
     expect(err).toBeInstanceOf(UploadValidationError);
     expect((err as InstanceType<typeof UploadValidationError>).code).toBe('pdf_too_complex');
   });
 
-  it('refuses a form sealing cannot flatten, with the flatten message', async () => {
+  it('accepts a form whose widget is on no page: PDFium draws nothing for it, so nothing is lost', async () => {
     const doc = await PDFDocument.load(await wideFormPdf(1));
     doc.getPage(0).node.delete(PDFName.of('Annots')); // the widget is on no page
     const err = await uploadError(Buffer.from(await doc.save({ updateFieldAppearances: false })));
-    expect(err).toBeInstanceOf(UploadValidationError);
-    expect((err as InstanceType<typeof UploadValidationError>).code).toBe('unsupported_form');
-    expect((err as Error).message).toMatch(/flattened PDF/);
+    expect(err).not.toBeInstanceOf(Error);
   });
 
   it('accepts an ordinary form-bearing PDF', async () => {
@@ -124,8 +141,8 @@ describe('saveUploadedPdf seal-cost caps', () => {
     expect(await uploadCode(await sharedImagePdf(200, 1024 * 1024))).toBeUndefined();
   });
 
-  it('refuses a document whose pages reach more stream bytes than PDF_MAX_SEAL_BYTES', async () => {
-    vi.stubEnv('PDF_MAX_SEAL_BYTES', String(512 * 1024));
+  it('refuses a document whose flattened copy holds more stream bytes than PDF_MAX_SEAL_BYTES', async () => {
+    vi.stubEnv('PDF_MAX_SEAL_BYTES', String(2048));
     expect(await uploadCode(await sharedImagePdf(3, 1024 * 1024))).toBe('pdf_too_complex');
   });
 
@@ -168,7 +185,7 @@ describe('saveUploadedPdf worker integration', () => {
     expect(stored.sizeBytes).toBe(decrypted.length);
     expect(readFileSync(stored.storagePath).equals(decrypted)).toBe(true);
     // The canonical copy is the decrypted bytes' canonical form.
-    const expected = await canonicalizeUploadedPdf(decrypted);
+    const expected = await canonicalizeByFlattening(decrypted);
     if (!expected.ok) throw new Error('fixture did not canonicalize');
     expect(readFileSync(join(uploadsDir, stored.canonical.relativePath)).equals(Buffer.from(expected.bytes))).toBe(true);
   });
@@ -348,9 +365,8 @@ describe('prepareUploadedPdf (the canonical copy a sender reviews before saving)
   });
 
   it('refuses what saveUploadedPdf refuses, with the same code and message, and stores nothing', async () => {
-    const { doc } = await opaqueSquareOverText();
     const big = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(26214400)]);
-    for (const buffer of [Buffer.from('not a pdf'), big, Buffer.from(await doc.save())]) {
+    for (const buffer of [Buffer.from('not a pdf'), big, unembedded()]) {
       const previewed = await refusal(() => prepareUploadedPdf(buffer));
       expect(existsSync(join(uploadsDir, 'org10'))).toBe(false);
       expect(await refusal(() => saveUploadedPdf({ orgId: 'org10', buffer, declaredMime: 'application/pdf' }))).toEqual(previewed);
@@ -399,8 +415,7 @@ describe('the canonical bytes a process holds (resident-bytes.ts)', () => {
 
   it('releases on a refusal, on a worker failure, and after saveUploadedPdf stores its own copy', async () => {
     const before = residentBytesHeld();
-    const { doc } = await opaqueSquareOverText();
-    await expect(prepareUploadedPdf(Buffer.from(await doc.save()))).rejects.toBeInstanceOf(UploadValidationError);
+    await expect(prepareUploadedPdf(unembedded())).rejects.toBeInstanceOf(UploadValidationError);
     expect(residentBytesHeld()).toBe(before);
     vi.mocked(runPdfJob).mockRejectedValueOnce(new PdfWorkerError('busy'));
     await expect(prepareUploadedPdf(await onePage('busy'))).rejects.toMatchObject({ code: 'busy' });
@@ -483,15 +498,12 @@ describe('saveUploadedPdf canonical copy', () => {
     expect(readdirSync(join(uploadsDir, 'org5', 'canonical'))).toEqual([`${stored.canonical.sha256}.pdf`]);
   });
 
-  it('a visible-annotation upload is refused with the fixed message', async () => {
-    const { doc } = await opaqueSquareOverText();
-    const buffer = Buffer.from(await doc.save());
-    const err = await saveUploadedPdf({ orgId: 'org6', buffer, declaredMime: 'application/pdf' }).catch((e: unknown) => e);
+  it('an upload in a font it does not embed is refused with the message naming the font', async () => {
+    const err = await saveUploadedPdf({ orgId: 'org6', buffer: unembedded(), declaredMime: 'application/pdf' }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(UploadValidationError);
     expect((err as InstanceType<typeof UploadValidationError>).code).toBe('unsupported_content');
-    expect((err as Error).message).toBe(
-      'This PDF has comments, markup or stamps that would not appear in the signed copy. Flatten them (for example, print to PDF) and upload again.',
-    );
+    expect((err as Error).message).toBe(unembeddedFontMessage('Calibri'));
+    expect((err as Error).message).toContain('(Calibri)');
     expect(existsSync(join(uploadsDir, 'org6'))).toBe(false);
   });
 

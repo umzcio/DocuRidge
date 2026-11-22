@@ -9,7 +9,8 @@ import { PDFDocument } from 'pdf-lib';
 import { optionalContentPdf } from '../pdf/__fixtures__/policy-pdfs';
 import { encryptedPdf } from '../pdf/__fixtures__/encrypted-pdf';
 import { softMaskRestorePdf } from '../pdf/__fixtures__/divergence-pdf';
-import { seedCanonicalDocument, seedLegacyDocument, type Row } from '../documents/__fixtures__/stored-documents';
+import { seedCanonicalDocument, seedFlattenedDocument, seedLegacyDocument, type Row } from '../documents/__fixtures__/stored-documents';
+import { font, textPdf } from '../flatten/__fixtures__/flatten-pdfs';
 import { olderCopy } from '../pdf/__fixtures__/stored-copy';
 import { colourPdf, exponential, stateCase } from '../pdf/__fixtures__/colour-pdf';
 
@@ -104,7 +105,9 @@ vi.mock('../pdf-worker/runner', async (orig) => {
 });
 
 const { main } = await import('./canonical-backfill');
-const { CURRENT_CANONICAL_VERSION } = await import('../pdf/canonical-source');
+const { COPY_CHECKS_VERSION, CURRENT_CANONICAL_VERSION } = await import('../pdf/canonical-source');
+/** An upload the flattener refuses: text in a font it does not embed. */
+const unembedded = () => textPdf(font('Calibri'));
 const { PdfWorkerError, runPdfJob } = await import('../pdf-worker/runner');
 const { QpdfMissingError } = await import('../pdf/decrypt');
 
@@ -140,7 +143,7 @@ describe('canonical backfill', () => {
   it('canonicalizes legacy rows, skips finished ones, reports refusals with their envelope, and is idempotent', async () => {
     const legacy = seedLegacyDocument(db.files, uploadsDir, 'f-legacy', await pages(2));
     const { row: done } = await seedCanonicalDocument(db.files, uploadsDir, 'f-done', await pages(1, 'Done'));
-    const hidden = seedLegacyDocument(db.files, uploadsDir, 'f-hidden', (await (await optionalContentPdf('off')).doc.save()));
+    const hidden = seedLegacyDocument(db.files, uploadsDir, 'f-hidden', unembedded());
     const orphan = seedLegacyDocument(db.files, uploadsDir, 'f-sealed-output', await pages(1, 'Sealed'));
     addItem(legacy, 'i1', 'e1', 'DRAFT', 2);
     addItem(done, 'i2', 'e2', 'COMPLETED', 1);
@@ -152,12 +155,12 @@ describe('canonical backfill', () => {
     expect(byId['f-legacy']).toMatchObject({ status: 'ok', items: [{ envelopeId: 'e1', status: 'DRAFT', title: 'i1' }] });
     expect(byId['f-done'].status).toBe('already');
     expect(byId['f-hidden']).toMatchObject({
-      status: 'refused', key: 'hidden_layers', items: [{ envelopeId: 'e3', status: 'SENT', title: 'Lease' }],
+      status: 'refused', key: 'unembedded_font', items: [{ envelopeId: 'e3', status: 'SENT', title: 'Lease' }],
     });
     expect(byId['f-sealed-output']).toBeUndefined();
     expect(db.files.get('f-sealed-output')!.canonicalSha256).toBeNull();
     expect(db.files.get('f-legacy')!.canonicalSha256).toEqual(expect.any(String));
-    expect(db.files.get('f-hidden')!.canonicalRefusal).toBe('hidden_layers');
+    expect(db.files.get('f-hidden')!.canonicalRefusal).toBe('unembedded_font');
     expect(first.lines.at(-1)).toMatchObject({ summary: true, total: 3, ok: 1, already: 1, refused: 1, busy: 0, error: 0 });
     expect(first.code).toBe(0);
 
@@ -169,7 +172,7 @@ describe('canonical backfill', () => {
 
   it('--dry-run reports the same statuses but writes no file and no row', async () => {
     const legacy = seedLegacyDocument(db.files, uploadsDir, 'f-legacy', await pages(2));
-    const hidden = seedLegacyDocument(db.files, uploadsDir, 'f-hidden', await (await optionalContentPdf('off')).doc.save());
+    const hidden = seedLegacyDocument(db.files, uploadsDir, 'f-hidden', unembedded());
     addItem(legacy, 'i1', 'e1', 'DRAFT', 1);
     addItem(hidden, 'i2', 'e2', 'SENT', 1);
     const rowsBefore = structuredClone([...db.files.values()]);
@@ -180,7 +183,7 @@ describe('canonical backfill', () => {
     expect(lines.find((l) => l.documentFileId === 'f-legacy')).toMatchObject({
       status: 'ok', pageCountFixed: [{ itemId: 'i1', from: 1, to: 2 }],
     });
-    expect(lines.find((l) => l.documentFileId === 'f-hidden')).toMatchObject({ status: 'refused', key: 'hidden_layers' });
+    expect(lines.find((l) => l.documentFileId === 'f-hidden')).toMatchObject({ status: 'refused', key: 'unembedded_font' });
     expect(lines.at(-1)).toMatchObject({ summary: true, dryRun: true });
     expect(code).toBe(0);
     expect([...db.files.values()]).toEqual(rowsBefore);
@@ -222,7 +225,7 @@ describe('canonical backfill', () => {
 
   it('--recanonicalize redoes only rows below the current version', async () => {
     const { row } = await seedCanonicalDocument(db.files, uploadsDir, 'old', await pages(1, 'Old'));
-    const { row: current } = await seedCanonicalDocument(db.files, uploadsDir, 'new', await pages(1, 'New'));
+    const { row: current } = await seedFlattenedDocument(db.files, uploadsDir, 'new', await pages(1, 'New'));
     row.canonicalVersion = CURRENT_CANONICAL_VERSION - 1;
     addItem(row, 'i1', 'e1', 'DRAFT', 1);
     addItem(current, 'i2', 'e2', 'COMPLETED', 1);
@@ -274,7 +277,7 @@ describe('canonical backfill', () => {
       expect(lines.at(-1)).toMatchObject({ summary: true, copy_refused: 1, rechecked: 1, already: 1 });
       expect(code).toBe(1);
       // The copy that passed is recorded, the one that failed is left as it was.
-      expect(sound.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
+      expect(sound.canonicalVersion).toBe(COPY_CHECKS_VERSION);
       expect(template.canonicalVersion).toBe(5);
       expect(vi.mocked(runPdfJob).mock.calls.map(([kind]) => kind)).toEqual(['checkCopy', 'checkCopy']);
 
@@ -328,7 +331,7 @@ describe('canonical backfill', () => {
       addItem(row, 'i1', 'e1', 'DRAFT', 1);
 
       expect((await run('--recheck')).lines[0]).toMatchObject({ documentFileId: 'draft', status: 'rechecked' });
-      expect(row.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
+      expect(row.canonicalVersion).toBe(COPY_CHECKS_VERSION);
       const earlierSha = row.canonicalSha256;
       // Rechecked again, it is neither checked nor redone.
       vi.mocked(runPdfJob).mockClear();
@@ -365,7 +368,7 @@ describe('canonical backfill', () => {
       storeCopy(row, await olderCopy(await pages(1, 'Lost')), 5);
       addItem(row, 'i1', 'e1', 'SENT', 1);
       await run('--recheck');
-      expect(row.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
+      expect(row.canonicalVersion).toBe(COPY_CHECKS_VERSION);
       rmSync(join(uploadsDir, row.canonicalStoragePath as string));
       vi.mocked(runPdfJob).mockClear();
 
@@ -378,18 +381,17 @@ describe('canonical backfill', () => {
   });
 
   it('--recanonicalize refuses a draft\'s earlier copy whose original the current canonicalizer refuses', async () => {
-    // A version 2 copy of a file whose soft mask pops the stamps' graphics
-    // state: version 3 refuses the original.
+    // An earlier copy of a file whose original the flattener refuses (a font it does not embed).
     const { row } = await seedCanonicalDocument(db.files, uploadsDir, 'old', await pages(1, 'Old'));
-    writeFileSync(join(uploadsDir, row.storagePath as string), await softMaskRestorePdf());
+    writeFileSync(join(uploadsDir, row.storagePath as string), unembedded());
     row.canonicalVersion = CURRENT_CANONICAL_VERSION - 1;
     addItem(row, 'i1', 'e1', 'DRAFT', 1);
 
     const { lines } = await run('--recanonicalize');
 
-    expect(lines[0]).toMatchObject({ documentFileId: 'old', status: 'refused', key: 'unreadable_pdf' });
+    expect(lines[0]).toMatchObject({ documentFileId: 'old', status: 'refused', key: 'unembedded_font' });
     expect(db.files.get('old')).toMatchObject({
-      canonicalSha256: null, canonicalRefusal: 'unreadable_pdf', canonicalVersion: CURRENT_CANONICAL_VERSION,
+      canonicalSha256: null, canonicalRefusal: 'unembedded_font', canonicalVersion: CURRENT_CANONICAL_VERSION,
     });
   });
 
@@ -564,7 +566,8 @@ describe('canonical backfill --verify', () => {
   });
 
   async function settled(id: string, label: string) {
-    const { row } = await seedCanonicalDocument(db.files, uploadsDir, id, await pages(1, label));
+    // As upload stores one now: a copy this version can make again.
+    const { row } = await seedFlattenedDocument(db.files, uploadsDir, id, await pages(1, label));
     addItem(row, `i-${id}`, `e-${id}`, 'IN_PROGRESS', 1);
     return row;
   }

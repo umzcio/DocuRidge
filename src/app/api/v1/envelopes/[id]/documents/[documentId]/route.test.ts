@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NextRequest, NextResponse } from 'next/server';
 import { generatedTextFormPdf } from '@/lib/pdf/__fixtures__/hostile-form-pdf';
-import { opaqueSquareOverText } from '@/lib/pdf/__fixtures__/policy-pdfs';
+import { font, textPdf } from '@/lib/flatten/__fixtures__/flatten-pdfs';
 import {
   seedLegacyDocument,
   sha256,
@@ -132,7 +132,7 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
   });
 
   it('a refused document answers 409 in the JSON error shape, with no download recorded', async () => {
-    const bytes = Buffer.from(await (await opaqueSquareOverText()).doc.save({ useObjectStreams: false }));
+    const bytes = Buffer.from(textPdf(font('Calibri')));
     seedLegacyDocument(state.rows, uploadsDir, 'df1', bytes);
     state.env = envelopeOf('df1');
 

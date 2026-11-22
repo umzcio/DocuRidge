@@ -82,13 +82,15 @@ const { makeTestKey, solidPng } = await import('../verify/__fixtures__/sealed-pd
 const { appendIncrementalUpdate } = await import('../verify/__fixtures__/pdf-surgery');
 const { geometryPdf } = await import('./__fixtures__/geometry-pdf');
 const { encryptedPdf } = await import('./__fixtures__/encrypted-pdf');
-const { opaqueSquareOverText } = await import('./__fixtures__/policy-pdfs');
 const { surplusRestorePdf, evaluatorStopPdf, EVALUATOR_STOP } = await import('./__fixtures__/divergence-pdf');
 const { appendUprightPages } = await import('./upright-page');
 const { assertGraphicsStateBalanced, isolatePageContents } = await import('./page-content');
 const { assertPdfjsDrawsAllContent } = await import('./pdfjs-content-check');
 const { pageTreeLeaves } = await import('./page-tree');
-const { CURRENT_CANONICAL_VERSION } = await import('./canonical-source');
+const { COPY_CHECKS_VERSION, CURRENT_CANONICAL_VERSION } = await import('./canonical-result');
+const { textPdf: flattenTextPdf, font: flattenFont } = await import('../flatten/__fixtures__/flatten-pdfs');
+const { seedFlattenedDocument } = await import('../documents/__fixtures__/stored-documents');
+const { readFlattenedCopy } = await import('../flatten/writer');
 const { olderCopy } = await import('./__fixtures__/stored-copy');
 const { formPdf, flateWithEarlyMatch } = await import('./__fixtures__/stream-data-pdf');
 const { scenePdf } = await import('./__fixtures__/graphics-pdf');
@@ -292,7 +294,8 @@ describe('sealing from the canonical copy', () => {
   });
 
   it('a legacy item the canonicalizer refuses fails the seal, not retryable', async () => {
-    const original = await (await opaqueSquareOverText()).doc.save({ useObjectStreams: false });
+    // Text in a font the PDF does not embed: the flattener's refusal.
+    const original = flattenTextPdf(flattenFont('Calibri'));
     const row = seedLegacyDocument(state.rows, uploadsDir, 'df1', original);
     state.envelope = envelopeOver(['df1']);
 
@@ -303,7 +306,7 @@ describe('sealing from the canonical copy', () => {
     expect((err as InstanceType<typeof CanonicalSealSourceError>).title).toBe('doc-0.pdf');
     expect((err as InstanceType<typeof CanonicalSealSourceError>).source).toBe('judged');
     expect((err as Error).message).toBe('"doc-0.pdf" could not be prepared for sealing. Replace the document and send it again.');
-    expect(row.canonicalRefusal).toBe('visible_annotations');
+    expect(row.canonicalRefusal).toBe('unembedded_font');
     expect(vi.mocked(runPdfJob).mock.calls.map((call) => call[0])).toEqual(['canonicalize']);
   });
 
@@ -384,7 +387,7 @@ describe('the seal-time content re-check', () => {
   it('checks a copy recorded with an older canonical version again, and refuses one that would clip the stamps', async () => {
     const { row: current } = await seedCanonicalDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'CURRENT'));
     const older = seedLegacyDocument(state.rows, uploadsDir, 'df2', await textPdf(1, 'OLDER'));
-    await recordCopy(older, await unbalancedCanonical(), CURRENT_CANONICAL_VERSION - 1);
+    await recordCopy(older, await unbalancedCanonical(), COPY_CHECKS_VERSION - 1);
     Object.assign(older, { canonicalPageCount: 1, canonicalSealCost: current.canonicalSealCost });
     state.envelope = envelopeOver(['df1', 'df2']);
     vi.mocked(assertGraphicsStateBalanced).mockClear();
@@ -401,7 +404,7 @@ describe('the seal-time content re-check', () => {
       /^".+" was prepared by an earlier version of DocuRidge, and its stored copy holds content that would hide or move the signatures and field values drawn on it\. Upload the document again and use the new upload\.$/,
     );
     // Nothing is recorded for a copy that fails: it is checked again next time.
-    expect(older.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION - 1);
+    expect(older.canonicalVersion).toBe(COPY_CHECKS_VERSION - 1);
     expect(signHex).not.toHaveBeenCalled();
   });
 
@@ -420,7 +423,7 @@ describe('the seal-time content re-check', () => {
 
     const { row: current } = await seedCanonicalDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'CURRENT'));
     const older = seedLegacyDocument(state.rows, uploadsDir, 'df2', await textPdf(1, 'OLDER'));
-    await recordCopy(older, stopped, CURRENT_CANONICAL_VERSION - 1);
+    await recordCopy(older, stopped, COPY_CHECKS_VERSION - 1);
     Object.assign(older, { canonicalPageCount: 1, canonicalSealCost: current.canonicalSealCost });
     state.envelope = envelopeOver(['df1', 'df2']);
     vi.mocked(assertPdfjsDrawsAllContent).mockClear();
@@ -476,7 +479,7 @@ describe('the seal-time content re-check', () => {
     }
 
     it('is version 5 no longer', () => {
-      expect(CURRENT_CANONICAL_VERSION).toBe(6);
+      expect(COPY_CHECKS_VERSION).toBe(6);
     });
 
     it.each(attacks)('is refused when it holds %s', async (_name, build, fault) => {
@@ -492,10 +495,10 @@ describe('the seal-time content re-check', () => {
     });
 
     it.each(attacks)('is refused for its version alone: the rule against %s is not one every seal runs', async (_name, build) => {
-      // The same bytes recorded as the current version are trusted to have
-      // been checked when they were written, so nothing but the version
-      // stands between a stored copy and these rules.
-      await envelopeWithCopy(await olderCopy(await build()), CURRENT_CANONICAL_VERSION);
+      // The same bytes recorded as having passed the version 6 checks are
+      // trusted to have been checked, so nothing but the version stands
+      // between a stored copy and these rules.
+      await envelopeWithCopy(await olderCopy(await build()), COPY_CHECKS_VERSION);
 
       await buildSealedEnvelope({ envelopeId: 'env1' });
 
@@ -528,7 +531,8 @@ describe('the seal-time content re-check', () => {
       expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
 
       // And it is recorded: the same bytes are not checked a second time.
-      expect(state.rows.get('df1')!.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
+      // At the version of the checks it passed, not as a flattened copy.
+      expect(state.rows.get('df1')!.canonicalVersion).toBe(COPY_CHECKS_VERSION);
       vi.mocked(runPdfJob).mockClear();
       state.envelope = envelopeOver(['df1'], [{ id: 'sig', type: 'SIGNATURE', page: 1, x: 0.1, y: 0.8, w: 0.2, h: 0.1 }]);
       await buildSealedEnvelope({ envelopeId: 'env1' });
@@ -575,11 +579,13 @@ describe('the seal-time content re-check', () => {
     await buildSealedEnvelope({ envelopeId: 'env1' });
 
     // The copy with no version is checked in its own job, like an older one;
-    // the one made while sealing is checked again inside the seal.
+    // the one made while sealing is flattened, and held to its shape alone.
     expect(jobKinds()).toEqual(['checkCopy', 'canonicalize', 'seal']);
     expect(sealItemFlags()).toEqual([true, undefined]);
-    // Once for each of those jobs.
-    expect(assertGraphicsStateBalanced).toHaveBeenCalledTimes(3);
+    const call = vi.mocked(runPdfJob).mock.calls.find((c) => c[0] === 'seal');
+    expect((call![1] as { items: Array<{ flattened?: boolean }> }).items.map((item) => item.flattened)).toEqual([undefined, true]);
+    // Only in the check job: neither copy's content is checked inside the seal.
+    expect(assertGraphicsStateBalanced).toHaveBeenCalledTimes(1);
   });
 
   it('a seal whose older copy is waiting for its check says which document and until when, and stays retryable', async () => {
@@ -615,7 +621,8 @@ describe('the seal-time content re-check', () => {
     it('while a legacy item is canonicalized: nothing is stored, and the seal stays retryable', async () => {
       const row = seedLegacyDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'LEGACY'));
       state.envelope = envelopeOver(['df1']);
-      vi.mocked(assertPdfjsDrawsAllContent).mockImplementationOnce(noMemory);
+      // The flatten job fails for want of memory: a job failure, not a verdict.
+      vi.mocked(runPdfJob).mockImplementationOnce(async () => noMemory());
 
       const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
 
@@ -627,15 +634,15 @@ describe('the seal-time content re-check', () => {
     });
 
     it('inside the seal job: not a document to void and replace', async () => {
-      seedLegacyDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'LEGACY'));
+      const { row } = await seedCanonicalDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'OLDER'));
       state.envelope = envelopeOver(['df1']);
-      const real = vi.mocked(assertPdfjsDrawsAllContent).getMockImplementation()!;
-      // The copy made while sealing is checked when it is written, then again inside the seal.
-      vi.mocked(assertPdfjsDrawsAllContent).mockImplementationOnce(real).mockImplementationOnce(noMemory);
+      // Read with other bytes than the ones sealed: the seal checks the copy itself.
+      (state.envelope.items as Array<{ documentFile: Row }>)[0]!.documentFile = { ...row, canonicalSha256: 'f'.repeat(64) };
+      vi.mocked(assertPdfjsDrawsAllContent).mockImplementationOnce(noMemory);
 
       const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
 
-      expect(jobKinds()).toEqual(['canonicalize', 'seal']);
+      expect(jobKinds()).toEqual(['seal']);
       expect(err).toBeInstanceOf(Error);
       expect(err).not.toBeInstanceOf(SealedContentStructureError);
     });
@@ -656,13 +663,78 @@ describe('the seal-time content re-check', () => {
   it('checks a copy when the row the envelope was read with names other bytes than the one sealed', async () => {
     const { row } = await seedCanonicalDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'TERMS'));
     state.envelope = envelopeOver(['df1']);
-    // The row changed after the envelope was read: its copy is another file, still at the current version.
-    await recordCopy(row, await unbalancedCanonical(), CURRENT_CANONICAL_VERSION);
+    // The row changed after the envelope was read: its copy is another file, still at the checked version.
+    await recordCopy(row, await unbalancedCanonical(), COPY_CHECKS_VERSION);
 
     const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
 
     expect(sealItemFlags()).toEqual([undefined]);
     expect(err).toBeInstanceOf(SealedContentStructureError);
     expect(signHex).not.toHaveBeenCalled();
+  });
+});
+
+describe('sealing a flattened copy (version 7)', () => {
+  const jobKinds = () => vi.mocked(runPdfJob).mock.calls.map((c) => c[0]);
+  const sealItems = () => {
+    const call = vi.mocked(runPdfJob).mock.calls.find((c) => c[0] === 'seal');
+    return (call![1] as { items: Array<{ flattened?: boolean; contentChecked?: boolean }> }).items;
+  };
+
+  it('holds it to the flattener\'s shape alone, copies its image unchanged, stamps on top, and the seal verifies', async () => {
+    const { canonical } = await seedFlattenedDocument(state.rows, uploadsDir, 'df1', await textPdf(2, 'FLAT'));
+    expect(state.rows.get('df1')!.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
+    state.envelope = envelopeOver(['df1'], [{ id: 'sig', type: 'SIGNATURE', page: 1, x: 0.1, y: 0.8, w: 0.2, h: 0.1 }]);
+    vi.mocked(assertGraphicsStateBalanced).mockClear();
+    vi.mocked(assertPdfjsDrawsAllContent).mockClear();
+    vi.mocked(runPdfJob).mockClear(); // the fixture's own canonicalize job
+
+    const build = await buildSealedEnvelope({ envelopeId: 'env1' });
+
+    // No check job, and none of the draw-alike checks inside the seal.
+    expect(jobKinds()).toEqual(['seal']);
+    expect(sealItems().map((item) => item.flattened)).toEqual([true]);
+    expect(assertGraphicsStateBalanced).not.toHaveBeenCalled();
+    expect(assertPdfjsDrawsAllContent).not.toHaveBeenCalled();
+    expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
+
+    // Each sealed page shows the flattened image, its stream copied byte for byte.
+    const expected = readFlattenedCopy(canonical, { maxPages: 10 }).pages;
+    const sealed = await PDFDocument.load(build.bytes, { updateMetadata: false });
+    expect(sealed.getPageCount()).toBe(3); // two pages and the audit page
+    for (const [i, page] of sealed.getPages().slice(0, 2).entries()) {
+      const xobjects = page.node.Resources()!.lookup(PDFName.of('XObject'), PDFDict);
+      const images = xobjects.keys().map((key) => sealed.context.lookup(xobjects.get(key)))
+        .filter((o): o is PDFRawStream => o instanceof PDFRawStream && o.dict.get(PDFName.of('Subtype'))?.toString() === '/Image');
+      expect(images.map((image) => Buffer.from(image.contents).equals(Buffer.from(expected[i]!.data)))).toContain(true);
+      expect(page.getSize()).toEqual({ width: expected[i]!.widthPt, height: expected[i]!.heightPt });
+    }
+  });
+
+  it('refuses a row recorded as flattened whose stored copy is not the flattener\'s file', async () => {
+    const { row, canonical } = await seedCanonicalDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'OLD'));
+    // A version 6 copy, its row claiming version 7.
+    row.canonicalVersion = CURRENT_CANONICAL_VERSION;
+    expect(() => readFlattenedCopy(canonical, { maxPages: 10 })).toThrow();
+    state.envelope = envelopeOver(['df1']);
+
+    const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
+
+    expect(sealItems().map((item) => item.flattened)).toEqual([true]);
+    expect(err).toBeInstanceOf(SealedContentStructureError);
+    expect((err as Error).message).toBe("A document's canonical copy is not the file DocuRidge wrote, so it cannot be sealed.");
+    expect(signHex).not.toHaveBeenCalled();
+  });
+
+  it('flattens a legacy item that has no copy yet, then seals it by its shape', async () => {
+    seedLegacyDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'LEGACY'));
+    state.envelope = envelopeOver(['df1']);
+
+    const build = await buildSealedEnvelope({ envelopeId: 'env1' });
+
+    expect(jobKinds()).toEqual(['canonicalize', 'seal']);
+    expect(state.rows.get('df1')!.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
+    expect(sealItems().map((item) => item.flattened)).toEqual([true]);
+    expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
   });
 });

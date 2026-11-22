@@ -4,9 +4,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NextRequest } from 'next/server';
-import { PDFDocument, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
+import { PDFDocument, PDFRawStream } from 'pdf-lib';
 import { generatedTextFormPdf } from '@/lib/pdf/__fixtures__/hostile-form-pdf';
-import { opaqueSquareOverText } from '@/lib/pdf/__fixtures__/policy-pdfs';
+import { font, textPdf } from '@/lib/flatten/__fixtures__/flatten-pdfs';
+import { readFlattenedCopy } from '@/lib/flatten/writer';
 import {
   ORG,
   seedLegacyDocument,
@@ -65,6 +66,7 @@ function sessionFor(...documentFileIds: string[]) {
     envelope: {
       items: documentFileIds.map((documentFileId, i) => ({
         id: `item${i}`,
+        title: `doc-${i}.pdf`,
         documentFileId,
         documentFile: state.rows.get(documentFileId),
       })),
@@ -139,9 +141,8 @@ describe('GET /sign/[token]/document', () => {
   });
 
   it('a refused legacy document answers 409 and never serves the original', async () => {
-    const original = await opaqueSquareOverText();
-    const bytes = Buffer.from(await original.doc.save({ useObjectStreams: false }));
-    seedLegacyDocument(state.rows, uploadsDir, 'df1', bytes);
+    // Text in a font it does not embed: the flattener refuses it.
+    seedLegacyDocument(state.rows, uploadsDir, 'df1', textPdf(font('Calibri')));
     state.session = sessionFor('df1');
 
     const res = await get();
@@ -149,7 +150,7 @@ describe('GET /sign/[token]/document', () => {
     const text = await res.text();
     expect(text).toBe(UNAVAILABLE);
     expect(res.headers.get('content-type')).not.toBe('application/pdf');
-    expect(state.rows.get('df1')!.canonicalRefusal).toBe('visible_annotations');
+    expect(state.rows.get('df1')!.canonicalRefusal).toBe('unembedded_font');
   });
 
   it('a canonical file whose bytes changed answers 409', async () => {
@@ -193,21 +194,21 @@ describe('GET /sign/[token]/document', () => {
     expect((await get('?item=nope')).status).toBe(404);
   });
 
-  it('missing /AP text field: the served file draws nothing for it, as pdf.js draws nothing on the original', async () => {
+  it('a legacy form is served as its flattened copy: a picture of the page, with no form and no text', async () => {
     const original = await generatedTextFormPdf({ text: 'Alice' });
     seedLegacyDocument(state.rows, uploadsDir, 'df1', original);
     state.session = sessionFor('df1');
 
     const res = await get();
     expect(res.status).toBe(200);
-    const served = await PDFDocument.load(new Uint8Array(await res.arrayBuffer()), { updateMetadata: false });
-    // The source page draws nothing but the field, and no appearance is
-    // generated for it, so the served page draws nothing at all.
-    expect(served.getPageCount()).toBe(1);
-    expect(served.getPages()[0]!.node.Contents()).toBeUndefined();
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    // Exactly the flattener's file: one page, one image, our own content.
+    expect(readFlattenedCopy(bytes, { maxPages: 10 }).pages).toHaveLength(1);
+    const served = await PDFDocument.load(bytes, { updateMetadata: false });
+    expect(served.getForm().getFields()).toHaveLength(0);
     let streams = '';
     for (const [, object] of served.context.enumerateIndirectObjects()) {
-      if (object instanceof PDFRawStream) streams += Buffer.from(decodePDFRawStream(object).decode()).toString('latin1');
+      if (object instanceof PDFRawStream) streams += Buffer.from(object.contents).toString('latin1');
     }
     expect(streams).not.toContain('Alice');
   });

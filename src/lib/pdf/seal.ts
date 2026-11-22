@@ -18,8 +18,8 @@ import { auditEventTime } from '../audit/canonical';
 import { childLogger } from '../logger';
 import { getOrCreateOrgKey, signHex } from '../crypto/org-key';
 import { PdfWorkerError, runPdfJob } from '../pdf-worker/runner';
+import { COPY_CHECKS_VERSION, FIRST_FLATTENED_CANONICAL_VERSION } from './canonical-result';
 import {
-  CURRENT_CANONICAL_VERSION,
   CanonicalCopyFaultError,
   CanonicalRefusedError,
   ensureCanonicalChecked,
@@ -351,6 +351,8 @@ async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInpu
     items.push({
       bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
       fields: env.fields.filter((f) => f.envelopeItemId === item.id).map(renderField),
+      // A flattened copy (version 7) is held to the flattener's shape instead of the draw-alike rules.
+      ...((document.canonicalVersion ?? 0) >= FIRST_FLATTENED_CANONICAL_VERSION ? { flattened: true } : {}),
       // Checked when it was written, or just now in a job of its own: these same bytes either way.
       ...(rechecked || checkedWhenCanonicalized(item.documentFile, document) ? { contentChecked: true } : {}),
     });
@@ -402,7 +404,8 @@ async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInpu
 /**
  * Whether the seal may skip re-checking this copy's content (seal-render.ts
  * `contentChecked`): its row, as this process read it from the database,
- * records the current canonical version, and the copy `canonicalSealSource`
+ * records COPY_CHECKS_VERSION (the draw-alike checks of version 6, which
+ * copies older than version 7 are held to), and the copy `canonicalSealSource`
  * read is the one that row names. Its bytes were checked against that same
  * sha256 when read (`readCanonicalPdf`), so the current checks were run on
  * these exact bytes: when the current canonicalizer wrote them, or when
@@ -414,7 +417,7 @@ function checkedWhenCanonicalized(
   document: CanonicalDocument,
 ): boolean {
   return (
-    row.canonicalVersion === CURRENT_CANONICAL_VERSION &&
+    row.canonicalVersion === COPY_CHECKS_VERSION &&
     typeof row.canonicalSha256 === 'string' &&
     row.canonicalSha256 === document.sha256
   );

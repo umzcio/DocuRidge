@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PDFDocument } from 'pdf-lib';
 import { encryptedPdf } from './__fixtures__/encrypted-pdf';
-import { opaqueSquareOverText } from './__fixtures__/policy-pdfs';
 
 const uploadsDir = mkdtempSync(join(tmpdir(), 'docuridge-canonical-source-test-'));
 
@@ -50,7 +49,9 @@ const { CURRENT_CANONICAL_VERSION, CanonicalRefusedError, ensureCanonicalDocumen
 const { CanonicalUnavailableError, readCanonicalPdf } = await import('../storage');
 const { PdfWorkerError, runPdfJob } = await import('../pdf-worker/runner');
 const { QpdfBusyError, QpdfMissingError, QpdfOutputTooLargeError, QpdfPasswordError } = await import('./decrypt');
-const { canonicalizeUploadedPdf } = await import('./canonicalize');
+const { canonicalizeByFlattening } = await import('../flatten/canonicalize-job');
+const { CANONICAL_REFUSAL_MESSAGES } = await import('./canonical-result');
+const { font: flattenFont, textPdf: flattenTextPdf } = await import('../flatten/__fixtures__/flatten-pdfs');
 
 const realRun = vi.mocked(runPdfJob).getMockImplementation()!;
 const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
@@ -127,7 +128,8 @@ describe('ensureCanonicalDocument', () => {
     expect(doc.pageCount).toBe(2);
     expect(doc.sealCost.pages).toBe(2);
     expect(doc.storagePath).toBe(`${ORG}/canonical/${doc.sha256}.pdf`);
-    const expected = await canonicalizeUploadedPdf(original);
+    // The flattener's copy (version 7), as the worker makes it.
+    const expected = await canonicalizeByFlattening(original);
     if (!expected.ok) throw new Error('fixture did not canonicalize');
     expect(doc.sha256).toBe(sha(expected.bytes));
     expect((await readCanonicalPdf(doc)).equals(Buffer.from(expected.bytes))).toBe(true);
@@ -149,7 +151,7 @@ describe('ensureCanonicalDocument', () => {
   });
 
   it('returns a copy an earlier canonicalizer version wrote as it is, without a job', async () => {
-    expect(CURRENT_CANONICAL_VERSION).toBe(6);
+    expect(CURRENT_CANONICAL_VERSION).toBe(7);
     legacyRow('df1', await pages(1));
     const first = await ensureCanonicalDocument('df1');
     const bytes = await readCanonicalPdf(first);
@@ -157,7 +159,7 @@ describe('ensureCanonicalDocument', () => {
     vi.mocked(runPdfJob).mockClear();
     const writes = db.writes;
 
-    await expect(ensureEnvelopeCanonical([{ title: 'a', documentFileId: 'df1' }])).resolves.toEqual([first]);
+    await expect(ensureEnvelopeCanonical([{ title: 'a', documentFileId: 'df1' }])).resolves.toEqual([{ ...first, canonicalVersion: 5 }]);
     expect((await readCanonicalPdf(first)).equals(bytes)).toBe(true);
     expect(vi.mocked(runPdfJob)).not.toHaveBeenCalled();
     expect(db.writes).toBe(writes);
@@ -180,28 +182,26 @@ describe('ensureCanonicalDocument', () => {
     db.rows.get('df1')!.canonicalVersion = 0;
     vi.mocked(runPdfJob).mockClear();
 
-    await expect(ensureCanonicalDocument('df1')).resolves.toEqual(first);
+    await expect(ensureCanonicalDocument('df1')).resolves.toEqual({ ...first, canonicalVersion: 0 });
     expect(vi.mocked(runPdfJob)).toHaveBeenCalledTimes(0);
   });
 
   it('stores a refusal and does not retry it', async () => {
-    const { doc } = await opaqueSquareOverText();
-    legacyRow('df1', await doc.save());
+    legacyRow('df1', flattenTextPdf(flattenFont('Calibri')));
 
     const err = await ensureCanonicalDocument('df1').catch((e: unknown) => e);
     expect(err).toBeInstanceOf(CanonicalRefusedError);
-    expect((err as InstanceType<typeof CanonicalRefusedError>).key).toBe('visible_annotations');
-    expect((err as Error).message).toBe(
-      'This PDF has comments, markup or stamps that would not appear in the signed copy. Flatten them (for example, print to PDF) and upload again.',
-    );
+    expect((err as InstanceType<typeof CanonicalRefusedError>).key).toBe('unembedded_font');
+    // The fixed text: the font's name is the worker's, shown only at upload.
+    expect((err as Error).message).toBe(CANONICAL_REFUSAL_MESSAGES.unembedded_font);
     expect(canonicalColumns(db.rows.get('df1')!)).toEqual({
-      ...UNSET, canonicalRefusal: 'visible_annotations', canonicalVersion: CURRENT_CANONICAL_VERSION,
+      ...UNSET, canonicalRefusal: 'unembedded_font', canonicalVersion: CURRENT_CANONICAL_VERSION,
     });
 
     vi.mocked(runPdfJob).mockClear();
     const again = await ensureCanonicalDocument('df1').catch((e: unknown) => e);
     expect(again).toBeInstanceOf(CanonicalRefusedError);
-    expect((again as InstanceType<typeof CanonicalRefusedError>).key).toBe('visible_annotations');
+    expect((again as InstanceType<typeof CanonicalRefusedError>).key).toBe('unembedded_font');
     expect(vi.mocked(runPdfJob)).toHaveBeenCalledTimes(0);
     expect(readdirSync(join(uploadsDir, ORG))).not.toContain('canonical');
   });
@@ -278,7 +278,7 @@ describe('ensureCanonicalDocument', () => {
 
     await expect(ensureCanonicalDocument('df1')).resolves.toEqual({
       documentFileId: 'df1', storagePath: winner.canonicalStoragePath, sha256: winner.canonicalSha256,
-      pageCount: 1, sealCost: winner.canonicalSealCost,
+      pageCount: 1, sealCost: winner.canonicalSealCost, canonicalVersion: CURRENT_CANONICAL_VERSION,
     });
     expect(db.writes).toBe(0);
   });
@@ -295,7 +295,7 @@ describe('ensureCanonicalDocument', () => {
     expect(Buffer.from(mocks.decryptPdf.mock.calls[0]![0] as Uint8Array).equals(Buffer.from(original))).toBe(true);
     expect(mocks.decryptPdf.mock.calls[0]![1]).toEqual({ maxOutputBytes: 2 * 26214400 });
     expect(jobKinds()).toEqual(['canonicalize', 'canonicalize']);
-    const expected = await canonicalizeUploadedPdf(decrypted);
+    const expected = await canonicalizeByFlattening(decrypted);
     if (!expected.ok) throw new Error('fixture did not canonicalize');
     expect(doc.sha256).toBe(sha(expected.bytes));
     // The original row and file are never rewritten.

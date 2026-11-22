@@ -99,6 +99,7 @@ import { getPdfJobHandler } from './jobs';
 import {
   OOM_SCORE_ADJ_PATH,
   parseChildMessage,
+  pdfJobBundle,
   serializeError,
   type ParentMessage,
   type PdfJobInput,
@@ -213,9 +214,9 @@ export function pdfWorkerChildEnv(source: NodeJS.ProcessEnv = process.env): Reco
   return env;
 }
 
-/** Cheap readiness check: resolves the entry by existence tests; spawns nothing. */
+/** Cheap readiness check: resolves both bundles' entries by existence tests; spawns nothing. */
 export function isPdfWorkerAvailable(): boolean {
-  return resolvePdfWorkerEntry() !== null;
+  return resolvePdfWorkerEntry('main') !== null && resolvePdfWorkerEntry('flatten') !== null;
 }
 
 // ─── Slots ──────────────────────────────────────────────────────────────
@@ -615,7 +616,7 @@ export async function runPdfJob<K extends PdfJobKind>(
     }
     return runInline(kind, input, opts);
   }
-  const entry = resolvePdfWorkerEntry();
+  const entry = resolvePdfWorkerEntry(pdfJobBundle(kind));
   if (!entry) throw new PdfWorkerError('unavailable');
   const lane = opts.lane;
   if (!lane) {
@@ -642,6 +643,19 @@ export async function runPdfJob<K extends PdfJobKind>(
   }
 }
 
+/**
+ * A flatten-bundle handler, for inline mode (unit tests) only. Loaded when
+ * first asked for, by a name no bundler or file tracer follows, so neither
+ * the app's server build nor the bundles that import this runner hold
+ * PDFium's glue; in a worker child the flatten bundle has its own table
+ * (flatten-child.ts).
+ */
+async function flattenJobHandler<K extends PdfJobKind>(kind: K) {
+  const specifier = ['.', 'flatten-jobs'].join('/');
+  const { getFlattenJobHandler } = (await import(/* webpackIgnore: true */ specifier)) as typeof import('./flatten-jobs');
+  return getFlattenJobHandler(kind);
+}
+
 function askWith(opts: RunPdfJobOptions): (body: unknown) => Promise<unknown> {
   return async (body) => {
     if (!opts.onRequest) throw new Error('This PDF job asked the parent a question, but the caller set no onRequest');
@@ -656,7 +670,7 @@ async function runInline<K extends PdfJobKind>(
 ): Promise<PdfJobOutput<K>> {
   const ask = askWith(opts);
   try {
-    const handler = getPdfJobHandler(kind);
+    const handler = pdfJobBundle(kind) === 'flatten' ? await flattenJobHandler(kind) : getPdfJobHandler(kind);
     return await handler(input, {
       // Same round trip as IPC: the handler sees what a child would.
       askParent: (body) =>

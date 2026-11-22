@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { FLATTEN_DPI, MAX_PAGE_PIXELS, MIN_DPI, encodePage, flattenPdf, pageRaster, pdfiumExactPoints, type FlattenOptions, type FlattenOutcome } from './flatten';
 import { PdfiumPinError, loadPdfium } from './pdfium';
 import { pdfiumWasmBytes } from './wasm-source';
@@ -225,3 +225,20 @@ describe('pdfiumExactPoints', () => {
   });
 });
 
+describe('canonicalizeByFlattening', () => {
+  it('answers as a worker of no version when its PDFium is not the pinned build, so the parent stores nothing', async () => {
+    const { canonicalizeByFlattening } = await import('./canonicalize-job');
+    const { parseCanonicalizeResult } = await import('../pdf/canonical-result');
+    const source = await import('./wasm-source');
+    const tampered = new Uint8Array(wasm);
+    tampered[0] = tampered[0]! ^ 1;
+    const spy = vi.spyOn(source, 'pdfiumWasmBytes').mockReturnValue(tampered);
+    try {
+      const answer = await canonicalizeByFlattening(contentPdf(''));
+      expect(answer.version).toBe(0);
+      expect(() => parseCanonicalizeResult(answer)).toThrow(/version 0/);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});

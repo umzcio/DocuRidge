@@ -10,6 +10,8 @@ import type { UploadValidationCode } from '../storage';
 import { PdfWorkerError } from '../pdf-worker/errors';
 import type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
 import { getPdfSealLimits } from './seal-limits';
+import { flattenedCopyCost, flattenedCopyMaxBytes } from '../flatten/limits';
+import { FlattenedCopyError, readFlattenedCopy } from '../flatten/writer';
 
 export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
 
@@ -147,8 +149,41 @@ export type { CanonicalRefusalKey, CanonicalizeResult } from './canonicalize';
  *      /None, PostScript calculator functions, a shading's /Domain and
  *      /Background, an ExtGState's /TR and /TR2, which may be no
  *      function at all).
+ *   7. Flattened (src/lib/flatten): every page drawn by the pinned PDFium
+ *      build at 200 DPI (lower only for a page past 40 megapixels) and
+ *      stored as one lossless image on a page of our own fixed shape
+ *      (flatten/writer.ts), so every viewer draws the same pixels. An upload
+ *      that draws text in a font it does not embed, other than those PDFium
+ *      draws with its standard faces, is refused (`unembedded_font`), as is
+ *      an XFA form (`xfa_form`). The draw-alike rules above are not run on
+ *      a version 7 copy: at upload the parent checks that the copy is
+ *      exactly the flattener's shape, and the seal checks it again
+ *      (`readFlattenedCopy`). Copies of version 6 and earlier keep every
+ *      rule above until they are sealed or their envelopes voided; they are
+ *      never flattened in place (a signer may have seen those bytes). A
+ *      PDFium upgrade is a new version: another build may draw the same
+ *      upload differently.
  */
-export const CURRENT_CANONICAL_VERSION = 6;
+export const CURRENT_CANONICAL_VERSION = 7;
+
+/**
+ * The version of the draw-alike checks (copy-checks.ts) the `checkCopy` job
+ * runs on a stored copy older than version 7. A row whose
+ * `canonicalVersion` is at least this needs no check before it is sent or
+ * sealed (canonical-source.ts, `ensureCanonicalChecked`): version 7 rows
+ * hold flattened copies, held to their own structural check instead, and a
+ * copy of an earlier version that passes these checks has its row set to
+ * this version, not to CURRENT_CANONICAL_VERSION, so it is still known not
+ * to be a flattened copy.
+ */
+export const COPY_CHECKS_VERSION = 6;
+
+/**
+ * The first version whose copies are flattened: a row at this version or
+ * later holds one (seal.ts reads it to pick the copy's check). A PDFium
+ * upgrade bumps CURRENT_CANONICAL_VERSION, not this.
+ */
+export const FIRST_FLATTENED_CANONICAL_VERSION = 7;
 
 /** Shown to the sender for each refusal; the child's own text never is (but see parseCanonicalizeResult). */
 export const CANONICAL_REFUSAL_MESSAGES: Record<CanonicalRefusalKey, string> = {
@@ -167,7 +202,25 @@ export const CANONICAL_REFUSAL_MESSAGES: Record<CanonicalRefusalKey, string> = {
     'This PDF is too large or complex for DocuRidge to process. Try re-saving or printing it to a new PDF and uploading again.',
   password_protected:
     'This PDF requires a password to open. Open it in a PDF reader, save a copy without the password, and re-upload.',
+  xfa_form:
+    'This PDF is an XFA form, which DocuRidge cannot show as it would look in Adobe Reader. Print it to a new PDF and upload that instead.',
+  unembedded_font:
+    'This PDF uses a font it does not include, so DocuRidge cannot show its text as written. Save or export it again with fonts embedded, or print it to a new PDF, and upload that instead.',
 };
+
+/** A font name as the PDF gives it, shown to the sender only when it is this plain (the worker's text is untrusted). */
+const SHOWABLE_FONT_NAME = /^[A-Za-z0-9][A-Za-z0-9 ,.+_-]{0,63}$/;
+
+/**
+ * The `unembedded_font` text naming the font, when its name is plain enough
+ * to show (a subset prefix such as `ABCDEF+` is dropped); the fixed text
+ * otherwise.
+ */
+export function unembeddedFontMessage(font: unknown): string {
+  const name = typeof font === 'string' ? font.replace(/^[A-Z]{6}\+/, '') : '';
+  if (!SHOWABLE_FONT_NAME.test(name)) return CANONICAL_REFUSAL_MESSAGES.unembedded_font;
+  return `This PDF uses a font it does not include (${name}), so DocuRidge cannot show its text as written. Save or export it again with fonts embedded, or print it to a new PDF, and upload that instead.`;
+}
 
 /**
  * Shown, in place of `pdf_too_complex`'s text, for a copy whose page content
@@ -193,6 +246,8 @@ const UPLOAD_CODES: Record<CanonicalRefusalKey, UploadValidationCode> = {
   unreadable_pdf: 'unreadable_pdf',
   pdf_too_complex: 'pdf_too_complex',
   password_protected: 'password_protected',
+  xfa_form: 'unsupported_form',
+  unembedded_font: 'unsupported_content',
 };
 
 /** The upload error code a refusal is reported under. */
@@ -208,23 +263,26 @@ function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-const PDF_HEADER = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
-
 /**
  * Validate a canonicalize job output that crossed the process boundary. An
- * ok result must carry `%PDF-` bytes within the seal byte cap, a page count
- * from 1 to the page cap, and a seal cost within the caps that counts the
- * same pages. A refusal keeps only a known key, plus, on `unsupported_form`
- * alone, a short message naming a "flattened PDF" (the flattener's own text,
- * as upload inspection passes it through today), and on `pdf_too_complex`
- * CANONICAL_GROWTH_MESSAGE exactly. Anything else is refused as
- * too complex, like a crashed worker.
+ * ok result must be a flattened copy (version 7): exactly the flattener's
+ * file shape (`readFlattenedCopy`, which costs a pass over its dictionaries
+ * and one comparison of its bytes, and decodes nothing), with as many pages
+ * as it says, from 1 to the page cap, image data within the copy's byte
+ * budget (flatten/limits.ts) and the seal byte cap. Its seal cost is
+ * computed here from the pages read, not taken from the worker. A refusal
+ * keeps only a known key, plus, on `unsupported_form` alone, a short message
+ * naming a "flattened PDF" (the form flattener's own text, from version 6),
+ * on `pdf_too_complex` CANONICAL_GROWTH_MESSAGE exactly, and on
+ * `unembedded_font` the font-naming text when the name is plain
+ * (`unembeddedFontMessage`). Anything else is refused as too complex, like a
+ * crashed worker.
  *
  * Every output must also carry `version` CURRENT_CANONICAL_VERSION, the
- * canonicalizer version the worker was built with (jobs.ts). Any other, or
- * none (a worker bundle older than this check), throws PdfWorkerError
- * `unavailable`: a deployment fault, so nothing is stored and the upload is
- * asked to try again, as when the worker is missing.
+ * canonicalizer version the worker was built with (flatten-jobs.ts). Any
+ * other, or none (a worker bundle older than this check), throws
+ * PdfWorkerError `unavailable`: a deployment fault, so nothing is stored and
+ * the upload is asked to try again, as when the worker is missing.
  */
 export function parseCanonicalizeResult(x: unknown): CanonicalizeResult {
   const bad = (): CanonicalizeResult => ({ ok: false, key: 'pdf_too_complex' });
@@ -238,17 +296,22 @@ export function parseCanonicalizeResult(x: unknown): CanonicalizeResult {
   }
   const limits = getPdfSealLimits();
   if (v.ok === true) {
-    const { bytes, pageCount, sealCost } = v;
+    const { bytes, pageCount } = v;
     if (!(bytes instanceof Uint8Array)) return bad();
     if (bytes.byteLength === 0 || bytes.byteLength > limits.maxSealBytes) return bad();
-    if (!PDF_HEADER.every((byte, i) => bytes[i] === byte)) return bad();
     if (!isCount(pageCount) || pageCount < 1 || pageCount > limits.maxPages) return bad();
-    if (typeof sealCost !== 'object' || sealCost === null) return bad();
-    const c = sealCost as Record<string, unknown>;
-    if (!isCount(c.pages) || !isCount(c.objects) || !isCount(c.bytes)) return bad();
-    if (c.pages !== pageCount) return bad();
-    if (c.objects > limits.maxSealObjects || c.bytes > limits.maxSealBytes) return bad();
-    return { ok: true, bytes, pageCount, sealCost: { pages: c.pages, objects: c.objects, bytes: c.bytes } };
+    let layout: ReturnType<typeof readFlattenedCopy>;
+    try {
+      layout = readFlattenedCopy(bytes, { maxPages: limits.maxPages });
+    } catch (err) {
+      if (err instanceof FlattenedCopyError) return bad();
+      throw err;
+    }
+    if (layout.pages.length !== pageCount) return bad();
+    if (layout.imageBytes > flattenedCopyMaxBytes(pageCount, limits)) return bad();
+    const sealCost = flattenedCopyCost(layout.pages);
+    if (sealCost.objects > limits.maxSealObjects || sealCost.bytes > limits.maxSealBytes) return bad();
+    return { ok: true, bytes, pageCount, sealCost };
   }
   if (v.ok === false) {
     const key = v.key;
@@ -262,6 +325,7 @@ export function parseCanonicalizeResult(x: unknown): CanonicalizeResult {
       return { ok: false, key, message: v.message };
     }
     if (key === 'pdf_too_complex' && v.message === CANONICAL_GROWTH_MESSAGE) return { ok: false, key, message: v.message };
+    if (key === 'unembedded_font') return { ok: false, key, message: unembeddedFontMessage(v.font) };
     return { ok: false, key };
   }
   return bad();

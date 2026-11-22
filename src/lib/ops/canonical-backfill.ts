@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
 import {
+  COPY_CHECKS_VERSION,
   CURRENT_CANONICAL_VERSION,
   CanonicalCopyFaultError,
   CanonicalRefusedError,
@@ -201,9 +202,10 @@ async function backfillRow(id: string, items: ItemRow[], options: Options): Prom
   const redo = row.canonicalSha256 !== null && writer !== null && writer < CURRENT_CANONICAL_VERSION;
   const retry = row.canonicalRefusal !== null && options.retryRefused;
   const clear = (options.recanonicalize && redo) || retry;
-  // A copy an earlier canonicalizer wrote, or one whose row records no
-  // version: what a seal checks before it takes it.
-  const older = row.canonicalSha256 !== null && row.canonicalVersion !== CURRENT_CANONICAL_VERSION;
+  // A copy older than the draw-alike checks of COPY_CHECKS_VERSION, or one
+  // whose row records no version: what a seal checks before it takes it. (A
+  // flattened copy, version 7 on, is checked by its shape instead.)
+  const older = row.canonicalSha256 !== null && (row.canonicalVersion === null || row.canonicalVersion < COPY_CHECKS_VERSION);
   if (clear) {
     const mode = retry ? 'retry' : 'redo';
     const inUse = items.filter((item) => blocksClearing(item.envelope, mode));

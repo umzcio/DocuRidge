@@ -40,8 +40,10 @@ import {
   assertEnvelopeItemCount,
   assertEnvelopeSealCost,
   assertSealCost,
+  getPdfSealLimits,
   type PdfSealCost,
 } from './seal-limits';
+import { readFlattenedCopy } from '../flatten/writer';
 import { drawnWidth, fitText, splitLines, winAnsiSafe } from './winansi';
 
 /** A field to stamp, as the parent read it, with Prisma `Decimal` coordinates turned into numbers. */
@@ -104,6 +106,16 @@ export interface SealRenderInput {
      * of those checks.
      */
     contentChecked?: boolean;
+    /**
+     * Set by the parent for a flattened copy (version 7): its row records
+     * FIRST_FLATTENED_CANONICAL_VERSION or later, and these bytes are the ones the row names
+     * (seal.ts). Such a copy is checked to be exactly the flattener's file
+     * (flatten/writer.ts, `readFlattenedCopy`) in place of the structure and
+     * draw-alike checks below, which are for copies drawn from the upload's
+     * own content: pages of one image under our own content draw the same
+     * in every viewer.
+     */
+    flattened?: boolean;
   }>;
   recipients: SealRenderRecipient[];
   /**
@@ -220,11 +232,17 @@ export async function renderSealedEnvelope(
     // else, is refused here rather than sealed. Decode limits apply to the
     // parse as to any stored file, which must fail cleanly rather than
     // inflate without bound.
-    await sourceStep(() => checkPdfStructure(item.bytes), CANONICAL_STRUCTURE_MESSAGE);
+    if (item.flattened === true) {
+      await sourceStep(async () => {
+        readFlattenedCopy(item.bytes, { maxPages: getPdfSealLimits().maxPages });
+      }, CANONICAL_STRUCTURE_MESSAGE);
+    } else {
+      await sourceStep(() => checkPdfStructure(item.bytes), CANONICAL_STRUCTURE_MESSAGE);
+    }
     const source = await sourceStep(() =>
       loadPdfWithDecodeLimits(item.bytes, { pageTreeMode: 'sealed', maxParseObjects: sealedMaxParseObjects() }),
     );
-    await sourceStep(async () => assertCanonicalPages(source), CANONICAL_STRUCTURE_MESSAGE);
+    if (item.flattened !== true) await sourceStep(async () => assertCanonicalPages(source), CANONICAL_STRUCTURE_MESSAGE);
     // And it must be drawn alike by pdf.js, which the signers reviewed it
     // in, and by the viewers the sealed file will be opened in
     // (copy-checks.ts). The dictionary rules decode only the small streams
@@ -235,9 +253,13 @@ export async function renderSealedEnvelope(
     // content, its stream and image data, and pdf.js's own reading of every
     // page. A copy the current canonicalizer wrote passed them on these
     // same bytes; one an earlier canonicalizer wrote is held to them here.
-    await copyStep(() => assertCopyResourcesDrawAlike(source));
-    if (item.contentChecked !== true) {
-      await copyStep(() => assertCopyContentDrawsAlike(item.bytes, source, { imageBudget, stored: true }));
+    // None of this for a flattened copy, whose one image a page the checks
+    // above already held to the flattener's exact shape.
+    if (item.flattened !== true) {
+      await copyStep(() => assertCopyResourcesDrawAlike(source));
+      if (item.contentChecked !== true) {
+        await copyStep(() => assertCopyContentDrawsAlike(item.bytes, source, { imageBudget, stored: true }));
+      }
     }
     // Every field must land on a page of its document. Send checks this
     // against the canonical page count; a field that still misses (a row

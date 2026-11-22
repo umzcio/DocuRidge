@@ -1,6 +1,7 @@
 /**
  * One-time smoke test of the PDF worker for /readyz: runs a `'ping'` job in
- * a real child, so a worker that cannot start (a bad bundle, a Node without
+ * a real child of each bundle (the flatten bundle's starts PDFium), so a
+ * worker that cannot start (a bad bundle, a Node without
  * the flags it needs, a sandbox that blocks its own entry) turns readiness
  * red instead of failing every upload and seal.
  *
@@ -34,20 +35,32 @@ export function resetPdfWorkerSmokeTest(): void {
   state = {};
 }
 
-async function runSmokeJob(): Promise<PdfWorkerSmokeResult> {
+/**
+ * One smoke job: `'ping'` starts the main bundle, `'flattenPing'` the
+ * flatten bundle and the PDFium in it, after checking it is the pinned
+ * build (a bundle built from other WebAssembly fails here, not on the first
+ * upload).
+ */
+async function runOneSmokeJob(job: 'ping' | 'flattenPing'): Promise<PdfWorkerSmokeResult> {
   try {
-    const out = await runPdfJob('ping', {}, { timeoutMs: SMOKE_TIMEOUT_MS, queueMs: SMOKE_QUEUE_MS });
+    const out = await runPdfJob(job, {}, { timeoutMs: SMOKE_TIMEOUT_MS, queueMs: SMOKE_QUEUE_MS });
     if (out === PING_REPLY) return 'ok';
-    getLogger().error({ job: 'ping' }, 'PDF worker smoke test returned an unexpected answer');
+    getLogger().error({ job }, 'PDF worker smoke test returned an unexpected answer');
     return 'failed';
   } catch (err) {
     if (err instanceof PdfWorkerError && err.reason === 'busy') return 'busy';
     getLogger().error(
-      { job: 'ping', reason: err instanceof PdfWorkerError ? err.reason : undefined, err: err instanceof Error ? err.message : String(err) },
+      { job, reason: err instanceof PdfWorkerError ? err.reason : undefined, err: err instanceof Error ? err.message : String(err) },
       'PDF worker smoke test failed',
     );
     return 'failed';
   }
+}
+
+async function runSmokeJob(): Promise<PdfWorkerSmokeResult> {
+  const main = await runOneSmokeJob('ping');
+  if (main !== 'ok') return main;
+  return runOneSmokeJob('flattenPing');
 }
 
 /** The cached smoke-test result, running the job when none is cached or a failure is stale. */

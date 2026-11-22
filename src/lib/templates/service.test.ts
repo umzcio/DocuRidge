@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { optionalContentPdf } from '../pdf/__fixtures__/policy-pdfs';
+import { font, textPdf } from '../flatten/__fixtures__/flatten-pdfs';
 
 const mocks = vi.hoisted(() => ({
   uploadsDir: '',
@@ -46,10 +46,9 @@ afterAll(() => {
 });
 
 describe('instantiateTemplate', () => {
-  it('instantiating a template whose document has hidden layers is refused before any envelope is sent', async () => {
-    // A template document stored before canonical copies existed.
-    const { doc } = await optionalContentPdf('off');
-    const bytes = await doc.save();
+  it('instantiating a template whose document the flattener refuses is refused before any envelope is sent', async () => {
+    // A template document stored before canonical copies existed, whose text is in a font it does not embed.
+    const bytes = textPdf(font('Calibri'));
     const hash = createHash('sha256').update(bytes).digest('hex');
     mkdirSync(join(mocks.uploadsDir, 'org1'), { recursive: true });
     writeFileSync(join(mocks.uploadsDir, 'org1', `${hash}.pdf`), bytes);
@@ -67,8 +66,8 @@ describe('instantiateTemplate', () => {
     const err = await instantiateTemplate({ ctx, templateId: 'tpl1', roleMappings: {} }).catch((e: unknown) => e);
 
     expect(err).toBeInstanceOf(EnvelopeNotSealableError);
-    expect((err as Error).message).toMatch(/^"Contract\.pdf" can't be sent: This PDF has hidden layers/);
-    expect(mocks.rows.get('df1')!.canonicalRefusal).toBe('hidden_layers');
+    expect((err as Error).message).toMatch(/^"Contract\.pdf" can't be sent: This PDF uses a font it does not include/);
+    expect(mocks.rows.get('df1')!.canonicalRefusal).toBe('unembedded_font');
     expect(mocks.transaction).not.toHaveBeenCalled();
   });
 });

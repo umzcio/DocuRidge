@@ -23,7 +23,19 @@ import type { SealJobOutput, SealRenderInput } from '../pdf/seal-render';
 /** The one file a sandboxed child may write: its own OOM-kill priority. */
 export const OOM_SCORE_ADJ_PATH = '/proc/self/oom_score_adj';
 
-export type PdfJobKind = 'canonicalize' | 'checkCopy' | 'seal' | 'inspectImages' | 'ping' | 'diagnostic';
+export type PdfJobKind = 'canonicalize' | 'checkCopy' | 'seal' | 'inspectImages' | 'ping' | 'flattenPing' | 'diagnostic';
+
+/**
+ * The two worker bundles. `flatten` (flatten-child.ts) embeds PDFium and
+ * runs only the jobs that draw with it; `main` (child.ts) runs the rest, and
+ * never pays for loading PDFium.
+ */
+export type PdfWorkerBundle = 'main' | 'flatten';
+
+/** The bundle that runs `kind`. */
+export function pdfJobBundle(kind: PdfJobKind): PdfWorkerBundle {
+  return kind === 'canonicalize' || kind === 'flattenPing' ? 'flatten' : 'main';
+}
 
 /** The `'ping'` job's only answer: proof that a child started and ran a job. */
 export const PING_REPLY = 'pong';
@@ -60,6 +72,12 @@ export interface DiagnosticOutput {
  * a kind without an entry has input `never`, so it cannot be called.
  */
 export interface PdfJobInputMap {
+  /**
+   * An upload, to flatten into its canonical copy (flatten bundle). The
+   * flattener refuses any encrypted file as `encrypted`, so
+   * `ignoreEncryption` changes nothing since version 7; it is kept so a
+   * caller of either version sends the same input.
+   */
   canonicalize: { bytes: Uint8Array; ignoreEncryption?: boolean };
   /** A stored canonical copy, to run the copy checks on (copy-checks.ts). */
   checkCopy: { bytes: Uint8Array };
@@ -76,6 +94,8 @@ export interface PdfJobInputMap {
   };
   /** Smoke test (readyz): no input; reads nothing, so it runs under the sandbox. */
   ping: Record<string, never>;
+  /** Smoke test of the flatten bundle (readyz): starts PDFium, after checking it is the pinned build. */
+  flattenPing: Record<string, never>;
   diagnostic: DiagnosticInput;
 }
 
@@ -101,6 +121,7 @@ export interface PdfJobOutputMap {
     >;
   };
   ping: typeof PING_REPLY;
+  flattenPing: typeof PING_REPLY;
   diagnostic: DiagnosticOutput;
 }
 
