@@ -695,3 +695,64 @@ nginx still reads and spools up to its limit before the app can refuse, so:
 If you raise `SEAL_MAX_IMAGE_BYTES` or `MAX_ATTACHMENT_BYTES`, the app's
 limit for the signing page follows (up to 50 MiB); raise the `36m` to match.
 
+
+## 8. Flattened canonical copies (canonical version 7, 2026-11)
+
+New uploads are flattened: every page is drawn by a pinned WebAssembly build
+of PDFium at 200 DPI and the canonical copy (what signers see and what is
+sealed) is built from those pictures, losslessly. SECURITY.md §3.5 states the
+guarantee and its limits. What an operator notices:
+
+- **A second worker bundle.** `npm run build` also writes
+  `dist/pdf-flatten-worker.cjs` (`scripts/build-pdf-flatten-worker.mjs`),
+  which embeds the PDFium WebAssembly; the image copies it to
+  `/app/pdf-flatten-worker.cjs` beside `pdf-worker.cjs`, and PDFium's licences
+  to `/app/licenses/pdfium/`. The build stops if `vendor/pdfium` does not
+  match the SHA-256 pinned in `src/lib/flatten/pdfium-pin.ts`, and the worker
+  checks the embedded bytes again each time it starts PDFium. `/readyz` runs a
+  smoke job in each bundle, so an image without the flatten bundle, or with
+  other WebAssembly in it, is not ready. A deployment that sets
+  `PDF_WORKER_ENTRY` finds the flatten bundle beside it
+  (`pdf-flatten-worker.cjs` in the same directory), or sets
+  `PDF_FLATTEN_WORKER_ENTRY`.
+- **Larger copies and downloads.** A flattened copy is about 0.25 MB a page
+  of text, 0.4 to 1 MB a page with pictures, about 1.5 MB a page of a
+  greyscale scan and 8 to 14 MB a full-page photograph: on the test corpus the
+  median copy was about 1.5 times its upload and a 100-page text document
+  24 MB (6.6 MB uploaded). Plan storage under `UPLOADS_DIR` and sealed files
+  accordingly; the builder downloads each copy for review, and signers
+  download it to view it.
+- **Limits.** A flattened copy may hold at most 2 MiB of image data a page on
+  average, at least 48 MiB whatever its page count, and never more than
+  `PDF_MAX_SEAL_BYTES` (unchanged, 128 MiB: about 500 pages of text, 80 pages
+  of greyscale scans, 9 page-sized photographs); `PDF_MAX_ENVELOPE_SEAL_BYTES`
+  is unchanged (256 MiB), and sealing a flattened envelope of 150 MB took
+  1.1 s at a peak of about 720 MB resident. PDFium's memory is capped by
+  `PDF_FLATTEN_WASM_MB` (default 512); a flatten job holds that (plus up to a
+  fifth on its last growth), `PDF_WORKER_HEAP_MB`, and about three times its
+  copy. The upload job's time limit (`PDF_JOB_TIMEOUT_UPLOAD_MS`, unchanged at
+  30 s) covers 100-page documents (9.5 s for 100 pages of text, 12 s for 100
+  mixed pages, in the sandboxed worker) and
+  about 300 pages of text; raise it for longer documents. The decode ceilings
+  (`PDF_MAX_DECODED_*`) and the form caps (`PDF_MAX_FORM_*`,
+  `PDF_MAX_ANNOTATIONS`) no longer apply to uploads (PDFium reads the upload,
+  not pdf-lib); they still bound the seal, `npm run verify`, Type3 font reads
+  and the checks of older copies.
+- **New refusals.** A PDF that draws text in a font it does not embed is
+  refused (`unembedded_font`, with the font's name), unless PDFium draws the
+  font with its standard faces: the 14 standard fonts, and Arial, Times New
+  Roman and Courier New, which Office often leaves out. An XFA form is refused
+  (`xfa_form`). The version 6 refusals for visible annotations, hidden layers
+  and forms that ask to be redrawn no longer occur: PDFium's own drawing of
+  them is what the sender reviews.
+- **The uploaded original** is offered as a separate download, labelled as
+  not the signed record, to senders and signers (it holds the text a
+  flattened copy does not). It is served from the original's file, which was
+  already kept.
+- **Older copies are not touched.** Rows of version 6 and earlier keep their
+  copies and every check they had. `canonical-backfill --recanonicalize`
+  flattens the copies no sent envelope or template uses; a copy of version 6
+  or earlier can no longer be made again, so `--verify --repair` reports a
+  missing one as `not_reproducible`.
+- **Upgrading PDFium** is a deliberate commit that bumps the canonical
+  version (`vendor/pdfium/README.md`).
