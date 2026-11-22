@@ -80,6 +80,13 @@ export interface DocumentRefusal {
    * server, nobody reads the answer, and nothing about it is recorded.
    */
   aborted?: true;
+  /**
+   * Busy because of the caller's own reads under its key (its wait list was
+   * full, or it still held its whole share when its wait ran out), not the
+   * server: its concurrent requests alone can cause this, so it is not
+   * recorded as the server failing to serve.
+   */
+  ownLoad?: true;
 }
 
 export type StoredServe = { ok: true; body: StoredPdfBody } | DocumentRefusal;
@@ -141,7 +148,7 @@ async function admitted<T extends { body: StoredPdfBody }>(
   } catch (err) {
     if (err instanceof DocumentReadAbortedError) return aborted;
     if (!(err instanceof DocumentReadBusyError)) throw err;
-    return { ok: false, status: 503, retryAfterSeconds: CANONICAL_RETRY_AFTER_SECONDS };
+    return { ok: false, status: 503, retryAfterSeconds: CANONICAL_RETRY_AFTER_SECONDS, ...(err.ownLoad ? { ownLoad: true as const } : {}) };
   }
   try {
     return { ok: true, ...(await open(slot)) };
@@ -301,6 +308,11 @@ export async function recordDownload(download: Omit<RecordEnvelopeEventArgs, 'ty
  *     client's act, not a failure to serve, and recording it would let
  *     anyone write "downloaded, then not served" into an envelope's chain
  *     at will by starting downloads and dropping them;
+ *   - nothing is appended for a refusal its caller caused by its own reads
+ *     (`ownLoad`: its wait list full, or its own reads holding its whole
+ *     share until its wait ran out), for the same reason. The download
+ *     stands on record uncorrected: the caller asked for it, and the chain
+ *     never says of a file the caller may still be served that it was not;
  *   - it carries the download's own artifact (the item and variant, or
  *     `artifact: 'sealed'` for the sealed file, whose download carries no
  *     data), so the chain's policy can thin repeats per user and artifact
@@ -312,11 +324,12 @@ export async function recordDownloadNotServed(recorded: RecordedDownload, refusa
   if (refusal !== 'error' && refusal.aborted) return;
   const { download } = recorded;
   const reason = refusal === 'error' ? 'error' : notServedReason(refusal);
+  const ownLoad = refusal !== 'error' && refusal.ownLoad === true;
   log.warn(
-    { envelopeId: download.envelopeId, userId: download.actorUserId ?? null, reason, recorded: recorded.appended },
+    { envelopeId: download.envelopeId, userId: download.actorUserId ?? null, reason, recorded: recorded.appended, ownLoad },
     'a download was not served',
   );
-  if (!recorded.appended) return;
+  if (!recorded.appended || ownLoad) return;
   try {
     await recordEnvelopeEvent({
       ...download,

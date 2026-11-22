@@ -422,6 +422,13 @@ export type EventPolicy =
       actor: 'recipient' | 'user' | 'anyone';
       /** A first that cannot be recorded (unsealed chain at the signer floor): refuse the request, or let it go on unrecorded. */
       unrecordable: 'refuse' | 'skip';
+      /**
+       * The type that withdraws a recorded event of this one, with the key
+       * that finds it for an event of this type: once the key's last
+       * recorded event is followed by one, the next is recorded as a first
+       * is (or refused), never thinned as a repeat of the event withdrawn.
+       */
+      correctedBy?: { type: EnvelopeEventType; key: ThinKey };
       bound: string;
     };
 
@@ -468,6 +475,13 @@ const downloadKey: ThinKey = (a) => {
   }
   return { actorUserId: a.actorUserId, data: { equals: Prisma.AnyNull } };
 };
+/**
+ * The `envelope.download_not_served` events that withdraw a download: the
+ * same user and artifact, which the correction names as the download did,
+ * except the sealed file's (whose download has no data), which it names
+ * `artifact: 'sealed'` (documents/serve.ts).
+ */
+const notServedKey: ThinKey = (a) => downloadKey({ ...a, data: a.data ?? { artifact: 'sealed' } });
 
 /**
  * Every envelope event type, and what bounds it. A type cannot be added to
@@ -552,8 +566,13 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     bound: 'first per user; repeats one per hour, widening to one per day (not recorded anywhere today)',
   },
   'envelope.downloaded': {
+    // A download the chain then says was not served is no record of the
+    // user having the file: the next one is recorded (or refused) as a
+    // first, so a file served after a correction is never served unrecorded
+    // as a "repeat" of a download that did not happen.
     kind: 'thinned', key: downloadKey, baseMs: HOUR, maxMs: DAY, actor: 'user', unrecordable: 'refuse',
-    bound: 'first per user and artifact always (refused, not served, if it cannot be recorded); repeats one per hour, widening to one per day',
+    correctedBy: { type: 'envelope.download_not_served', key: notServedKey },
+    bound: 'first per user and artifact always (refused, not served, if it cannot be recorded); repeats one per hour, widening to one per day; and one more after each recorded envelope.download_not_served of that user and artifact, which are thinned themselves',
   },
   'envelope.download_not_served': {
     // The follow-up to a recorded download that this server then failed to
@@ -718,6 +737,9 @@ async function admitThinned(
   const key = policy.key(args);
   if (!key) return true;
   const where: EventWhere = { envelopeId, type, ...key };
+  if (policy.correctedBy && (await withdrawnSinceLast(tx, where, policy.correctedBy, args))) {
+    return underThresholds(tx, policy, args, chainEvents, true);
+  }
   const baseMs = typeof policy.baseMs === 'function' ? policy.baseMs() : policy.baseMs;
   const maxMs = Math.max(policy.maxMs, baseMs);
   const lastBase = { createdAt: { gt: new Date(now.getTime() - baseMs) } };
@@ -730,6 +752,28 @@ async function admitThinned(
   const first = recorded === 0 || !last;
   if (!first && now.getTime() - last.getTime() < thinWindowMs(recorded, baseMs, maxMs)) return false;
   return underThresholds(tx, policy, args, chainEvents, first);
+}
+
+/**
+ * Whether the key's last recorded event (`where`) has been withdrawn since:
+ * an event of `correctedBy.type` for the same key follows it. Two reads of
+ * the key's rows, for the types that can be withdrawn only.
+ */
+async function withdrawnSinceLast(
+  tx: BudgetClient,
+  where: EventWhere,
+  correctedBy: NonNullable<Extract<EventPolicy, { kind: 'thinned' }>['correctedBy']>,
+  args: RecordEnvelopeEventArgs,
+): Promise<boolean> {
+  const correctionKey = correctedBy.key(args);
+  if (!correctionKey) return false;
+  const last = await tx.auditEvent.findFirst({ where, orderBy: { seq: 'desc' }, select: { seq: true } });
+  if (!last) return false;
+  const correction = await tx.auditEvent.findFirst({
+    where: { envelopeId: args.envelopeId, type: correctedBy.type, ...correctionKey, seq: { gt: last.seq } },
+    select: { id: true },
+  });
+  return correction !== null;
 }
 
 /**
@@ -825,7 +869,8 @@ async function admitSealFailure(tx: BudgetClient, args: RecordEnvelopeEventArgs,
  * over the envelope's rows when it has a limit of its own, and the byte sum
  * only on a chain longer than BYTES_UNMEASURED_UP_TO events; for a thinned
  * type, one read of the key's rows in the last base window and, when that
- * finds nothing, one aggregate over the envelope's rows of the type.
+ * finds nothing, one aggregate over the envelope's rows of the type (and,
+ * for a type that can be withdrawn, two reads of the key's rows first).
  */
 export async function admitEnvelopeEvent(
   tx: BudgetClient,

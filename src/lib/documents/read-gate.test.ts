@@ -129,6 +129,24 @@ describe('admitDocumentRead', () => {
     await again;
   });
 
+  it('says when a refusal was caused by the caller\'s own reads, and when by the server', async () => {
+    process.env.DOCUMENT_READ_QUEUE_MS = '30';
+    const ownLoad = (p: Promise<unknown>) => p.then(() => 'admitted', (err: unknown) => (err as DocumentReadBusyError).ownLoad);
+    // Its whole share in flight: the next waits on its own reads and runs out of time.
+    for (let i = 0; i < DOCUMENT_READ_PER_KEY; i++) await admit('user:self');
+    const waiting = Array.from({ length: DOCUMENT_READ_MAX_WAITING_PER_KEY }, () => ownLoad(admitDocumentRead('user:self')));
+    // Its wait list full too: refused at once, its own doing.
+    await expect(ownLoad(admitDocumentRead('user:self'))).resolves.toBe(true);
+    expect(await Promise.all(waiting)).toEqual(Array(DOCUMENT_READ_MAX_WAITING_PER_KEY).fill(true));
+    await drain();
+
+    // Every slot taken by others: a caller with nothing in flight is refused, and not by itself.
+    process.env.DOCUMENT_READ_CONCURRENCY = '2';
+    await admit('user:a');
+    await admit('user:b');
+    await expect(ownLoad(admitDocumentRead('user:self'))).resolves.toBe(false);
+  });
+
   it('remembers the slot time a caller used after its reads end, halving with age', async () => {
     const slot = await admit('user:u1');
     await tick(40);

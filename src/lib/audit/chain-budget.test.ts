@@ -411,6 +411,65 @@ describe('SECURITY: no actor can spend another actor\'s, or another artifact\'s,
     expect(longestSilence('envelope.downloaded')).toBeLessThanOrEqual(DAY + 20 * MINUTE);
   });
 
+  describe('SECURITY: a download the chain then says was not served', () => {
+    const notServed = (user: string, data: Record<string, unknown>) =>
+      record('envelope.download_not_served', { actorUserId: user, data: { ...data, reason: 'busy' } });
+    const downloadsOf = (user: string) => ofType('envelope.downloaded').filter((r) => r.actorUserId === user);
+
+    it.each([
+      ['the sealed file', undefined, { artifact: 'sealed' }],
+      ['an uploaded original', { itemId: 'item0', variant: 'original' }, { itemId: 'item0', variant: 'original' }],
+      ['the certificate', { artifact: 'completion_certificate' }, { artifact: 'completion_certificate' }],
+    ] as const)('records the next download of %s within the window, instead of thinning it against the withdrawn one', async (_what, data, artifact) => {
+      await download('viewer', data);
+      await notServed('viewer', artifact);
+      advance(MINUTE);
+      // The same user and file again, well inside the hour: served, so on record.
+      await download('viewer', data);
+      expect(downloadsOf('viewer')).toHaveLength(2);
+      // That one was not withdrawn: repeats of it are thinned as before.
+      await download('viewer', data);
+      advance(10 * MINUTE);
+      await download('viewer', data);
+      expect(downloadsOf('viewer')).toHaveLength(2);
+      expect(mocks.rows.map((r) => r.type)).toEqual(['envelope.downloaded', 'envelope.download_not_served', 'envelope.downloaded']);
+    });
+
+    it('is withdrawn only for its own user and file', async () => {
+      await download('viewer');
+      await download('viewer', { itemId: 'item0', variant: 'original' });
+      await download('owner');
+      await notServed('viewer', { itemId: 'item0', variant: 'canonical' });
+      await notServed('owner', { artifact: 'sealed' });
+      await download('viewer');
+      await download('viewer', { itemId: 'item0', variant: 'original' });
+      expect(downloadsOf('viewer')).toHaveLength(2);
+      await download('owner');
+      expect(downloadsOf('owner')).toHaveLength(2);
+    });
+
+    it('refuses the next download, instead of serving it unrecorded, when the chain has no room for it', async () => {
+      // The download and its correction take the chain to the signer floor.
+      seedChain(CHAIN_SIGNER_FLOOR - 2);
+      await download('viewer');
+      await notServed('viewer', { artifact: 'sealed' });
+      await expect(download('viewer')).rejects.toThrow(/cannot be recorded and is not served/);
+      expect(downloadsOf('viewer')).toHaveLength(1);
+    });
+
+    it('adds at most one download per recorded correction, and corrections are thinned', async () => {
+      // A download refused as busy, again and again, for a day.
+      for (let i = 0; i < 24 * 12; i++) {
+        await download('viewer');
+        await notServed('viewer', { artifact: 'sealed' });
+        advance(5 * MINUTE);
+      }
+      const corrections = ofType('envelope.download_not_served').length;
+      expect(corrections).toBeLessThanOrEqual(THIN_STEP * 2 + 2);
+      expect(downloadsOf('viewer').length).toBeLessThanOrEqual(corrections + 1);
+    });
+  });
+
   it('counts a recipient\'s comments per holder, and never the sender\'s', async () => {
     const comment = (actor: Partial<RecordEnvelopeEventArgs>) => record('comment.added', actor);
     for (let i = 0; i < 50; i++) await comment(alice);

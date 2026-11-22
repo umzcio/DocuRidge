@@ -74,7 +74,7 @@ vi.mock('@/lib/pdf-worker/runner', async (orig) => {
 
 const { GET, HEAD } = await import('./route');
 const { runPdfJob, PdfWorkerError } = await import('@/lib/pdf-worker/runner');
-const { documentReadsInFlight } = await import('@/lib/documents/read-gate');
+const { documentReadsInFlight, DOCUMENT_READ_PER_KEY } = await import('@/lib/documents/read-gate');
 
 const UNAVAILABLE = "This document can't be shown right now. Contact the sender.";
 const get = (query = '') =>
@@ -285,6 +285,26 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
       }
       expect(types().filter((t) => t === 'envelope.download_not_served')).toEqual([]);
       await held.arrayBuffer();
+    });
+
+    it('SECURITY: is not followed by "not served" when the caller filled its own share of the reads', async () => {
+      process.env.DOCUMENT_READ_QUEUE_MS = '20';
+      seedLegacyDocument(state.rows, uploadsDir, 'dfo', await generatedTextFormPdf({ text: 'Own' }));
+      state.env = envelopeOf('dfo');
+      // The token's whole share of reads in flight, its own doing (slots are free for everyone else)...
+      const mine = [];
+      for (let i = 0; i < DOCUMENT_READ_PER_KEY; i++) mine.push(await get('?original=1'));
+      expect(mine.every((res) => res.status === 200)).toBe(true);
+      // ...then one more download under it: recorded, refused once its wait runs out, and not corrected.
+      const res = await get('?original=1');
+      expect(res.status).toBe(503);
+      expect(types().filter((t) => t === 'envelope.download_not_served')).toEqual([]);
+      expect(types()).toEqual(Array(DOCUMENT_READ_PER_KEY + 1).fill('envelope.downloaded'));
+      for (const held of mine) await held.arrayBuffer();
+      // With its share free again, the same download is served.
+      const again = await get('?original=1');
+      expect(again.status).toBe(200);
+      await again.arrayBuffer();
     });
 
     it('is followed by one event when the server was busy, and only if this download was itself recorded', async () => {
