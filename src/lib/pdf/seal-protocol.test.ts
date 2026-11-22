@@ -268,7 +268,7 @@ describe('buildSealedEnvelope as the parent of the seal job', () => {
       return { bytes: sealedWith(reply), warnings: [] };
     });
     await buildSealedEnvelope({ envelopeId: 'env', worker: { timeoutMs: 1234, queueMs: 567 } });
-    expect(mocks.run.mock.calls[0]![2]).toMatchObject({ timeoutMs: 1234, queueMs: 567 });
+    expect(mocks.run.mock.calls[0]![2]).toMatchObject({ timeoutMs: 1234, queueMs: 567, caller: 'org' });
   });
 
   it('logs every manifest it signs, once per seal, with the envelope, manifest hash and key', async () => {

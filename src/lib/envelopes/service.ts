@@ -78,7 +78,7 @@ async function assertSealableWith(
  */
 export async function previewEnvelopeFile(args: { ctx: AuthnContext; buffer: Buffer }) {
   authorize(args.ctx, 'envelope:create', { orgId: args.ctx.orgId, createdById: args.ctx.userId });
-  const prepared = await prepareUploadedPdf(args.buffer);
+  const prepared = await prepareUploadedPdf(args.buffer, { orgId: args.ctx.orgId });
   try {
     const { canonical } = prepared;
     // The envelope-wide caps on this document alone; the save checks it with

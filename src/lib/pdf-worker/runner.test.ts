@@ -13,10 +13,18 @@ vi.mock('../logger', () => ({
 }));
 
 import { PdfWorkerError, reviveError } from './errors';
+import { DEFAULT_PDF_RESIDENT_BYTES, forgetResidentBytesUse, reserveResidentBytes, residentBytesHeld } from '../resident-bytes';
 import { serializeError } from './protocol';
 import {
+  DEFAULT_PDF_JOB_TIMEOUT_SEAL_MS,
+  DEFAULT_PDF_JOB_TIMEOUT_UPLOAD_MS,
+  DEFAULT_PDF_WORKER_QUEUE_MS,
   PDF_WORKER_LANES,
+  PDF_WORKER_MAX_WAITING_PER_ORG,
+  acquirePdfWorkerSlot,
   forgetPdfWorkerLaneUse,
+  forgetPdfWorkerSlotUse,
+  pdfWorkerSlotsState,
   pdfWorkerChildEnv,
   pdfWorkerExecArgv,
   pdfWorkerLaneState,
@@ -365,10 +373,12 @@ describe('runPdfJob lanes', () => {
 
   it('a lane job is not delayed by jobs holding every main slot (as seals do), nor are they by it', async () => {
     process.env.PDF_WORKER_CONCURRENCY = '2';
-    const seals = [spin({ timeoutMs: 4000 }), spin({ timeoutMs: 4000 })];
+    // One slot is the seals' and one is everything else's: both are held.
+    const seals = [spin({ timeoutMs: 4000, forSeal: true }), spin({ timeoutMs: 4000 })];
     await new Promise((r) => setTimeout(r, 200));
-    // The main pool is full: a third main job waits out its queue and is refused...
+    // The main pool is full: a third main job, of either kind, waits out its queue and is refused...
     expect(await workerReason(runPdfJob('diagnostic', { op: 'pid' }, { queueMs: 300 }))).toBe('busy');
+    expect(await workerReason(runPdfJob('diagnostic', { op: 'pid' }, { queueMs: 300, forSeal: true }))).toBe('busy');
     // ...while a lane job runs at once.
     const started = Date.now();
     await pid({ lane: 'images', caller: 'sign:r1', queueMs: 300 });
@@ -544,6 +554,265 @@ describe('runPdfJob lanes', () => {
     await pid({ lane: 'images', caller: 'sign:b', queueMs: 300 });
     expect(((await large) as PdfWorkerError).reason).toBe('timeout');
   }, 20_000);
+});
+
+describe('SECURITY: whose job gets a main slot', () => {
+  // The finding: every main job stood in one line, first come first served,
+  // and accounts are free to open. Six of them previewing slow files held
+  // both slots and filled the line, so other organisations' uploads were
+  // refused as busy and their completed envelopes failed to seal.
+  const UPLOAD_MS = DEFAULT_PDF_JOB_TIMEOUT_UPLOAD_MS;
+  const QUEUE_MS = DEFAULT_PDF_WORKER_QUEUE_MS;
+  /** The fenced seal attempt's wait for a worker (lifecycle.ts). */
+  const FENCED_QUEUE_MS = 10_000;
+
+  let stopped = false;
+  /** One account that keeps a job of `ms` in the line for as long as the test runs, as `work`. */
+  function hammer(caller: string, ms: number, work: 'seal' | 'prepare' = 'prepare'): void {
+    void (async () => {
+      while (!stopped) {
+        try {
+          const release = await acquirePdfWorkerSlot(work, caller, QUEUE_MS);
+          await new Promise((r) => setTimeout(r, ms));
+          release();
+        } catch {
+          // Refused as busy: it asks again at once.
+        }
+      }
+    })();
+  }
+  /** How long `caller` waits for a slot, or 'busy'. */
+  async function waitFor(work: 'seal' | 'prepare', caller: string, queueMs: number, holdMs = 0): Promise<number | 'busy'> {
+    const asked = performance.now();
+    try {
+      const release = await acquirePdfWorkerSlot(work, caller, queueMs);
+      const waited = performance.now() - asked;
+      if (holdMs > 0) await new Promise((r) => setTimeout(r, holdMs));
+      release();
+      return waited;
+    } catch (err) {
+      expect((err as PdfWorkerError).reason).toBe('busy');
+      return 'busy';
+    }
+  }
+
+  beforeEach(() => {
+    restoreEnv();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    stopped = false;
+    forgetPdfWorkerSlotUse();
+  });
+  afterEach(async () => {
+    stopped = true;
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    vi.useRealTimers();
+    restoreEnv();
+    expect(pdfWorkerSlotsState()).toEqual({ active: 0, waiting: 0 });
+    forgetPdfWorkerSlotUse();
+  });
+
+  it.each([2, 3, 4])(
+    'six accounts previewing maximal files without pause: another organisation\'s upload waits for one job to end, never for the line (%i slots)',
+    async (concurrency) => {
+      process.env.PDF_WORKER_CONCURRENCY = String(concurrency);
+      for (let i = 0; i < 6; i++) hammer(`attacker-${i}`, UPLOAD_MS);
+      // Long enough for every account to have run and to be waiting again.
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(pdfWorkerSlotsState().active).toBe(concurrency - 1);
+      expect(pdfWorkerSlotsState().waiting).toBeGreaterThanOrEqual(6 - (concurrency - 1));
+
+      // Victims arrive at every phase of the running jobs, each a new
+      // organisation: the worst case, an instant after a job began, too.
+      const waits: Array<number | 'busy'> = [];
+      for (let i = 0; i < 40; i++) {
+        const victim = waitFor('prepare', `victim-${i}`, QUEUE_MS, 2000);
+        await vi.advanceTimersByTimeAsync(UPLOAD_MS + 2000 + 1 + i * 997);
+        waits.push(await victim);
+      }
+      expect(waits).not.toContain('busy');
+      // What is left of one running job at most, never the line behind it
+      // (six jobs of 30 s). The longest is a victim that asks in the very
+      // instant a job begins: a whole job, which is the whole queue wait.
+      expect(Math.max(...(waits as number[]))).toBeLessThanOrEqual(UPLOAD_MS);
+      expect((waits as number[]).filter((ms) => ms < UPLOAD_MS).length).toBeGreaterThanOrEqual(38);
+      // The same organisation coming back is still served: it has used 2 s
+      // where every attacker has used minutes.
+      await vi.advanceTimersByTimeAsync(137);
+      const back = waitFor('prepare', 'victim-0', QUEUE_MS, 2000);
+      await vi.advanceTimersByTimeAsync(UPLOAD_MS + 2001);
+      expect(await back).toBeLessThan(UPLOAD_MS);
+    },
+  );
+
+  it('a completed envelope\'s seal gets its worker at once while uploads and previews hold every slot they can', async () => {
+    process.env.PDF_WORKER_CONCURRENCY = '2';
+    for (let i = 0; i < 6; i++) hammer(`attacker-${i}`, UPLOAD_MS);
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    for (let i = 0; i < 20; i++) {
+      // The seal, and the check of an older stored copy that runs before it (`forSeal`).
+      const seal = waitFor('seal', `victim-${i}`, FENCED_QUEUE_MS, 3000);
+      await vi.advanceTimersByTimeAsync(3000 + i * 1777);
+      expect(await seal).toBe(0);
+    }
+  });
+
+  it('seals that hold every slot they can do not keep an upload waiting either', async () => {
+    process.env.PDF_WORKER_CONCURRENCY = '2';
+    for (let i = 0; i < 6; i++) hammer(`attacker-${i}`, DEFAULT_PDF_JOB_TIMEOUT_SEAL_MS, 'seal');
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    for (let i = 0; i < 20; i++) {
+      const upload = waitFor('prepare', `victim-${i}`, QUEUE_MS, 3000);
+      await vi.advanceTimersByTimeAsync(3000 + i * 1777);
+      expect(await upload).toBe(0);
+    }
+  });
+
+  it('among seals too the next worker goes to the organisation that has had least: a victim\'s seal waits for one seal, not six', async () => {
+    process.env.PDF_WORKER_CONCURRENCY = '2';
+    for (let i = 0; i < 6; i++) hammer(`attacker-${i}`, 20_000, 'seal');
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    const seal = waitFor('seal', 'victim', QUEUE_MS, 1000);
+    await vi.advanceTimersByTimeAsync(QUEUE_MS);
+    expect(await seal).toBeLessThanOrEqual(20_000);
+  });
+
+  it('the attack as the app runs it (room for the copy first, then a worker): the victim\'s upload and seal both get through', async () => {
+    process.env.PDF_WORKER_CONCURRENCY = '2';
+    delete process.env.PDF_RESIDENT_BYTES;
+    forgetResidentBytesUse();
+    const COPY = DEFAULT_PDF_RESIDENT_BYTES / 6; // PDF_MAX_SEAL_BYTES at the defaults
+    /** `prepareUploadedPdf`, or a seal's check of a stored copy: the times it waited, or 'busy'. */
+    const work = async (kind: 'seal' | 'prepare', caller: string, jobMs: number, queueMs = QUEUE_MS) => {
+      const asked = performance.now();
+      let lease;
+      try {
+        lease = await reserveResidentBytes(COPY, QUEUE_MS, { caller, forSeal: kind === 'seal' });
+      } catch {
+        return 'busy' as const;
+      }
+      try {
+        const release = await acquirePdfWorkerSlot(kind, caller, queueMs);
+        const waited = performance.now() - asked;
+        await new Promise((r) => setTimeout(r, jobMs));
+        release();
+        return waited;
+      } catch {
+        return 'busy' as const;
+      } finally {
+        lease.release();
+      }
+    };
+    for (let i = 0; i < 6; i++) {
+      void (async () => {
+        while (!stopped) await work('prepare', `attacker-${i}`, UPLOAD_MS);
+      })();
+    }
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 3000);
+    // Every byte uploads may have is reserved, by jobs running or in line.
+    expect(residentBytesHeld()).toBe(5 * COPY);
+    for (let i = 0; i < 12; i++) {
+      // A seal's check and its seal: room and a worker at once.
+      const seal = work('seal', `victim-${i}`, 3000, FENCED_QUEUE_MS);
+      // An upload: room when one of the six lets go, then the next worker.
+      const upload = work('prepare', `victim-${i}`, 2000);
+      await vi.advanceTimersByTimeAsync(2 * QUEUE_MS + 2000 + i * 1373);
+      expect(await seal).toBe(0);
+      const waited = await upload;
+      expect(waited).not.toBe('busy');
+      expect(waited).toBeLessThanOrEqual(2 * QUEUE_MS);
+    }
+    stopped = true;
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(residentBytesHeld()).toBe(0);
+  });
+
+  it('one organisation never holds every slot its kind of job can use when there is more than one', async () => {
+    process.env.PDF_WORKER_CONCURRENCY = '4';
+    // Three slots take uploads (one is the seals'): two of them for one organisation.
+    const [a, b] = await Promise.all([acquirePdfWorkerSlot('prepare', 'org-a', 1000), acquirePdfWorkerSlot('prepare', 'org-a', 1000)]);
+    const third = acquirePdfWorkerSlot('prepare', 'org-a', 1000);
+    const refused = third.then(() => 'granted', (err: PdfWorkerError) => err.reason);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pdfWorkerSlotsState()).toEqual({ active: 2, waiting: 1 });
+    // The slot it may not have is another organisation's for the asking.
+    const other = await acquirePdfWorkerSlot('prepare', 'org-b', 1000);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await refused).toBe('busy');
+    // Its own seal is not counted with its uploads.
+    (await acquirePdfWorkerSlot('seal', 'org-a', 1000))();
+    a!();
+    b!();
+    other();
+  });
+
+  it('refuses at once the job of an organisation that already has a full line of its own, and nobody else\'s', async () => {
+    process.env.PDF_WORKER_CONCURRENCY = '2';
+    const held = await acquirePdfWorkerSlot('prepare', 'org-a', 1000);
+    const line = Array.from({ length: PDF_WORKER_MAX_WAITING_PER_ORG }, () =>
+      acquirePdfWorkerSlot('prepare', 'org-a', 1000).then((release) => release(), () => 'busy'),
+    );
+    await expect(acquirePdfWorkerSlot('prepare', 'org-a', 1000)).rejects.toMatchObject({ reason: 'busy' });
+    const other = acquirePdfWorkerSlot('prepare', 'org-b', 1000);
+    held();
+    (await other)();
+    await vi.advanceTimersByTimeAsync(1000);
+    await Promise.all(line);
+  });
+
+  it('with one slot there is nothing to keep apart: seals and uploads take turns by who has had least', async () => {
+    process.env.PDF_WORKER_CONCURRENCY = '1';
+    const first = await acquirePdfWorkerSlot('prepare', 'org-a', 1000);
+    const seal = acquirePdfWorkerSlot('seal', 'org-b', 1000);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(pdfWorkerSlotsState()).toEqual({ active: 1, waiting: 1 });
+    first();
+    (await seal)();
+  });
+});
+
+describe('the main slots, with real children', () => {
+  beforeEach(() => {
+    restoreEnv();
+    process.env.PDF_WORKER_MODE = 'process';
+    process.env.PDF_WORKER_DIAGNOSTICS = '1';
+  });
+  afterEach(restoreEnv);
+
+  const spin = (opts: Parameters<typeof runPdfJob>[2]) => runPdfJob('diagnostic', { op: 'spin' }, opts).catch((e: unknown) => e);
+
+  it('SECURITY: accounts that fill the line with slow jobs do not keep another organisation\'s job, or a seal, from a worker', async () => {
+    process.env.PDF_WORKER_CONCURRENCY = '2';
+    // Two accounts that have been at it a while (accounts nobody has seen
+    // are served in the order they ask, like anyone)...
+    await Promise.all(['a', 'b'].map((who) => spin({ timeoutMs: 400, caller: `attacker-${who}` })));
+    // ...each with jobs that run to their limit, and more waiting behind.
+    const slow = ['a', 'b', 'a', 'b'].map((who) => spin({ timeoutMs: 1500, caller: `attacker-${who}`, queueMs: 10_000 }));
+    await new Promise((r) => setTimeout(r, 300));
+    // A seal is not behind them at all...
+    const started = Date.now();
+    const seal = await runPdfJob('diagnostic', { op: 'pid' }, { caller: 'victim', forSeal: true, queueMs: 700 });
+    expect(seal.pid).toEqual(expect.any(Number));
+    expect(Date.now() - started).toBeLessThan(700);
+    // ...and an upload waits for the one running job to end, not for the
+    // three in line before it (4.5 s of them, where it gives up after 2.5 s).
+    const upload = await runPdfJob('diagnostic', { op: 'pid' }, { caller: 'another-org', queueMs: 2500 });
+    expect(upload.pid).toEqual(expect.any(Number));
+    for (const job of await Promise.all(slow)) expect((job as PdfWorkerError).reason).toBe('timeout');
+  }, 30_000);
+
+  it('ordinary use: jobs of one organisation, and jobs that name nobody, wait their turn and all finish', async () => {
+    process.env.PDF_WORKER_CONCURRENCY = '2';
+    const jobs = [
+      runPdfJob('diagnostic', { op: 'pid' }, { caller: 'org-a' }),
+      runPdfJob('diagnostic', { op: 'pid' }, { caller: 'org-a' }),
+      runPdfJob('diagnostic', { op: 'pid' }, { caller: 'org-a', forSeal: true }),
+      runPdfJob('diagnostic', { op: 'pid' }),
+      runPdfJob('diagnostic', { op: 'pid' }),
+    ];
+    const pids = (await Promise.all(jobs)).map((o) => o.pid);
+    expect(new Set(pids).size).toBe(5);
+    expect(pdfWorkerSlotsState()).toEqual({ active: 0, waiting: 0 });
+  }, 30_000);
 });
 
 describe('runPdfJob in inline mode', () => {

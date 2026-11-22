@@ -12,7 +12,7 @@ import {
 } from './pdf/canonical-result';
 import { getPdfSealLimits, type PdfSealCost } from './pdf/seal-limits';
 import { PdfWorkerError, pdfWorkerQueueMs, runPdfJob } from './pdf-worker/runner';
-import { ResidentBytesBusyError, reserveResidentBytes, type ResidentBytesGroup } from './resident-bytes';
+import { ResidentBytesBusyError, reserveResidentBytes, type PdfWorkFor, type ResidentBytesGroup } from './resident-bytes';
 
 /**
  * Local-FS storage for uploaded PDFs and sealed outputs. Phase 2 wires this
@@ -47,16 +47,22 @@ export function sniffPdf(buffer: Buffer): boolean {
 /**
  * Run the canonicalize job and validate its answer in the parent. A failure
  * of the worker itself rejects with PdfWorkerError (callers map the reason).
+ * `who`: the organisation the document belongs to, which the job's turn for
+ * a worker goes by (pdf-worker/runner.ts).
  */
 export async function runCanonicalizeJob(
   bytes: Uint8Array,
-  opts: { ignoreEncryption?: boolean } = {},
+  opts: { ignoreEncryption?: boolean; who?: PdfWorkFor } = {},
 ): Promise<CanonicalizeResult> {
   return parseCanonicalizeResult(
-    await runPdfJob('canonicalize', {
-      bytes: new Uint8Array(bytes),
-      ...(opts.ignoreEncryption ? { ignoreEncryption: true } : {}),
-    }),
+    await runPdfJob(
+      'canonicalize',
+      {
+        bytes: new Uint8Array(bytes),
+        ...(opts.ignoreEncryption ? { ignoreEncryption: true } : {}),
+      },
+      { caller: opts.who?.caller, forSeal: opts.who?.forSeal },
+    ),
   );
 }
 
@@ -65,7 +71,7 @@ export const BUSY_MESSAGE = 'DocuRidge is busy processing other documents. Try a
 /** Run the canonicalize job; a worker failure becomes the matching upload refusal. */
 export async function canonicalizeInWorker(
   bytes: Uint8Array,
-  opts: { ignoreEncryption?: boolean } = {},
+  opts: { ignoreEncryption?: boolean; who?: PdfWorkFor } = {},
 ): Promise<CanonicalizeResult> {
   try {
     return await runCanonicalizeJob(bytes, opts);
@@ -123,11 +129,12 @@ export interface PreparedUpload {
  * within PDF_WORKER_QUEUE_MS is refused as busy. A refusal or error releases
  * the reservation before it is thrown. A caller that holds several copies at
  * once passes its `group` (reserved up front), so it never waits here while
- * holding the others.
+ * holding the others. `orgId`: the uploader's organisation, which the
+ * reservation and the job's turn for a worker are counted under.
  */
 export async function prepareUploadedPdf(
   buffer: Buffer,
-  opts: { group?: ResidentBytesGroup } = {},
+  opts: { group?: ResidentBytesGroup; orgId?: string } = {},
 ): Promise<PreparedUpload> {
   const env = getEnv();
   if (!sniffPdf(buffer)) {
@@ -140,17 +147,18 @@ export async function prepareUploadedPdf(
     );
   }
   const maxCanonicalBytes = getPdfSealLimits().maxSealBytes;
+  const who: PdfWorkFor = { caller: opts.orgId };
   let lease: Awaited<ReturnType<typeof reserveResidentBytes>>;
   try {
     lease = opts.group
       ? opts.group.lease(maxCanonicalBytes)
-      : await reserveResidentBytes(maxCanonicalBytes, pdfWorkerQueueMs());
+      : await reserveResidentBytes(maxCanonicalBytes, pdfWorkerQueueMs(), who);
   } catch (err) {
     if (err instanceof ResidentBytesBusyError) throw new UploadValidationError('busy', BUSY_MESSAGE);
     throw err;
   }
   try {
-    const prepared = await prepareHeld(buffer, (decrypted) => lease.resize(maxCanonicalBytes + decrypted.byteLength));
+    const prepared = await prepareHeld(buffer, who, (decrypted) => lease.resize(maxCanonicalBytes + decrypted.byteLength));
     lease.resize(
       prepared.canonical.bytes.byteLength + (prepared.buffer === buffer ? 0 : prepared.buffer.byteLength),
     );
@@ -164,6 +172,7 @@ export async function prepareUploadedPdf(
 /** `prepareUploadedPdf` under its reservation; `onDecrypted` counts a decrypted copy as soon as it exists. */
 async function prepareHeld(
   buffer: Buffer,
+  who: PdfWorkFor,
   onDecrypted: (decrypted: Buffer) => void,
 ): Promise<Omit<PreparedUpload, 'release'>> {
   const env = getEnv();
@@ -180,7 +189,7 @@ async function prepareHeld(
   // are capped (measured before they are read) at DECRYPTED_OUTPUT_CAP_FACTOR
   // times the upload cap: decryption leaves object streams uncompressed.
   let workingBuffer = buffer;
-  let result = await canonicalizeInWorker(buffer);
+  let result = await canonicalizeInWorker(buffer, { who });
   if (!result.ok && result.key === 'encrypted') {
     const { DECRYPTED_OUTPUT_CAP_FACTOR, decryptPdf, QpdfBusyError, QpdfOutputTooLargeError, QpdfPasswordError } =
       await import('./pdf/decrypt');
@@ -209,7 +218,7 @@ async function prepareHeld(
       );
     }
     onDecrypted(workingBuffer);
-    result = await canonicalizeInWorker(workingBuffer);
+    result = await canonicalizeInWorker(workingBuffer, { who });
   }
   if (!result.ok) {
     // Still encrypted after qpdf: treat as unreadable, as the old reload did.
@@ -242,7 +251,7 @@ export async function saveUploadedPdf(args: {
   /** `prepareUploadedPdf(buffer)`'s result when the caller already has it (one canonicalize job, not two). */
   prepared?: PreparedUpload;
 }): Promise<StoredFile & { canonical: StoredCanonical }> {
-  const prepared = args.prepared ?? await prepareUploadedPdf(args.buffer);
+  const prepared = args.prepared ?? await prepareUploadedPdf(args.buffer, { orgId: args.orgId });
   try {
     return await storePrepared(args.orgId, prepared);
   } finally {

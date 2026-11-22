@@ -444,7 +444,7 @@ async function createAndSend(
     remaining <= 0 ? 0 : Math.min(remaining * maxCopyBytes, Math.max(0, envelopeMaxBytes - costBytes) + maxCopyBytes);
   let room = stillToCome(files.length, 0);
   try {
-    holding.group = await reserveResidentGroup(room, pdfWorkerQueueMs());
+    holding.group = await reserveResidentGroup(room, pdfWorkerQueueMs(), { caller: session.orgId });
   } catch (err) {
     if (!(err instanceof ResidentBytesBusyError)) throw err;
     log.warn('no room to prepare the documents');
@@ -455,7 +455,7 @@ async function createAndSend(
     const desc = parsedDocs[i]!;
     let copy: PreparedUpload;
     try {
-      copy = await prepareUploadedPdf(Buffer.from(await files[i]!.arrayBuffer()), { group: holding.group });
+      copy = await prepareUploadedPdf(Buffer.from(await files[i]!.arrayBuffer()), { group: holding.group, orgId: session.orgId });
     } catch (err) {
       if (!(err instanceof UploadValidationError)) throw err;
       log.warn({ code: err.code }, 'upload validation failed');

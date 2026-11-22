@@ -168,7 +168,7 @@ export async function buildSealedEnvelope(args: {
   const signer = manifestSigner(sealedEnv, orgKey, documents);
   let output: unknown;
   try {
-    output = await runPdfJob('seal', input, { ...args.worker, onRequest: signer.onRequest });
+    output = await runPdfJob('seal', input, { ...args.worker, caller: env.orgId, onRequest: signer.onRequest });
   } catch (err) {
     throw signer.failure(err);
   }
@@ -256,7 +256,9 @@ async function canonicalSealSource(
   item: SealSource['items'][number],
 ): Promise<{ document: CanonicalDocument; bytes: Buffer; rechecked: boolean }> {
   try {
-    const { document, rechecked } = await ensureCanonicalChecked(item.documentFileId);
+    // For the seal: the check (or the making of a missing copy) runs in the
+    // worker slot and the room kept for seals, not behind uploads.
+    const { document, rechecked } = await ensureCanonicalChecked(item.documentFileId, { forSeal: true });
     return { document, bytes: await readCanonicalPdf(document), rechecked };
   } catch (err) {
     // A copy an earlier version wrote that this version's checks refuse:

@@ -16,7 +16,7 @@ import {
   writeCanonicalPdf,
 } from '../storage';
 import { PdfWorkerError, pdfWorkerQueueMs, runPdfJob } from '../pdf-worker/runner';
-import { ResidentBytesBusyError, reserveResidentBytes } from '../resident-bytes';
+import { ResidentBytesBusyError, reserveResidentBytes, type PdfWorkFor } from '../resident-bytes';
 import { isCopyFault, type CopyFault } from './copy-fault';
 import { CANONICAL_REFUSAL_MESSAGES, type CanonicalRefusalKey, type CanonicalizeResult } from './canonical-result';
 import { PdfComplexityError, getPdfSealLimits, type PdfSealCost } from './seal-limits';
@@ -144,10 +144,10 @@ type Canonicalized = Extract<CanonicalizeResult, { ok: true }> | { ok: false; ke
  * over the decrypt cap (decrypt.ts) is unreadable (stored). Exported for the backfill's dry run, which must report what a
  * real run would do without writing.
  */
-export async function canonicalizeStored(bytes: Uint8Array): Promise<Canonicalized> {
+export async function canonicalizeStored(bytes: Uint8Array, who: PdfWorkFor = {}): Promise<Canonicalized> {
   const run = async (input: Uint8Array, ignoreEncryption: boolean): Promise<CanonicalizeResult> => {
     try {
-      return await runCanonicalizeJob(input, ignoreEncryption ? { ignoreEncryption: true } : {});
+      return await runCanonicalizeJob(input, { ...(ignoreEncryption ? { ignoreEncryption: true } : {}), who });
     } catch (err) {
       // A child `fail` carries the child's text, which no caller may surface.
       throw err instanceof PdfWorkerError ? err : new PdfWorkerError('crashed');
@@ -193,7 +193,10 @@ export async function canonicalizeStored(bytes: Uint8Array): Promise<Canonicaliz
  * timed out or ran out of memory, and QpdfMissingError when decryption needs
  * a qpdf the deployment lacks (none of these is stored).
  */
-export async function ensureCanonicalDocument(documentFileId: string): Promise<CanonicalDocument> {
+export async function ensureCanonicalDocument(
+  documentFileId: string,
+  options: { forSeal?: boolean } = {},
+): Promise<CanonicalDocument> {
   const row = await loadRow(documentFileId);
   const existing = settled(row);
   if (existing) return existing;
@@ -205,7 +208,7 @@ export async function ensureCanonicalDocument(documentFileId: string): Promise<C
     throw new CanonicalUnavailableError();
   }
 
-  const result = await canonicalizeStored(original);
+  const result = await canonicalizeStored(original, { caller: row.orgId, forSeal: options.forSeal });
   const unset = { id: row.id, canonicalSha256: null, canonicalRefusal: null };
   if (result.ok) {
     let written: Awaited<ReturnType<typeof writeCanonicalPdf>>;
@@ -276,11 +279,15 @@ export class CanonicalCopyFaultError extends Error {
  * limit of the document's. It leaves as a `crashed` worker (noted as a
  * check that gave none, and tried again), never as itself.
  */
-async function copyFaultOf(bytes: Buffer): Promise<CopyFault | null> {
+async function copyFaultOf(bytes: Buffer, who: PdfWorkFor): Promise<CopyFault | null> {
   let output: unknown;
   try {
     // A view of the bytes read, not a second copy of them.
-    output = await runPdfJob('checkCopy', { bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) });
+    output = await runPdfJob(
+      'checkCopy',
+      { bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) },
+      { caller: who.caller, forSeal: who.forSeal },
+    );
   } catch (err) {
     if (isThrownVerdict(err)) throw new PdfWorkerError('crashed');
     throw err;
@@ -540,10 +547,10 @@ const checksInFlight = ((globalThis as Record<symbol, unknown>)[CHECKS] ??= new 
  * nothing is read. (The job's own copy of the bytes exists only while the
  * job holds one of the worker's slots, as for every other job.)
  */
-async function checkStoredCopyHeld(doc: CanonicalDocument): Promise<CopyFault | null> {
+async function checkStoredCopyHeld(doc: CanonicalDocument, who: PdfWorkFor): Promise<CopyFault | null> {
   let lease: Awaited<ReturnType<typeof reserveResidentBytes>>;
   try {
-    lease = await reserveResidentBytes(getPdfSealLimits().maxSealBytes, pdfWorkerQueueMs());
+    lease = await reserveResidentBytes(getPdfSealLimits().maxSealBytes, pdfWorkerQueueMs(), who);
   } catch (err) {
     if (err instanceof ResidentBytesBusyError) throw new PdfWorkerError('busy');
     throw err;
@@ -551,7 +558,7 @@ async function checkStoredCopyHeld(doc: CanonicalDocument): Promise<CopyFault | 
   try {
     const bytes = await readCanonicalPdf(doc);
     lease.resize(bytes.byteLength);
-    return await copyFaultOf(bytes);
+    return await copyFaultOf(bytes, who);
   } finally {
     lease.release();
   }
@@ -627,12 +634,12 @@ async function checkStoredCopyHeld(doc: CanonicalDocument): Promise<CopyFault | 
  */
 export async function ensureCanonicalChecked(
   documentFileId: string,
-  options: { record?: boolean; retry?: boolean; anonymous?: boolean } = {},
+  options: { record?: boolean; retry?: boolean; anonymous?: boolean; forSeal?: boolean } = {},
 ): Promise<{ document: CanonicalDocument; rechecked: boolean }> {
   const row = await loadRow(documentFileId);
   const existing = settled(row);
   // No copy yet: the one made now is this version's own.
-  if (!existing) return { document: await ensureCanonicalDocument(documentFileId), rechecked: false };
+  if (!existing) return { document: await ensureCanonicalDocument(documentFileId, { forSeal: options.forSeal }), rechecked: false };
   if (row.canonicalVersion === CURRENT_CANONICAL_VERSION) return { document: existing, rechecked: false };
   const retry = options.retry === true;
   const anonymous = options.anonymous === true && !retry;
@@ -654,7 +661,7 @@ export async function ensureCanonicalChecked(
   let check = checksInFlight.get(key);
   const started = !check;
   if (!check) {
-    check = checkStoredCopyHeld(existing);
+    check = checkStoredCopyHeld(existing, { caller: row.orgId, forSeal: options.forSeal });
     checksInFlight.set(key, check);
   }
   try {

@@ -8,17 +8,54 @@
  * the app down with them.
  *
  * A caller reserves the most a job can return before the job starts, which
- * waits (FIFO) until that fits under PDF_RESIDENT_BYTES, then resizes the
- * lease to what it actually holds and releases it once the bytes are stored
- * or dropped. A reservation that cannot fit within the wait is refused
+ * waits until that fits under PDF_RESIDENT_BYTES, then resizes the lease to
+ * what it actually holds and releases it once the bytes are stored or
+ * dropped. A reservation that cannot fit within the wait is refused
  * (ResidentBytesBusyError), and the caller answers it as busy.
  *
+ * Whose reservation fits (fair-gate.ts, the rule the worker's slots follow).
+ * A reservation is held before the wait for a worker and through the job,
+ * and accounts are free to open, so first come, first served let a few
+ * accounts that kept asking hold the whole budget against everyone else:
+ *   - one organisation (`who.caller`) holds at most
+ *     1/RESIDENT_BYTES_ORG_SHARE of the budget, half, for its uploads,
+ *     previews and sends. Holding nothing, it is always granted one
+ *     reservation, however large (a builder's Save of a full envelope is
+ *     half the default budget);
+ *   - 1/RESIDENT_BYTES_SEAL_RESERVE of the budget (one copy, at the
+ *     defaults) is kept for the checks a seal runs on its documents
+ *     (`who.forSeal`): uploads and previews never take it, so a completed
+ *     envelope's seal does not wait on them for room, its own
+ *     organisation's included. An organisation's seals hold that much at
+ *     most between them (one copy at a time), counted apart from its share
+ *     above: two thirds of the budget is the most one organisation holds;
+ *   - room that comes free goes to the waiting reservation whose
+ *     organisation has held the least lately (bytes x time, halving every
+ *     RESIDENT_BYTES_USE_HALF_LIFE_MS), then to the one that asked first.
+ *     A reservation that does not fit yet does not hold back a smaller one
+ *     that does.
+ * What that does not do: several organisations, each within its share, can
+ * still hold everything outside the seal reserve for as long as their
+ * requests run. The next room freed then goes to whoever has held least.
+ *
  * Every setting is read from `process.env` per call, like the worker's
- * (pdf-worker/runner.ts). Parent-side only; imports nothing.
+ * (pdf-worker/runner.ts). Parent-side only.
  */
+
+import { fairGate, newFairGateState, type FairGateState } from './fair-gate';
 
 /** Default ceiling on reserved bytes: six copies at the default 128 MiB per-document cap. */
 export const DEFAULT_PDF_RESIDENT_BYTES = 768 * 1024 * 1024;
+/** The part of the budget one organisation may hold: 1/this. */
+export const RESIDENT_BYTES_ORG_SHARE = 2;
+/** The part of the budget kept for a seal's checks of its documents: 1/this. */
+export const RESIDENT_BYTES_SEAL_RESERVE = 6;
+/** Reservations one organisation may have waiting; one more is refused at once. */
+export const RESIDENT_BYTES_MAX_WAITING_PER_ORG = 32;
+/** Reservations waiting in all, a backstop on the list's length. */
+export const RESIDENT_BYTES_MAX_WAITING = 4096;
+/** How fast what an organisation has held is forgotten: it halves in this long. */
+export const RESIDENT_BYTES_USE_HALF_LIFE_MS = 5 * 60_000;
 
 function positiveInt(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -40,6 +77,22 @@ export class ResidentBytesBusyError extends Error {
   }
 }
 
+/**
+ * Whose PDF work this is: what a reservation here, and the worker job it is
+ * made for (`caller` and `forSeal` in pdf-worker/runner.ts), are counted
+ * under.
+ */
+export interface PdfWorkFor {
+  /**
+   * The organisation whose document it is (for a set of images, the signing
+   * recipient or user they are from). Left out, the work is counted with
+   * the rest that names nobody, as one caller.
+   */
+  caller?: string;
+  /** A seal's check of one of its documents: it may use the room, and the worker slot, kept for seals. */
+  forSeal?: boolean;
+}
+
 export interface ResidentBytesLease {
   /** Bytes this lease holds now. */
   readonly bytes: number;
@@ -53,76 +106,59 @@ export interface ResidentBytesLease {
   release(): void;
 }
 
-interface Pool {
-  held: number;
-  waiting: Array<{ bytes: number; grant: () => void }>;
-}
+type Purpose = 'seal' | 'other';
 
 // Shared through globalThis, like the worker slots: Next can hold several
 // instances of this module, and the limit is process-wide.
-const POOL = Symbol.for('docuridge.residentPdfBytes');
-const pool: Pool = ((globalThis as Record<symbol, unknown>)[POOL] ??= { held: 0, waiting: [] }) as Pool;
-
-function admitWaiting(): void {
-  const limit = pdfResidentBytesLimit();
-  while (pool.waiting.length > 0 && pool.held + pool.waiting[0]!.bytes <= limit) pool.waiting.shift()!.grant();
-}
+const POOL = Symbol.for('docuridge.residentPdfBytes.gate');
+const gate = fairGate<Purpose>(
+  ((globalThis as Record<symbol, unknown>)[POOL] ??= newFairGateState()) as FairGateState,
+  {
+    capacity: pdfResidentBytesLimit,
+    reserved: (limit) => ({ seal: Math.floor(limit / RESIDENT_BYTES_SEAL_RESERVE) }),
+    sharePerCaller: (limit, purpose) =>
+      Math.floor(limit / (purpose === 'seal' ? RESIDENT_BYTES_SEAL_RESERVE : RESIDENT_BYTES_ORG_SHARE)),
+    maxWaitingPerShare: RESIDENT_BYTES_MAX_WAITING_PER_ORG,
+    maxWaiting: RESIDENT_BYTES_MAX_WAITING,
+    useHalfLifeMs: RESIDENT_BYTES_USE_HALF_LIFE_MS,
+    useRemembered: 10_000,
+    busy: () => new ResidentBytesBusyError(),
+  },
+);
 
 function toBytes(n: number): number {
   return Number.isFinite(n) && n > 0 ? Math.ceil(n) : 0;
 }
 
-function lease(initial: number): ResidentBytesLease {
-  let held = initial;
-  let released = false;
+/**
+ * Reserve `bytes` for `who` (at most what its kind of work can ever have,
+ * so one reservation always fits an idle process), waiting up to `queueMs`
+ * for room. Rejects with ResidentBytesBusyError when it does not fit in
+ * time, or at once when the organisation already has
+ * RESIDENT_BYTES_MAX_WAITING_PER_ORG reservations waiting.
+ */
+export async function reserveResidentBytes(
+  bytes: number,
+  queueMs: number,
+  who: PdfWorkFor = {},
+): Promise<ResidentBytesLease> {
+  const key = who.caller ?? '';
+  const purpose: Purpose = who.forSeal ? 'seal' : 'other';
+  const held = await gate.acquire({
+    key,
+    // An organisation's seals are not kept waiting by its own uploads.
+    share: `${purpose}\n${key}`,
+    cls: purpose,
+    units: bytes,
+    queueMs,
+  });
   return {
     get bytes() {
-      return held;
+      return held.units;
     },
-    resize(bytes: number) {
-      if (released) return;
-      const next = toBytes(bytes);
-      pool.held += next - held;
-      const shrank = next < held;
-      held = next;
-      if (shrank) admitWaiting();
-    },
-    release() {
-      if (released) return;
-      released = true;
-      pool.held -= held;
-      held = 0;
-      admitWaiting();
-    },
+    resize: (next) => held.resize(next),
+    release: () => held.release(),
   };
-}
-
-/**
- * Reserve `bytes` (at most the whole ceiling, so one reservation always fits
- * an idle process), waiting up to `queueMs` behind earlier reservations.
- * Rejects with ResidentBytesBusyError when it does not fit in time.
- */
-export function reserveResidentBytes(bytes: number, queueMs: number): Promise<ResidentBytesLease> {
-  const want = Math.min(toBytes(bytes), pdfResidentBytesLimit());
-  return new Promise((resolve, reject) => {
-    const entry = {
-      bytes: want,
-      grant: () => {
-        clearTimeout(timer);
-        pool.held += want;
-        resolve(lease(want));
-      },
-    };
-    const timer = setTimeout(() => {
-      const at = pool.waiting.indexOf(entry);
-      if (at >= 0) pool.waiting.splice(at, 1);
-      reject(new ResidentBytesBusyError());
-      // Whatever waited behind this one may fit now.
-      admitWaiting();
-    }, queueMs);
-    pool.waiting.push(entry);
-    admitWaiting();
-  });
 }
 
 /**
@@ -148,9 +184,13 @@ export interface ResidentBytesGroup {
   release(): void;
 }
 
-/** `reserveResidentBytes(bytes, queueMs)` for a ResidentBytesGroup. */
-export async function reserveResidentGroup(bytes: number, queueMs: number): Promise<ResidentBytesGroup> {
-  const contribution = await reserveResidentBytes(bytes, queueMs);
+/** `reserveResidentBytes(bytes, queueMs, who)` for a ResidentBytesGroup. */
+export async function reserveResidentGroup(
+  bytes: number,
+  queueMs: number,
+  who: PdfWorkFor = {},
+): Promise<ResidentBytesGroup> {
+  const contribution = await reserveResidentBytes(bytes, queueMs, who);
   let floor = contribution.bytes;
   let used = 0;
   // The pool holds the larger of the reservation and what the leases hold.
@@ -196,5 +236,15 @@ export async function reserveResidentGroup(bytes: number, queueMs: number): Prom
 
 /** Bytes reserved right now, process-wide (tests and diagnostics). */
 export function residentBytesHeld(): number {
-  return pool.held;
+  return gate.inFlight().held;
+}
+
+/** Reservations waiting right now, process-wide (tests and diagnostics). */
+export function residentBytesWaiting(): number {
+  return gate.inFlight().waiting;
+}
+
+/** Forget what every organisation has held (tests). */
+export function forgetResidentBytesUse(): void {
+  gate.forgetUse();
 }

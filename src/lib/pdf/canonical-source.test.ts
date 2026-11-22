@@ -140,7 +140,10 @@ describe('ensureCanonicalDocument', () => {
       canonicalRefusal: null,
     });
     // Legacy rows may predate decryption at upload, so the job may parse an encrypted file far enough to say so.
-    expect(vi.mocked(runPdfJob).mock.calls).toEqual([['canonicalize', expect.objectContaining({ ignoreEncryption: true })]]);
+    // The job is counted under the organisation the document belongs to (its turn for a worker goes by it).
+    expect(vi.mocked(runPdfJob).mock.calls).toEqual([
+      ['canonicalize', expect.objectContaining({ ignoreEncryption: true }), { caller: ORG, forSeal: undefined }],
+    ]);
     // The original is untouched.
     expect(readFileSync(join(uploadsDir, db.rows.get('df1')!.storagePath as string)).equals(Buffer.from(original))).toBe(true);
   });

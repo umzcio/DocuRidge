@@ -4,6 +4,34 @@
  * and bytes in, bytes out. At most `PDF_WORKER_CONCURRENCY` children run at
  * once; later jobs wait up to `PDF_WORKER_QUEUE_MS` for a slot.
  *
+ * Whose job gets a slot (fair-gate.ts). Jobs are of two kinds: `seal` (the
+ * seal of a completed envelope, and the checks it runs on its documents
+ * first: `forSeal`) and `prepare` (everything else: uploads, previews,
+ * copies made or checked for a send or a reader). Each job names the
+ * organisation it is for (`caller`). Accounts are free to open and a job
+ * may hold its slot for its whole time limit, so with one line for all of
+ * them a few accounts that kept previewing slow files held every slot,
+ * and other organisations' uploads were refused and their envelopes left
+ * unsealed. Now, with two slots or more:
+ *   - one slot is kept for each kind. Seals never wait on uploads and
+ *     previews for it, nor uploads on seals for theirs, whoever sends
+ *     them and however many; slots beyond those two go to either kind;
+ *   - one organisation holds at most all but one of the slots its kind of
+ *     job can use (one, when that is all there is); the rest of its jobs
+ *     wait, a bounded number of them, while another organisation has the
+ *     slot it left;
+ *   - a slot that comes free goes to the waiting job whose organisation
+ *     has used the least slot time lately (job time, halving every
+ *     PDF_WORKER_USE_HALF_LIFE_MS and remembered after its jobs end),
+ *     then to the job that has waited longest. An organisation that keeps
+ *     its jobs coming does not stand ahead of one that has had nothing:
+ *     the wait of one that has used nothing is for one running job of its
+ *     kind to end (at most that job's time limit), not for a line to clear.
+ * With one slot there is nothing to keep apart, and only the order holds.
+ * What this does not do: tell one person from many (organisations nobody
+ * has seen are served in the order they asked), or take a slot back from
+ * a job that has it.
+ *
  * Every setting is read from `process.env` per call, so tests can switch
  * `PDF_WORKER_MODE` (`process` | `inline`) between cases. Inline mode runs
  * the handler in this process (unit tests only); it shares the error
@@ -42,7 +70,8 @@
  *   timeout        the job ran past its limit; the child got SIGKILL
  *   out_of_memory  the child died of a V8 heap OOM (stderr / SIGABRT / 134)
  *   crashed        any other exit or disconnect before a result
- *   busy           no slot within PDF_WORKER_QUEUE_MS
+ *   busy           no slot within PDF_WORKER_QUEUE_MS, or too many of the
+ *                  caller's jobs waiting for one already
  *   unavailable    no worker entry (see entry.ts), or a child that could not
  *                  start: it failed to spawn or exited before sending `ready`.
  *                  That is the deployment's fault, not the PDF's.
@@ -50,6 +79,7 @@
  */
 
 import { fork, type ChildProcess } from 'node:child_process';
+import { fairGate, newFairGateState, type FairGateState } from '../fair-gate';
 import { getLogger } from '../logger';
 import { resolvePdfWorkerEntry, type PdfWorkerEntry } from './entry';
 import { PdfWorkerError, reviveError, serializeErrorForChild, type PdfWorkerFailure } from './errors';
@@ -89,8 +119,15 @@ export interface RunPdfJobOptions {
   onRequest?: (req: unknown) => Promise<unknown>;
   /** Run in this lane's own slots, not the main ones (see the lanes above). */
   lane?: PdfWorkerLane;
-  /** With `lane`: who the job is for. One caller runs one job at a time in a lane. */
+  /**
+   * Who the job is for. With `lane`: one caller runs one job at a time in
+   * it. Without: the organisation whose document or envelope it is, which
+   * its share of the main slots and its turn go by; jobs that name nobody
+   * are counted together as one caller.
+   */
   caller?: string;
+  /** A job a seal waits on (the check of one of its documents): it runs in the slots seals may use. */
+  forSeal?: boolean;
 }
 
 export type PdfWorkerLane = 'images' | 'images-large';
@@ -171,25 +208,39 @@ export function isPdfWorkerAvailable(): boolean {
 
 // ─── Slots ──────────────────────────────────────────────────────────────
 
-interface SlotPool {
-  active: number;
-  waiting: Array<() => void>;
+/** The kinds of job the main slots tell apart: a seal (and what it waits on), and everything else. */
+export type PdfWorkerWork = 'seal' | 'prepare';
+
+/** Jobs one organisation may have waiting for a main slot, of one kind; one more is refused as busy at once. */
+export const PDF_WORKER_MAX_WAITING_PER_ORG = 32;
+/** Jobs waiting for a main slot in all, a backstop on the list's length. */
+export const PDF_WORKER_MAX_WAITING = 4096;
+/** How fast an organisation's use of the main slots is forgotten: it halves in this long. */
+export const PDF_WORKER_USE_HALF_LIFE_MS = 5 * 60_000;
+
+/** The slots one kind of job can use: all of them but the one kept for the other kind. */
+function slotsForOneKind(concurrency: number): number {
+  return concurrency >= 2 ? concurrency - 1 : 1;
 }
 
 // Shared through globalThis: Next compiles server modules once per layer
 // (route handlers, server actions), so a production build can hold several
 // instances of this module. One pool keeps PDF_WORKER_CONCURRENCY a
 // process-wide limit.
-const SLOTS = Symbol.for('docuridge.pdfWorker.slots');
-const slots: SlotPool = ((globalThis as Record<symbol, unknown>)[SLOTS] ??= {
-  active: 0,
-  waiting: [],
-}) as SlotPool;
-
-function admitWaiting(): void {
-  const limit = positiveInt('PDF_WORKER_CONCURRENCY', DEFAULT_PDF_WORKER_CONCURRENCY);
-  while (slots.waiting.length > 0 && slots.active < limit) slots.waiting.shift()!();
-}
+const SLOTS = Symbol.for('docuridge.pdfWorker.mainSlots');
+const slots = fairGate<PdfWorkerWork>(
+  ((globalThis as Record<symbol, unknown>)[SLOTS] ??= newFairGateState()) as FairGateState,
+  {
+    capacity: () => positiveInt('PDF_WORKER_CONCURRENCY', DEFAULT_PDF_WORKER_CONCURRENCY),
+    reserved: (concurrency) => (concurrency >= 2 ? { seal: 1, prepare: 1 } : {}),
+    sharePerCaller: (concurrency) => Math.max(1, slotsForOneKind(concurrency) - 1),
+    maxWaitingPerShare: PDF_WORKER_MAX_WAITING_PER_ORG,
+    maxWaiting: PDF_WORKER_MAX_WAITING,
+    useHalfLifeMs: PDF_WORKER_USE_HALF_LIFE_MS,
+    useRemembered: 10_000,
+    busy: () => new PdfWorkerError('busy'),
+  },
+);
 
 /** The configured slot wait (PDF_WORKER_QUEUE_MS). */
 export function pdfWorkerQueueMs(): number {
@@ -201,28 +252,33 @@ export function pdfSealJobTimeoutMs(): number {
   return defaultTimeoutMs('seal');
 }
 
-/** Resolves with a one-shot release once a slot is free; rejects `busy` after `queueMs`. */
-function acquireSlot(queueMs: number): Promise<() => void> {
-  return new Promise((resolve, reject) => {
-    const grant = () => {
-      clearTimeout(timer);
-      slots.active++;
-      let released = false;
-      resolve(() => {
-        if (released) return;
-        released = true;
-        slots.active--;
-        admitWaiting();
-      });
-    };
-    const timer = setTimeout(() => {
-      const at = slots.waiting.indexOf(grant);
-      if (at >= 0) slots.waiting.splice(at, 1);
-      reject(new PdfWorkerError('busy'));
-    }, queueMs);
-    slots.waiting.push(grant);
-    admitWaiting();
+/**
+ * A main slot for a job of kind `work` for `caller` (see the top of this
+ * file): a one-shot release, or `busy` after `queueMs`, or at once when the
+ * caller has PDF_WORKER_MAX_WAITING_PER_ORG jobs of the kind waiting.
+ * Exported for tests: `runPdfJob` is the caller.
+ */
+export async function acquirePdfWorkerSlot(work: PdfWorkerWork, caller: string, queueMs: number): Promise<() => void> {
+  const held = await slots.acquire({
+    key: caller,
+    // By kind: an organisation's seal is not kept waiting by its own upload.
+    share: `${work}\n${caller}`,
+    cls: work,
+    units: 1,
+    queueMs,
   });
+  return () => held.release();
+}
+
+/** Main slots held and jobs waiting for one right now (tests and diagnostics). */
+export function pdfWorkerSlotsState(): { active: number; waiting: number } {
+  const { held, waiting } = slots.inFlight();
+  return { active: held, waiting };
+}
+
+/** Forget every organisation's use of the main slots (tests). */
+export function forgetPdfWorkerSlotUse(): void {
+  slots.forgetUse();
 }
 
 // ─── Lanes ──────────────────────────────────────────────────────────────
@@ -547,7 +603,11 @@ export async function runPdfJob<K extends PdfJobKind>(
   if (!entry) throw new PdfWorkerError('unavailable');
   const lane = opts.lane;
   if (!lane) {
-    const release = await acquireSlot(opts.queueMs ?? pdfWorkerQueueMs());
+    const release = await acquirePdfWorkerSlot(
+      kind === 'seal' || opts.forSeal ? 'seal' : 'prepare',
+      opts.caller ?? '',
+      opts.queueMs ?? pdfWorkerQueueMs(),
+    );
     try {
       return (await runInChild(entry, kind, input, opts)) as PdfJobOutput<K>;
     } finally {

@@ -507,6 +507,13 @@ describe('the seal-time content re-check', () => {
 
       // Checked once, in its own job; the seal job then takes it as checked.
       expect(jobKinds()).toEqual(['checkCopy', 'seal']);
+      // Each is counted under an organisation (the document row's, the
+      // envelope's: one and the same outside these fixtures), and the check
+      // runs where seals do: not in line behind uploads and previews.
+      expect(vi.mocked(runPdfJob).mock.calls.map((c) => c[2])).toEqual([
+        { caller: state.rows.get('df1')!.orgId, forSeal: true },
+        expect.objectContaining({ caller: 'org1' }),
+      ]);
       expect(sealItemFlags()).toEqual([true]);
       expect(assertGraphicsStateBalanced).toHaveBeenCalledOnce();
       expect(assertPdfjsDrawsAllContent).toHaveBeenCalledOnce();

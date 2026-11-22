@@ -365,7 +365,7 @@ export async function checkImageSet(
   let reserved: ResidentBytesLease | undefined;
   if (!small) {
     try {
-      reserved = await reserveResidentBytes(freshBytes + Math.min(distinct.length * maxBytes, byteLimit), IMAGE_SET_LARGE_QUEUE_MS);
+      reserved = await reserveResidentBytes(freshBytes + Math.min(distinct.length * maxBytes, byteLimit), IMAGE_SET_LARGE_QUEUE_MS, { caller });
     } catch (err) {
       if (err instanceof ResidentBytesBusyError) return { ok: false, reason: 'busy' };
       throw err;

@@ -160,6 +160,8 @@ describe('saveUploadedPdf worker integration', () => {
     expect(mocks.decryptPdf).toHaveBeenCalledWith(original, { maxOutputBytes: 2 * 26214400 });
     const jobs = vi.mocked(runPdfJob).mock.calls;
     expect(jobs.map(([kind]) => kind)).toEqual(['canonicalize', 'canonicalize']);
+    // Both are the uploader's organisation's jobs: its share of the workers and its turn go by that.
+    expect(jobs.map((job) => job[2])).toEqual([{ caller: 'org4', forSeal: undefined }, { caller: 'org4', forSeal: undefined }]);
     expect(Buffer.from((jobs[1]![1] as { bytes: Uint8Array }).bytes).equals(decrypted)).toBe(true);
     // The original stored is the decrypted one, as before.
     expect(stored.sha256).toBe(createHash('sha256').update(decrypted).digest('hex'));
@@ -414,9 +416,10 @@ describe('the canonical bytes a process holds (resident-bytes.ts)', () => {
     process.env.PDF_MAX_SEAL_BYTES = String(MiB);
     process.env.PDF_RESIDENT_BYTES = String(residentBytesHeld() + 2 * MiB);
     process.env.PDF_WORKER_QUEUE_MS = '50';
-    const held = await reserveResidentBytes(1.5 * MiB, 10);
+    // Another organisation's, so that it is the budget that is short and not this uploader's share of it.
+    const held = await reserveResidentBytes(1.5 * MiB, 10, { caller: 'org-holding' });
     vi.mocked(runPdfJob).mockClear();
-    const err = await prepareUploadedPdf(await onePage('waits')).catch((e: unknown) => e);
+    const err = await prepareUploadedPdf(await onePage('waits'), { orgId: 'org-waiting' }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(UploadValidationError);
     expect(err).toMatchObject({ code: 'busy', message: 'DocuRidge is busy processing other documents. Try again in a minute.' });
     // Refused before any job ran.
