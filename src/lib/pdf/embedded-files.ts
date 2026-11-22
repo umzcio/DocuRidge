@@ -4,7 +4,7 @@
  *
  * The sealer attaches exactly one file, named exactly `docuridge-manifest.json`,
  * to `/Names /EmbeddedFiles` (pdf-lib also lists its file specification in the
- * catalog `/AF`). Both the verifier and the sealed-content digest (v3) use the
+ * catalog `/AF`). Both the verifier and the sealed-content digest (v3, v4) use the
  * rule below, so a second file can never be passed off as, or hidden behind,
  * the manifest:
  *

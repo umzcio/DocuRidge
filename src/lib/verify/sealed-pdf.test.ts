@@ -88,7 +88,7 @@ const TAMPERS: [string, (doc: PDFDocument) => void][] = [
   }],
 ];
 
-describe('verifySealedPdf — sealed-content digest version 3', () => {
+describe('verifySealedPdf — the current sealed-content digest (version 4)', () => {
   let key: TestKey;
   let sealed: Uint8Array;
 
@@ -100,9 +100,9 @@ describe('verifySealedPdf — sealed-content digest version 3', () => {
   it('verifies a genuine seal and reports the digest version it checked', async () => {
     const result = await verifySealedPdf(sealed);
     expect(result.ok, result.reason).toBe(true);
-    expect(result.digestVersion).toBe(3);
+    expect(result.digestVersion).toBe(4);
     expect(result.legacyDigest).toBe(false);
-    expect(result.checks).toContain('1 page content digest(s) verified (digest version 3)');
+    expect(result.checks).toContain('1 page content digest(s) verified (digest version 4)');
   });
 
   it('passes --strict', async () => {
@@ -186,7 +186,111 @@ const PAGE_TREE_TAMPERS: [string, string, (doc: PDFDocument) => void][] = [
   }],
 ];
 
-describe('verifySealedPdf — page tree (digest version 3)', () => {
+/**
+ * The same value written another way: directly where the sealer wrote a
+ * reference, or through a new object where it wrote the value. Viewers do
+ * not all read the two alike (PDFium takes a referenced /ImageMask for
+ * false, a referenced /Extend for [false false]; pdf.js follows the
+ * reference), and digests up to version 3 resolved every reference before
+ * hashing, so both spellings matched one manifest.
+ */
+const RESPELLINGS: [string, (doc: PDFDocument) => void][] = [
+  ['a direct number of the page /MediaBox, as a reference', (doc) => {
+    const box = doc.getPage(0).node.lookup(PDFName.of('MediaBox'), PDFArray);
+    box.set(2, doc.context.register(box.get(2)));
+  }],
+  ["the embedded page form's direct /BBox array, as a reference", (doc) => {
+    const { form } = embeddedForm(doc);
+    form.dict.set(PDFName.of('BBox'), doc.context.register(form.dict.get(PDFName.of('BBox'))!));
+  }],
+  ["a direct name (the nested image's /Subtype), as a reference", (doc) => {
+    const image = doc.context.lookup(firstEntry(embeddedForm(doc).formRes, 'XObject'), PDFStream);
+    image.dict.set(PDFName.of('Subtype'), doc.context.register(image.dict.get(PDFName.of('Subtype'))!));
+  }],
+  ['a direct boolean (/ImageMask-like: the image /Interpolate set at sealing), as a reference', (doc) => {
+    const image = doc.context.lookup(firstEntry(embeddedForm(doc).formRes, 'XObject'), PDFStream);
+    image.dict.set(PDFName.of('Interpolate'), doc.context.register(image.dict.get(PDFName.of('Interpolate'))!));
+  }],
+  ["a direct dictionary (the form's /Resources), as a reference", (doc) => {
+    const { form } = embeddedForm(doc);
+    form.dict.set(PDFName.of('Resources'), doc.context.register(form.dict.get(PDFName.of('Resources'))!));
+  }],
+  ['a referenced dictionary (a font), written directly', (doc) => {
+    const fonts = embeddedForm(doc).formRes.lookup(PDFName.of('Font'), PDFDict);
+    const [name, ref] = fonts.entries()[0]!;
+    fonts.set(name, doc.context.lookup(ref)!);
+  }],
+  ['a catalog entry (/Pages left alone; a direct /ViewerPreferences), as a reference', (doc) => {
+    doc.catalog.set(PDFName.of('ViewerPreferences'), doc.context.register(doc.catalog.get(PDFName.of('ViewerPreferences'))!));
+  }],
+];
+
+/** A seal whose signed graph holds a direct boolean and a direct catalog dictionary, for the cases above. */
+async function sealWithDirectValues(key: TestKey, digestVersion: 3 | 4): Promise<Uint8Array> {
+  return buildSealedPdf({
+    key, digestVersion,
+    beforeDigest: (doc) => {
+      doc.catalog.set(PDFName.of('ViewerPreferences'), doc.context.obj({ DisplayDocTitle: true }));
+      for (const [, object] of doc.context.enumerateIndirectObjects()) {
+        if (object instanceof PDFStream && object.dict.get(PDFName.of('Subtype')) === PDFName.of('Image')) object.dict.set(PDFName.of('Interpolate'), doc.context.obj(false));
+      }
+    },
+  });
+}
+
+describe('verifySealedPdf — digest version 4 binds whether a value is written directly or by reference', () => {
+  let key: TestKey;
+  const seals = {} as Record<3 | 4, Uint8Array>;
+
+  beforeAll(async () => {
+    key = await makeTestKey();
+    for (const digestVersion of [3, 4] as const) seals[digestVersion] = await sealWithDirectValues(key, digestVersion);
+  });
+
+  it('new seals carry version 4, which passes --strict and survives a pdf-lib load and save in either layout', async () => {
+    const result = await verifySealedPdf(seals[4], { strict: true });
+    expect(result.ok, result.reason).toBe(true);
+    expect(result.digestVersion).toBe(4);
+    expect(result.legacyDigest).toBe(false);
+    const doc = await PDFDocument.load(seals[4], { updateMetadata: false });
+    for (const useObjectStreams of [true, false]) {
+      const again = await verifySealedPdf(await doc.save({ useObjectStreams }), { strict: true });
+      expect(again.ok, again.reason).toBe(true);
+    }
+  });
+
+  for (const [name, edit] of RESPELLINGS) {
+    it(`fails with sealed_content_digest after re-spelling ${name}`, async () => {
+      const result = await verifySealedPdf(await tamper(seals[4], edit), { strict: true });
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe('sealed_content_digest');
+    });
+
+    it(`a version 3 seal still verifies after re-spelling ${name} (what version 3 does not sign), and is refused under --strict`, async () => {
+      const respelled = await tamper(seals[3], edit);
+      expect(await sealedContentDigestFromBytes(respelled, 3)).toEqual(await sealedContentDigestFromBytes(seals[3], 3));
+      const result = await verifySealedPdf(respelled);
+      expect(result.ok, result.reason).toBe(true);
+      expect(result.legacyDigest).toBe(true);
+      const strict = await verifySealedPdf(respelled, { strict: true });
+      expect(strict.code).toBe('sealed_content_legacy_digest');
+      expect(strict.reason).toMatch(/directly or through a reference/);
+    });
+  }
+
+  it('reports a version 3 seal as an older digest that does not cover this, and refuses it under --strict', async () => {
+    const result = await verifySealedPdf(seals[3]);
+    expect(result.ok, result.reason).toBe(true);
+    expect(result.digestVersion).toBe(3);
+    expect(result.legacyDigest).toBe(true);
+    const strict = await verifySealedPdf(seals[3], { strict: true });
+    expect(strict.ok).toBe(false);
+    expect(strict.code).toBe('sealed_content_legacy_digest');
+    expect(strict.reason).toMatch(/version 3 does not record whether a value is written directly or through a reference/);
+  });
+});
+
+describe('verifySealedPdf — page tree (digest versions 3 and 4)', () => {
   let key: TestKey;
   let sealed: Uint8Array;
 
@@ -198,7 +302,7 @@ describe('verifySealedPdf — page tree (digest version 3)', () => {
   it('verifies the genuine two-page seal', async () => {
     const result = await verifySealedPdf(sealed);
     expect(result.ok, result.reason).toBe(true);
-    expect(result.checks).toContain('2 page content digest(s) verified (digest version 3)');
+    expect(result.checks).toContain('2 page content digest(s) verified (digest version 4)');
   });
 
   for (const [name, code, edit] of PAGE_TREE_TAMPERS) {
@@ -287,7 +391,7 @@ describe('verifySealedPdf — seals made with digest version 2', () => {
     });
   }
 
-  it('fail under --strict, which requires version 3', async () => {
+  it('fail under --strict, which requires the current version', async () => {
     const result = await verifySealedPdf(v2, { strict: true });
     expect(result.ok).toBe(false);
     expect(result.code).toBe('sealed_content_legacy_digest');
@@ -354,7 +458,7 @@ describe('verifySealedPdf — embedded files', () => {
 
   beforeAll(async () => {
     key = await makeTestKey();
-    for (const digestVersion of [1, 2, 3] as const) seals[digestVersion] = await buildSealedPdf({ key, digestVersion });
+    for (const digestVersion of [1, 2, 3, 4] as const) seals[digestVersion] = await buildSealedPdf({ key, digestVersion });
   });
 
   it('accepts the genuine seal, whose only attachment is the manifest', async () => {
@@ -364,7 +468,7 @@ describe('verifySealedPdf — embedded files', () => {
   });
 
   for (const [name, code, edit] of ATTACHMENT_TAMPERS) {
-    for (const digestVersion of [3, 2, 1]) {
+    for (const digestVersion of [4, 3, 2, 1]) {
       it(`fails with ${code} after: ${name} (digest v${digestVersion})`, async () => {
         const result = await verifySealedPdf(await tamperAsync(seals[digestVersion]!, edit), {
           trust: { publicKeys: [], fingerprints: [key.fingerprint], source: '--fingerprint' },
@@ -471,7 +575,7 @@ describe('verifySealedPdf — the manifest attachment is stored exactly as the s
 
   beforeAll(async () => {
     key = await makeTestKey();
-    for (const digestVersion of [1, 2, 3] as const) seals[digestVersion] = await buildSealedPdf({ key, digestVersion });
+    for (const digestVersion of [1, 2, 3, 4] as const) seals[digestVersion] = await buildSealedPdf({ key, digestVersion });
   });
 
   it('accepts the genuine seal and says what it checked', async () => {
@@ -488,7 +592,7 @@ describe('verifySealedPdf — the manifest attachment is stored exactly as the s
   });
 
   for (const [name, edit] of MANIFEST_ENCODING_TAMPERS) {
-    for (const digestVersion of [3, 2, 1]) {
+    for (const digestVersion of [4, 3, 2, 1]) {
       it(`fails with manifest_encoding after: ${name} (digest v${digestVersion})`, async () => {
         const result = await verifySealedPdf(await tamper(seals[digestVersion]!, edit), trusted());
         expect(result.ok).toBe(false);

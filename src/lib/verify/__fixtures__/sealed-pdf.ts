@@ -79,6 +79,8 @@ export async function buildSealedPdf(opts: {
   auditPage?: boolean;
   /** The manifest's `documents` (default none). */
   documents?: Array<Record<string, unknown>>;
+  /** Edit the sealed body before its digest is taken (what the sealer itself might have written). */
+  beforeDigest?: (doc: PDFDocument) => void;
 }): Promise<Uint8Array> {
   const source = await buildSource();
   const out = await PDFDocument.create();
@@ -91,7 +93,14 @@ export async function buildSealedPdf(opts: {
     out.addPage([612, 792]).drawText('Audit trail: completed', { x: 50, y: 700, size: 12, font: helv });
   }
 
-  const body = await out.save();
+  // The body as saved; `beforeDigest` edits it as loaded from that save (images and fonts are objects by then).
+  let doc = out;
+  let body = await out.save();
+  if (opts.beforeDigest) {
+    doc = await PDFDocument.load(body, { updateMetadata: false });
+    opts.beforeDigest(doc);
+    body = await doc.save();
+  }
   const sealedContent: Record<string, unknown> = {
     ...(await sealedContentDigestFromBytes(body, opts.digestVersion ?? CURRENT_SEALED_CONTENT_DIGEST_VERSION)),
   };
@@ -109,10 +118,10 @@ export async function buildSealedPdf(opts: {
   };
   const manifestSha256 = await sha256Hex(canonicalJson({ ...manifest, manifestSha256: undefined, manifestSignature: undefined }));
   const manifestSignature = Buffer.from(await ed.signAsync(hexToBytes(manifestSha256), opts.key.privateKey)).toString('hex');
-  await out.attach(
+  await doc.attach(
     new TextEncoder().encode(JSON.stringify({ ...manifest, manifestSha256, manifestSignature })),
     'docuridge-manifest.json',
     { mimeType: 'application/json' },
   );
-  return out.save();
+  return doc.save();
 }

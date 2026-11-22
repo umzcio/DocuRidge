@@ -52,12 +52,13 @@ import { buildSealedEnvelope, maxSealOutputBytes, parseSealJobOutput } from './s
 import { PdfComplexityError } from './seal-limits';
 import { PdfWorkerError } from '../pdf-worker/errors';
 import type { SealRenderInput } from './seal-render';
+import { CURRENT_SEALED_CONTENT_DIGEST_VERSION } from './content-digest';
 
 type OnRequest = (body: unknown) => Promise<unknown>;
 type Script = (input: SealRenderInput, onRequest: OnRequest) => Promise<unknown>;
 
 const HEX = 'a'.repeat(64);
-const digest = (pages = 2) => ({ algorithm: 'sha256', digestVersion: 3, pageCount: pages, pageDigests: Array(pages).fill(HEX) });
+const digest = (pages = 2) => ({ algorithm: 'sha256', digestVersion: CURRENT_SEALED_CONTENT_DIGEST_VERSION, pageCount: pages, pageDigests: Array(pages).fill(HEX) });
 let pdf: Uint8Array;
 
 function envelope() {
@@ -177,7 +178,7 @@ describe('buildSealedEnvelope as the parent of the seal job', () => {
   });
 
   it('refuses a digest whose fields are getters', async () => {
-    const sealedContent = { algorithm: 'sha256', digestVersion: 3, pageCount: 1, get pageDigests() { return [HEX]; } };
+    const sealedContent = { algorithm: 'sha256', digestVersion: CURRENT_SEALED_CONTENT_DIGEST_VERSION, pageCount: 1, get pageDigests() { return [HEX]; } };
     await crashed(sealWith(async (_input, ask) => {
       await ask({ sealedContent }).catch(() => {});
       return { bytes: pdf, warnings: [] };

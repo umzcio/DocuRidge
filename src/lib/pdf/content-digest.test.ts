@@ -183,9 +183,78 @@ describe('sealedContentDigestFromBytes', () => {
     const doc = await PDFDocument.load(await buildTwoPagePdf());
     doc.catalog.lookup(PDFName.of('Pages'), PDFDict).set(PDFName.of('Count'), doc.context.obj(1));
     const bytes = await doc.save();
-    for (const version of [1, 2, 3] as const) {
+    for (const version of [1, 2, 3, 4] as const) {
       await expect(sealedContentDigestFromBytes(bytes, version)).rejects.toBeInstanceOf(SealedContentStructureError);
     }
+  });
+
+  describe('version 4: direct or by reference', () => {
+    /** A page whose /Resources hold direct values of each kind, and one value by reference. */
+    async function build(edit: (doc: PDFDocument) => void = () => {}): Promise<Uint8Array> {
+      const doc = await PDFDocument.create();
+      const page = doc.addPage([612, 792]);
+      const shared = doc.context.register(doc.context.obj({ Type: 'ExtGState', CA: 0.5 }));
+      page.node.set(PDFName.of('Resources'), doc.context.obj({
+        ExtGState: { GS0: shared },
+        Shading: { Sh0: { ShadingType: 2, ColorSpace: 'DeviceGray', Coords: [0, 0, 1, 1], Extend: [true, true], Function: { FunctionType: 2, Domain: [0, 1], N: 1 } } },
+      }));
+      doc.catalog.set(PDFName.of('Names'), doc.context.obj({ Dests: { Names: [] } }));
+      const loaded = await PDFDocument.load(await doc.save(), { updateMetadata: false });
+      edit(loaded);
+      return loaded.save();
+    }
+    const shading = (doc: PDFDocument): PDFDict =>
+      doc.getPage(0).node.Resources()!.lookup(PDFName.of('Shading'), PDFDict).lookup(PDFName.of('Sh0'), PDFDict);
+    const byReference = (doc: PDFDocument, dict: PDFDict, key: string): void => {
+      dict.set(PDFName.of(key), doc.context.register(dict.get(PDFName.of(key))!));
+    };
+
+    const RESPELLED: [string, (doc: PDFDocument) => void][] = [
+      ['a boolean array (/Extend)', (doc) => byReference(doc, shading(doc), 'Extend')],
+      ['one boolean of it', (doc) => {
+        const extend = shading(doc).lookup(PDFName.of('Extend'), PDFArray);
+        extend.set(0, doc.context.register(extend.get(0)));
+      }],
+      ["a number (the function's /N)", (doc) => byReference(doc, shading(doc).lookup(PDFName.of('Function'), PDFDict), 'N')],
+      ['a name (/ColorSpace)', (doc) => byReference(doc, shading(doc), 'ColorSpace')],
+      ['a dictionary (/Function)', (doc) => byReference(doc, shading(doc), 'Function')],
+      ['a referenced dictionary written directly', (doc) => {
+        const states = doc.getPage(0).node.Resources()!.lookup(PDFName.of('ExtGState'), PDFDict);
+        states.set(PDFName.of('GS0'), states.lookup(PDFName.of('GS0'))!);
+      }],
+      ["the catalog's /Names, kept without /EmbeddedFiles", (doc) => byReference(doc, doc.catalog, 'Names')],
+      ["the page tree root's /Kids array", (doc) => byReference(doc, doc.catalog.lookup(PDFName.of('Pages'), PDFDict), 'Kids')],
+      ['a page key (/MediaBox)', (doc) => byReference(doc, doc.getPage(0).node, 'MediaBox')],
+    ];
+
+    it.each(RESPELLED)('tells %s re-spelled; versions 2 and 3 do not', async (_name, edit) => {
+      const [before, after] = [await build(), await build(edit)];
+      expect(Buffer.from(after).equals(Buffer.from(before))).toBe(false);
+      for (const version of [2, 3] as const) {
+        expect(await sealedContentDigestFromBytes(after, version)).toEqual(await sealedContentDigestFromBytes(before, version));
+      }
+      expect((await sealedContentDigestFromBytes(after, 4)).pageDigests).not.toEqual((await sealedContentDigestFromBytes(before, 4)).pageDigests);
+    });
+
+    it('is the default, and is the same after a load and save, with object streams or without, and whatever the object numbers', async () => {
+      const bytes = await build();
+      const digest = await sealedContentDigestFromBytes(bytes);
+      expect(digest.digestVersion).toBe(4);
+      const doc = await PDFDocument.load(bytes, { updateMetadata: false });
+      // New objects ahead of the save shift nothing the digest reads.
+      doc.context.register(doc.context.obj({ Unused: true }));
+      for (const useObjectStreams of [true, false]) {
+        expect(await sealedContentDigestFromBytes(await doc.save({ useObjectStreams }))).toEqual(digest);
+      }
+    });
+
+    it('differs from version 3 for the same file (its own domain), and leaves versions 1 to 3 as they were', async () => {
+      const bytes = await buildTwoPagePdf();
+      const v3 = await sealedContentDigestFromBytes(bytes, 3);
+      const v4 = await sealedContentDigestFromBytes(bytes, 4);
+      expect(v4.pageDigests).not.toEqual(v3.pageDigests);
+      expect(v4.pageDigests[0]).not.toBe(v4.pageDigests[1]);
+    });
   });
 
   it('digests an empty single-page document without throwing', async () => {

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { PDFDocument, rgb } from 'pdf-lib';
@@ -278,10 +278,24 @@ describe('npm run verify (CLI) exit codes', () => {
     expect(out).toMatch(/code:\s+sealed_content_legacy_digest/);
   });
 
-  it('exits 0 for a current (v3) seal under --strict', () => {
+  it('exits 0 for a current (v4) seal under --strict', () => {
     const { code, out } = run(['--strict', '--fingerprint', orgKey.fingerprint, join(dir, 'genuine.pdf')]);
     expect(code, out).toBe(0);
     expect(out).toMatch(/^VERIFY OK$/m);
+    expect(out).toMatch(/digest version 4\)/);
+  });
+
+  it('exits 0 for a digest-v3 seal (every seal before 2026-11-21), saying what that digest does not sign', () => {
+    const released = resolve(__dirname, '__fixtures__/released');
+    const fingerprint = readFileSync(join(released, 'fingerprint.txt'), 'utf8').trim();
+    const { code, out } = run(['--fingerprint', fingerprint, join(released, 'digest-v3-classic.pdf')]);
+    expect(code, out).toBe(0);
+    expect(out).toMatch(/^VERIFY OK — DIGEST v3: .*directly or by reference is not signed$/m);
+    expect(out).toMatch(/NOTE: sealed-content digest version 3/);
+    const strict = run(['--strict', '--fingerprint', fingerprint, join(released, 'digest-v3-classic.pdf')]);
+    expect(strict.code, strict.out).toBe(1);
+    expect(strict.out).toMatch(/code:\s+sealed_content_legacy_digest/);
+    expect(strict.out).toMatch(/directly or through a reference/);
   });
 
   it('exits 1 with post_seal_revision for an incremental update that shadows page content', () => {

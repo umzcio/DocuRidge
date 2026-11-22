@@ -307,7 +307,7 @@ export async function renderSealedEnvelope(
   // decodes nothing at parse time, so the one decode budget that covers a
   // re-read does not have to hold every document's objects: with object
   // streams, an envelope of documents that each passed their own budget
-  // could not be re-read under one. The v3 digest hashes streams as stored
+  // could not be re-read under one. The digest (versions 2 to 4) hashes streams as stored
   // and numbers objects canonically, so it is the same for both layouts.
   //
   // A copy may refer to an object it does not define (an upload did, and

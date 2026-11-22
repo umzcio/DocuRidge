@@ -35,9 +35,10 @@ const RELEASED: [string, { digestVersion?: number; legacyManifest: boolean; lega
   ['manifest-v1-objstm', { digestVersion: undefined, legacyManifest: true, legacyDigest: false }],
   ['digest-v1-objstm', { digestVersion: 1, legacyManifest: false, legacyDigest: true }],
   ['digest-v2-objstm', { digestVersion: 2, legacyManifest: false, legacyDigest: true }],
-  ['digest-v3-objstm', { digestVersion: 3, legacyManifest: false, legacyDigest: false }],
-  ['digest-v3-classic', { digestVersion: 3, legacyManifest: false, legacyDigest: false }],
-  ['digest-v3-classic-dangling', { digestVersion: 3, legacyManifest: false, legacyDigest: false }],
+  // Version 3 became an older digest on 2026-11-21 (version 4 also signs direct-or-by-reference): still verified, now labelled so.
+  ['digest-v3-objstm', { digestVersion: 3, legacyManifest: false, legacyDigest: true }],
+  ['digest-v3-classic', { digestVersion: 3, legacyManifest: false, legacyDigest: true }],
+  ['digest-v3-classic-dangling', { digestVersion: 3, legacyManifest: false, legacyDigest: true }],
 ];
 
 describe('seals made before 2026-11-21 still verify', () => {

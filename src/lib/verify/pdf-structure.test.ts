@@ -922,8 +922,9 @@ describe('verifySealedPdf — shapes pdf.js reads differently from pdf-lib', () 
 describe('verifySealedPdf — the end of the file and the trailer dictionary', () => {
   const FIXTURES = join(__dirname, '__fixtures__', 'released');
   const fingerprint = readFileSync(join(FIXTURES, 'fingerprint.txt'), 'utf8').trim();
+  // Not --strict: the frozen seals carry digest version 3, the current one when they were made.
   const verify = (bytes: Uint8Array) =>
-    verifySealedPdf(bytes, { trust: { publicKeys: [], fingerprints: [fingerprint], source: '--fingerprint' }, strict: true });
+    verifySealedPdf(bytes, { trust: { publicKeys: [], fingerprints: [fingerprint], source: '--fingerprint' } });
   const classic = new Uint8Array(readFileSync(join(FIXTURES, 'digest-v3-classic.pdf')));
   const withStreams = new Uint8Array(readFileSync(join(FIXTURES, 'digest-v3-objstm.pdf')));
   const latin = (bytes: Uint8Array): string => Buffer.from(bytes).toString('latin1');
@@ -1108,7 +1109,7 @@ describe('verifySealedPdf — cross-reference entries pdf-lib would not write', 
   const FIXTURES = join(__dirname, '__fixtures__', 'released');
   const fingerprint = readFileSync(join(FIXTURES, 'fingerprint.txt'), 'utf8').trim();
   const verify = (bytes: Uint8Array) =>
-    verifySealedPdf(bytes, { trust: { publicKeys: [], fingerprints: [fingerprint], source: '--fingerprint' }, strict: true });
+    verifySealedPdf(bytes, { trust: { publicKeys: [], fingerprints: [fingerprint], source: '--fingerprint' } });
   const classic = new Uint8Array(readFileSync(join(FIXTURES, 'digest-v3-classic.pdf')));
   const latin = (bytes: Uint8Array): string => Buffer.from(bytes).toString('latin1');
   let objects: ObjectBody[];
@@ -1260,7 +1261,7 @@ describe('verifySealedPdf — a reference the digest read as missing cannot be b
   const FIXTURES = join(__dirname, '__fixtures__', 'released');
   const fingerprint = readFileSync(join(FIXTURES, 'fingerprint.txt'), 'utf8').trim();
   const verify = (bytes: Uint8Array) =>
-    verifySealedPdf(bytes, { trust: { publicKeys: [], fingerprints: [fingerprint], source: '--fingerprint' }, strict: true });
+    verifySealedPdf(bytes, { trust: { publicKeys: [], fingerprints: [fingerprint], source: '--fingerprint' } });
   /** A seal of 2026-11-21 whose page resources hold `/Missing 11 0 R`; no object 11 is defined. */
   const sealed = new Uint8Array(readFileSync(join(FIXTURES, 'digest-v3-classic-dangling.pdf')));
   const MISSING = 11;
@@ -1355,6 +1356,26 @@ describe('verifySealedPdf — a reference the digest read as missing cannot be b
     const bytes = await big.save({ useObjectStreams: false });
     await expect(checkPdfStructure(bytes)).resolves.toBeUndefined();
     await expect(checkPdfStructure(bytes, { unreferencedPayloads: true })).resolves.toBeUndefined();
+  });
+
+  it('accepts a seal saved with object streams that carries such a reference, as the sealers before 2026-10-24 wrote one', async () => {
+    // The copier takes the next free number for the reference and assigns
+    // nothing; pdf-lib then numbers its object streams and its
+    // cross-reference stream after it, so the reference never lands on one.
+    const key = await makeTestKey();
+    for (const digestVersion of [2, 3] as const) {
+      const seal = await buildSealedPdf({
+        key, digestVersion,
+        beforeDigest: (doc) => {
+          doc.getPage(0).node.Resources()!.lookup(PDFName.of('XObject'), PDFDict).set(PDFName.of('Missing'), doc.context.nextRef());
+        },
+      });
+      const text = Buffer.from(seal).toString('latin1');
+      expect(text).toMatch(/\/Type \/XRef/);
+      const result = await verifySealedPdf(seal, { trust: trustOf(key) });
+      expect(result.reason).toBeUndefined();
+      expect(result.ok).toBe(true);
+    }
   });
 
   it('does not refuse a container nothing refers to, nor the same files as canonical copies are checked', async () => {

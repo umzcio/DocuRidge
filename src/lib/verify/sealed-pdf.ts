@@ -156,7 +156,10 @@ export interface VerifyResult {
    * Digest older than the current version (see `digestVersion`). Version 1
    * covers page content streams only; version 2 covers each page's whole
    * graph but signs neither the page tree nor the attachment set (this
-   * verifier still checks both structurally for every version).
+   * verifier still checks both structurally for every version); version 3
+   * signs those too, but like 2 does not record whether a value is written
+   * directly or through a reference, so a file with a value re-spelled the
+   * other way, which some viewers read differently, matches it as well.
    */
   legacyDigest: boolean;
   /** True only when the signing key matched a trust anchor supplied by the caller. */
@@ -403,7 +406,9 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
       fail(
         version === 1
           ? `Sealed-content digest version 1 covers page content streams only, not nested resources, annotations, page boxes or the page tree; --strict requires version ${CURRENT_SEALED_CONTENT_DIGEST_VERSION}.`
-          : `Sealed-content digest version ${version} does not sign the page tree or the attachment set; --strict requires version ${CURRENT_SEALED_CONTENT_DIGEST_VERSION}.`,
+          : version === 2
+            ? `Sealed-content digest version 2 does not sign the page tree or the attachment set, nor record whether a value is written directly or through a reference; --strict requires version ${CURRENT_SEALED_CONTENT_DIGEST_VERSION}.`
+            : `Sealed-content digest version ${version} does not record whether a value is written directly or through a reference, which some viewers read differently; --strict requires version ${CURRENT_SEALED_CONTENT_DIGEST_VERSION}.`,
         'sealed_content_legacy_digest',
       );
     }

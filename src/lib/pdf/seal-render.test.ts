@@ -153,7 +153,7 @@ describe('renderSealedEnvelope', () => {
     // Exactly one signing request, over the digest of the body as rendered.
     expect(calls).toHaveLength(1);
     expect(calls[0]).toEqual(await sealedContentDigestFromBytes(bytes));
-    expect(calls[0]).toMatchObject({ algorithm: 'sha256', digestVersion: 3, pageCount: 4 });
+    expect(calls[0]).toMatchObject({ algorithm: 'sha256', digestVersion: 4, pageCount: 4 });
   });
 
   it('seals a stored copy that still refers to an object it does not define with that reference written as null', async () => {

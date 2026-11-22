@@ -7,7 +7,7 @@
  * appears once the document has round-tripped through `save()`/`load()`.
  * Callers must therefore save first and digest the resulting bytes.
  *
- * Three versions exist, recorded in the manifest as `sealedContent.digestVersion`:
+ * Four versions exist, recorded in the manifest as `sealedContent.digestVersion`:
  *
  *   1 (legacy; manifests without `digestVersion`): page size, decoded
  *     `/Contents`, and the decoded payload of each direct `/XObject`. It
@@ -30,7 +30,26 @@
  *     a page index rather than followed. So neither the page tree nor the
  *     attachment set is signed.
  *
- *   3 (current): everything in version 2, plus
+ *   4 (current, 2026-11-21): everything in version 3, plus whether each
+ *     value is written directly or through a reference. Versions 2 and 3
+ *     resolve a reference before hashing what it names, so `/ImageMask true`
+ *     and `/ImageMask 9 0 R` with `9 0 obj true` gave one digest, and a
+ *     holder of a sealed file could re-spell a direct value as a reference
+ *     to a new object holding the same value (or the reverse) without
+ *     breaking it. Viewers do not read the two alike everywhere: PDFium
+ *     reads an /ImageMask, the entries of a colour-key /Mask, a shading's
+ *     /Extend or a Type 2 function's /N only when written directly, where
+ *     pdf.js follows the reference (the copy checks in resource-check.ts
+ *     list the places), so the re-spelled file drew differently in Chrome
+ *     and still verified. Version 4 writes a token `I` before the tokens of
+ *     every value that is stored as a reference: each dictionary entry,
+ *     array element and embedded-file entry, the catalog's /Pages, and a
+ *     /Names kept without its /EmbeddedFiles. pdf-lib writes a value back as
+ *     it read it, direct or by reference, so the digest is still stable
+ *     across a load and save. The token says only that there is a
+ *     reference, never its number.
+ *
+ *   3 (legacy, 2026-10-24): everything in version 2, plus
  *     - the page tree: every `/Pages` node from the root down (its keys,
  *       including `/Count` and inheritable attributes, and its `/Kids` in
  *       order, each kid recorded as a page index or walked as a node), and
@@ -75,9 +94,9 @@ import { SealedContentStructureError, pageTreeLeaves } from './page-tree';
 export { SealedContentStructureError, pageTreeLeaves };
 import { catalogAssociatedFiles, isSameObject, listEmbeddedFiles, manifestEntryIndex } from './embedded-files';
 
-export type SealedContentDigestVersion = 1 | 2 | 3;
-export const CURRENT_SEALED_CONTENT_DIGEST_VERSION: SealedContentDigestVersion = 3;
-export const SUPPORTED_SEALED_CONTENT_DIGEST_VERSIONS: readonly number[] = [1, 2, 3];
+export type SealedContentDigestVersion = 1 | 2 | 3 | 4;
+export const CURRENT_SEALED_CONTENT_DIGEST_VERSION: SealedContentDigestVersion = 4;
+export const SUPPORTED_SEALED_CONTENT_DIGEST_VERSIONS: readonly number[] = [1, 2, 3, 4];
 
 export interface SealedContentDigest {
   algorithm: 'sha256';
@@ -153,10 +172,15 @@ const CATALOG_EXCLUDED_KEYS = new Set(['/Pages', '/AF']);
 const PAGE_TREE_NODE_EXCLUDED_KEYS = new Set(['/Kids', '/Parent']);
 const MAX_GRAPH_DEPTH = 512;
 
+/** A dictionary entry to digest: its key, its value as stored, and (v4) whether to mark it as a reference though the value given is not one. */
+type Entry = [key: string, value: PDFObject, byReference?: boolean];
+
 interface Visitor {
-  dictEntries(entries: [string, PDFObject][], depth: number): void;
+  dictEntries(entries: Entry[], depth: number): void;
   value(obj: PDFObject | undefined, depth: number): void;
   token(tag: string, body?: string): void;
+  /** v4: the token that says `raw` is stored as a reference (nothing for a direct value, or before v4). */
+  reference(raw: PDFObject | undefined): void;
 }
 
 class GraphDigester {
@@ -167,7 +191,7 @@ class GraphDigester {
 
   constructor(
     private readonly doc: PDFDocument,
-    private readonly version: 2 | 3,
+    private readonly version: 2 | 3 | 4,
   ) {
     doc.getPages().forEach((page, i) => this.pageIndex.set(page.node, i));
     const pages = doc.catalog.lookupMaybe(PDFName.of('Pages'), PDFDict);
@@ -188,7 +212,7 @@ class GraphDigester {
     const h = createHash('sha256');
     const visit = this.visitor(h);
     const catalog = this.doc.catalog;
-    const entries: [string, PDFObject][] = [];
+    const entries: Entry[] = [];
     for (const [key, value] of catalog.entries()) {
       const name = key.asString();
       if (CATALOG_EXCLUDED_KEYS.has(name)) continue;
@@ -199,7 +223,8 @@ class GraphDigester {
           continue;
         }
         const kept = names.entries().filter(([k]) => k.asString() !== '/EmbeddedFiles');
-        if (kept.length > 0) entries.push([name, this.doc.context.obj(Object.fromEntries(kept.map(([k, v]) => [k.asString().slice(1), v]))) as PDFObject]);
+        // The dictionary digested is a copy without /EmbeddedFiles, so v4 is told whether the catalog reached the original by reference.
+        if (kept.length > 0) entries.push([name, this.doc.context.obj(Object.fromEntries(kept.map(([k, v]) => [k.asString().slice(1), v]))) as PDFObject, value instanceof PDFRef]);
         continue;
       }
       entries.push([name, value]);
@@ -207,6 +232,7 @@ class GraphDigester {
     visit.dictEntries(entries, 0);
     if (this.version >= 3) {
       const root = this.doc.catalog.lookup(PDFName.of('Pages'), PDFDict);
+      visit.reference(this.doc.catalog.get(PDFName.of('Pages')));
       visit.token('T', String(this.pageIndex.size));
       this.pageTree(visit, root, 0);
       this.embeddedFiles(visit);
@@ -246,9 +272,11 @@ class GraphDigester {
       depth + 1,
     );
     const kids = node.lookup(PDFName.of('Kids'), PDFArray);
+    visit.reference(node.get(PDFName.of('Kids')));
     visit.token('K', String(kids.size()));
     for (let i = 0; i < kids.size(); i++) {
       const kid = kids.lookup(i, PDFDict);
+      visit.reference(kids.get(i));
       const index = this.pageIndex.get(kid);
       if (index !== undefined) visit.token('P', String(index));
       else this.pageTree(visit, kid, depth + 1);
@@ -259,11 +287,11 @@ class GraphDigester {
     const h = createHash('sha256');
     h.update(
       this.version >= 3
-        ? `docuridge-page-digest-v3\0${documentDigest}\0${index}\0`
+        ? `docuridge-page-digest-v${this.version}\0${documentDigest}\0${index}\0`
         : `docuridge-page-digest-v2\0${documentDigest}\0`,
     );
     const node = page.node;
-    const entries: [string, PDFObject][] = node.entries()
+    const entries: Entry[] = node.entries()
       .filter(([k]) => k.asString() !== '/Parent')
       .map(([k, v]) => [k.asString(), v]);
     for (const key of INHERITABLE_PAGE_KEYS) {
@@ -296,10 +324,16 @@ class GraphDigester {
     const token = (tag: string, body = ''): void => {
       h.update(`${tag}${body.length}:${body}`);
     };
+    // v4: `I` ahead of a value stored as a reference. Only that it is one:
+    // object numbers are not stable across a save, and are never hashed.
+    const reference = (raw: PDFObject | undefined): void => {
+      if (this.version >= 4 && raw instanceof PDFRef) token('I');
+    };
 
     const value = (obj: PDFObject | undefined, depth: number): void => {
       if (depth > MAX_GRAPH_DEPTH) throw new Error('PDF object graph is too deep to digest');
       if (obj === undefined) return token('U');
+      reference(obj);
       const target = this.resolve(obj);
       if (target === undefined) return token('U');
 
@@ -336,16 +370,17 @@ class GraphDigester {
       token('V', Buffer.from(bytes).toString('latin1'));
     };
 
-    const dictEntries = (entries: [string, PDFObject][], depth: number): void => {
+    const dictEntries = (entries: Entry[], depth: number): void => {
       const sorted = [...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
       token('D', String(sorted.length));
-      for (const [key, v] of sorted) {
+      for (const [key, v, byReference] of sorted) {
         token('K', key);
+        if (byReference && this.version >= 4) token('I');
         value(v, depth);
       }
     };
 
-    return { dictEntries, value, token };
+    return { dictEntries, value, token, reference };
   }
 }
 

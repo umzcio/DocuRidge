@@ -148,7 +148,7 @@ describe('buildSealedEnvelope in a real PDF worker', () => {
     expect(result.reason).toBeUndefined();
     expect(result.ok).toBe(true);
     expect((await PDFDocument.load(build.bytes)).getPageCount()).toBe(4);
-    expect(build.manifest).toMatchObject({ sealedContent: { digestVersion: 3, pageCount: 4 } });
+    expect(build.manifest).toMatchObject({ sealedContent: { digestVersion: 4, pageCount: 4 } });
     expect(build.chainHeadHash).toBe(history.at(-1)!.eventHash);
     // The parent's byte check passed on the child's real output: the file
     // attaches exactly the manifest the parent signed.

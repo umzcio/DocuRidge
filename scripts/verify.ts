@@ -35,9 +35,11 @@
  * database.
  *
  * --strict refuses anything older than the current sealed-content digest
- * (version 3): v1 manifests (sealed_content_missing) and digest versions 1
- * and 2 (sealed_content_legacy_digest). Without it, older seals verify with
- * their own algorithm and the output names the version.
+ * (version 4): v1 manifests (sealed_content_missing) and digest versions 1,
+ * 2 and 3 (sealed_content_legacy_digest). Without it, older seals verify with
+ * their own algorithm and the output names the version and what it does not
+ * cover (version 3, every seal before 2026-11-21: whether a value is written
+ * directly or through a reference).
  *
  * A legacy (v1) manifest has no page-content digest, so it proves nothing
  * about the document body: one lifted from any genuine old PDF onto a forged
@@ -210,7 +212,7 @@ async function main(): Promise<void> {
     console.log('  dictionaries, annotations, page boxes and /Rotate are NOT');
     console.log('  covered. Edits there would not be detected.');
     console.log('  ──────────────────────────────────────────────────────────');
-  } else if (result.legacyDigest) {
+  } else if (result.legacyDigest && result.digestVersion === 2) {
     console.log('');
     console.log('  ──────────────────────────────────────────────────────────');
     console.log(`  NOTE: sealed-content digest version ${result.digestVersion} — every page's`);
@@ -218,7 +220,21 @@ async function main(): Promise<void> {
     console.log('  The page tree and the attachment set are not part of this');
     console.log('  older signed digest; they were checked structurally (no');
     console.log('  extra, hidden or re-counted pages; no file besides the');
-    console.log('  manifest) instead. --strict requires the current version.');
+    console.log('  manifest) instead. Nor does it record whether a value is');
+    console.log('  written directly or through a reference (see version 3).');
+    console.log('  --strict requires the current version.');
+    console.log('  ──────────────────────────────────────────────────────────');
+  } else if (result.legacyDigest) {
+    console.log('');
+    console.log('  ──────────────────────────────────────────────────────────');
+    console.log(`  NOTE: sealed-content digest version ${result.digestVersion} — every page's`);
+    console.log('  content, resources, annotations and boxes, the page tree');
+    console.log('  and the attachment set are verified. This older digest does');
+    console.log('  not record whether a value is written directly or through');
+    console.log('  a reference: a copy with a mask, shading or function value');
+    console.log('  re-spelled the other way matches it too, and some viewers');
+    console.log('  (Chrome, Edge) read the two differently. Seals made since');
+    console.log('  2026-11-21 sign that as well. --strict requires them.');
     console.log('  ──────────────────────────────────────────────────────────');
   }
 
@@ -249,8 +265,10 @@ async function main(): Promise<void> {
     console.log('VERIFY OK — LEGACY MANIFEST (v1): audit chain verified, document body NOT covered');
   } else if (result.legacyDigest && result.digestVersion === 1) {
     console.log('VERIFY OK — LEGACY DIGEST (v1): audit chain and page content streams verified, nested resources/annotations/page boxes NOT covered');
-  } else if (result.legacyDigest) {
+  } else if (result.legacyDigest && result.digestVersion === 2) {
     console.log(`VERIFY OK — DIGEST v${result.digestVersion}: audit chain and every page verified; page tree and attachments checked structurally, not signed`);
+  } else if (result.legacyDigest) {
+    console.log(`VERIFY OK — DIGEST v${result.digestVersion}: audit chain, every page, the page tree and the attachment set verified; whether a value is written directly or by reference is not signed`);
   } else {
     console.log('VERIFY OK');
   }
