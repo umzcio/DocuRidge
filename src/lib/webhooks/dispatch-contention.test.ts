@@ -50,6 +50,8 @@ import {
   dispatchWebhooks,
   purgeWebhookSubscription,
   _dropWebhookQueues,
+  _moveToSlowLane,
+  _receiverClock,
   _resetWebhookHealth,
   _setWebhookTransport,
   _webhookOrgState,
@@ -61,6 +63,7 @@ import { _clearWebhookDnsCache } from './dns-gate';
 import type { ResolvedAddress } from '../net/outbound';
 import {
   WEBHOOK_DELIVERY_TIMEOUT_MS,
+  WEBHOOK_DNS_AAAA_GRACE_MS,
   WEBHOOK_DNS_CACHE_MS,
   WEBHOOK_DNS_GATE_WAIT_MS,
   WEBHOOK_EVENT_MAX_BYTES,
@@ -783,6 +786,120 @@ describe('SECURITY: the slow lane cannot be taken by one org, and an overrun is 
   });
 });
 
+describe('SECURITY: a delivery that has ended leaves nothing behind that can touch the lanes', () => {
+  /**
+   * The reproduction: org `atk` holds its one slow-lane slot with one
+   * receiver, while another of its receivers has a name whose AAAA query is
+   * answered and whose A query is dropped. Its delivery overruns the quick
+   * lane's allowance for resolving, cannot move to the slow lane (the org's
+   * slot is taken) and is cut off. The lookup then answers after all, the way
+   * c-ares did once its pending A query was cancelled: with the AAAA answer,
+   * at the end of the grace wait. Was: that late answer re-armed the quick
+   * lane's timer on the finished delivery, which a second later moved the
+   * long-released slot into the slow lane: one slow-lane slot gone for good,
+   * the quick lane's count below zero, and overruns counted that never
+   * happened.
+   */
+  it('a lookup that answers after the delivery was cut off changes no counter, and the lanes go back to zero', async () => {
+    orgsHold(2);
+    const lateOnce = new Set<string>();
+    _setWebhookTransport({
+      fetch: fakeFetch,
+      publicLookup: (hostname, signal) => {
+        if (!lateOnce.delete(hostname)) return lookup(hostname, signal);
+        lookups.push(hostname);
+        // Never fails: answers once its caller has given up, after the AAAA grace wait.
+        return new Promise((resolve) => {
+          signal.addEventListener(
+            'abort',
+            () => setTimeout(() => resolve(PUBLIC.map((a) => ({ ...a }))), WEBHOOK_DNS_AAAA_GRACE_MS),
+            { once: true },
+          );
+        });
+      },
+    });
+
+    // Event 0: receiver 0 answers after 2 s, so it overruns at 1 s and moves into the org's slow-lane slot.
+    behaviour = (_org, sub) => ({ answer: sub === 0 ? 2000 : 30 });
+    dispatchWebhooks(eventFor('atk', 0));
+    await advance(WEBHOOK_QUICK_MS + 10);
+    expect(_webhookQueueStats()).toMatchObject({ activeQuick: 0, activeSlow: 1 });
+
+    // Event 1, names looked up afresh: receiver 1's lookup is the one that answers late.
+    _clearWebhookDnsCache();
+    lookups.length = 0;
+    lateOnce.add('1.atk.example.com');
+    behaviour = () => ({ answer: 30 });
+    dispatchWebhooks(eventFor('atk', 1));
+    await advance(WEBHOOK_QUICK_DNS_MS + 2 * WEBHOOK_DNS_AAAA_GRACE_MS);
+    // Cut off (no slow-lane slot for the org) and queued for the slow lane; its lookup has answered since.
+    expect(lookups.filter((h) => h === '1.atk.example.com')).toHaveLength(1);
+    const sub = _webhookSubscriptionState('atk_sub_1');
+    const org = _webhookOrgState('atk').overruns;
+    expect(sub).toMatchObject({ overruns: 1, lane: 'quick' });
+    expect(org).toBe(2);
+
+    // Past the slow receiver's answer, the re-send, and well past a quick-lane second after the late answer.
+    for (let i = 0; i < 10; i++) {
+      await advance(WEBHOOK_QUICK_MS);
+      const stats = _webhookQueueStats();
+      expect(stats.activeQuick).toBeGreaterThanOrEqual(0);
+      expect(stats.activeSlow).toBeGreaterThanOrEqual(0);
+      expect(stats.activeSlow).toBeLessThanOrEqual(1);
+    }
+    // Event 0, and event 1 once, from the slow lane.
+    expect(historyOf('atk_sub_1')).toEqual([200, 200]);
+    expect(requests.filter((r) => r.sub === 1 && r.envelopeId === 'env_1')).toHaveLength(1);
+    expect(_webhookSubscriptionState('atk_sub_1')).toEqual(sub);
+    expect(_webhookOrgState('atk').overruns).toBe(org);
+    expect(_webhookQueueStats()).toMatchObject({ activeQuick: 0, activeSlow: 0, orgs: 0 });
+
+    // And the slow lane still has all its slots: four other orgs' overruns move into it at once.
+    behaviour = () => ({ answer: 2000 });
+    for (let o = 0; o < WEBHOOK_SLOW_CONCURRENCY; o++) dispatchWebhooks(eventFor(`after${o}`));
+    await advance(WEBHOOK_QUICK_MS + 10);
+    expect(_webhookQueueStats()).toMatchObject({ activeQuick: 0, activeSlow: WEBHOOK_SLOW_CONCURRENCY });
+  });
+
+  it('a stopped clock arms nothing, whatever it is told afterwards', async () => {
+    const onOverrun = vi.fn();
+    const onDeadline = vi.fn();
+    const slot = { lane: 'quick' } as Parameters<typeof _receiverClock>[0];
+    const stopped = _receiverClock(slot, true, onOverrun, onDeadline);
+    stopped.resume();
+    stopped.stop();
+    const timers = vi.getTimerCount();
+    stopped.resolved();
+    stopped.resume();
+    stopped.pause();
+    stopped.resume();
+    expect(vi.getTimerCount()).toBe(timers);
+    await advance(2 * WEBHOOK_DELIVERY_TIMEOUT_MS);
+    expect(onOverrun).not.toHaveBeenCalled();
+    expect(onDeadline).not.toHaveBeenCalled();
+
+    // The control: the same calls on a running clock do arm it.
+    const running = _receiverClock(slot, true, onOverrun, onDeadline);
+    running.resume();
+    running.resolved();
+    await advance(WEBHOOK_QUICK_MS);
+    expect(onOverrun).toHaveBeenCalledTimes(1);
+    await advance(WEBHOOK_DELIVERY_TIMEOUT_MS);
+    expect(onDeadline).toHaveBeenCalledTimes(1);
+    running.stop();
+  });
+
+  it('a released slot is never moved between lanes', () => {
+    const org = { active: { quick: 0, slow: 0 }, standing: { tag: { quick: 0, slow: 0 } } };
+    const slot = { org, lane: 'quick', startedAt: 0, charged: 0, overrun: false, released: true } as unknown as Parameters<
+      typeof _moveToSlowLane
+    >[0];
+    expect(_moveToSlowLane(slot)).toBe(false);
+    expect(org.active).toEqual({ quick: 0, slow: 0 });
+    expect(_webhookQueueStats()).toMatchObject({ activeQuick: 0, activeSlow: 0 });
+  });
+});
+
 // ─── 3. A good tenant is not punished for a slow resolver or one slow answer ──
 
 describe('SECURITY: resolver latency and a single slow answer are not held against a receiver', () => {
@@ -889,6 +1006,55 @@ describe('SECURITY: resolver latency and a single slow answer are not held again
     for (let n = 1; n <= 10; n++) expect(await timeToDeliver(eventFor('good', n))).toBeLessThanOrEqual(WEBHOOK_QUICK_MS + 30);
     expect(historyOf('good_').slice(1)).toEqual(Array.from({ length: 10 }, () => 200));
   });
+});
+
+describe('SECURITY: no org with queued work waits for ever behind orgs of better standing', () => {
+  const ATTACKER_ANSWER_MS = 900;
+  const STRUCK_SUBS = 3;
+
+  /** Org `struck` with three overruns on record (each of its receivers overran once, so all are still in the quick lane). */
+  async function struckOrg() {
+    behaviour = () => ({ answer: 1500 });
+    await timeToDeliver(eventFor('struck', 0));
+    expect(_webhookOrgState('struck').overruns).toBeGreaterThanOrEqual(WEBHOOK_STRUCK_AT);
+    for (let s = 0; s < STRUCK_SUBS; s++) expect(_webhookSubscriptionState(`struck_sub_${s}`).lane).toBe('quick');
+  }
+
+  /** `prefix0..` orgs with one overrun each, full queues and ten receivers answering inside the quick lane's second. */
+  async function attackers(prefix: string, count: number) {
+    behaviour = (org, sub) => (org.startsWith(prefix) && sub === 0 ? { answer: 1500 } : { answer: 30 });
+    for (let o = 0; o < count; o++) await timeToDeliver(eventFor(`${prefix}${o}`, 0));
+    for (let o = 0; o < count; o++) expect(_webhookOrgState(`${prefix}${o}`).overruns).toBe(1);
+    behaviour = (org) => (org.startsWith(prefix) ? { answer: ATTACKER_ANSWER_MS } : { answer: 30 });
+    for (let o = 0; o < count; o++) {
+      for (let i = 1; i < WEBHOOK_ORG_QUEUE_EVENTS; i++) dispatchWebhooks(eventFor(`${prefix}${o}`, i));
+    }
+    // Under way: every slot they may have is taken, and they have hundreds of events still to go.
+    await advance(3 * ATTACKER_ANSWER_MS);
+  }
+
+  it.each([1, 2])(
+    'with %i org(s) at a count of 1 keeping the reserved slots busy, a struck org\'s event is loaded and delivered within a bounded number of turns (was: not while they had work)',
+    async (count) => {
+      orgsHold(10, { struck: STRUCK_SUBS });
+      await struckOrg();
+      await attackers('busy', count);
+      const before = requests.length;
+
+      const took = await timeToDeliver(eventFor('struck', 1));
+      // One load and three deliveries. Each is started within `count` turns of the
+      // longest-waiting rule, which comes every other start: so at most
+      // (2 x count + 1) starts of the busy orgs each, every one ending within its answer.
+      const tasks = 1 + STRUCK_SUBS;
+      const turns = tasks * (2 * count + 1);
+      expect(requests.length - before - STRUCK_SUBS).toBeLessThanOrEqual(turns);
+      expect(took).toBeLessThanOrEqual(turns * ATTACKER_ANSWER_MS);
+      expect(historyOf('struck_').slice(-STRUCK_SUBS)).toEqual(Array.from({ length: STRUCK_SUBS }, () => 200));
+      // The busy orgs still have most of their queues: this was not just waiting for them to finish.
+      for (let o = 0; o < count; o++) expect(_webhookOrgState(`busy${o}`).held).toBeGreaterThan(WEBHOOK_ORG_QUEUE_EVENTS / 2);
+      expect(_webhookOrgState('struck').overruns).toBeGreaterThanOrEqual(WEBHOOK_STRUCK_AT);
+    },
+  );
 });
 
 // ─── 4. An org's own slow receiver, and the gated system resolver ───────
