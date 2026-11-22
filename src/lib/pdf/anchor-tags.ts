@@ -127,12 +127,19 @@ export async function scanAnchorTags(
           const markerOffset = m.index / totalLen;
           const xPdf = itemX + markerOffset * itemWidth;
 
-          // The marker's box in user space, mapped to the displayed page
-          // (top-down): its top-left there is the corner nearest the origin.
-          const [ax, ay] = viewport.convertToViewportPoint(xPdf, baselineY) as [number, number];
-          const [bx, by] = viewport.convertToViewportPoint(xPdf, baselineY + itemHeight) as [number, number];
-          const left = Math.min(ax, bx);
-          const top = Math.min(ay, by);
+          const markerWidth = (m[0]!.length / totalLen) * itemWidth;
+
+          // The marker's whole box in user space, mapped to the displayed
+          // page (top-down, after the crop box and /Rotate): the field goes
+          // at the top-left of the box as it is shown, whichever corner of
+          // the user-space box that is (on a page turned 180 or 270 degrees
+          // it is the end of the marker, not its start).
+          const corners = [
+            [xPdf, baselineY], [xPdf + markerWidth, baselineY],
+            [xPdf, baselineY + itemHeight], [xPdf + markerWidth, baselineY + itemHeight],
+          ].map(([cx, cy]) => viewport.convertToViewportPoint(cx!, cy!) as [number, number]);
+          const left = Math.min(...corners.map(([vx]) => vx));
+          const top = Math.min(...corners.map(([, vy]) => vy));
 
           const [defW, defH] = DEFAULTS_BY_TYPE[fieldType] ?? [0.20, 0.035];
 

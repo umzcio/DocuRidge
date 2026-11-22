@@ -35,10 +35,28 @@ describe('scanAnchorTags', () => {
     expect(m!.y).toBeCloseTo((400 - 310) / 300, 2);
   });
 
-  it('maps a tag through /Rotate, as the flattened copy lays the page out upright', async () => {
-    const [m] = (await scanAnchorTags(tagged('/Rotate 90'))).matches;
-    // Turned clockwise: displayed 400 wide and 600 tall; user (x, y) shows at (y, x).
-    expect(m!.x).toBeCloseTo(300 / 400, 2);
-    expect(m!.y).toBeCloseTo(100 / 600, 3);
+  // The marker's box in user space: x from 100 to 134.48 (`{{sig:1}}` in
+  // Helvetica 10 is 34.48 points wide), y from 300 to 310. Shown on the
+  // page, the field goes at that box's top-left, whichever user-space
+  // corner it is once the page is cropped and turned clockwise.
+  const [L, R, B, T] = [100, 134.48, 300, 310];
+  it.each([
+    [0, ''], [90, ''], [180, ''], [270, ''],
+    [0, '/CropBox [50 100 350 400]'], [90, '/CropBox [50 100 350 400]'],
+    [180, '/CropBox [50 100 350 400]'], [270, '/CropBox [50 100 350 400]'],
+  ])('puts the field at the top-left of the marker as shown, at /Rotate %i %s', async (rotate, crop) => {
+    const [x0, y0, x1, y1] = crop ? [50, 100, 350, 400] : [0, 0, 600, 400];
+    const [m] = (await scanAnchorTags(tagged(`${crop} /Rotate ${rotate}`))).matches;
+    const shownW = rotate % 180 ? y1 - y0 : x1 - x0;
+    const shownH = rotate % 180 ? x1 - x0 : y1 - y0;
+    const expected: Record<number, [number, number]> = {
+      0: [L - x0, y1 - T],
+      90: [B - y0, L - x0],
+      180: [x1 - R, B - y0],
+      270: [y1 - T, x1 - R],
+    };
+    const [ex, ey] = expected[rotate]!;
+    expect(Math.abs(m!.x * shownW - ex)).toBeLessThan(1);
+    expect(Math.abs(m!.y * shownH - ey)).toBeLessThan(1);
   });
 });
