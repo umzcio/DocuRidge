@@ -714,10 +714,6 @@ nginx still reads and spools up to its limit before the app can refuse, so:
    with its body unread (nginx's send stalls meanwhile) and then run for up
    to 120 s, and with the 60s/120s inherited from the main location nginx
    would answer 504 first. Raise them with `BUILDER_SAVE_TIMEOUT_MS`.
-   If the proxy keeps nginx's 60s `proxy_send_timeout` on those paths
-   (this section's per-route blocks are optional), set
-   `BODY_QUEUE_WAIT_MS=50000` instead, so a queued upload gets the app's
-   503 with Retry-After rather than nginx's 504.
    Page loads are deliberately not counted: a signing page fetches up to 25
    documents at once, over HTTP/2 nginx counts each as a connection, and
    several signers may share one office address. A signer posts only a
