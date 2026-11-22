@@ -133,6 +133,9 @@ export interface AppendedEnvelopeEvent {
  *    fence (`raiseSealFence`) refuses the append with `EnvelopeSealFencedError`;
  *    `commitWithEnvelopeEvents` then waits for the fence to lift, holding no
  *    connection, and runs the transaction again.
+ *  - Still under the lock, a signing or skip of a recipient the chain
+ *    already records as signed or skipped, and a second `envelope.sent`, are
+ *    refused (`refuseRepeatedEvent`): throws, nothing written.
  *  - Reads the chain head by `seq`, for prevHash and the chain's length.
  *  - Still under the lock, `admitEnvelopeEvent` (chain-budget.ts) decides
  *    whether the chain takes the event, by its type's entry in
@@ -180,6 +183,7 @@ export async function appendEnvelopeEvent(
   const orgKey = signer.key;
 
   await lockChainForAppend(tx, storable.envelopeId, ownSealFence);
+  await refuseRepeatedEvent(tx, storable);
 
   const prior = await tx.auditEvent.findFirst({
     where: { envelopeId: storable.envelopeId },
@@ -198,6 +202,46 @@ export async function appendEnvelopeEvent(
   await tx.auditEvent.create({ data: eventRowData(event) });
 
   return { type: args.type, envelopeId: args.envelopeId, orgId: envelope.orgId, data: args.data };
+}
+
+/**
+ * Events the chain holds at most once per recipient row, and between them:
+ * a recipient signs or is skipped once, and the one event that says so is
+ * what the seal holds the row to (binding.ts). The row's `signingStatus`
+ * decides whether the application tries to record one, but that is an
+ * ordinary column: set back to NOT_SIGNED, it would have the application
+ * record a second commitment, over rows changed since the first.
+ */
+const ONCE_PER_RECIPIENT: readonly string[] = ['recipient.signed', 'recipient.skipped_by_condition'];
+
+/** The chain already holds the one event of this kind it may hold: nothing was recorded. */
+export class EnvelopeEventRepeatedError extends Error {
+  constructor(readonly envelopeId: string, readonly type: string, readonly recipientId: string | null) {
+    super(
+      type === 'envelope.sent'
+        ? 'This document was already sent for signature, so nothing was recorded.'
+        : "This document's audit trail already records this recipient as signed or skipped, so nothing was recorded.",
+    );
+    this.name = 'EnvelopeEventRepeatedError';
+  }
+}
+
+/**
+ * With the chain lock held: refuse a signing or skip of a recipient the
+ * chain already records as signed or skipped, and a second `envelope.sent`.
+ * Thrown, so the caller's transaction fails with nothing of it written.
+ */
+async function refuseRepeatedEvent(tx: Prisma.TransactionClient, args: RecordEnvelopeEventArgs): Promise<void> {
+  const onceForRecipient = ONCE_PER_RECIPIENT.includes(args.type);
+  if (!onceForRecipient && args.type !== 'envelope.sent') return;
+  const recipientId = args.actorRecipientId ?? null;
+  const earlier = await tx.auditEvent.findFirst({
+    where: onceForRecipient
+      ? { envelopeId: args.envelopeId, type: { in: [...ONCE_PER_RECIPIENT] }, actorRecipientId: recipientId }
+      : { envelopeId: args.envelopeId, type: 'envelope.sent' },
+    select: { seq: true },
+  });
+  if (earlier) throw new EnvelopeEventRepeatedError(args.envelopeId, args.type, recipientId);
 }
 
 /**

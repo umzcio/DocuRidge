@@ -304,6 +304,55 @@ describe('SECURITY: the seal is held to what the chain recorded at signing', () 
   });
 });
 
+describe('SECURITY: a second commitment for one recipient, or a second send, is refused, never read as replacing the first', () => {
+  /** `events` with one more event after them, signed with the org key as the application would append it. */
+  const plus = async (events: PreparedEnvelopeEvent[], event: Omit<RecordEnvelopeEventArgs, 'envelopeId'>) => [
+    ...events,
+    await prepareEnvelopeEvent({ key: state.key, prior: events.at(-1)!, createdAt: SIGNED_AT, event: { envelopeId: 'env1', ...event } }),
+  ];
+
+  // What the attack records: the rows changed and set back to NOT_SIGNED,
+  // then signed (or skipped) again through the application, whose second
+  // event commits to the changed rows. Each row now matches that event.
+  it.each([
+    ['a second recipient.signed over a changed amount', async (env: Envelope, events: PreparedEnvelopeEvent[]) => {
+      fieldOf(env, 'amount').value = 'USD 9,000,000';
+      return plus(events, { type: 'recipient.signed', actorRecipientId: 'r1', data: { hasTypedSignature: true, bound: boundOf(env, 'r1') } });
+    }],
+    ['a second recipient.skipped_by_condition over a changed name', async (env: Envelope, events: PreparedEnvelopeEvent[]) => {
+      recipient(env, 'r2').name = 'Mallory';
+      return plus(events, { type: 'recipient.skipped_by_condition', actorRecipientId: 'r2', data: { sourceFieldId: 'amount', bound: boundOf(env, 'r2') } });
+    }],
+    ['a skip recorded after a signing of the same recipient', async (env: Envelope, events: PreparedEnvelopeEvent[]) => {
+      Object.assign(recipient(env, 'r1'), { signingStatus: 'SKIPPED', signedAt: null });
+      return plus(events, { type: 'recipient.skipped_by_condition', actorRecipientId: 'r1', data: { sourceFieldId: 'amount', bound: boundOf(env, 'r1') } });
+    }],
+    ['a second envelope.sent', async (env: Envelope, events: PreparedEnvelopeEvent[]) => {
+      const documents = env.items.map((item) => ({ itemId: item.id, canonicalSha256: state.rows.get(item.documentFileId)!.canonicalSha256 }));
+      return plus(events, { type: 'envelope.sent', actorUserId: 'u1', data: { routingMode: 'SEQUENTIAL', recipientCount: 2, documents, ...sentBinding(env) } });
+    }],
+  ])('signs nothing for %s, and the verifier refuses such a chain', async (_what, attack) => {
+    const env = rows();
+    env.auditEvents = await attack(env, await chain(env));
+    state.envelope = env;
+
+    const err = await buildSealedEnvelope({ envelopeId: 'env1', completion }).catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(SealBindingError);
+    expect((err as SealBindingError).subject).toBe('chain');
+    expect(state.manifestsSigned).toBe(0);
+    expect(JSON.stringify((err as SealBindingError).detail)).not.toMatch(/9,000,000|Mallory/);
+  });
+
+  it('control: one signing and one skip per recipient, and one send, seal', async () => {
+    const env = rows();
+    env.auditEvents = await chain(env);
+    state.envelope = env;
+    await expect(buildSealedEnvelope({ envelopeId: 'env1', completion })).resolves.toBeDefined();
+    expect(state.manifestsSigned).toBe(1);
+  });
+});
+
 describe('SECURITY: rows no signing covers are held to the layout the chain last recorded', () => {
   /** The text the sealed pages draw (pdf-lib writes it as hex strings). */
   async function drawnText(bytes: Uint8Array): Promise<string> {

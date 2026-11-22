@@ -413,7 +413,7 @@ import { PdfWorkerError } from '../pdf-worker/errors';
 import { VOID_REASON_MAX } from './void-reason';
 import { AttachmentValidationError } from '../storage';
 import { dispatchWebhooks } from '../webhooks/dispatch';
-import { MAX_SEAL_FENCE_MS, SEAL_FENCE_WAIT_MS, commitWithEnvelopeEvents, prepareEnvelopeEvent, recordEnvelopeEvent } from '../audit/envelope';
+import { EnvelopeEventRepeatedError, MAX_SEAL_FENCE_MS, SEAL_FENCE_WAIT_MS, commitWithEnvelopeEvents, prepareEnvelopeEvent, recordEnvelopeEvent } from '../audit/envelope';
 import { CHAIN_APPEND_MAX, MAILS_RESERVED_PER_RECIPIENT, getChainSealMax } from '../audit/chain-budget';
 import { USER_AGENT_MAX_LENGTH } from '../util';
 import { envelopeLayout, readEnvelopeLayout, readSigningBinding, stampedField, storedValueDigest, titleDigest } from '../audit/binding';
@@ -2541,6 +2541,61 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
       });
       expect(lastLayout('envelope.corrected')).toEqual(layoutNow());
       await completeRecipientSigning(submit());
+      expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+    });
+  });
+
+  describe('a row set back to NOT_SIGNED after its signing or skip was recorded', () => {
+    it('cannot be signed again through its still-pinned link: refused, nothing written', async () => {
+      await completeRecipientSigning(submit());
+      expect(db.state.envelope.status).toBe('COMPLETED');
+      // As someone who can write the rows could: alter what was signed, set
+      // the flag back, and reopen the completed envelope (its status back,
+      // its sealed_document row gone).
+      db.state.fields.find((f) => f.id === 'amount')!.value = 'USD 9,000,000';
+      row().signingStatus = 'NOT_SIGNED';
+      db.state.envelope.status = 'IN_PROGRESS';
+      db.state.sealed = null;
+      const audit = db.state.audit.length;
+      const signatures = db.state.signatures.length;
+
+      const err = await completeRecipientSigning({ ...submit(), fieldValues: { amount: 'USD 9,000,000', choice: 'no' } }).catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(EnvelopeEventRepeatedError);
+      expect(db.state.audit).toHaveLength(audit);
+      expect(db.state.audit.filter((e) => e.type === 'recipient.signed')).toHaveLength(1);
+      expect(db.state.signatures).toHaveLength(signatures);
+      expect(row().signingStatus).toBe('NOT_SIGNED');
+      // And the seal is still held to the one signing the chain records.
+      expect(() => assertRecipientsMatchChain(sealSource())).toThrow(SealBindingError);
+    });
+
+    it('cannot be skipped again when routing re-evaluates its condition: refused, nothing written, routing stops', async () => {
+      // A third signer, so the envelope stays open after Alice.
+      db.state.recipients.set('r3', {
+        id: 'r3', envelopeId: 'env1', email: 'carl@example.com', name: 'Carl', recipientRole: 'SIGNER',
+        signingStatus: 'NOT_SIGNED', signingOrder: 3, tokenJti: 'carl-jti', consentGivenAt: null, sendStatus: 'SENT',
+      } as unknown as RecipientRow);
+      await completeRecipientSigning(submit());
+      expect(db.state.recipients.get('r2')).toMatchObject({ signingStatus: 'SKIPPED' });
+      (db.state.recipients.get('r2') as RecipientRow).name = 'Mallory';
+      (db.state.recipients.get('r2') as RecipientRow).signingStatus = 'NOT_SIGNED';
+      const skips = () => db.state.audit.filter((e) => e.type === 'recipient.skipped_by_condition');
+
+      // Carl's signing commits, then routing meets Bob's condition again.
+      const result = await completeRecipientSigning({ ...submit(), recipientId: 'r3', jti: 'carl-jti', fieldValues: {} });
+
+      expect(result).toEqual({ envelopeStatus: 'IN_PROGRESS' });
+      expect(db.state.recipients.get('r3')).toMatchObject({ signingStatus: 'SIGNED' });
+      expect(skips()).toHaveLength(1);
+      expect(db.state.recipients.get('r2')).toMatchObject({ signingStatus: 'NOT_SIGNED' });
+      expect(db.state.envelope.status).toBe('IN_PROGRESS');
+    });
+
+    it('control: each recipient signs or is skipped once, as before', async () => {
+      await completeRecipientSigning(submit());
+      expect(db.state.audit.filter((e) => e.type === 'recipient.signed')).toHaveLength(1);
+      expect(db.state.audit.filter((e) => e.type === 'recipient.skipped_by_condition')).toHaveLength(1);
       expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
     });
   });

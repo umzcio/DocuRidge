@@ -454,6 +454,10 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
  * events are what was signed when things happened. Where an event commits to
  * what a summary says (audit/binding.ts), the two must agree:
  *
+ *  - the chain signs or skips each recipient once and sends once: a second
+ *    commitment for one recipient (`recipient_binding`) or a second
+ *    `envelope.sent` (`envelope_binding`) fails, where one of them commits
+ *    to something or the envelope was sent with `binding`;
  *  - a recipient whose `recipient.signed` carries a binding must be listed,
  *    as SIGNED, with the name and email the binding's digest was taken over
  *    and the `signedAt` it records; likewise a skipped one, as SKIPPED;
@@ -474,6 +478,18 @@ function checkManifestAgainstChain(manifest: Manifest, result: VerifyResult): vo
   const unsupported = (what: string): never =>
     fail(`${what} carries a binding this verifier cannot read; upgrade the verifier.`, 'binding_version');
   if (chain.sent?.unreadable) return unsupported('envelope.sent');
+  // One commitment per recipient's signing or skip, and one send: with two,
+  // the summaries could be held to whichever suits, so neither is.
+  for (const repeated of chain.repeated) {
+    if (repeated.event === 'envelope.sent') {
+      fail('The audit chain records envelope.sent more than once; an envelope is sent once.', 'envelope_binding');
+    } else {
+      fail(
+        `The audit chain records recipient ${printable(repeated.recipientId)} as signed or skipped more than once; a recipient signs or is skipped once.`,
+        'recipient_binding',
+      );
+    }
+  }
   const listed = new Map<string, Manifest['recipients'][number]>();
   for (const r of Array.isArray(manifest.recipients) ? manifest.recipients : []) {
     if (r && typeof r.id === 'string') listed.set(r.id, r);
@@ -495,7 +511,8 @@ function checkManifestAgainstChain(manifest: Manifest, result: VerifyResult): vo
     if (status === 'SIGNED' && r.signedAt !== bound.signedAt) return mismatch('the signing time is not the one recorded');
     compared += 1;
   };
-  // A recipient signs or is skipped once; the later of the two events, if both exist, is their outcome.
+  // A recipient signs or is skipped once (a second commitment failed above);
+  // in a chain from before bindings, where both may stand, the signing is their outcome.
   for (const [id, bound] of chain.signed) compare(id, bound, 'SIGNED');
   for (const [id, bound] of chain.skipped) if (!chain.signed.has(id)) compare(id, bound, 'SKIPPED');
   if (compared > 0) result.checks.push(`${compared} recipient(s) match the signed events that recorded them`);

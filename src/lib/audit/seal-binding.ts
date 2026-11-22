@@ -27,7 +27,10 @@ import {
  *  - likewise a SKIPPED recipient and its `recipient.skipped_by_condition`;
  *  - every recipient the chain records a signing of is still there as
  *    SIGNED, and every one it records a skip of as SKIPPED;
- *  - each item's canonical copy, in order, is the one `envelope.sent` lists.
+ *  - each item's canonical copy, in order, is the one `envelope.sent` lists;
+ *  - the chain commits once to each recipient's signing or skip, and once
+ *    to the send: a second one is refused, not read as replacing the first
+ *    (`ChainBindings.repeated`; the append refuses to record one too).
  * On an envelope whose `envelope.sent` carries `binding` (sent since
  * bindings), also everything else the seal draws:
  *  - a SIGNED or SKIPPED recipient whose event carries no binding is
@@ -80,6 +83,14 @@ export interface BindingSource {
 function readChain(env: BindingSource): ChainBindings {
   const chain = chainBindings(env.auditEvents);
   if (chain.sent?.unreadable) throw new SealBindingError('chain', { event: 'envelope.sent', why: 'unreadable binding' });
+  // A second signing or skip of one recipient, or a second send: which of
+  // the two commitments would the rows be held to? Neither is believed.
+  const repeated = chain.repeated[0];
+  if (repeated) {
+    throw new SealBindingError('chain', repeated.event === 'envelope.sent'
+      ? { event: 'envelope.sent', why: 'recorded more than once' }
+      : { recipientId: repeated.recipientId, why: 'signed or skipped more than once' });
+  }
   return chain;
 }
 

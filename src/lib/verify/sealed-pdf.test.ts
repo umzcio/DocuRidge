@@ -928,6 +928,56 @@ describe('verifySealedPdf — the manifest\'s recipients and documents against t
     }
   });
 
+  it('SECURITY: fails with recipient_binding when the chain signs or skips one recipient twice, whichever event the manifest agrees with', async () => {
+    // As the application would record it once a row set back to NOT_SIGNED
+    // is signed again: a second, genuine event over other rows. The
+    // manifest matches the later one, as a seal of the changed rows would.
+    const renamed = { ...alice, name: 'Mallory', signedAt: T(9) };
+    const twice = (type: string, recipientId: string, data: Record<string, unknown>) => manifestChain(key, [
+      { type: 'envelope.sent', createdAt: T(1), userId: 'u1', data: {
+        routingMode: 'PARALLEL', recipientCount: 3, documents: [{ itemId: 'item1', canonicalSha256: CANONICAL }], binding: 1,
+        layout: layoutOf([alice, bob, cc]), title: titleDigest('Test'),
+      } },
+      { type: 'recipient.signed', createdAt: T(2), recipientId: 'r1', data: { bound: bound(alice) } },
+      { type: 'recipient.skipped_by_condition', createdAt: T(3), recipientId: 'r2', data: { bound: bound(bob) } },
+      { type, createdAt: T(9), recipientId, data },
+    ]);
+    for (const [events, recipients] of [
+      [await twice('recipient.signed', 'r1', { bound: bound(renamed) }), [renamed, bob, cc]],
+      [await twice('recipient.signed', 'r1', { bound: bound(alice) }), [alice, bob, cc]],
+      [await twice('recipient.skipped_by_condition', 'r1', { bound: bound({ ...alice, signedAt: null }) }), [alice, bob, cc]],
+      [await twice('recipient.skipped_by_condition', 'r2', { bound: bound(bob) }), [alice, bob, cc]],
+    ] as const) {
+      const result = await verify({ events, recipients: [...recipients] });
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe('recipient_binding');
+      expect(result.reason).toMatch(/more than once/);
+    }
+  });
+
+  it('SECURITY: fails with envelope_binding when the chain records envelope.sent twice', async () => {
+    const events = await manifestChain(key, [
+      { type: 'envelope.sent', createdAt: T(1), userId: 'u1', data: {
+        routingMode: 'PARALLEL', recipientCount: 3, documents: [{ itemId: 'item1', canonicalSha256: 'e'.repeat(64) }], binding: 1,
+        layout: layoutOf([alice, bob, cc]), title: titleDigest('Other title'),
+      } },
+      ...(await boundChain()).slice(1).map((e) => ({ type: e.type, createdAt: e.createdAt, recipientId: e.actor.recipientId, userId: e.actor.userId, data: e.data })),
+    ]);
+    expect(events.filter((e) => e.type === 'envelope.sent')).toHaveLength(2);
+    expect(await verify({ events })).toMatchObject({ ok: false, code: 'envelope_binding' });
+  });
+
+  it('REGRESSION: a chain from before bindings that records one recipient twice committed to nothing, and verifies as before', async () => {
+    const events = await manifestChain(key, [
+      { type: 'envelope.sent', createdAt: T(1), userId: 'u1', timeSigned: false, data: { routingMode: 'PARALLEL', recipientCount: 1 } },
+      { type: 'recipient.signed', createdAt: T(2), recipientId: 'r1', timeSigned: false, data: { hasTypedSignature: true } },
+      { type: 'recipient.signed', createdAt: T(3), recipientId: 'r1', timeSigned: false, data: { hasTypedSignature: true } },
+    ]);
+    const result = await verify({ events, recipients: [alice] });
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+  });
+
   it('a chain that mixes an unbound signing and a bound one: only the bound one is compared', async () => {
     const events = await manifestChain(key, [
       { type: 'envelope.sent', createdAt: T(1), userId: 'u1', timeSigned: false, data: { routingMode: 'PARALLEL', recipientCount: 2 } },

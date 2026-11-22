@@ -3,6 +3,7 @@ import { prisma } from '../prisma';
 import { authorize, type AuthnContext } from '../authz/can';
 import { mintSigningToken, verifySigningToken, type MintedSigningToken } from '../signing/token';
 import {
+  EnvelopeEventRepeatedError,
   commitWithEnvelopeEvents,
   lowerSealFence,
   publishEnvelopeEvents,
@@ -1785,6 +1786,10 @@ export async function completeRecipientSigning(args: {
     // What the seal will stamp for this recipient, as this transaction
     // stored it: the events below commit to it, so a row changed afterwards
     // no longer matches the chain and the seal refuses (audit/seal-binding.ts).
+    // The claim above trusts `signingStatus`, an ordinary column; the append
+    // of `recipient.signed` refuses a recipient the chain already records as
+    // signed or skipped (`EnvelopeEventRepeatedError`), so a row set back to
+    // NOT_SIGNED cannot have a second commitment recorded over changed rows.
     const binding = await recipientBindingInTx(tx, recipient.id);
 
     for (const f of fields) {
@@ -1884,27 +1889,39 @@ async function advanceOrComplete(
     });
   }
   for (const s of skipsThisAdvance) {
-    await commitWithEnvelopeEvents(env.id, async (tx, record) => {
-      // Only a still-pending recipient is skipped; one who signed or declined
-      // meanwhile keeps that outcome.
-      const { count } = await tx.recipient.updateMany({
-        where: { id: s.id, envelopeId: env.id, signingStatus: 'NOT_SIGNED' },
-        data: { signingStatus: 'SKIPPED' },
+    try {
+      await commitWithEnvelopeEvents(env.id, async (tx, record) => {
+        // Only a still-pending recipient is skipped; one who signed or declined
+        // meanwhile keeps that outcome.
+        const { count } = await tx.recipient.updateMany({
+          where: { id: s.id, envelopeId: env.id, signingStatus: 'NOT_SIGNED' },
+          data: { signingStatus: 'SKIPPED' },
+        });
+        if (count === 0) return;
+        await record({
+          envelopeId: env.id,
+          type: 'recipient.skipped_by_condition',
+          actorRecipientId: s.id,
+          data: {
+            sourceFieldId: s.sourceFieldId,
+            expected: s.equals,
+            actual: s.actual,
+            // The seal still draws a skipped recipient's fields (their name, a note, a stamp).
+            bound: (await recipientBindingInTx(tx, s.id)).bound,
+          },
+        });
       });
-      if (count === 0) return;
-      await record({
-        envelopeId: env.id,
-        type: 'recipient.skipped_by_condition',
-        actorRecipientId: s.id,
-        data: {
-          sourceFieldId: s.sourceFieldId,
-          expected: s.equals,
-          actual: s.actual,
-          // The seal still draws a skipped recipient's fields (their name, a note, a stamp).
-          bound: (await recipientBindingInTx(tx, s.id)).bound,
-        },
-      });
-    });
+    } catch (err) {
+      // The chain already records this recipient as signed or skipped, yet
+      // the row says NOT_SIGNED: the row was set back outside the app. The
+      // skip was refused with nothing written; route nothing further on rows
+      // that disagree with the chain (the seal would refuse them too). The
+      // signing that led here has committed, so its signer is not told of a
+      // failure that is not theirs.
+      if (!(err instanceof EnvelopeEventRepeatedError)) throw err;
+      log.error({ envelopeId: env.id, recipientId: s.id }, 'skip refused: the chain already records this recipient as signed or skipped');
+      return { envelopeStatus: 'IN_PROGRESS' };
+    }
   }
   // Re-fetch the latest actionable-recipient slice after marking skips.
   const signers = (await prisma.recipient.findMany({
