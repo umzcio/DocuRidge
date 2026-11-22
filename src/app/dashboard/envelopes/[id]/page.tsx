@@ -6,6 +6,8 @@ import { prisma } from '@/lib/prisma';
 import { getEnvelopeForOwner } from '@/lib/envelopes/service';
 import { expireEnvelope } from '@/lib/envelopes/lifecycle';
 import { Banner } from '@/components/ui/banner';
+import { SlowPatternWarnings } from '@/components/dashboard/slow-pattern-warnings';
+import { storedPatternWarnings } from '@/lib/envelopes/pattern-warnings';
 import { VoidEnvelopeButton } from './void-button';
 import { CorrectButton } from './correct-button';
 import { CertificateButton } from './certificate-button';
@@ -48,6 +50,14 @@ export default async function EnvelopeDetailPage({
     && !!loaded.expiresAt && loaded.expiresAt.getTime() <= Date.now();
   if (awaitingPastDeadline) await expireEnvelope(loaded.id);
   const env = awaitingPastDeadline ? (await getEnvelopeForOwner(ctx, id)) ?? loaded : loaded;
+
+  // While it can still be signed or sent: the fields whose stored format
+  // rule is slow to check, for the sender to act on. This is where the
+  // builder, a clone and a template all bring the sender after sending.
+  const slowPatternWarnings =
+    env.status === 'DRAFT' || env.status === 'SENT' || env.status === 'IN_PROGRESS'
+      ? await storedPatternWarnings({ envelopeId: env.id, orgId: env.orgId, context: env.status === 'DRAFT' ? 'draft' : 'sent' })
+      : [];
 
   const [auditEvents, sealed, createdBy, allFolders, comments] = await Promise.all([
     prisma.auditEvent.findMany({
@@ -224,6 +234,8 @@ export default async function EnvelopeDetailPage({
           )}
         </div>
       </div>
+
+      <SlowPatternWarnings warnings={slowPatternWarnings} className="mt-3" />
 
       {resent && (env.status === 'SENT' || env.status === 'IN_PROGRESS') && (
         <Banner tone={resent.undelivered.length > 0 ? 'error' : 'info'} role="status" className="mt-3">

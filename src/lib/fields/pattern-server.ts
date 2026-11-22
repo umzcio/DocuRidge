@@ -90,7 +90,7 @@
  */
 
 import { Worker } from 'node:worker_threads';
-import { MAX_PATTERNED_VALUE_LENGTH, slowStoredPatternWarning } from './pattern';
+import { MAX_PATTERNED_VALUE_LENGTH, slowStoredPatternWarning, type SlowPatternContext } from './pattern';
 import { PROBE_TAILS, probeUnitsFor } from './pattern-probe';
 
 /** Longest one pattern may run against one value (CPU time where reported). */
@@ -837,15 +837,15 @@ export async function checkFieldPatternSpeeds(
 }
 
 /**
- * For patterns already stored on fields (a template's, a clone's) at the
- * moment they are sent: one sentence for the sender for each field whose
+ * For patterns already stored on fields (a template's, a clone's), when
+ * they are sent or shown to the sender: one sentence for each field whose
  * pattern is timed as slow, naming the field by `where`. Nothing is refused:
  * signing still runs such a pattern on each value, under the short limit.
  * Never throws; a pattern that cannot be timed now yields no warning.
  */
 export async function slowStoredPatternWarnings(
   fields: ReadonlyArray<{ where: string; pattern: string }>,
-  opts: { sender?: string; queueMs?: number; wallMs?: number } = {},
+  opts: { sender?: string; queueMs?: number; wallMs?: number; context?: SlowPatternContext } = {},
 ): Promise<string[]> {
   if (fields.length === 0) return [];
   let speeds: Map<string, FieldPatternSpeed>;
@@ -854,7 +854,9 @@ export async function slowStoredPatternWarnings(
   } catch {
     return [];
   }
-  return fields.filter((f) => speeds.get(f.pattern)?.slow).map((f) => slowStoredPatternWarning(f.where, f.pattern));
+  return fields
+    .filter((f) => speeds.get(f.pattern)?.slow)
+    .map((f) => slowStoredPatternWarning(f.where, f.pattern, opts.context));
 }
 
 /**

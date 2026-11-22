@@ -43,12 +43,22 @@ export function slowPatternMessage(pattern: string): string {
   return `The validation pattern ${pattern} takes too long to check on a long value: it has several repeats that can match the same text. Bound them (for example \\d{1,4} in place of \\d+), or make what stands between them required.`;
 }
 
+/** Where a sender is reading a slow-pattern warning, which decides what they can do about it. */
+export type SlowPatternContext = 'sent' | 'draft' | 'template';
+
+const SLOW_PATTERN_FIX: Record<SlowPatternContext, string> = {
+  sent: "A sent envelope's fields cannot be changed: to fix it, void this envelope and send it again with the rule's repeats bounded, for example \\d{1,4} in place of \\d+.",
+  draft: "To fix it before sending, bound the rule's repeats, for example \\d{1,4} in place of \\d+.",
+  template: "To fix it, bound the rule's repeats in the template, for example \\d{1,4} in place of \\d+. Envelopes already sent from it cannot be changed: void them and send again.",
+};
+
 /**
  * What a sender is told when a pattern already stored on a field (a
- * template's, a clone's) is timed as slow. `where` names the field.
+ * template's, a clone's) is timed as slow. `where` names the field, its page
+ * and its document.
  */
-export function slowStoredPatternWarning(where: string, pattern: string): string {
-  return `The validation pattern on ${where} (${pattern}) can take too long to check: a value it takes too long on is refused at signing. To correct it, bound its repeats (for example \\d{1,4} in place of \\d+) in the template or a new envelope; a sent envelope's fields cannot be changed, so void it and send again.`;
+export function slowStoredPatternWarning(where: string, pattern: string, context: SlowPatternContext = 'sent'): string {
+  return `The format rule on ${where} (${pattern}) can take too long to check, so a signer who enters a long value there may be refused. ${SLOW_PATTERN_FIX[context]}`;
 }
 
 export type FieldPatternCheck = { ok: true } | { ok: false; reason: string };

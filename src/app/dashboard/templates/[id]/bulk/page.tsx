@@ -3,6 +3,8 @@ import { notFound, redirect } from 'next/navigation';
 import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { BulkLauncherForm } from './launcher';
+import { SlowPatternWarnings } from '@/components/dashboard/slow-pattern-warnings';
+import { storedPatternWarnings } from '@/lib/envelopes/pattern-warnings';
 
 export const dynamic = 'force-dynamic';
 
@@ -19,6 +21,9 @@ export default async function BulkSendLauncherPage({
     include: { recipients: { orderBy: { signingOrder: 'asc' } } },
   });
   if (!tpl) notFound();
+  // Every row sends the same template, so its slow format rules are the
+  // same for every envelope of the job: said once, here, not once a row.
+  const slowPatternWarnings = await storedPatternWarnings({ envelopeId: tpl.id, orgId: session.orgId, context: 'template' });
   const signers = tpl.recipients.filter(
     (r) => r.recipientRole === 'SIGNER' || r.recipientRole === 'WITNESS' || r.recipientRole === 'IN_PERSON_SIGNER',
   );
@@ -59,6 +64,8 @@ Tom Robinson,tom@example.com`}</pre>
               Allowlist gating still applies — non-allowlisted addresses are recorded as Skipped.
             </p>
           </div>
+
+          <SlowPatternWarnings warnings={slowPatternWarnings} className="mt-6" />
 
           <BulkLauncherForm templateId={tpl.id} />
         </>

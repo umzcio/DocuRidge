@@ -117,6 +117,14 @@ export async function GET(req: NextRequest) {
  * body only supplies the template id, an optional title override, and the
  * recipient list. Sending reuses the exact same machinery as the dashboard
  * (instantiateTemplate + sendEnvelope) — no parallel send path.
+ *
+ * Answers 201 with `{ envelopeId, status, warnings }`. `warnings` is an array
+ * of sentences, empty in the ordinary case: one for each field of the
+ * template whose format rule (a regular expression) can take too long to
+ * check, naming the field, its page and its document. The envelope has been
+ * sent all the same; a signer who enters a long value in such a field may be
+ * refused, and the fix is to bound the rule in the template (`\d{1,4}` in
+ * place of `\d+`), void this envelope and send again.
  */
 export async function POST(req: NextRequest) {
   const guard = await guardApiRequest(req, 'write');
@@ -172,10 +180,10 @@ export async function POST(req: NextRequest) {
     if (input.title) {
       await prisma.envelope.update({ where: { id: envelopeId }, data: { title: input.title } });
     }
-    await sendEnvelope({ ctx, envelopeId });
+    const sent = await sendEnvelope({ ctx, envelopeId });
     const env = await prisma.envelope.findUnique({ where: { id: envelopeId }, select: { status: true } });
     log.info({ envelopeId, templateId: template.id, tokenId: guard.auth.token.id }, 'envelope created via API');
-    return NextResponse.json({ envelopeId, status: env?.status ?? 'SENT' }, { status: 201 });
+    return NextResponse.json({ envelopeId, status: env?.status ?? 'SENT', warnings: sent?.warnings ?? [] }, { status: 201 });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to create envelope.';
     log.error({ err: message, templateId: template.id }, 'API envelope creation failed');

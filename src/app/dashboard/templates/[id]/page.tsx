@@ -4,6 +4,8 @@ import { getSession } from '@/lib/auth/session';
 import { getTemplate } from '@/lib/templates/service';
 import { logoutAction } from '@/app/(auth)/logout/actions';
 import { InstantiateForm } from './form';
+import { SlowPatternWarnings } from '@/components/dashboard/slow-pattern-warnings';
+import { storedPatternWarnings } from '@/lib/envelopes/pattern-warnings';
 import { PublicFormPanel } from './public-form/panel';
 import { prisma } from '@/lib/prisma';
 import { getEnv } from '@/lib/env';
@@ -22,6 +24,8 @@ export default async function TemplateDetailPage({
   const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
   const tpl = await getTemplate(ctx, id);
   if (!tpl) notFound();
+  // Where a slow format rule can be fixed for every envelope sent from here on.
+  const slowPatternWarnings = await storedPatternWarnings({ envelopeId: tpl.id, orgId: session.orgId, context: 'template' });
 
   return (
     <div className="mx-auto max-w-2xl px-4 py-8">
@@ -39,6 +43,8 @@ export default async function TemplateDetailPage({
         Template · {tpl.items.length} document{tpl.items.length === 1 ? '' : 's'} ·{' '}
         {tpl.recipients.length} role{tpl.recipients.length === 1 ? '' : 's'} · routing: {tpl.routingMode.toLowerCase()}
       </p>
+
+      <SlowPatternWarnings warnings={slowPatternWarnings} className="mt-4" />
 
       <div className="mt-6 rounded-lg border border-border bg-card p-6 shadow-sm">
         <h2 className="text-base font-semibold mb-3">Documents</h2>

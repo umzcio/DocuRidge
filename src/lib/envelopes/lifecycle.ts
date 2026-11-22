@@ -69,6 +69,7 @@ import {
   patternedValueTooLongMessage,
 } from '../fields/pattern';
 import { evaluateFieldPatterns, slowStoredPatternWarnings, type FieldPatternJob } from '../fields/pattern-server';
+import { fieldPlace } from './pattern-warnings';
 import { UNSUPPORTED_TEXT_MESSAGE, isSingleLineText, toDrawableText } from '../storable-text';
 import { VOID_REASON_MAX, VOID_REASON_TOO_LONG_MESSAGE } from './void-reason';
 import { AttachmentValidationError, getAttachmentUploadCap, removeAttachmentFile } from '../storage';
@@ -233,10 +234,9 @@ export async function sendEnvelope(args: {
     env.fields.flatMap((f) => {
       const pattern = fieldMetaPattern(f.meta);
       if (pattern === undefined) return [];
-      const title = itemPages.get(f.envelopeItemId)?.title ?? 'the document';
-      return [{ where: `the ${f.type} field on page ${f.page} of "${title}"`, pattern }];
+      return [{ where: fieldPlace(f.type, f.page, itemPages.get(f.envelopeItemId)?.title), pattern }];
     }),
-    { sender: env.orgId },
+    { sender: env.orgId, context: 'sent' },
   );
   if (warnings.length > 0) {
     log.warn({ envelopeId: env.id, fields: warnings.length }, 'envelope sent with field patterns timed as slow');

@@ -45,7 +45,15 @@ describe('POST /api/v1/envelopes', () => {
   it('creates and sends', async () => {
     const res = await create();
     expect(res.status).toBe(201);
-    expect(await res.json()).toEqual({ envelopeId: 'env1', status: 'IN_PROGRESS' });
+    expect(await res.json()).toEqual({ envelopeId: 'env1', status: 'IN_PROGRESS', warnings: [] });
+  });
+
+  it("passes on what sending says about the template's slow format rules, having sent", async () => {
+    const warning = 'The format rule on the PHONE field on page 2 of "Lease" (^\\d+[ -]?\\d+$) can take too long to check, so a signer who enters a long value there may be refused. A sent envelope\'s fields cannot be changed: to fix it, void this envelope and send it again with the rule\'s repeats bounded, for example \\d{1,4} in place of \\d+.';
+    mocks.sendEnvelope.mockResolvedValue({ warnings: [warning] });
+    const res = await create();
+    expect(res.status).toBe(201);
+    expect(await res.json()).toEqual({ envelopeId: 'env1', status: 'IN_PROGRESS', warnings: [warning] });
   });
 
   it('answers 503 with Retry-After when send hits a busy PDF worker', async () => {

@@ -150,7 +150,7 @@ describe('timing a pattern before it is saved or used', () => {
       { where: 'the PHONE field on page 2 of "Lease"', pattern: P`^\d+[ -]?\d+[ -]?\d+[ -]?\d+$` },
     ], { sender: 'org-w' });
     expect(warnings).toEqual([
-      P`The validation pattern on the PHONE field on page 2 of "Lease" (^\d+[ -]?\d+[ -]?\d+[ -]?\d+$) can take too long to check: a value it takes too long on is refused at signing. To correct it, bound its repeats (for example \d{1,4} in place of \d+) in the template or a new envelope; a sent envelope's fields cannot be changed, so void it and send again.`,
+      P`The format rule on the PHONE field on page 2 of "Lease" (^\d+[ -]?\d+[ -]?\d+[ -]?\d+$) can take too long to check, so a signer who enters a long value there may be refused. A sent envelope's fields cannot be changed: to fix it, void this envelope and send it again with the rule's repeats bounded, for example \d{1,4} in place of \d+.`,
     ]);
     expect(await slowStoredPatternWarnings([])).toEqual([]);
   });
