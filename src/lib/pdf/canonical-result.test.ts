@@ -5,6 +5,7 @@ import { deflateSync } from 'node:zlib';
 import {
   CANONICAL_GROWTH_MESSAGE,
   CANONICAL_REFUSAL_MESSAGES,
+  COPY_CHECKS_REVISION,
   COPY_CHECKS_VERSION,
   CURRENT_CANONICAL_VERSION,
   FLATTENER_ONLY_REFUSALS,
@@ -160,7 +161,9 @@ describe('parseLegacyCanonicalizeResult (a row with no copy, at its seal)', () =
     bytes.set(Buffer.from('%PDF-1.7\n', 'latin1'));
     return bytes;
   };
-  const answer = (version: unknown) => ({ ok: true, bytes: pdf(), pageCount: 2, sealCost: { pages: 2, objects: 40, bytes: 1000 }, version });
+  const answer = (version: unknown, checksRevision: unknown = COPY_CHECKS_REVISION) => ({
+    ok: true, bytes: pdf(), pageCount: 2, sealCost: { pages: 2, objects: 40, bytes: 1000 }, version, checksRevision,
+  });
 
   it('takes a version 6 answer as the version 6 canonicalizer gave it', () => {
     expect(parseLegacyCanonicalizeResult(answer(COPY_CHECKS_VERSION))).toEqual({
@@ -173,6 +176,13 @@ describe('parseLegacyCanonicalizeResult (a row with no copy, at its seal)', () =
   it('stores nothing from a worker of another version', () => {
     for (const version of [CURRENT_CANONICAL_VERSION, undefined, 5]) {
       expect(() => parseLegacyCanonicalizeResult(answer(version))).toThrow(PdfWorkerError);
+    }
+  });
+
+  it('stores nothing from a worker built with another revision of the version 6 checks', () => {
+    // Its copy would be recorded as having passed this revision's checks.
+    for (const revision of [COPY_CHECKS_REVISION - 1, COPY_CHECKS_REVISION + 1, null, String(COPY_CHECKS_REVISION)]) {
+      expect(() => parseLegacyCanonicalizeResult(answer(COPY_CHECKS_VERSION, revision))).toThrow(PdfWorkerError);
     }
   });
 

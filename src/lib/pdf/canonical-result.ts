@@ -179,6 +179,30 @@ export const CURRENT_CANONICAL_VERSION = 7;
 export const COPY_CHECKS_VERSION = 6;
 
 /**
+ * The revision of the draw-alike checks of COPY_CHECKS_VERSION: of what
+ * copy-checks.ts and every module it runs refuse. The version alone cannot
+ * say it, since those checks were tightened several times while the version
+ * stayed 6, so a row older than version 7 counts as checked only when it
+ * also records this revision beside its seal cost (`checksRevision`,
+ * canonical-source.ts `copyChecksCurrent`): when the version 6 canonicalizer
+ * wrote its copy with these checks, or a `checkCopy` job of these checks
+ * passed it. Every place that skips the checks for a row (send, the seal,
+ * the backfill's `--recheck`) asks that, and the worker reports the revision
+ * it was built with beside the version, so a stale bundle's answer is none.
+ *
+ * Raise it whenever the checks change what they refuse (a rule, a limit, the
+ * pdf-lib or pdfjs-dist they run on): every version 6 row is then checked
+ * again, once, at its next send or seal, and a copy the new checks refuse is
+ * refused before anyone else signs it. copy-checks-revision.test.ts fails
+ * when the source of those modules, or those two packages, change and this
+ * does not.
+ *
+ *   1. The checks as of 2026-11-22. Rows checked or written before this
+ *      record no revision, and are checked again.
+ */
+export const COPY_CHECKS_REVISION = 1;
+
+/**
  * The first version whose copies are flattened: a row at this version or
  * later holds one (seal.ts reads it to pick the copy's check). A PDFium
  * upgrade bumps CURRENT_CANONICAL_VERSION, not this.
@@ -348,17 +372,18 @@ export const FLATTENER_ONLY_REFUSALS: ReadonlySet<CanonicalRefusalKey> = new Set
  * from 1 to the page cap, and a seal cost within the caps that counts the
  * same pages; a refusal keeps only a known key, a "flattened PDF" message on
  * `unsupported_form`, and CANONICAL_GROWTH_MESSAGE on `pdf_too_complex`.
- * The version must be COPY_CHECKS_VERSION, else PdfWorkerError
- * `unavailable` (nothing is stored).
+ * The version must be COPY_CHECKS_VERSION and the checks revision
+ * COPY_CHECKS_REVISION (the copy is recorded as having passed that
+ * revision's checks), else PdfWorkerError `unavailable` (nothing is stored).
  */
 export function parseLegacyCanonicalizeResult(x: unknown): CanonicalizeResult {
   const bad = (): CanonicalizeResult => ({ ok: false, key: 'pdf_too_complex' });
   if (typeof x !== 'object' || x === null) return bad();
   const v = x as Record<string, unknown>;
-  if (v.version !== COPY_CHECKS_VERSION) {
+  if (v.version !== COPY_CHECKS_VERSION || v.checksRevision !== COPY_CHECKS_REVISION) {
     throw new PdfWorkerError(
       'unavailable',
-      `The PDF worker runs version 6 canonicalizer version ${String(v.version)}, not ${COPY_CHECKS_VERSION}; rebuild and restart it`,
+      `The PDF worker runs version 6 canonicalizer version ${String(v.version)} (checks revision ${String(v.checksRevision)}), not ${COPY_CHECKS_VERSION} (revision ${COPY_CHECKS_REVISION}); rebuild and restart it`,
     );
   }
   const limits = getPdfSealLimits();

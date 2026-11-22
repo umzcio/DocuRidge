@@ -22,6 +22,7 @@ import { COPY_CHECKS_VERSION, FIRST_FLATTENED_CANONICAL_VERSION } from './canoni
 import {
   CanonicalCopyFaultError,
   CanonicalRefusedError,
+  copyChecksCurrent,
   ensureCanonicalChecked,
   type CanonicalDocument,
 } from './canonical-source';
@@ -266,7 +267,9 @@ interface SealSource {
   createdBy: { name: string | null; email: string | null } | null;
   items: Array<{
     id: string; title: string; documentFileId: string;
-    documentFile: { sha256: string; canonicalSha256?: string | null; canonicalVersion?: number | null };
+    documentFile: {
+      sha256: string; canonicalSha256?: string | null; canonicalVersion?: number | null; canonicalSealCost?: Prisma.JsonValue | null;
+    };
   }>;
   recipients: Array<{
     id: string; name: string; email: string; signingStatus: string; signedAt: Date | null;
@@ -409,12 +412,15 @@ async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInpu
  * Whether the seal may skip re-checking this copy's content (seal-render.ts
  * `contentChecked`): its row, as this process read it from the database,
  * records COPY_CHECKS_VERSION (the draw-alike checks of version 6, which
- * copies older than version 7 are held to), and the copy `canonicalSealSource`
- * read is the one that row names. Its bytes were checked against that same
- * sha256 when read (`readCanonicalPdf`), so the current checks were run on
- * these exact bytes: when the current canonicalizer wrote them, or when
- * `ensureCanonicalChecked` read a copy an earlier one wrote. A row with no
- * version, or one canonicalized during this seal, is checked again.
+ * copies older than version 7 are held to) at the current revision of those
+ * checks (`copyChecksCurrent`: COPY_CHECKS_REVISION beside its seal cost),
+ * and the copy `canonicalSealSource` read is the one that row names. Its
+ * bytes were checked against that same sha256 when read (`readCanonicalPdf`),
+ * so the current checks were run on these exact bytes: when the version 6
+ * canonicalizer wrote them, or when `ensureCanonicalChecked` read a copy an
+ * earlier one wrote (or an earlier revision of the checks passed). A row
+ * with no version or no current revision, or one canonicalized during this
+ * seal, is checked again.
  */
 function checkedWhenCanonicalized(
   row: SealSource['items'][number]['documentFile'],
@@ -422,6 +428,7 @@ function checkedWhenCanonicalized(
 ): boolean {
   return (
     row.canonicalVersion === COPY_CHECKS_VERSION &&
+    copyChecksCurrent({ canonicalVersion: row.canonicalVersion, canonicalSealCost: row.canonicalSealCost ?? null }) &&
     typeof row.canonicalSha256 === 'string' &&
     row.canonicalSha256 === document.sha256
   );

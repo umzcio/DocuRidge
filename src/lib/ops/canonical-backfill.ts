@@ -5,8 +5,10 @@
  * It canonicalizes every source document that an envelope item references,
  * one at a time (or, with `--verify`, checks every stored canonical copy),
  * and prints one JSON line per document and a summary line. With
- * `--recheck` it also runs the current copy checks on every copy an earlier
- * canonicalizer wrote and keeps: the ones a seal would refuse are listed,
+ * `--recheck` it also runs the current copy checks on every copy it keeps
+ * whose row does not record them at their current revision (an earlier
+ * canonicalizer's, or one version 6 wrote or checked under an earlier
+ * revision of its checks): the ones a seal would refuse are listed,
  * with the envelopes that hold them, before anyone signs. The report holds ids,
  * titles and fixed words only: never PDF content, an original's sha256, a
  * storage path or an exception's message.
@@ -16,11 +18,11 @@ import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
 import {
-  COPY_CHECKS_VERSION,
   CURRENT_CANONICAL_VERSION,
   CanonicalCopyFaultError,
   CanonicalRefusedError,
   canonicalWriterVersion,
+  copyChecksCurrent,
   canonicalizeStored,
   ensureCanonicalChecked,
   ensureCanonicalDocument,
@@ -173,8 +175,8 @@ async function realOutcome(id: string, hadCopy: boolean, legacy: boolean): Promi
 }
 
 /**
- * `--recheck`: the current copy checks on a copy an earlier canonicalizer
- * wrote (`ensureCanonicalChecked`), which is what sending an envelope with
+ * `--recheck`: the current copy checks on a copy whose row does not record
+ * them at their current revision (`ensureCanonicalChecked`), which is what sending an envelope with
  * it, or sealing one, would run. A copy that passes is recorded as checked
  * (not in a dry run) and reported `rechecked`; one that fails is reported
  * `copy_refused` with the kind of fault, and its row is left as it is.
@@ -202,10 +204,12 @@ async function backfillRow(id: string, items: ItemRow[], options: Options): Prom
   const redo = row.canonicalSha256 !== null && writer !== null && writer < CURRENT_CANONICAL_VERSION;
   const retry = row.canonicalRefusal !== null && options.retryRefused;
   const clear = (options.recanonicalize && redo) || retry;
-  // A copy older than the draw-alike checks of COPY_CHECKS_VERSION, or one
-  // whose row records no version: what a seal checks before it takes it. (A
-  // flattened copy, version 7 on, is checked by its shape instead.)
-  const older = row.canonicalSha256 !== null && (row.canonicalVersion === null || row.canonicalVersion < COPY_CHECKS_VERSION);
+  // A copy whose row does not record the draw-alike checks of
+  // COPY_CHECKS_VERSION at their current revision (an earlier version's, one
+  // version 6 wrote or checked under an earlier revision, or one with no
+  // version): what a send or a seal checks before it takes it. (A flattened
+  // copy, version 7 on, is checked by its shape instead.)
+  const older = row.canonicalSha256 !== null && !copyChecksCurrent(row);
   if (clear) {
     const mode = retry ? 'retry' : 'redo';
     const inUse = items.filter((item) => blocksClearing(item.envelope, mode));

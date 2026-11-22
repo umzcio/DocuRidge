@@ -63,8 +63,9 @@ export function seedLegacyDocument(
  * flattened: canonicalize `original` (inline, with the version 6
  * canonicalizer), store the copy with `writeCanonicalPdf` under the test's
  * UPLOADS_DIR, and set the row's canonical columns, at COPY_CHECKS_VERSION
- * (6). Such a copy is still held to every draw-alike rule at the seal, which
- * is what most seal tests exercise. Returns the canonical bytes; throws on a
+ * (6) and the current COPY_CHECKS_REVISION, as the version 6 canonicalizer
+ * of these checks records its copies. Such a copy is still held to every
+ * draw-alike rule at the seal, which is what most seal tests exercise. Returns the canonical bytes; throws on a
  * refusal. `storeFlattenedCopy` makes a version 7 copy, as upload does now.
  *
  * The modules are imported here, not at the top, so a test's `vi.mock` of
@@ -73,7 +74,7 @@ export function seedLegacyDocument(
 export async function storeCanonicalCopy(row: Row, original: Uint8Array): Promise<Uint8Array> {
   const { canonicalizeUploadedPdf } = await import('../../pdf/canonicalize');
   const { writeCanonicalPdf } = await import('../../storage');
-  const { COPY_CHECKS_VERSION } = await import('../../pdf/canonical-result');
+  const { COPY_CHECKS_REVISION, COPY_CHECKS_VERSION } = await import('../../pdf/canonical-result');
   const result = await canonicalizeUploadedPdf(original);
   if (!result.ok) throw new Error(`the fixture was refused: ${result.key}`);
   const written = await writeCanonicalPdf({ orgId: row.orgId as string, bytes: result.bytes });
@@ -82,7 +83,7 @@ export async function storeCanonicalCopy(row: Row, original: Uint8Array): Promis
     canonicalSha256: written.sha256,
     canonicalVersion: COPY_CHECKS_VERSION,
     canonicalPageCount: result.pageCount,
-    canonicalSealCost: { ...result.sealCost },
+    canonicalSealCost: { ...result.sealCost, checksRevision: COPY_CHECKS_REVISION },
   });
   return result.bytes;
 }

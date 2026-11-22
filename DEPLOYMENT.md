@@ -149,9 +149,9 @@ Flags:
   `skipped_in_use`, with the envelopes in `inUse`. A copy an earlier version
   wrote is served as it is, and its bytes are never changed; before it is
   sent or sealed it is run through the current checks once (see `--recheck`),
-  and a row whose copy passed records the current version from then on, with
-  the version that wrote the copy kept beside it (in the row's seal cost, as
-  `writtenBy`). (Version 2 runs each page's content as pdf.js runs the original.
+  and a row whose copy passed records version 6 and the current revision of
+  its checks from then on (`checksRevision`), with the version that wrote the
+  copy kept beside it (in the row's seal cost, as `writtenBy`). (Version 2 runs each page's content as pdf.js runs the original.
   Version 3 reads a `null` page attribute, a widget appearance without
   resources, soft masks and an upload's names as pdf.js does, refuses
   numbers pdf.js reads otherwise and objects pdf.js would read from another
@@ -266,13 +266,22 @@ Flags:
   made from such a template is checked when it is sent. Upload now costs more for content-heavy
   files as well: a copy whose content decodes to 160 MiB takes about 24 s of
   the upload job's 30 s (`PDF_JOB_TIMEOUT_UPLOAD_MS`), 21 s before.)
-- `--recheck`: also runs the current checks on every stored copy an earlier
-  version wrote and that is kept as it is (every such copy without
+- `--recheck`: also runs the current checks on every stored copy that is
+  kept as it is and whose row does not record them at their current
+  revision: one an earlier version wrote, and one version 6 wrote or checked
+  under an earlier revision of its checks (every such copy without
   `--recanonicalize`; with it, the ones it reports `skipped_in_use`). This
   is the check that sending an envelope with the document, or sealing one,
   runs first. A copy that passes is reported `rechecked` and recorded as
-  checked (its row's canonical version becomes the current one; its bytes
-  are not touched), so no send or seal checks it again. A copy that fails is
+  checked (its row records version 6 and `checksRevision`, the current
+  `COPY_CHECKS_REVISION`; its bytes are not touched), so no send or seal
+  checks it again until the revision is raised. The revision is raised
+  whenever the version 6 checks change what they refuse; every version 6
+  copy stored before 2026-11-22 records none, so after deploying this, or
+  any release that raises it, run `--recheck` to learn which envelopes
+  already out hold a copy the current checks refuse before their signers
+  finish (each passing copy otherwise costs one check job at its next send
+  or seal). A copy that fails is
   reported `copy_refused` with the kind of fault in `fault`
   (`draws_differently`, `graphics_state`, `stops_drawing`), and `items`
   lists the envelopes that hold it: none of them can be sealed. The sender
@@ -323,8 +332,8 @@ titles only: never PDF content, a hash of an original or a storage path.
   canonicalizer will not accept the file; `key` says why, for example
   `hidden_layers`), `skipped_in_use` (a flag asked to clear the row, but an
   envelope listed in `inUse` forbids it), `rechecked` and `copy_refused`
-  (`--recheck`: an earlier version's copy passes, or fails, the current
-  checks; `fault` says how it fails), `busy` (the PDF worker was full;
+  (`--recheck`: a copy not recorded at the current checks revision passes,
+  or fails, the current checks; `fault` says how it fails), `busy` (the PDF worker was full;
   run again), `error` (`error` is a fixed category: `worker_crashed`,
   `worker_timeout`, `worker_out_of_memory`, `qpdf_missing`, `unavailable`,
   `unexpected_path` or `internal`; check the app logs).

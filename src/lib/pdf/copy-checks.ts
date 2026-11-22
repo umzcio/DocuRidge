@@ -9,14 +9,19 @@
  *   - canonicalize.ts, on the copy it has just written: all of them;
  *   - seal-render.ts, on each copy it is about to seal:
  *     `assertCopyResourcesDrawAlike` always, and
- *     `assertCopyContentDrawsAlike` for a copy an earlier canonicalizer
- *     wrote (a copy of the current version passed it, on these same bytes,
- *     when it was written).
+ *     `assertCopyContentDrawsAlike` for a copy whose row does not record
+ *     these checks at their current revision (one whose row does passed
+ *     them, on these same bytes, when it was written or checked);
+ *   - `checkStoredCopy`, the `checkCopy` job, on such a copy at send and
+ *     before its seal.
  *
  * So a rule added to either function is run at upload and, for every copy
- * stored before it, at seal time, with no second list to keep in step:
- * add it here, then bump CURRENT_CANONICAL_VERSION (canonical-result.ts) so
- * that stored copies count as older.
+ * stored before it, at send and seal time, with no second list to keep in
+ * step: add it here, then raise COPY_CHECKS_REVISION (canonical-result.ts)
+ * so that stored copies count as unchecked. copy-checks-revision.test.ts
+ * fails when this module, or any module it runs, changes and the revision
+ * does not. (Not CURRENT_CANONICAL_VERSION: since version 7 that names the
+ * flattener's output, and these checks are only version 6's.)
  *
  * The order is cheapest first, so a copy that will be refused costs little:
  *

@@ -105,7 +105,7 @@ vi.mock('../pdf-worker/runner', async (orig) => {
 });
 
 const { main } = await import('./canonical-backfill');
-const { COPY_CHECKS_VERSION, CURRENT_CANONICAL_VERSION } = await import('../pdf/canonical-source');
+const { COPY_CHECKS_REVISION, COPY_CHECKS_VERSION, CURRENT_CANONICAL_VERSION } = await import('../pdf/canonical-source');
 /** An upload the flattener refuses: text in a font it does not embed. */
 const unembedded = () => textPdf(font('Calibri'));
 const { PdfWorkerError, runPdfJob } = await import('../pdf-worker/runner');
@@ -288,6 +288,36 @@ describe('canonical backfill', () => {
       const again = await run('--recheck');
       expect(again.lines.at(-1)).toMatchObject({ copy_refused: 1, rechecked: 0, already: 2 });
       expect(vi.mocked(runPdfJob)).toHaveBeenCalledTimes(1);
+    });
+
+    // The version 6 checks were tightened while rows kept recording version
+    // 6: a row counts as checked only at the revision of the checks it
+    // passed (COPY_CHECKS_REVISION), whatever version it records.
+    it('lists a version 6 copy that an earlier revision of the checks passed, and the current ones refuse', async () => {
+      const { row: stale } = await seedCanonicalDocument(db.files, uploadsDir, 'stale', await pages(1, 'Stale'));
+      storeCopy(stale, await olderCopy(await withTransfer()), COPY_CHECKS_VERSION);
+      const { checksRevision: _dropped, ...unrevised } = stale.canonicalSealCost as Record<string, unknown>;
+      stale.canonicalSealCost = unrevised;
+      addItem(stale, 'i1', 'sent', 'SENT', 1, 'Terms');
+      const { row: earlier } = await seedCanonicalDocument(db.files, uploadsDir, 'earlier', await pages(1, 'Earlier'));
+      storeCopy(earlier, await olderCopy(await pages(1, 'Earlier')), COPY_CHECKS_VERSION);
+      earlier.canonicalSealCost = { ...unrevised, checksRevision: COPY_CHECKS_REVISION - 1 };
+      addItem(earlier, 'i2', 'tpl', 'DRAFT', 1, 'Form', 'TEMPLATE');
+      const { row: current } = await seedCanonicalDocument(db.files, uploadsDir, 'current', await pages(1, 'Current'));
+      addItem(current, 'i3', 'sent2', 'SENT', 1);
+
+      const { code, lines } = await run('--recheck');
+
+      const byId = Object.fromEntries(lines.filter((l) => l.documentFileId).map((l) => [l.documentFileId, l]));
+      expect(byId.stale).toMatchObject({ status: 'copy_refused', fault: 'draws_differently' });
+      expect(byId.earlier).toMatchObject({ status: 'rechecked' });
+      expect(byId.current).toMatchObject({ status: 'already' });
+      expect(code).toBe(1);
+      expect(vi.mocked(runPdfJob).mock.calls.map(([kind]) => kind)).toEqual(['checkCopy', 'checkCopy']);
+      // The one that passed now records this revision; the one that failed keeps its row.
+      expect(earlier.canonicalSealCost).toMatchObject({ checksRevision: COPY_CHECKS_REVISION, writtenBy: COPY_CHECKS_VERSION });
+      expect(stale.canonicalSealCost).not.toHaveProperty('checksRevision');
+      expect(stale.canonicalVersion).toBe(COPY_CHECKS_VERSION);
     });
 
     it('--dry-run gives the same verdicts and records nothing', async () => {

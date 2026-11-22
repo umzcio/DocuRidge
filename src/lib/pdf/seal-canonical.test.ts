@@ -88,7 +88,7 @@ const { appendUprightPages } = await import('./upright-page');
 const { assertGraphicsStateBalanced, isolatePageContents } = await import('./page-content');
 const { assertPdfjsDrawsAllContent } = await import('./pdfjs-content-check');
 const { pageTreeLeaves } = await import('./page-tree');
-const { COPY_CHECKS_VERSION, CURRENT_CANONICAL_VERSION } = await import('./canonical-result');
+const { COPY_CHECKS_REVISION, COPY_CHECKS_VERSION, CURRENT_CANONICAL_VERSION } = await import('./canonical-result');
 const { textPdf: flattenTextPdf, font: flattenFont } = await import('../flatten/__fixtures__/flatten-pdfs');
 const { seedFlattenedDocument } = await import('../documents/__fixtures__/stored-documents');
 const { readFlattenedCopy } = await import('../flatten/writer');
@@ -504,6 +504,41 @@ describe('the seal-time content re-check', () => {
       await buildSealedEnvelope({ envelopeId: 'env1' });
 
       expect(sealItemFlags()).toEqual([true]);
+    });
+
+    // The version 6 checks were tightened while copies kept being recorded as
+    // version 6: only the revision of the checks a copy passed
+    // (COPY_CHECKS_REVISION beside its seal cost) says it met these rules.
+    it.each(attacks)('is refused when recorded as version 6 by a build of earlier checks, and holds %s', async (_name, build, fault) => {
+      await envelopeWithCopy(await olderCopy(await build()), COPY_CHECKS_VERSION);
+      const row = state.rows.get('df1')!;
+      const { checksRevision: _dropped, ...unrevised } = row.canonicalSealCost as Record<string, unknown>;
+      row.canonicalSealCost = unrevised;
+
+      const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
+
+      expect(jobKinds()).toEqual(['checkCopy']);
+      expect(err).toBeInstanceOf(CanonicalCopyFaultSealError);
+      expect((err as InstanceType<typeof CanonicalCopyFaultSealError>).fault).toBe(fault);
+      expect(signHex).not.toHaveBeenCalled();
+    });
+
+    it('does not take a copy as checked from an envelope row that records an earlier revision', async () => {
+      // The database row records the current revision (no check job), but
+      // the row the seal read with the envelope does not: the seal's own
+      // gate must not skip the content checks on it.
+      const [, build] = attacks.find(([, , fault]) => fault === GRAPHICS)!;
+      await envelopeWithCopy(await olderCopy(await build()), COPY_CHECKS_VERSION);
+      const row = state.rows.get('df1')!;
+      const items = state.envelope.items as Array<{ documentFile: Row }>;
+      items[0]!.documentFile = { ...row, canonicalSealCost: { ...(row.canonicalSealCost as object), checksRevision: COPY_CHECKS_REVISION - 1 } };
+
+      const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
+
+      expect(jobKinds()).toEqual(['seal']);
+      expect(sealItemFlags()).toEqual([undefined]);
+      expect(err).toBeInstanceOf(SealedContentStructureError);
+      expect(signHex).not.toHaveBeenCalled();
     });
 
     it('seals when it is sound, after every check has run on it', async () => {

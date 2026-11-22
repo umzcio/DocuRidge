@@ -96,9 +96,10 @@ export interface SealRenderInput {
     bytes: Uint8Array;
     fields: SealRenderField[];
     /**
-     * Set by the parent only for a copy the current canonicalizer wrote and
-     * checked: its row records CURRENT_CANONICAL_VERSION and these bytes
-     * are the ones the row names (seal.ts). Its content, its data and
+     * Set by the parent only for a copy the current checks passed: its row
+     * records COPY_CHECKS_VERSION at COPY_CHECKS_REVISION (canonical-source.ts,
+     * `copyChecksCurrent`) and these bytes are the ones the row names
+     * (seal.ts), or it passed a `checkCopy` job for this seal. Its content, its data and
      * pdf.js's reading of it were checked when it was made, the same checks
      * on the same bytes (`assertCopyContentDrawsAlike`, copy-checks.ts), so
      * the seal does not decode and lex it again. Unset, the copy is checked

@@ -4,7 +4,7 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { COPY_CHECKS_VERSION } from '../pdf/canonical-result';
+import { COPY_CHECKS_REVISION, COPY_CHECKS_VERSION } from '../pdf/canonical-result';
 import { CANONICALIZER_VERSION, canonicalizeUploadedPdf } from '../pdf/canonicalize';
 import { checkStoredCopy } from '../pdf/copy-checks';
 import { PdfDecodeLimitError } from '../pdf/decode-limits';
@@ -23,15 +23,17 @@ type HandlerTable = { [K in PdfJobKind]?: PdfJobHandler<K> };
  */
 const HANDLERS: HandlerTable = {
   // The version 6 canonicalizer, for a row that reaches its seal with no
-  // copy (canonical-source.ts): with the version it was built with, which
-  // the parent checks (parseLegacyCanonicalizeResult).
+  // copy (canonical-source.ts): with the version and the checks revision it
+  // was built with, which the parent checks (parseLegacyCanonicalizeResult).
   canonicalizeV6: async (input) => ({
     ...(await canonicalizeUploadedPdf(input.bytes, { ignoreEncryption: input.ignoreEncryption === true })),
     version: CANONICALIZER_VERSION,
+    checksRevision: COPY_CHECKS_REVISION,
   }),
   // The checks are the version 6 canonicalizer's own, run on stored copies
-  // older than version 7, so they carry COPY_CHECKS_VERSION: the parent
-  // records a copy as checked only by the version it expects. A
+  // older than version 7, so they carry COPY_CHECKS_VERSION and
+  // COPY_CHECKS_REVISION: the parent records a copy as checked only by the
+  // version and revision it expects. A
   // limit the copy is over, or a structure the checks cannot read, is this
   // version's verdict as well, and the parent records it as one
   // (canonical-source.ts): it is answered, with the version, not thrown,
@@ -39,10 +41,10 @@ const HANDLERS: HandlerTable = {
   // whose rules it came from.
   checkCopy: async (input) => {
     try {
-      return { ...(await checkStoredCopy(input.bytes)), version: COPY_CHECKS_VERSION };
+      return { ...(await checkStoredCopy(input.bytes)), version: COPY_CHECKS_VERSION, checksRevision: COPY_CHECKS_REVISION };
     } catch (err) {
       if (err instanceof PdfComplexityError || err instanceof PdfDecodeLimitError || err instanceof SealedContentStructureError) {
-        return { ok: false, error: serializeError(err), version: COPY_CHECKS_VERSION };
+        return { ok: false, error: serializeError(err), version: COPY_CHECKS_VERSION, checksRevision: COPY_CHECKS_REVISION };
       }
       throw err;
     }
