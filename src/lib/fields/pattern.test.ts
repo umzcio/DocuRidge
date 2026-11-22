@@ -11,10 +11,13 @@ import {
   FIELD_PATTERN_SLOW_SENDER_CONCURRENCY,
   FIELD_PATTERN_SLOW_SENDER_MS,
   FIELD_PATTERN_WALL_MS,
-  PROBE_LENGTHS,
+  FIELD_PATTERN_SLOW_RULE_MS,
+  FIELD_PATTERN_TIMEOUT_MS,
+  PROBE_CONCURRENCY,
   _resetFieldPatternLimits,
   checkFieldPatternSpeeds,
   evaluateFieldPatterns,
+  slowStoredPatternWarnings,
   timeFieldPatterns,
 } from './pattern-server';
 
@@ -116,7 +119,7 @@ describe('timing a pattern before it is saved or used', () => {
     expect(await checkFieldPatternSpeeds(EVERYDAY)).toEqual({ slow: [], untimed: [] });
     const speeds = await timeFieldPatterns(EVERYDAY);
     for (const pattern of EVERYDAY) {
-      expect(speeds.get(pattern)!.maxLength).toBe(MAX_PATTERNED_VALUE_LENGTH);
+      expect(speeds.get(pattern)!.slow).toBe(false);
       expect(speeds.get(pattern)!.worstMs).toBeLessThan(FIELD_PATTERN_SAVE_MS);
     }
   });
@@ -127,28 +130,50 @@ describe('timing a pattern before it is saved or used', () => {
     const before = used();
     const started = performance.now();
     expect(await checkFieldPatternSpeeds([pattern])).toEqual({ slow: [pattern], untimed: [] });
-    // Three lengths, each ended by a watchdog at most; nowhere near the
-    // seconds or minutes the pattern itself would run.
+    // Ended by a watchdog at most; nowhere near the seconds or minutes the
+    // pattern itself would run.
     expect(performance.now() - started).toBeLessThan(3000);
     const after = used();
     if (before !== null && after !== null) expect(after - before).toBeLessThan(100);
   });
 
-  it('keeps the longest length a slow pattern is still quick at', async () => {
-    const speeds = await timeFieldPatterns([P`^\d+[ -]?\d+[ -]?\d+[ -]?\d+$`, P`^(a+)+$`, P`^\d{5}$`]);
-    // A phone rule that is slow on 256 digits is quick on any real number.
-    expect(speeds.get(P`^\d+[ -]?\d+[ -]?\d+[ -]?\d+$`)!.maxLength).toBe(64);
-    // Exponential: slow even at the shortest length timed.
-    expect(speeds.get(P`^(a+)+$`)!.maxLength).toBe(0);
-    expect(speeds.get(P`^\d{5}$`)!.maxLength).toBe(MAX_PATTERNED_VALUE_LENGTH);
-    expect(PROBE_LENGTHS.at(-1)).toBe(MAX_PATTERNED_VALUE_LENGTH);
-  });
-
   it('times a pattern once', async () => {
     await timeFieldPatterns([P`^(a+)+$`]);
     const started = performance.now();
-    expect((await timeFieldPatterns([P`^(a+)+$`])).get(P`^(a+)+$`)!.maxLength).toBe(0);
+    expect((await timeFieldPatterns([P`^(a+)+$`])).get(P`^(a+)+$`)!.slow).toBe(true);
     expect(performance.now() - started).toBeLessThan(10);
+  });
+
+  it('warns a sender, by field, of stored patterns timed as slow, and of no others', async () => {
+    const warnings = await slowStoredPatternWarnings([
+      { where: 'the TEXT field on page 1 of "Lease"', pattern: P`^\d{5}$` },
+      { where: 'the PHONE field on page 2 of "Lease"', pattern: P`^\d+[ -]?\d+[ -]?\d+[ -]?\d+$` },
+    ], { sender: 'org-w' });
+    expect(warnings).toEqual([
+      P`The validation pattern on the PHONE field on page 2 of "Lease" (^\d+[ -]?\d+[ -]?\d+[ -]?\d+$) can take too long to check: a value it takes too long on is refused at signing. To correct it, bound its repeats (for example \d{1,4} in place of \d+) in the template or a new envelope; a sent envelope's fields cannot be changed, so void it and send again.`,
+    ]);
+    expect(await slowStoredPatternWarnings([])).toEqual([]);
+  });
+
+  it("times senders' patterns in a lane of its own, which never takes a worker a signer's check needs", async () => {
+    // Patterns nobody has timed, each of which holds its timing run until a
+    // watchdog ends it: as many saves, from different senders, as there are
+    // workers for signers' checks. Some run; the rest wait in the lane.
+    const novel = (i: number) => `^(a+)+${'b'.repeat(i + 1)}$`;
+    const saves = Array.from({ length: FIELD_PATTERN_CONCURRENCY }, (_, i) =>
+      checkFieldPatternSpeeds([novel(i)], { sender: `saver-${i}` }));
+    expect(FIELD_PATTERN_CONCURRENCY).toBeGreaterThan(PROBE_CONCURRENCY);
+    // One more sender's save finds the lane full and is told so, politely.
+    expect(await checkFieldPatternSpeeds([novel(9)], { sender: 'saver-late', queueMs: 20 }))
+      .toEqual({ slow: [], untimed: [novel(9)] });
+    // Every worker for signers' checks is free meanwhile: as many checks as
+    // there are workers each get one without waiting even a millisecond.
+    const checks = await Promise.all(Array.from({ length: FIELD_PATTERN_CONCURRENCY }, (_, i) =>
+      evaluateFieldPatterns([{ pattern: '^\\d{5}$', value: '59812' }], { sender: `signer-org-${i}`, queueMs: 1 })));
+    expect(checks.map((c) => c.status)).toEqual(checks.map(() => 'ok'));
+    // The saves that waited in the lane are timed in their turn.
+    const results = await Promise.all(saves);
+    expect(results).toEqual(results.map((_, i) => ({ slow: [novel(i)], untimed: [] })));
   });
 });
 
@@ -206,6 +231,11 @@ afterEach(() => {
 });
 
 describe('evaluateFieldPatterns', () => {
+  // A worker the clock ends with neither CPU limit spent: what a host that
+  // gives the worker no CPU looks like from here.
+  const starve = (opts: { sender?: string; recipient?: string; client?: string; envelope?: string } = {}) =>
+    evaluateFieldPatterns([CATASTROPHIC], { ...opts, timeoutMs: 60_000, budgetMs: 60_000, wallMs: 700 });
+
   it('passes values that match and names the first that does not', async () => {
     expect(await evaluateFieldPatterns([])).toMatchObject({ status: 'ok' });
     expect(await evaluateFieldPatterns([{ pattern: '^\\d{5}$', value: '59812' }])).toMatchObject({ status: 'ok' });
@@ -226,7 +256,7 @@ describe('evaluateFieldPatterns', () => {
   it('stops a catastrophic pattern at the per-pattern limit and says which it was', async () => {
     const started = performance.now();
     expect(await evaluateFieldPatterns([{ pattern: '^a+$', value: 'aaa' }, CATASTROPHIC]))
-      .toEqual({ status: 'timeout', index: 1 });
+      .toEqual({ status: 'timeout', index: 1, knownSlow: false });
     // Short of the wall-clock limit, which would have answered `budget`.
     expect(performance.now() - started).toBeLessThan(FIELD_PATTERN_WALL_MS);
   });
@@ -281,26 +311,49 @@ describe('evaluateFieldPatterns', () => {
     if (outcome.status === 'ok' && cpuMs() !== null) expect(outcome.spentMs).toBeLessThan(FIELD_PATTERN_BUDGET_MS / 5);
   });
 
-  it('matches a stored pattern that is slow only against values short enough for it, and passes none unchecked', async () => {
-    const phone = P`^\d+[ -]?\d+[ -]?\d+[ -]?\d+$`;
-    // A real phone number is checked, and a wrong one refused, as ever.
-    expect(await evaluateFieldPatterns([{ pattern: phone, value: '555 123 4567' }])).toMatchObject({ status: 'ok' });
-    expect(await evaluateFieldPatterns([{ pattern: phone, value: '555 123 456x' }])).toEqual({ status: 'mismatch', index: 0 });
-    // A value long enough to make it slow is not matched, and fails; so
-    // does a long value that would have matched.
-    const started = performance.now();
-    expect(await evaluateFieldPatterns([ORDINARY, { pattern: phone, value: `${'1'.repeat(200)}!` }]))
-      .toEqual({ status: 'unmatchable', index: 1, maxLength: 64 });
-    expect(await evaluateFieldPatterns([{ pattern: phone, value: '1'.repeat(65) }]))
-      .toEqual({ status: 'unmatchable', index: 0, maxLength: 64 });
-    expect(performance.now() - started).toBeLessThan(FIELD_PATTERN_WALL_MS);
-    // A pattern slow at every length is matched against nothing.
-    expect(await evaluateFieldPatterns([{ pattern: P`^(a+)+$`, value: 'aaa' }]))
-      .toEqual({ status: 'unmatchable', index: 0, maxLength: 0 });
-    // That is the rule's doing, not the signer's: nobody is cooled down.
+  // Patterns people really store, each catastrophic on some value (the
+  // timing finds them slow) and each answering a real value in microseconds.
+  it.each([
+    [P`^(\d+\s*)+$`, '12 34 56', '12 34 5x'],
+    [P`^(\w+\s?)*$`, 'John Smith', 'John Smith!'],
+    [P`^([A-Za-z]+ ?)+$`, 'Mary Ann Smith', 'Mary Ann Sm1th'],
+    [P`^(\d+,?)+$`, '1,2,3', '1,2,x'],
+    [P`^(https?:\/\/)?([\da-z.-]+)\.([a-z.]{2,6})([\/\w .-]*)*\/?$`, 'https://example.com/a/b', 'https://example'],
+    [P`^\d+[ -]?\d+[ -]?\d+[ -]?\d+$`, '555 123 4567', '555 123 456x'],
+  ])('gives a real value its real answer from %s, a stored pattern timed as slow', async (pattern, good, bad) => {
+    expect((await timeFieldPatterns([pattern])).get(pattern)!.slow).toBe(true);
+    expect(await evaluateFieldPatterns([{ pattern, value: good }])).toMatchObject({ status: 'ok' });
+    expect(await evaluateFieldPatterns([{ pattern, value: bad }])).toEqual({ status: 'mismatch', index: 0 });
+  });
+
+  it('runs a pattern timed as slow under a short limit, and charges a value that hits it to the recipient alone', async () => {
+    const pattern = P`^(\d+\s*)+$`;
     const who = { sender: 'sender-u', recipient: 'signer-u', client: 'client-u', envelope: 'env-u' };
-    expect(await evaluateFieldPatterns([{ pattern: phone, value: '1'.repeat(200) }], who)).toMatchObject({ status: 'unmatchable' });
-    expect(await evaluateFieldPatterns([{ pattern: phone, value: '555 123 4567' }], who)).toMatchObject({ status: 'ok' });
+    const watched = await watchThisThread(() =>
+      evaluateFieldPatterns([ORDINARY, { pattern, value: `${'1'.repeat(200)}!` }], who));
+    // Not accepted unchecked, and not run for the general limit either.
+    expect(watched.result).toEqual({ status: 'timeout', index: 1, knownSlow: true });
+    expect(FIELD_PATTERN_SLOW_RULE_MS).toBeLessThan(FIELD_PATTERN_TIMEOUT_MS / 2);
+    expect(watched.elapsed).toBeLessThan(FIELD_PATTERN_WALL_MS);
+    // The value was the signer's: they wait before the next is checked.
+    expect(await evaluateFieldPatterns([{ pattern, value: '12 34 56' }], who)).toEqual({ status: 'cooldown' });
+    // The sender's standing is untouched, however many clients do it: the
+    // pattern was already known to be slow.
+    for (let i = 0; i < FIELD_PATTERN_SLOW_SENDER_CLIENTS + 1; i++) {
+      expect(await evaluateFieldPatterns([{ pattern, value: `${'1'.repeat(200)}!` }], { sender: 'sender-u', recipient: `u${i}`, client: `client-u${i}`, envelope: 'env-u' }))
+        .toEqual({ status: 'timeout', index: 0, knownSlow: true });
+    }
+    const holders = Array.from({ length: FIELD_PATTERN_SLOW_SENDER_CONCURRENCY }, (_, i) => `slow-sender-u${i}`);
+    for (const sender of holders) {
+      for (let c = 0; c < FIELD_PATTERN_SLOW_SENDER_CLIENTS; c++) {
+        expect(await evaluateFieldPatterns([CATASTROPHIC], { sender, client: `${sender}-client-${c}` }))
+          .toEqual({ status: 'timeout', index: 0, knownSlow: false });
+      }
+    }
+    const held = Promise.all(holders.map((sender) => starve({ sender })));
+    expect(await evaluateFieldPatterns([{ pattern, value: '12 34 56' }], { sender: 'sender-u', recipient: 'genuine', client: 'genuine-client', envelope: 'env-u', queueMs: 50 }))
+      .toMatchObject({ status: 'ok' });
+    await held;
   });
 
   it('does not match a value over the matched length: it fails its rule, whatever the pattern', async () => {
@@ -316,11 +369,6 @@ describe('evaluateFieldPatterns', () => {
     expect(await evaluateFieldPatterns([{ pattern: '^[A-Za-z ]+ [A-Za-z ]+ [A-Za-z ]+$', value: atCap }]))
       .toEqual({ status: 'mismatch', index: 0 });
   });
-
-  // A worker the clock ends with neither CPU limit spent: what a host that
-  // gives the worker no CPU looks like from here.
-  const starve = (opts: { sender?: string; recipient?: string; client?: string; envelope?: string } = {}) =>
-    evaluateFieldPatterns([CATASTROPHIC], { ...opts, timeoutMs: 60_000, budgetMs: 60_000, wallMs: 700 });
 
   it("reports a worker the wall-clock limit ended with its CPU limits unspent as the host's condition", async () => {
     const who = { sender: 'sender-w', recipient: 'signer-w', client: 'client-w', envelope: 'env-w' };
@@ -365,7 +413,7 @@ describe('evaluateFieldPatterns', () => {
 
   it('cools down the recipient, and the client address for that envelope only, after a submission ran out of time', async () => {
     const slow = { sender: 'sender-c', recipient: 'signer-1', client: '198.51.100.7', envelope: 'env-1' };
-    expect(await evaluateFieldPatterns([CATASTROPHIC], slow)).toEqual({ status: 'timeout', index: 0 });
+    expect(await evaluateFieldPatterns([CATASTROPHIC], slow)).toEqual({ status: 'timeout', index: 0, knownSlow: false });
     // No worker is started for their next one.
     expect(await evaluateFieldPatterns([CATASTROPHIC], { ...slow, timeoutMs: 60_000, budgetMs: 60_000, wallMs: 60_000 }))
       .toEqual({ status: 'cooldown' });
@@ -404,7 +452,7 @@ describe('evaluateFieldPatterns', () => {
     // recipient of a new envelope each time (a public form's visitor).
     for (let i = 0; i < 6; i++) {
       expect(await evaluateFieldPatterns([CATASTROPHIC], { sender: 'sender-evil', recipient: `a${i}`, client: office, envelope: `evil-env-${i}` }))
-        .toEqual({ status: 'timeout', index: 0 });
+        .toEqual({ status: 'timeout', index: 0, knownSlow: false });
       // A colleague, signing something else, is never refused.
       expect(await evaluateFieldPatterns([ORDINARY], { sender: 'sender-innocent', recipient: 'b', client: office, envelope: 'other-env' }))
         .toMatchObject({ status: 'ok' });
@@ -418,7 +466,7 @@ describe('evaluateFieldPatterns', () => {
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
     let wait = FIELD_PATTERN_COOLDOWN_MS;
     for (let strike = 0; strike < 7; strike++) {
-      expect(await evaluateFieldPatterns([CATASTROPHIC], slow)).toEqual({ status: 'timeout', index: 0 });
+      expect(await evaluateFieldPatterns([CATASTROPHIC], slow)).toEqual({ status: 'timeout', index: 0, knownSlow: false });
       now += wait - 1;
       expect(await evaluateFieldPatterns([ORDINARY], slow)).toEqual({ status: 'cooldown' });
       now += 2;
@@ -435,7 +483,7 @@ describe('evaluateFieldPatterns', () => {
     for (let i = 0; i < 4; i++) {
       // As a new recipient each time, as a public form's visitor is.
       expect(await evaluateFieldPatterns([CATASTROPHIC], { ...hostile, recipient: `hostile-signer-${i}` }))
-        .toEqual({ status: 'timeout', index: 0 });
+        .toEqual({ status: 'timeout', index: 0, knownSlow: false });
       now += FIELD_PATTERN_COOLDOWN_MAX_MS + 1;
     }
     // The slots slow senders share are full; the innocent sender is not one of them.
@@ -443,7 +491,7 @@ describe('evaluateFieldPatterns', () => {
     for (const sender of holders) {
       for (let c = 0; c < FIELD_PATTERN_SLOW_SENDER_CLIENTS; c++) {
         expect(await evaluateFieldPatterns([CATASTROPHIC], { sender, client: `${sender}-client-${c}` }))
-          .toEqual({ status: 'timeout', index: 0 });
+          .toEqual({ status: 'timeout', index: 0, knownSlow: false });
       }
     }
     const held = Promise.all(holders.map((sender) => starve({ sender })));
@@ -457,7 +505,7 @@ describe('evaluateFieldPatterns', () => {
     for (const sender of slowSenders) {
       for (let c = 0; c < FIELD_PATTERN_SLOW_SENDER_CLIENTS; c++) {
         expect(await evaluateFieldPatterns([CATASTROPHIC], { sender, client: `${sender}-client-${c}` }))
-          .toEqual({ status: 'timeout', index: 0 });
+          .toEqual({ status: 'timeout', index: 0, knownSlow: false });
       }
     }
     const last = slowSenders.pop()!;

@@ -62,13 +62,27 @@ import {
   fieldMetaPattern,
   submittedKeysAreOwnFields,
 } from './field-caps';
-import { MAX_FIELD_VALUE_LENGTH, MAX_PATTERNED_VALUE_LENGTH, patternedValueTooLongMessage } from '../fields/pattern';
-import { evaluateFieldPatterns, timeFieldPatterns, type FieldPatternJob } from '../fields/pattern-server';
+import {
+  MAX_FIELD_VALUE_LENGTH,
+  MAX_PATTERNED_VALUE_LENGTH,
+  patternedValueTooLongMessage,
+} from '../fields/pattern';
+import { evaluateFieldPatterns, slowStoredPatternWarnings, type FieldPatternJob } from '../fields/pattern-server';
 import { UNSUPPORTED_TEXT_MESSAGE, isSingleLineText, toDrawableText } from '../storable-text';
 import { VOID_REASON_MAX, VOID_REASON_TOO_LONG_MESSAGE } from './void-reason';
 import { AttachmentValidationError, getAttachmentUploadCap, removeAttachmentFile } from '../storage';
 
 const log = childLogger({ module: 'envelope-lifecycle' });
+
+/** What sending an envelope has to say to the sender besides having sent it. */
+export interface SendEnvelopeResult {
+  /**
+   * One sentence for each field whose validation pattern was timed as slow:
+   * a pattern stored before patterns were timed when saved, carried in by a
+   * template or a clone. The envelope is sent all the same.
+   */
+  warnings: string[];
+}
 
 /**
  * A recipient changed between a request's checks and its write: it signed,
@@ -145,7 +159,7 @@ export class SigningImagesTooLargeError extends Error {
 export async function sendEnvelope(args: {
   ctx: AuthnContext;
   envelopeId: string;
-}): Promise<void> {
+}): Promise<SendEnvelopeResult> {
   const env = await prisma.envelope.findFirst({
     where: { id: args.envelopeId, orgId: args.ctx.orgId, deletedAt: null },
     include: {
@@ -208,13 +222,24 @@ export async function sendEnvelope(args: {
   // Fields can also arrive by template or API instance, which skip `addField`.
   assertFieldCaps(env.fields.map((f) => ({ document: f.envelopeItemId, page: f.page })));
   assertPatternFieldCap(env.fields.map((f) => ({ recipient: f.recipientId, pattern: fieldMetaPattern(f.meta) })));
-  // Time the envelope's patterns now (off this thread), so that its first
-  // signer does not wait for it. Nothing is refused here for a slow one: a
-  // sender saving a pattern is told then, and these may be a template's or a
-  // clone's, stored before patterns were timed; signing matches a slow one
-  // only against values short enough for it.
-  const storedPatterns = env.fields.map((f) => fieldMetaPattern(f.meta)).filter((p): p is string => p !== undefined);
-  if (storedPatterns.length > 0) await timeFieldPatterns(storedPatterns, { sender: env.orgId }).catch(() => undefined);
+  // Time the envelope's patterns now (off this thread, in the senders' lane),
+  // so that its first signer does not wait for it. Nothing is refused here
+  // for a slow one: a sender saving a pattern is told then, and these may be
+  // a template's or a clone's, stored before patterns were timed, whose
+  // public form or bulk send would stop working. Signing still runs a slow
+  // one on each value, under a short limit. The sender is warned, by field.
+  const warnings = await slowStoredPatternWarnings(
+    env.fields.flatMap((f) => {
+      const pattern = fieldMetaPattern(f.meta);
+      if (pattern === undefined) return [];
+      const title = itemPages.get(f.envelopeItemId)?.title ?? 'the document';
+      return [{ where: `the ${f.type} field on page ${f.page} of "${title}"`, pattern }];
+    }),
+    { sender: env.orgId },
+  );
+  if (warnings.length > 0) {
+    log.warn({ envelopeId: env.id, fields: warnings.length }, 'envelope sent with field patterns timed as slow');
+  }
   // The seal copies the whole audit chain into its manifest and refuses one
   // over its ceiling. A draft edited so often that its chain is already most
   // of the way there is refused now, while nobody has signed anything; so is
@@ -286,6 +311,7 @@ export async function sendEnvelope(args: {
     where: { id: env.id, status: 'SENT' },
     data: { status: 'IN_PROGRESS' },
   });
+  return { warnings };
 }
 
 /**
@@ -1542,30 +1568,21 @@ export async function completeRecipientSigning(args: {
     const job = patternJobs[patterns.index]!;
     throw new Error(job.message || `Field "${job.field.type}" does not match required format`);
   }
-  // The sender's pattern was measured as slow on values as long as this one
-  // (a pattern stored before patterns were timed when saved). It is not run
-  // on such a value, and the value is not accepted unchecked: it fails the
-  // field's format check. That stops a required field's signer only where no
-  // value short enough exists, which is the rule's fault and is said so;
-  // letting the value through instead would let any signer of such a field
-  // skip the sender's rule by padding the value.
-  if (patterns.status === 'unmatchable') {
-    const { field } = patternJobs[patterns.index]!;
-    log.warn(
-      { envelopeId: args.envelopeId, fieldId: field.id, maxLength: patterns.maxLength },
-      'stored field pattern is too slow to match a value of this length',
-    );
-    throw new Error(
-      patterns.maxLength > 0
-        ? `Field "${field.type}" on page ${field.page} must be ${patterns.maxLength} characters or fewer: the sender's format rule for it cannot be checked on a longer value.`
-        : `Field "${field.type}" on page ${field.page} cannot be checked: the sender's format rule for it takes too long on any value. Ask the sender to correct the rule and send the document again.`,
-    );
-  }
+  // One pattern ran out its own limit on this value: the general limit, or
+  // the short one a pattern already timed as slow runs under. The value is
+  // not accepted unchecked (a signer could then skip the sender's rule with
+  // a value chosen to be slow); it fails this field's format check, and the
+  // signer is told what can be done: nearly always another value works, and
+  // where none does only the sender can help, by sending the document again,
+  // since a sent envelope's fields cannot be changed.
   if (patterns.status === 'timeout') {
     const { field } = patternJobs[patterns.index]!;
-    log.warn({ envelopeId: args.envelopeId, fieldId: field.id }, 'field pattern evaluation timed out');
+    log.warn(
+      { envelopeId: args.envelopeId, fieldId: field.id, knownSlow: patterns.knownSlow },
+      'field pattern evaluation timed out',
+    );
     throw new Error(
-      `Field "${field.type}" on page ${field.page} could not be checked against its required format: the sender's format rule takes too long on this value. Try a different value, or ask the sender to correct the rule.`,
+      `Field "${field.type}" on page ${field.page} could not be checked against its required format: the sender's format rule takes too long on this value. Try a different value. If no value is accepted, ask the sender to void this document and send it again with the rule corrected.`,
     );
   }
   if (patterns.status === 'budget') {

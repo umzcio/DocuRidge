@@ -66,26 +66,32 @@ beforeEach(() => {
 });
 
 describe('completeRecipientSigning field validation', () => {
-  it('fails a value against a catastrophic stored pattern without running it, and says the rule is at fault', async () => {
+  // Stored patterns that are catastrophic on some value and answer the
+  // values people type in microseconds: those values get their real answer.
+  it.each([
+    ['^(\\d+\\s*)+$', '12 34 56', '12 34 5x'],
+    ['^(\\w+\\s?)*$', 'John Smith', 'John Smith!'],
+    ['^([A-Za-z]+ ?)+$', 'Mary Ann Smith', 'Mary Ann Sm1th'],
+    ['^(\\d+,?)+$', '1,2,3', '1,2,x'],
+    ['^(https?:\\/\\/)?([\\da-z.-]+)\\.([a-z.]{2,6})([\\/\\w .-]*)*\\/?$', 'https://example.com/a/b', 'https://example'],
+  ])('accepts a real value for a field whose stored pattern %s can be slow, and refuses a wrong one', async (pattern, good, bad) => {
+    withFields([textField({ pattern, patternMessage: 'Wrong format.' })]);
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: good } })).rejects.toThrow('reached persistence');
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: bad } })).rejects.toThrow('Wrong format.');
+  });
+
+  it('fails a value a stored slow pattern takes too long on, without accepting it, and says what can be done', async () => {
     withFields([{ ...textField({ pattern: '^(a+)+$' }), page: 4 }]);
     const started = Date.now();
     await expect(completeRecipientSigning({ ...base, fieldValues: { f1: `${'a'.repeat(40)}!` } }))
-      .rejects.toThrow('Field "TEXT" on page 4 cannot be checked: the sender\'s format rule for it takes too long on any value. Ask the sender to correct the rule and send the document again.');
+      .rejects.toThrow('Field "TEXT" on page 4 could not be checked against its required format: the sender\'s format rule takes too long on this value. Try a different value. If no value is accepted, ask the sender to void this document and send it again with the rule corrected.');
     expect(Date.now() - started).toBeLessThan(3000);
-    // Not even a value it would match is let through unchecked.
-    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: 'aaa' } })).rejects.toThrow(/cannot be checked/);
     expect(mocks.transaction).not.toHaveBeenCalled();
-  });
-
-  it('checks a stored phone rule that is slow on long values against a real number, and refuses a long value unmatched', async () => {
-    withFields([{ ...textField({ pattern: '^\\d+[ -]?\\d+[ -]?\\d+[ -]?\\d+$', patternMessage: 'Enter a phone number.' }), page: 2 }]);
-    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: '555 123 4567' } })).rejects.toThrow('reached persistence');
-    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: '555 123 456x' } })).rejects.toThrow('Enter a phone number.');
-    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: `${'1'.repeat(200)}!` } }))
-      .rejects.toThrow('Field "TEXT" on page 2 must be 64 characters or fewer: the sender\'s format rule for it cannot be checked on a longer value.');
-    // The refusal is the rule's doing: the signer is not made to wait.
-    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: '555 123 4567' } })).rejects.toThrow('reached persistence');
-    expect(mocks.transaction).toHaveBeenCalledTimes(2);
+    // The value was the signer's choice: they wait before the next is checked.
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: 'aaa' } })).rejects.toThrow(/^A recent submission could not be checked/);
+    // After that, a value the pattern answers quickly is accepted.
+    _resetFieldPatternLimits();
+    await expect(completeRecipientSigning({ ...base, fieldValues: { f1: 'aaa' } })).rejects.toThrow('reached persistence');
   });
 
   it('fails fast on a pattern the timing missed instead of hanging', async () => {

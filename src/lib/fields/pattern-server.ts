@@ -10,19 +10,27 @@
  * several of them agree:
  *
  *   - Timing a pattern. In a worker like the one that matches, the pattern
- *     is run against values built from the pattern itself (pattern-probe.ts)
- *     at the longest of `PROBE_LENGTHS` (and, if it is slow there, at the
- *     shorter ones), and is slow at a length when one value takes more than
- *     `FIELD_PATTERN_SLOW_MS` there. The result,
- *     kept by pattern text, is the longest length it is not slow at. A sender
- *     may not save a pattern whose worst value at the full length takes more
- *     than `FIELD_PATTERN_SAVE_MS` (`checkFieldPatternSpeeds`); the gap
+ *     is run against values of the longest length that is matched, built
+ *     from the pattern itself (pattern-probe.ts), and is slow when one of
+ *     them takes more than `FIELD_PATTERN_SLOW_MS`. The answer is kept by
+ *     pattern text. A sender may not save a pattern whose worst value takes
+ *     more than `FIELD_PATTERN_SAVE_MS` (`checkFieldPatternSpeeds`); the gap
  *     between the two keeps a pattern that was saved from being counted slow
- *     later by a noisier measurement. A stored pattern that is slow is still
- *     matched, but only against values up to the length it is not slow at; a
- *     longer value fails the field's format check (`unmatchable`), and so
- *     does every value when the pattern is slow even at the shortest length.
- *     It is never passed unchecked.
+ *     later by a noisier measurement.
+ *   - The timing says a pattern CAN be slow on some value. At signing the
+ *     question is whether it is slow on THIS value, and for nearly every
+ *     value a signer really types it is not: `^(\d+\s*)+$` never finishes on
+ *     a long run of digits ending in `!`, and matches `12 34 56` in
+ *     microseconds. So a stored pattern known to be slow is still run on the
+ *     value, under `FIELD_PATTERN_SLOW_RULE_MS` in place of the general
+ *     per-pattern limit. A value answered inside it gets its real answer; one
+ *     that is not fails the field's format check, and what that costs falls
+ *     on the recipient who sent it, never on the sender's standing. No value
+ *     is passed unchecked.
+ *   - Timing for a sender (a save, a send) has workers of its own
+ *     (`PROBE_CONCURRENCY`, one per sender), so a signer never waits behind
+ *     a sender's pattern being timed. A pattern first met at signing is
+ *     timed in the signing submission's own worker slot.
  *
  *   - Every pattern of a submission runs in one disposable `worker_threads`
  *     worker. The request thread compiles and runs none of them, so it keeps
@@ -82,7 +90,7 @@
  */
 
 import { Worker } from 'node:worker_threads';
-import { MAX_PATTERNED_VALUE_LENGTH } from './pattern';
+import { MAX_PATTERNED_VALUE_LENGTH, slowStoredPatternWarning } from './pattern';
 import { PROBE_TAILS, probeUnitsFor } from './pattern-probe';
 
 /** Longest one pattern may run against one value (CPU time where reported). */
@@ -90,15 +98,18 @@ export const FIELD_PATTERN_TIMEOUT_MS = 50;
 /** Longest all the patterns of one submission may run, added together (CPU time where reported). */
 export const FIELD_PATTERN_BUDGET_MS = 500;
 /**
- * The lengths a pattern is timed at; the last is the longest value that is
- * matched at all. A stored pattern that is slow at the full
- * length is matched against values up to the longest of these it is not slow
- * at: a phone rule that is slow on 256 digits still checks a phone number.
+ * Longest a pattern known to be slow may run against one value (CPU time
+ * where reported). A value a signer types is answered in well under a
+ * millisecond even by a pattern that is catastrophic on other values (0.03
+ * ms for the four measured), so this only has to be far above that and far
+ * below the general limit. The request thread enforces it by looking every
+ * few milliseconds at a CPU clock that moves in 4 ms ticks, so a value is in
+ * fact ended between 10 and about 20 ms.
  */
-export const PROBE_LENGTHS: readonly number[] = [24, 64, MAX_PATTERNED_VALUE_LENGTH];
+export const FIELD_PATTERN_SLOW_RULE_MS = 10;
 /**
  * Time one value may take, with the pattern compiled, before a stored pattern
- * counts as slow at that length. Measured on 256 characters: of 108 everyday
+ * counts as slow. Measured on 256 characters: of 108 everyday
  * patterns 103 take under 0.3 ms; patterns with three repeats sharing the
  * same text take 3 to 5 ms; and the next slowest found (four such repeats, or
  * three with optional separators between) 60 ms and up, so the limits sit in
@@ -112,8 +123,12 @@ export const FIELD_PATTERN_SAVE_MS = 12;
 const CPU_CLOCK_TICK_MS = 4;
 /** Wall-clock limit on timing one pattern at one length; past it with the CPU limit unspent, the host was busy. */
 const PROBE_LEVEL_WALL_MS = 400;
-/** Wall-clock limit on one timing run, however many patterns it was given. */
+/** Wall-clock limit on one timing run for a sender, however many patterns it was given. */
 export const PROBE_WALL_MS = 4000;
+/** Timing runs for senders at once, process-wide. Apart from the workers that check signers' values. */
+export const PROBE_CONCURRENCY = 2;
+/** Timing runs at once for one sender. */
+export const PROBE_SENDER_CONCURRENCY = 1;
 /** Timings kept, by pattern text. */
 const SPEEDS_KEPT = 5000;
 /** Wall-clock limit on the worker from its start, start-up included. */
@@ -162,13 +177,10 @@ export interface FieldPatternJob {
  *                `spentMs` is what the patterns cost, as the budget counts it
  *   mismatch     `jobs[index]`'s value does not match; nothing after it ran
  *   timeout      `jobs[index]`'s pattern ran its full per-pattern limit on
- *                its value without an answer
+ *                its value without an answer; `knownSlow` when the pattern
+ *                had been timed as slow and so ran under the shorter limit
  *   budget       the submission's total ran out before every pattern was
  *                checked; no one pattern is to blame
- *   unmatchable  `jobs[index]`'s pattern was measured as slow on values as
- *                long as this one, so the value was not matched and fails;
- *                `maxLength` is the longest value it is matched against
- *                (0: none)
  *   cooldown     this recipient's or client's last submission ran out of
  *                time less than its cool-down ago; nothing was run
  *   busy         no worker slot within the queue wait
@@ -179,9 +191,8 @@ export interface FieldPatternJob {
 export type FieldPatternOutcome =
   | { status: 'ok'; spentMs: number }
   | { status: 'mismatch'; index: number }
-  | { status: 'timeout'; index: number }
+  | { status: 'timeout'; index: number; knownSlow: boolean }
   | { status: 'budget' }
-  | { status: 'unmatchable'; index: number; maxLength: number }
   | { status: 'cooldown' }
   | { status: 'busy' }
   | { status: 'starved' }
@@ -237,7 +248,6 @@ function run() {
     currentStarted = clock();
     if (currentStarted - started > budgetMs) return { status: 'budget' };
     if (jobs[index].value.length > maxValueLength) return { status: 'mismatch', index };
-    if (jobs[index].value.length > jobs[index].maxLength) return { status: 'unmatchable', index };
     let compiled;
     try {
       compiled = new RegExp(jobs[index].pattern);
@@ -258,7 +268,7 @@ try {
   // Stopped by the clock. Whose time was it? The pattern's, the
   // submission's, or (neither limit spent) the host's.
   const now = clock();
-  if (current >= 0 && now - currentStarted >= timeoutMs) outcome = { status: 'timeout', index: current };
+  if (current >= 0 && now - currentStarted >= jobs[current].limitMs) outcome = { status: 'timeout', index: current };
   else if (current >= 0 && now - started >= budgetMs) outcome = { status: 'budget' };
   else outcome = { status: 'starved' };
 }
@@ -276,7 +286,7 @@ const PROBE_WORKER_SOURCE = `
 const { parentPort, workerData } = require('node:worker_threads');
 const { Script, createContext } = require('node:vm');
 
-const { patterns, lengths, tails, slowMs, levelWallMs, tickMs } = workerData;
+const { patterns, length, tails, slowMs, levelWallMs, tickMs } = workerData;
 const clock = typeof process.threadCpuUsage === 'function'
   ? () => { const used = process.threadCpuUsage(); return (used.user + used.system) / 1000; }
   : () => performance.now();
@@ -319,17 +329,12 @@ function valuesAt(units, length) {
   return out;
 }
 
-// Longest first: nearly every pattern is quick at the full length and is
-// done after it. Only one that is slow there is tried at the shorter ones.
-const longestFirst = [...lengths].sort((a, b) => b - a);
-const full = longestFirst[0];
-
 for (let index = 0; index < patterns.length; index++) {
   try {
     compiled = new RegExp(patterns[index].pattern);
   } catch {
     // Never matched (the matcher skips it), so never slow.
-    parentPort.postMessage({ index, maxLength: full, worstMs: 0 });
+    parentPort.postMessage({ index, slow: false, worstMs: 0 });
     continue;
   }
   // V8 interprets a pattern the first time it runs and compiles it on the
@@ -341,38 +346,27 @@ for (let index = 0; index < patterns.length; index++) {
   compiled.test('a');
   compiled.test('\u4e2d');
   compiled.test('\u4e2d');
-  let maxLength = 0;
-  let worstAtFull = Infinity;
-  let untimed = false;
-  for (const length of longestFirst) {
-    values = valuesAt(patterns[index].units, length);
-    worst = 0;
-    const started = clock();
-    try {
-      level.runInContext(box, { timeout: levelWallMs });
-    } catch (err) {
-      if (!err || err.code !== 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw err;
-      if (clock() - started < slowMs) {
-        untimed = true;
-        break;
-      }
-      worst = Infinity;
-    }
-    if (worst > slowMs) continue;
-    maxLength = length;
-    if (length === full) worstAtFull = worst;
-    break;
+  values = valuesAt(patterns[index].units, length);
+  worst = 0;
+  const started = clock();
+  try {
+    level.runInContext(box, { timeout: levelWallMs });
+  } catch (err) {
+    if (!err || err.code !== 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw err;
+    // With the limit's worth of CPU unspent, the host was busy: untimed.
+    if (clock() - started < slowMs) continue;
+    worst = Infinity;
   }
-  if (!untimed) parentPort.postMessage({ index, maxLength, worstMs: worstAtFull });
+  parentPort.postMessage({ index, slow: worst > slowMs, worstMs: worst });
 }
 parentPort.postMessage({ done: true });
 `;
 
 // ─── Slots ──────────────────────────────────────────────────────────────
 
-/** How a pattern timed: the longest value it is not slow on, and its worst value's CPU time at the full length. */
+/** How a pattern timed: whether some value makes it slow, and its worst value's time (Infinity if it never returned). */
 export interface FieldPatternSpeed {
-  maxLength: number;
+  slow: boolean;
   worstMs: number;
 }
 
@@ -579,16 +573,12 @@ function parseOutcome(message: unknown, jobCount: number): FieldPatternOutcome {
   }
   if (m && (m.status === 'budget' || m.status === 'starved')) return { status: m.status };
   if (
-    m && m.status === 'unmatchable' &&
-    typeof m.index === 'number' && Number.isInteger(m.index) && m.index >= 0 && m.index < jobCount
-  ) {
-    return { status: 'unmatchable', index: m.index, maxLength: 0 };
-  }
-  if (
     m && (m.status === 'mismatch' || m.status === 'timeout') &&
     typeof m.index === 'number' && Number.isInteger(m.index) && m.index >= 0 && m.index < jobCount
   ) {
-    return { status: m.status, index: m.index };
+    return m.status === 'timeout'
+      ? { status: 'timeout', index: m.index, knownSlow: false }
+      : { status: 'mismatch', index: m.index };
   }
   return { status: 'unavailable' };
 }
@@ -603,7 +593,7 @@ async function workerClock(worker: WorkerWithCpu): Promise<number> {
 }
 
 async function runInWorker(
-  jobs: ReadonlyArray<FieldPatternJob & { maxLength: number }>,
+  jobs: ReadonlyArray<FieldPatternJob & { limitMs: number }>,
   limits: { timeoutMs: number; budgetMs: number; wallMs: number },
 ): Promise<FieldPatternOutcome> {
   const shared = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT);
@@ -615,7 +605,7 @@ async function runInWorker(
       eval: true,
       env: {},
       workerData: {
-        jobs: jobs.map((j) => ({ pattern: j.pattern, value: j.value, maxLength: j.maxLength })),
+        jobs: jobs.map((j) => ({ pattern: j.pattern, value: j.value, limitMs: j.limitMs })),
         timeoutMs: limits.timeoutMs,
         budgetMs: limits.budgetMs,
         wallMs: limits.wallMs,
@@ -659,8 +649,8 @@ async function runInWorker(
           if (index !== seenIndex) {
             seenIndex = index;
             seenAt = now;
-          } else if (now - seenAt >= limits.timeoutMs) {
-            settle({ status: 'timeout', index });
+          } else if (now - seenAt >= jobs[index]!.limitMs) {
+            settle({ status: 'timeout', index, knownSlow: false });
           }
         }, () => {
           // The worker is gone; its exit settles this.
@@ -701,7 +691,7 @@ async function timePatterns(patterns: Iterable<string>, wallMs: number): Promise
       env: {},
       workerData: {
         patterns: work,
-        lengths: PROBE_LENGTHS,
+        length: MAX_PATTERNED_VALUE_LENGTH,
         tails: PROBE_TAILS,
         slowMs: FIELD_PATTERN_SLOW_MS,
         levelWallMs: PROBE_LEVEL_WALL_MS,
@@ -720,14 +710,13 @@ async function timePatterns(patterns: Iterable<string>, wallMs: number): Promise
         resolve();
       };
       worker.on('message', (message: unknown) => {
-        const m = message as { done?: unknown; index?: unknown; maxLength?: unknown; worstMs?: unknown } | null;
+        const m = message as { done?: unknown; index?: unknown; slow?: unknown; worstMs?: unknown } | null;
         if (!m || m.done === true) return end();
         const at = typeof m.index === 'number' ? work[m.index] : undefined;
-        if (!at || typeof m.maxLength !== 'number' || typeof m.worstMs !== 'number') return;
-        if (!PROBE_LENGTHS.includes(m.maxLength) && m.maxLength !== 0) return;
+        if (!at || typeof m.slow !== 'boolean' || typeof m.worstMs !== 'number') return;
         // The oldest goes first: never one this run has just timed.
         if (slots.speeds.size >= SPEEDS_KEPT) slots.speeds.delete(slots.speeds.keys().next().value as string);
-        slots.speeds.set(at.pattern, { maxLength: m.maxLength, worstMs: m.worstMs });
+        slots.speeds.set(at.pattern, { slow: m.slow, worstMs: m.worstMs });
       });
       worker.once('error', end);
       worker.once('exit', end);
@@ -737,10 +726,72 @@ async function timePatterns(patterns: Iterable<string>, wallMs: number): Promise
   }
 }
 
+// Timing runs for senders: a lane of their own, so that no number of senders
+// saving patterns that take long to time can hold the workers signers' values
+// are checked in.
+interface ProbeLane {
+  active: number;
+  bySender: Map<string, number>;
+  waiting: Waiter[];
+}
+const PROBE_LANE = Symbol.for('docuridge.fieldPattern.probeLane');
+const probeLane: ProbeLane = ((globalThis as Record<symbol, unknown>)[PROBE_LANE] ??= {
+  active: 0,
+  bySender: new Map(),
+  waiting: [],
+}) as ProbeLane;
+
+function admitProbes(): void {
+  for (let i = 0; i < probeLane.waiting.length && probeLane.active < PROBE_CONCURRENCY; ) {
+    const waiter = probeLane.waiting[i]!;
+    if (waiter.sender !== undefined && (probeLane.bySender.get(waiter.sender) ?? 0) >= PROBE_SENDER_CONCURRENCY) {
+      i++;
+      continue;
+    }
+    probeLane.waiting.splice(i, 1);
+    waiter.grant();
+  }
+}
+
+/** Resolves with a one-shot release once the lane has room, or null after `queueMs`. */
+function acquireProbeSlot(sender: string | undefined, queueMs: number): Promise<(() => void) | null> {
+  return new Promise((resolve) => {
+    const waiter: Waiter = {
+      sender,
+      grant: () => {
+        clearTimeout(timer);
+        probeLane.active++;
+        if (sender !== undefined) probeLane.bySender.set(sender, (probeLane.bySender.get(sender) ?? 0) + 1);
+        let released = false;
+        resolve(() => {
+          if (released) return;
+          released = true;
+          probeLane.active--;
+          if (sender !== undefined) {
+            const left = (probeLane.bySender.get(sender) ?? 1) - 1;
+            if (left > 0) probeLane.bySender.set(sender, left);
+            else probeLane.bySender.delete(sender);
+          }
+          admitProbes();
+        });
+      },
+    };
+    const timer = setTimeout(() => {
+      const at = probeLane.waiting.indexOf(waiter);
+      if (at >= 0) probeLane.waiting.splice(at, 1);
+      resolve(null);
+    }, queueMs);
+    probeLane.waiting.push(waiter);
+    admitProbes();
+  });
+}
+
 /**
- * How each of `patterns` timed, timing first those not yet timed. A pattern
- * is missing from the answer when it could not be timed now (no slot in the
- * queue wait, or the host was too busy).
+ * How each of `patterns` timed, timing first those not yet timed, for a
+ * sender (a save, a send): in the senders' lane, never in a worker slot a
+ * signer's check could want. A pattern is missing from the answer when it
+ * could not be timed now (no room in the lane within the queue wait, or the
+ * host was too busy).
  */
 export async function timeFieldPatterns(
   patterns: Iterable<string>,
@@ -748,7 +799,7 @@ export async function timeFieldPatterns(
 ): Promise<Map<string, FieldPatternSpeed>> {
   const wanted = [...new Set(patterns)];
   if (wanted.some((pattern) => !slots.speeds.has(pattern))) {
-    const release = await acquireSlot(opts.sender, opts.queueMs ?? FIELD_PATTERN_QUEUE_MS);
+    const release = await acquireProbeSlot(opts.sender, opts.queueMs ?? FIELD_PATTERN_QUEUE_MS);
     if (release) {
       try {
         await timePatterns(wanted, opts.wallMs ?? PROBE_WALL_MS);
@@ -780,15 +831,36 @@ export async function checkFieldPatternSpeeds(
   for (const pattern of wanted) {
     const speed = speeds.get(pattern);
     if (!speed) untimed.push(pattern);
-    else if (speed.maxLength < MAX_PATTERNED_VALUE_LENGTH || speed.worstMs > FIELD_PATTERN_SAVE_MS) slow.push(pattern);
+    else if (speed.slow || speed.worstMs > FIELD_PATTERN_SAVE_MS) slow.push(pattern);
   }
   return { slow, untimed };
 }
 
 /**
+ * For patterns already stored on fields (a template's, a clone's) at the
+ * moment they are sent: one sentence for the sender for each field whose
+ * pattern is timed as slow, naming the field by `where`. Nothing is refused:
+ * signing still runs such a pattern on each value, under the short limit.
+ * Never throws; a pattern that cannot be timed now yields no warning.
+ */
+export async function slowStoredPatternWarnings(
+  fields: ReadonlyArray<{ where: string; pattern: string }>,
+  opts: { sender?: string; queueMs?: number; wallMs?: number } = {},
+): Promise<string[]> {
+  if (fields.length === 0) return [];
+  let speeds: Map<string, FieldPatternSpeed>;
+  try {
+    speeds = await timeFieldPatterns(fields.map((f) => f.pattern), opts);
+  } catch {
+    return [];
+  }
+  return fields.filter((f) => speeds.get(f.pattern)?.slow).map((f) => slowStoredPatternWarning(f.where, f.pattern));
+}
+
+/**
  * Check each job's value against its pattern, in order, stopping at the first
  * that does not pass. Never throws and never runs a pattern on the calling
- * thread; resolves within `queueMs + PROBE_WALL_MS + wallMs` and a moment, whatever the patterns are.
+ * thread; resolves within `queueMs + 2 * wallMs` and a moment, whatever the patterns are.
  */
 export async function evaluateFieldPatterns(
   jobs: ReadonlyArray<FieldPatternJob>,
@@ -803,29 +875,37 @@ export async function evaluateFieldPatterns(
     // Again: another submission of theirs may have run out of time while
     // this one waited.
     if (cooled.some(isCooling)) return { status: 'cooldown' };
-    // A pattern met for the first time is timed before it is matched. One
-    // that could not be timed now is the server's condition, like a worker
-    // the host starved.
-    await timePatterns(jobs.map((job) => job.pattern), PROBE_WALL_MS);
-    const timed: Array<FieldPatternJob & { maxLength: number }> = [];
+    // A pattern met for the first time is timed before it is matched, in
+    // this submission's own slot and inside the wall-clock limit a check
+    // has. One that could not be timed now is the server's condition, like
+    // a worker the host starved.
+    const timeoutMs = opts.timeoutMs ?? FIELD_PATTERN_TIMEOUT_MS;
+    const wallMs = opts.wallMs ?? FIELD_PATTERN_WALL_MS;
+    await timePatterns(jobs.map((job) => job.pattern), wallMs);
+    const limited: Array<FieldPatternJob & { limitMs: number; knownSlow: boolean }> = [];
     for (const job of jobs) {
       const speed = slots.speeds.get(job.pattern);
       if (!speed) return { status: 'starved' };
-      timed.push({ pattern: job.pattern, value: job.value, maxLength: speed.maxLength });
+      limited.push({
+        pattern: job.pattern,
+        value: job.value,
+        knownSlow: speed.slow,
+        limitMs: speed.slow ? Math.min(timeoutMs, FIELD_PATTERN_SLOW_RULE_MS) : timeoutMs,
+      });
     }
-    const answer = await runInWorker(timed, {
-      timeoutMs: opts.timeoutMs ?? FIELD_PATTERN_TIMEOUT_MS,
-      budgetMs: opts.budgetMs ?? FIELD_PATTERN_BUDGET_MS,
-      wallMs: opts.wallMs ?? FIELD_PATTERN_WALL_MS,
-    });
+    const answer = await runInWorker(limited, { timeoutMs, budgetMs: opts.budgetMs ?? FIELD_PATTERN_BUDGET_MS, wallMs });
     const outcome: FieldPatternOutcome =
-      answer.status === 'unmatchable' ? { ...answer, maxLength: timed[answer.index]!.maxLength } : answer;
+      answer.status === 'timeout' ? { ...answer, knownSlow: limited[answer.index]!.knownSlow } : answer;
     // Out of the patterns' own time, on this value: the cost falls on who
     // sent the value. It says something about the sender's patterns only
     // once several different clients have met it.
     if (outcome.status === 'timeout' || outcome.status === 'budget') {
       for (const key of cooled) coolDown(key);
-      noteRanOutOfTime(opts.sender, opts.client ?? opts.recipient);
+      // A pattern already known to be slow running out of its short limit
+      // says nothing new about the sender; only the value was the signer's.
+      if (!(outcome.status === 'timeout' && outcome.knownSlow)) {
+        noteRanOutOfTime(opts.sender, opts.client ?? opts.recipient);
+      }
     }
     return outcome;
   } finally {

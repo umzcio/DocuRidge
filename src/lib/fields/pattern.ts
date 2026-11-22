@@ -43,6 +43,14 @@ export function slowPatternMessage(pattern: string): string {
   return `The validation pattern ${pattern} takes too long to check on a long value: it has several repeats that can match the same text. Bound them (for example \\d{1,4} in place of \\d+), or make what stands between them required.`;
 }
 
+/**
+ * What a sender is told when a pattern already stored on a field (a
+ * template's, a clone's) is timed as slow. `where` names the field.
+ */
+export function slowStoredPatternWarning(where: string, pattern: string): string {
+  return `The validation pattern on ${where} (${pattern}) can take too long to check: a value it takes too long on is refused at signing. To correct it, bound its repeats (for example \\d{1,4} in place of \\d+) in the template or a new envelope; a sent envelope's fields cannot be changed, so void it and send again.`;
+}
+
 export type FieldPatternCheck = { ok: true } | { ok: false; reason: string };
 
 /** Check what can be checked about a pattern without running it. */
