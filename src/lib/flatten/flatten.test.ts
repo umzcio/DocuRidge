@@ -4,7 +4,7 @@ import { PdfiumPinError, loadPdfium } from './pdfium';
 import { pdfiumWasmBytes } from './wasm-source';
 import { readFlattenedCopy, type FlattenedPage } from './writer';
 import {
-  annotationFontPdf, contentPdf, decodeFlattenedPage, font, manyPagesPdf, nestedFormFontPdf, textPdf, type3FontPdf, widgetFontPdf, xfaPdf,
+  annotationFontPdf, contentPdf, decodeFlattenedPage, font, hiddenTextPdfs, manyPagesPdf, nestedFormFontPdf, textPdf, type3FontPdf, unembeddedCidPdf, widgetFontPdf, xfaPdf,
 } from './__fixtures__/flatten-pdfs';
 import { encryptedPdf } from '../pdf/__fixtures__/encrypted-pdf';
 import { rawPdf } from '../pdf/__fixtures__/raw-pdf';
@@ -131,6 +131,27 @@ describe('flattenPdf: the font rule', () => {
     expect(await refusedFont(type3FontPdf(font('Calibri')))).toEqual({ key: 'unembedded_font', font: 'Calibri' });
     ok(await flattenPdf(type3FontPdf(font('Helvetica')), options()));
     ok(await flattenPdf(type3FontPdf(font('ArialMT', 'TrueType')), options()));
+  });
+
+  it('looks wherever PDFium draws text its page-object API does not reach: a Type3 glyph on the page\'s fonts, a pattern cell, a soft mask', async () => {
+    for (const [name, bytes] of Object.entries(hiddenTextPdfs(font('Calibri', 'TrueType')))) {
+      expect(await refusedFont(bytes), name).toEqual({ key: 'unembedded_font', font: 'Calibri' });
+    }
+    for (const [name, bytes] of Object.entries(hiddenTextPdfs(font('Helvetica')))) {
+      expect((await flattenPdf(bytes, options())).ok, name).toBe(true);
+    }
+    // A TrueType "Symbol" in a pattern cell: PDFium draws a stand-in, as on the page.
+    expect(await refusedFont(hiddenTextPdfs(font('Symbol', 'TrueType')).patternCell!)).toEqual({ key: 'unembedded_font', font: 'Symbol' });
+  });
+
+  it('refuses a composite font that does not embed its program, whatever its name', async () => {
+    // Identity-H glyph ids meant for Arial's own program, drawn from the Helvetica face as garbage.
+    expect(await refusedFont(unembeddedCidPdf('ArialMT'))).toEqual({ key: 'unembedded_font', font: 'ArialMT' });
+  });
+
+  it('refuses a page scaled by a /UserUnit, which PDFium ignores and other viewers apply', async () => {
+    expect(await flattenPdf(contentPdf('0 g 10 10 50 50 re f', '/UserUnit 2'), options())).toEqual({ ok: false, key: 'page_size' });
+    ok(await flattenPdf(contentPdf('0 g 10 10 50 50 re f', '/UserUnit 1'), options()));
   });
 
   it('applies the rule to a form whose appearances PDFium makes (NeedAppearances)', async () => {

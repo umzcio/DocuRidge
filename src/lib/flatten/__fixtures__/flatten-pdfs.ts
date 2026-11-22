@@ -128,3 +128,50 @@ export function decodeFlattenedPage(page: { width: number; height: number; gray:
   }
   return out;
 }
+
+/** Places PDFium draws text that its page-object API does not reach, each in `fontDict`. */
+export function hiddenTextPdfs(fontDict: string): Record<string, Uint8Array> {
+  const CAT = '<< /Type /Catalog /Pages 2 0 R >>';
+  const PAGES2 = '<< /Type /Pages /Kids [3 0 R] /Count 1 >>';
+  return {
+    // A Type3 font with no /Resources: its glyph takes /F2 from the page's.
+    type3PageResources: rawPdf([
+      CAT, PAGES2,
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 120] /Resources << /Font << /T3 4 0 R /F2 7 0 R >> >> /Contents 5 0 R >>',
+      '<< /Type /Font /Subtype /Type3 /FontBBox [0 0 6000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 6 0 R >>' +
+        ' /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [6000] >>',
+      { dict: '', data: 'BT /T3 30 Tf 10 40 Td (a) Tj ET' },
+      { dict: '', data: '6000 0 d0 BT /F2 800 Tf 0 100 Td (Hidden text) Tj ET' },
+      fontDict,
+    ]),
+    // A tiling pattern whose cell shows text, filling the page.
+    patternCell: rawPdf([
+      CAT, PAGES2,
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 120] /Resources << /Pattern << /P1 5 0 R >> >> /Contents 4 0 R >>',
+      { dict: '', data: '/Pattern cs /P1 scn 0 0 300 120 re f' },
+      { dict: '/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 300 120] /XStep 300 /YStep 120 /Resources << /Font << /F1 6 0 R >> >>', data: '0 g BT /F1 30 Tf 10 50 Td (Pattern text) Tj ET' },
+      fontDict,
+    ]),
+    // A luminosity soft mask whose group shows text: a black square shows through the glyphs.
+    softMaskGroup: rawPdf([
+      CAT, PAGES2,
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 120] /Resources << /ExtGState << /G1 5 0 R >> >> /Contents 4 0 R >>',
+      { dict: '', data: '/G1 gs 0 g 0 0 300 120 re f' },
+      '<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 6 0 R >> >>',
+      { dict: '/Type /XObject /Subtype /Form /BBox [0 0 300 120] /Group << /S /Transparency /CS /DeviceGray >> /Resources << /Font << /F1 7 0 R >> >>', data: '1 g BT /F1 30 Tf 10 50 Td (Masked text) Tj ET' },
+      fontDict,
+    ]),
+  };
+}
+
+/** Text in a composite Identity-H font named `name` whose descendant embeds nothing. */
+export function unembeddedCidPdf(name: string): Uint8Array {
+  return rawPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 120] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    `<< /Type /Font /Subtype /Type0 /BaseFont /${name} /Encoding /Identity-H /DescendantFonts [6 0 R] >>`,
+    { dict: '', data: 'BT /F1 24 Tf 10 50 Td <002B0048004F004F0052> Tj ET' },
+    `<< /Type /Font /Subtype /CIDFontType2 /BaseFont /${name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /DW 600 >>`,
+    `<< /Type /FontDescriptor /FontName /${name} /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 >>`,
+  ]);
+}

@@ -28,9 +28,10 @@
  *   - every text object in the normal appearance of each annotation PDFium
  *     shows (not Hidden, not NoView), form widgets included, after the form
  *     environment has made any appearance the form asked it to make;
- *   - Type3 glyphs: PDFium's API does not reach a Type3 font's own
- *     resources, so a page that uses a Type3 font is reported
- *     (`type3`), and its fonts are read separately (type3-fonts.ts).
+ *   - everything PDFium's API does not reach (Type3 glyphs, which may take
+ *     the page's fonts; tiling pattern cells; soft-mask groups) and
+ *     composite fonts, by their dictionaries: every font the file holds is
+ *     checked with pdf-lib as well (document-scan.ts).
  * Invisible text (render mode 3, as an OCR text layer is written) draws
  * nothing and is not held to the rule.
  */
@@ -197,6 +198,21 @@ export class FontCheck {
   private verdicts = new Map<number, 'ok' | 'type3' | string>();
   /** Some page drew text in a Type3 font, whose own resources PDFium does not expose. */
   type3 = false;
+  /** The names of fonts PDFium showed text in, visibly and invisibly (render mode 3), across pages. */
+  readonly visibleNames = new Set<string>();
+  readonly invisibleNames = new Set<string>();
+  private names = new Map<number, string>();
+
+  /** Fonts PDFium drew only invisible text in (an OCR layer): the document scan does not hold them to the rule. */
+  invisibleOnly(): Set<string> {
+    return new Set([...this.invisibleNames].filter((name) => !this.visibleNames.has(name)));
+  }
+
+  private nameOf(font: number): string {
+    let name = this.names.get(font);
+    if (name === undefined) this.names.set(font, (name = fontName(this.pdfium, font)));
+    return name;
+  }
 
   constructor(
     private readonly pdfium: Pdfium,
@@ -231,9 +247,13 @@ export class FontCheck {
     const p = this.pdfium;
     const type = p._FPDFPageObj_GetType(object);
     if (type === FPDF_PAGEOBJ_TEXT) {
-      if (p._FPDFTextObj_GetTextRenderMode(object) === FPDF_TEXTRENDERMODE_INVISIBLE) return;
       const font = p._FPDFTextObj_GetFont(object);
       if (!font) return;
+      if (p._FPDFTextObj_GetTextRenderMode(object) === FPDF_TEXTRENDERMODE_INVISIBLE) {
+        this.invisibleNames.add(this.nameOf(font));
+        return;
+      }
+      this.visibleNames.add(this.nameOf(font));
       const verdict = this.verdict(font);
       if (verdict === 'type3') this.type3 = true;
       else if (verdict !== 'ok') throw new UnembeddedFontError(verdict);
@@ -247,6 +267,7 @@ export class FontCheck {
   checkPage(page: number): void {
     const p = this.pdfium;
     this.verdicts.clear();
+    this.names.clear();
     const objects = p._FPDFPage_CountObjects(page);
     for (let i = 0; i < objects; i++) this.visit(p._FPDFPage_GetObject(page, i));
     const annots = p._FPDFPage_GetAnnotCount(page);

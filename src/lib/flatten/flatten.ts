@@ -38,7 +38,7 @@
 import { constants as zlibConstants, deflateSync } from 'node:zlib';
 import { FontCheck, FontWalkLimitError, UnembeddedFontError, standardFaces } from './font-check';
 import { loadPdfium, type Pdfium } from './pdfium';
-import { Type3ReadError, checkType3Fonts } from './type3-fonts';
+import { DocumentScanError, DocumentScanLimitError, scanDocument } from './document-scan';
 import { writeFlattenedCopy, type FlattenedPage } from './writer';
 
 /** The resolution pages are drawn at. Part of what version 7 means: changing it is a version bump. */
@@ -413,14 +413,17 @@ async function flattenWith(
       });
     }
 
-    if (fonts.type3) {
-      try {
-        await checkType3Fonts(bytes);
-      } catch (err) {
-        if (err instanceof UnembeddedFontError) return refuse('unembedded_font', { font: err.fontName });
-        if (err instanceof Type3ReadError) return refuse('unreadable_pdf');
-        throw err;
-      }
+    // Fonts PDFium's API does not reach (pattern cells, soft-mask groups,
+    // Type3 glyphs, composite fonts by their dictionaries), and /UserUnit
+    // (document-scan.ts).
+    try {
+      const scan = await scanDocument(bytes, { invisibleOnly: fonts.invisibleOnly() });
+      if (scan.unembeddedFont !== undefined) return refuse('unembedded_font', { font: scan.unembeddedFont });
+      if (scan.userUnit) return refuse('page_size');
+    } catch (err) {
+      if (err instanceof DocumentScanError) return refuse('unreadable_pdf');
+      if (err instanceof DocumentScanLimitError) return tooComplex('objects');
+      throw err;
     }
     return { ok: true, bytes: writeFlattenedCopy(pages), pageCount, imageBytes, pages: stats };
   } finally {
