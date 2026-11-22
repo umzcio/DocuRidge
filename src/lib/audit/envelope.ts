@@ -411,8 +411,9 @@ export async function resolveEnvelopeSigner(envelopeId: string): Promise<Envelop
  * An append refused by a completion's seal fence rolls the transaction back;
  * this waits for the fence to lift (polling, no connection held) and runs
  * `fn` again, so the event lands after `envelope.completed`, as it would have
- * had it waited on the lock. One that timed out on the chain lock is retried
- * twice. Either refusal fails the transaction even if `fn` caught it. `fn`
+ * had it waited on the lock. One that timed out on the chain lock, or on any
+ * other lock once the chain's is held (Postgres 55P03), is retried twice, then
+ * fails as `EnvelopeChainBusyError`. Either refusal fails the transaction even if `fn` caught it. `fn`
  * must therefore only write through `tx` (or undo its other effects when the
  * transaction fails), as every caller's does.
  *
@@ -472,7 +473,13 @@ export async function commitWithEnvelopeEvents<T>(
         },
         { timeout: options.timeoutMs ?? 15_000 },
       );
-    } catch (err) {
+    } catch (caught) {
+      // The chain lock's lock_timeout holds for the rest of the transaction,
+      // so a write `fn` makes after it (rebinding a recipient deletes its
+      // attachments under the lock) can time out on a row lock just as the
+      // append can on the chain's: the same refusal, retried the same way,
+      // and never a raw database error.
+      const err = !(caught instanceof EnvelopeChainBusyError) && isLockTimeout(caught) ? new EnvelopeChainBusyError(envelopeId) : caught;
       if (err instanceof EnvelopeSealFencedError && Date.now() < fenceDeadline) {
         await sealFenceLifted(err.envelopeId, fenceDeadline);
         continue;

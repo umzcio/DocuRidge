@@ -151,6 +151,38 @@ describe('the audit-chain lock wait', () => {
     expect(h.created).toHaveLength(1);
   });
 
+  it('treats a lock wait in a later statement of the transaction (lock_timeout covers it too) as the chain being busy', async () => {
+    // A write after the chain lock waits on a row past lock_timeout: as a raw query (P2010), or as a model query,
+    // whose error carries only the database's message.
+    const modelTimeout = () => new Error('Invalid `tx.fieldAttachment.deleteMany()` invocation: canceling statement due to lock timeout');
+    for (const timeout of [lockTimeout, modelTimeout]) {
+      h.transactions = 0;
+      h.created.length = 0;
+      let calls = 0;
+      await commitWithEnvelopeEvents('env1', async (_tx, record) => {
+        await record({ envelopeId: 'env1', type: 'comment.added' });
+        if (calls++ === 0) throw timeout();
+      });
+      // Rerun, and committed once.
+      expect(calls).toBe(2);
+      expect(h.created).toHaveLength(1);
+
+      const stuck = commitWithEnvelopeEvents('env1', async (_tx, record) => {
+        await record({ envelopeId: 'env1', type: 'comment.added' });
+        throw timeout();
+      });
+      await expect(stuck).rejects.toBeInstanceOf(EnvelopeChainBusyError);
+      await expect(stuck).rejects.toMatchObject({ envelopeId: 'env1' });
+    }
+  });
+
+  it('does not take any other failure for the chain being busy', async () => {
+    await expect(commitWithEnvelopeEvents('env1', async () => {
+      throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002', meta: { target: ['id'] } });
+    })).rejects.toMatchObject({ code: 'P2002' });
+    expect(h.transactions).toBe(1);
+  });
+
   it('gives up with EnvelopeChainBusyError after two reruns, never waiting unbounded', async () => {
     h.lockOutcomes = ['timeout', 'timeout', 'timeout', 'timeout'];
 
