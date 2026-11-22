@@ -75,6 +75,7 @@ async function respond(
   if (head) return storedPdfHeadResponse(headers);
   const served = await serveStoredPdf('sealed', sealed.documentFile.storagePath, {
     key: `share:${share.id}`,
+    org: share.envelope.orgId,
     signal: req.signal,
   });
   if (!served.ok) return documentRefusalResponse(served);

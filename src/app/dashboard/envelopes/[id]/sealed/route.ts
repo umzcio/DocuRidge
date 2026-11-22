@@ -66,7 +66,7 @@ async function respond(
   // slot and the file, streamed (documents/serve.ts). A download that cannot
   // be recorded is not served; one recorded whose file then cannot be opened
   // stays recorded, as one cut off partway does.
-  const reader = { key: `user:${ctx.userId}`, signal: req.signal };
+  const reader = { key: `user:${ctx.userId}`, org: ctx.orgId, signal: req.signal };
   // This download appends to the envelope's chain, like the upload download
   // and the audit export: the same per-user-and-envelope limit, first.
   const events = await checkRateLimit(`${ctx.userId}:${env.id}`, 'envelope_event');

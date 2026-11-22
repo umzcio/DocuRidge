@@ -66,7 +66,7 @@ async function respond(
   const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
   const env = await getEnvelopeForOwner(ctx, id);
   if (!env) return new NextResponse('Not found', { status: 404 });
-  const reader = { key: `user:${session.user.id}`, signal: req.signal };
+  const reader = { key: `user:${session.user.id}`, org: session.orgId, signal: req.signal };
   const headers = { 'content-type': 'application/pdf', 'cache-control': 'private, max-age=60' };
 
   const wantsOriginal = req.nextUrl.searchParams.get('original') === '1';

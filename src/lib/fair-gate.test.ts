@@ -240,6 +240,97 @@ describe('fairGate', () => {
     (await all).release();
   });
 
+  it("holds a share's many callers together to the share, and ranks each by its own use", async () => {
+    make({ capacity: () => 4, reserved: () => ({}), sharePerCaller: () => 2 });
+    // One party's callers fill everything while nobody else waits.
+    const theirs = await Promise.all([0, 1, 2, 3].map((i) => ask(`a${i}`, { share: 'A' })));
+    // Fresh callers of the same party, nobody has seen, wait with another party's caller.
+    const more = [0, 1, 2].map((i) => ask(`a-new${i}`, { share: 'A', name: `a-new${i}`, queueMs: 60_000 }));
+    const mine = [ask('b0', { share: 'B', queueMs: 60_000 }), ask('b1', { share: 'B', queueMs: 60_000 })];
+    await flush();
+    // What comes free goes to the other party until the first is down to its share, however light its new callers are.
+    theirs[0]!.release();
+    theirs[1]!.release();
+    await flush();
+    expect(granted.slice(4)).toEqual(['b0', 'b1']);
+    for (const h of [...theirs.slice(2), ...(await Promise.all(mine))]) h.release();
+    for (const h of await Promise.all(more)) h.release();
+  });
+
+  it('holds a key to `perKey` whatever is free, and gives the rest to other keys', async () => {
+    make({ capacity: () => 4, reserved: () => ({}), sharePerCaller: () => 4, perKey: 2 });
+    const mine = await Promise.all([ask('a'), ask('a')]);
+    const third = ask('a', { name: 'a-third', queueMs: 60_000 });
+    // The key's third waits with units free; another key of the same share is not held up by it.
+    const other = await ask('b', { share: 'a' });
+    await flush();
+    expect(granted).not.toContain('a-third');
+    mine[0]!.release();
+    (await third).release();
+    mine[1]!.release();
+    other.release();
+  });
+
+  it('refuses at once past `maxWaitingPerKey`, and no other key for it', async () => {
+    make({ capacity: () => 1, reserved: () => ({}), maxWaitingPerKey: 1, maxWaitingPerShare: 10 });
+    const holder = await ask('z');
+    const waiting = ask('a', { share: 'S' });
+    waiting.catch(() => undefined);
+    await expect(ask('a', { share: 'S' })).rejects.toBeInstanceOf(Busy);
+    const other = ask('b', { share: 'S' });
+    other.catch(() => undefined);
+    await flush();
+    expect(gate.inFlight().waiting).toBe(2);
+    holder.release();
+    (await waiting).release();
+    (await other).release();
+  });
+
+  it('holds a share to its ceiling with nobody waiting, so another share is served at once', async () => {
+    make({ capacity: () => 4, reserved: () => ({}), sharePerCaller: () => 2, shareCeiling: () => 3 });
+    const theirs = await Promise.all([ask('a0', { share: 'A' }), ask('a1', { share: 'A' }), ask('a2', { share: 'A' })]);
+    const fourth = ask('a3', { share: 'A', name: 'a3', queueMs: 60_000 });
+    await flush();
+    expect(gate.inFlight()).toEqual({ held: 3, waiting: 1 });
+    // The unit left is another share's, at once.
+    const mine = await ask('b', { share: 'B' });
+    for (const h of theirs) h.release();
+    (await fourth).release();
+    mine.release();
+  });
+
+  it('a request whose signal aborts leaves the wait list at once, and one aborted already is refused', async () => {
+    class Aborted extends Error {}
+    make({ capacity: () => 1, reserved: () => ({}), aborted: () => new Aborted() });
+    const holder = await ask('a');
+    const gone = new AbortController();
+    const waiting = gate.acquire({ key: 'b', cls: 'other', units: 1, queueMs: 60_000, signal: gone.signal });
+    const outcome = waiting.then(() => 'granted', (err: unknown) => err);
+    await flush();
+    expect(gate.inFlight().waiting).toBe(1);
+    gone.abort();
+    expect(await outcome).toBeInstanceOf(Aborted);
+    expect(gate.inFlight().waiting).toBe(0);
+    await expect(gate.acquire({ key: 'c', cls: 'other', units: 1, queueMs: 60_000, signal: gone.signal })).rejects.toBeInstanceOf(Aborted);
+    holder.release();
+  });
+
+  it('does not count the time a holding spends in `whileWaiting` as its caller\'s use', async () => {
+    make({ useHalfLifeMs: 1e12 });
+    const held = await ask('a');
+    await vi.advanceTimersByTimeAsync(1000);
+    let done!: () => void;
+    const waited = held.whileWaiting(() => new Promise<void>((resolve) => (done = resolve)));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(gate.use('a')).toBeCloseTo(1000, 0);
+    done();
+    await waited;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(gate.use('a')).toBeCloseTo(1500, 0);
+    held.release();
+    expect(gate.use('a')).toBeCloseTo(1500, 0);
+  });
+
   it('a holding gives back once, and a resize after that changes nothing', async () => {
     const held: FairGateHolding = await ask('a', { units: 2 });
     held.release();
