@@ -57,7 +57,7 @@ Upload PDFs --> Place Fields --> Send Envelope --> Recipient Signs --> Seal & Ve
 - **AI: Suggest fields**: optional vision-based detection of signatures, initials, dates, text and checkboxes, with on-page review, editable placement and recipient assignment. Requires an operator-configured AI service; see [configuration and limits](docs/ai-field-suggestions.md). Analysis sends page images/text to that service only when requested.
 - **PDF upload pipeline**: size + MIME validated, multi-document envelopes, every page flattened by PDFium into the copy that is signed and sealed, in-browser preview with page navigation, anchor-tag autoplacement (embed `{{sig:1}}` / `{{date:2}}` markers in your PDF, click "Auto-detect" to populate fields; read from the uploaded file's text)
 - **23 field types**: signature, initials, date, text, number, checkbox, radio, dropdown, name, email, job title, phone, address, company, formula (recursive-descent expression parser with 18 unit tests), attachment, approve, decline, note, line, stamp, drawing
-- **Per-field properties** via JSON meta: read-only, char limit, regex pattern, min/max for numbers, options for select fields, formula expression, conditional show-if rule, recipient-uploaded attachment, sender-uploaded stamp image
+- **Per-field properties** via JSON meta: read-only, char limit, regex pattern, min/max for numbers, options for select fields, formula expression, conditional show-if rule, recipient-uploaded attachment, sender-uploaded stamp image (one envelope's distinct stamp images hold at most 24 megapixels together, since 2026-11: DEPLOYMENT.md §6.6)
 - **Multi-select contextual toolbar**: select multiple fields with shift-click, change required state / recipient / size in bulk
 - **Per-field assignee chip**: tiny pill on each placed field opens a portalled menu to reassign without touching the right rail
 - **Conditional logic**: any field can be hidden until a source field has a chosen value; the source picker adapts to the source type (CHECKBOX → checked/unchecked, DROPDOWN/RADIO → option select, everything else → exact match). A condition or formula may read a field of the same recipient, of a CC, or of a signer who signs earlier in a sequential envelope, and only a field that holds a value (not a signature, initials, attachment, drawing, note, line, stamp or decline); the server refuses anything else on save and send (`src/lib/fields/rules.ts`)
@@ -65,7 +65,7 @@ Upload PDFs --> Place Fields --> Send Envelope --> Recipient Signs --> Seal & Ve
 ### Recipients & Routing
 - **Sequential or parallel** routing (default sequential)
 - **Six roles**: SIGNER, APPROVER, CC, VIEWER, WITNESS, IN_PERSON_SIGNER
-- **Conditional routing**: skip a recipient unless an earlier field has the trigger value — recorded in the audit chain as `signing_status=SKIPPED`
+- **Conditional routing**: skip a recipient unless an earlier field has the trigger value — recorded in the audit chain as `signing_status=SKIPPED`. It is decided once the field's owner has signed, and a field they left empty reads as empty (since 2026-11, also in envelopes already in flight: see DEPLOYMENT.md §6.6)
 - **Reassign-by-recipient**: a recipient who was sent the envelope by mistake can forward it to the right person (audit-recorded, generates a fresh JWS-signed token for the new email)
 - **Decline with reason**, **finish-later drafts** persisted client-side and resumed when they return
 

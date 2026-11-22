@@ -603,6 +603,15 @@ existing instance moves to this release. Check each before the deploy.
   in the app log naming the setting. With no proxy at all, set
   `TRUSTED_PROXY_HOPS=0`.
 
+**Must be changed in nginx before the deploy**
+
+- [ ] **Upload timeouts (§7).** The builder (`= /DocuRidge/dashboard/envelopes/new`)
+  and signing (`^~ /DocuRidge/sign/`) locations need `proxy_send_timeout` of
+  at least 140s and `proxy_read_timeout` of at least 250s. With the 60s/120s
+  most configs inherit, a Save/Send that waits for body room and then runs
+  to its deadline gets 504 from nginx while the app still creates and sends
+  the envelope, and a retry sends it twice.
+
 **Works unchanged, but is not fully in force until nginx is changed**
 
 - [ ] **Request body limits (§7).** The app's own limits (1 MiB by default,
@@ -640,6 +649,28 @@ existing instance moves to this release. Check each before the deploy.
   (`WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG`).
 - [ ] "Resend signing links": 3 times per envelope in 24 hours, sender or org
   admin only (6.4).
+- [ ] Stamps: the distinct stamp images of one envelope may hold at most 24
+  megapixels together as they are saved (`IMAGE_SET_LARGE_MAX_PIXELS`, in
+  `src/lib/signing/image-set.ts`; each image is still held to 8 MiP). A Save
+  with three stamps near that size (for example three 2900x2900 scans) is
+  refused with "The stamp images on this envelope take too much room
+  together"; before, the seal's 112 MP limit accepted it. Scaling the stamp
+  images down fixes it. The check runs when the builder saves, so an envelope
+  saved before is not affected until it is saved again.
+
+**Changes envelopes already in flight**
+
+- [ ] **Conditional routing settles on an empty source.** A recipient whose
+  routing condition names another recipient's field is now decided as soon
+  as that field's owner has signed (or was skipped), reading a field left
+  empty as empty: a recipient conditional on `equals 'yes'` is moved to
+  SKIPPED when the owner signs and leaves the field blank, and their signing
+  link stops working. Before, such a recipient stayed pending until the field
+  held a value, which after its owner signed it never would. In a parallel
+  envelope a recipient who already holds an invite can be skipped this way.
+  The skip is recorded in the audit chain like any other
+  (`recipient.skipped_by_condition`); nothing is lost and the seal is
+  unaffected.
 
 ## 7. Request body limits (2026-11)
 
@@ -681,6 +712,15 @@ The client address is the one `TRUSTED_PROXY_HOPS` yields, counted as its
 block like the per-IP rate limits (an IPv6 address by its /64, or by the
 shorter `CLIENT_IPV6_PREFIX`; an IPv4 address, also written as `::ffff:...`,
 as itself); with no believable address every client shares one 100 MiB.
+
+**The builder and sign paths need nginx `proxy_send_timeout` of at least
+140s and `proxy_read_timeout` of at least 250s** (the two upload locations of
+the snippet, step 3 below). The app's wait for body room (130 s) and the
+Save/Send deadline (100 s, plus the writes after it) are sized on that
+assumption. With nginx's usual 60s/120s, nginx answers 504 while the app is
+still working: a Save/Send that then finishes creates and sends the envelope
+anyway, and a sender who retries after the 504 sends a second one. Raise both
+with `BUILDER_SAVE_TIMEOUT_MS`.
 
 **What to change in an existing nginx config.** The snippet in
 `deploy/nginx/docuridge.conf` used to set `client_max_body_size 50m` on every
