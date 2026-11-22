@@ -1,8 +1,9 @@
 import { cutOnCodePoint } from './storable-text';
-import { describe, it, expect, beforeEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeEach, afterAll, afterEach } from 'vitest';
 import {
   USER_AGENT_MAX_LENGTH,
   clientAddressBlock,
+  clientLimitKey,
   getClientIp,
   getUserAgent,
   resolveClientAddress,
@@ -190,6 +191,46 @@ describe('clientAddressBlock', () => {
     expect(clientAddressBlock('::ffff:203.0.113.5')).toBe('203.0.113.5');
     expect(clientAddressBlock('::FFFF:cb00:7105')).toBe('203.0.113.5');
     expect(clientAddressBlock('0:0:0:0:0:ffff:203.0.113.5')).toBe('203.0.113.5');
+  });
+
+  it('gives every address of one IPv6 /64 one rate-limit key, and other /64s and IPv4 addresses their own', () => {
+    const key = clientLimitKey('2001:db8:7:8::1');
+    for (const address of ['2001:db8:7:8::2', '2001:DB8:7:8:ffff:ffff:ffff:ffff', '2001:0db8:0007:0008:0:0:0:abcd']) {
+      expect(clientLimitKey(address)).toBe(key);
+    }
+    expect(key).toBe('ip:2001:db8:7:8::/64');
+    expect(clientLimitKey('2001:db8:7:9::1')).not.toBe(key);
+    expect(clientLimitKey('203.0.113.5')).toBe('ip:203.0.113.5');
+    expect(clientLimitKey('203.0.113.6')).not.toBe(clientLimitKey('203.0.113.5'));
+    expect(clientLimitKey('::ffff:203.0.113.5')).toBe('ip:203.0.113.5');
+    expect(clientLimitKey('unknown')).toBe('ip:unknown');
+  });
+
+  describe('with CLIENT_IPV6_PREFIX', () => {
+    afterEach(() => {
+      delete process.env.CLIENT_IPV6_PREFIX;
+    });
+    it('keys by that prefix, never wider than a /32 and never narrower than a /64', () => {
+      process.env.CLIENT_IPV6_PREFIX = '56';
+      expect(clientLimitKey('2001:db8:7:8::1')).toBe(clientLimitKey('2001:db8:7:ff::1'));
+      expect(clientLimitKey('2001:db8:7:8::1')).toBe('ip:2001:db8:7:0::/56');
+      for (const ignored of ['16', '96', 'x']) {
+        process.env.CLIENT_IPV6_PREFIX = ignored;
+        expect(clientLimitKey('2001:db8:7:8::1')).toBe('ip:2001:db8:7:8::/64');
+      }
+    });
+  });
+
+  it('writes an IPv4 address one way, with or without leading zeros', () => {
+    expect(clientAddressBlock('203.000.113.005')).toBe('203.0.113.5');
+    expect(clientAddressBlock('203.0.113.256')).toBe('203.0.113.256');
+  });
+
+  it('counts an IPv6 address by a shorter prefix when asked', () => {
+    expect(clientAddressBlock('2001:db8:12:34ff::1', 56)).toBe('2001:db8:12:3400::/56');
+    expect(clientAddressBlock('2001:db8:12:3401::1', 56)).toBe('2001:db8:12:3400::/56');
+    expect(clientAddressBlock('2001:db8:12:34ff::1', 48)).toBe('2001:db8:12:0::/48');
+    expect(clientAddressBlock('2001:db8:12:34ff::1', 128)).toBe('2001:db8:12:34ff::/64');
   });
 
   it('returns what is not an address as it is', () => {

@@ -10,6 +10,7 @@ import { recordUserSecurityEvent } from '@/lib/audit/user-security';
 import { childLogger } from '@/lib/logger';
 import { captureClientContext } from '@/lib/auth/session';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { clientLimitKey } from '@/lib/util';
 import { emailSchema } from '@/lib/auth/passwords';
 import { getEnv } from '@/lib/env';
 
@@ -27,7 +28,7 @@ export async function requestResetAction(
   const headerStore = await headers();
   const { ipAddress, userAgent } = captureClientContext(headerStore);
 
-  const rl = await checkRateLimit(`ip:${ipAddress}`, 'password_reset');
+  const rl = await checkRateLimit(clientLimitKey(ipAddress), 'password_reset');
   if (!rl.allowed) {
     return { ok: false, error: 'Too many reset attempts. Try again later.' };
   }
@@ -57,6 +58,13 @@ async function sendResetLink(args: { email: string; ipAddress: string; userAgent
   });
   if (!user || user.deletedAt) {
     log.info({ email: args.email }, 'reset requested for unknown email');
+    return;
+  }
+  // Per user, whoever asks and from wherever: the per-IP limit bounds one
+  // requester, not the tokens minted and mails sent to one account by many.
+  const perUser = await checkRateLimit(`user:${user.id}`, 'password_reset_mail');
+  if (!perUser.allowed) {
+    log.warn({ userId: user.id, count: perUser.count, limit: perUser.limit }, 'password reset mail limited for this account');
     return;
   }
 

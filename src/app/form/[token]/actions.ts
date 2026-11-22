@@ -10,6 +10,7 @@ import { mayMailRecipient } from '@/lib/mail';
 import { captureClientContext } from '@/lib/auth/session';
 import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { clientLimitKey } from '@/lib/util';
 import { isSingleLineText, UNSUPPORTED_TEXT_MESSAGE } from '@/lib/storable-text';
 
 const log = childLogger({ action: 'public_form_submit' });
@@ -42,7 +43,7 @@ export async function submitPublicFormAction(
   const headerStore = await headers();
   const { ipAddress } = captureClientContext(headerStore);
 
-  const rl = await checkRateLimit(`ip:${ipAddress}`, 'signing_token');
+  const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again in a moment.' };
 
   const parsed = SubmitSchema.safeParse({

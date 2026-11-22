@@ -252,3 +252,28 @@ describe('loginAction account-existence oracle', () => {
     expect(new Set(known.map((r) => r.error))).toEqual(new Set(['Email or password is incorrect.']));
   });
 });
+
+describe('loginAction per-client limit', () => {
+  it('counts every address of one IPv6 /64 as one client, so a host cannot spray accounts from fresh addresses', async () => {
+    const counts = new Map<string, number>();
+    mocks.checkRateLimit.mockImplementation(async (key: string, action: string) => {
+      const count = (counts.get(`${action}:${key}`) ?? 0) + 1;
+      counts.set(`${action}:${key}`, count);
+      const limit = action === 'login' ? 10 : Infinity;
+      return { allowed: count <= limit, count, limit, retryAfterSeconds: 60 };
+    });
+    mocks.findUnique.mockResolvedValue(null);
+    const results = [];
+    for (let i = 1; i <= 12; i++) {
+      mocks.ip.current = `2001:db8:5:6:${i.toString(16)}::1`;
+      results.push(await loginAction({ ok: false }, form(`account${i}@example.com`, 'guess-guess-guess')));
+    }
+    expect(results.filter((r) => /too many attempts/i.test(r.error ?? ''))).toHaveLength(2);
+    // The refused ones spent no Argon2 work.
+    expect(mocks.verifyDummyPassword).toHaveBeenCalledTimes(10);
+    expect(new Set(mocks.checkRateLimit.mock.calls.filter(([, a]) => a === 'login').map(([k]) => k))).toEqual(new Set(['ip:2001:db8:5:6::/64']));
+    // Another /64 is another client.
+    mocks.ip.current = '2001:db8:5:7::1';
+    expect((await loginAction({ ok: false }, form('account1@example.com', 'guess-guess-guess'))).error).not.toMatch(/too many/i);
+  });
+});

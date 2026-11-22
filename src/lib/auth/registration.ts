@@ -4,6 +4,7 @@ import { sendMail } from '../mail';
 import { recordUserSecurityEvent } from '../audit/user-security';
 import { childLogger } from '../logger';
 import { getEnv } from '../env';
+import { checkRateLimit } from '../ratelimit';
 
 export interface RegistrationRequest {
   name: string;
@@ -40,6 +41,16 @@ export async function completeRegistration(req: RegistrationRequest): Promise<Re
 
   if (existing?.deletedAt) {
     log.info({ userId: existing.id }, 'register attempted for a deleted account');
+    return 'ignored';
+  }
+
+  // Every outcome below mails this address (a verification link or a notice
+  // that it has an account). Bounded per address, whoever registers it and
+  // from wherever: the per-IP limit bounds one requester only. Past it nothing
+  // is created or sent; the registrant was answered the same either way.
+  const mail = await checkRateLimit(`email:${req.email}`, 'registration_mail');
+  if (!mail.allowed) {
+    log.warn({ count: mail.count, limit: mail.limit }, 'registration mail limited for this address');
     return 'ignored';
   }
 

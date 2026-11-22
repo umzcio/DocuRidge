@@ -395,6 +395,24 @@ describe('the HTTP server with the bound installed', () => {
     await until(() => bodyBytesInFlight() === 0);
   });
 
+  it('counts every address of one IPv6 /64 as one client: one share between them, and another /64 has its own', async () => {
+    const held = [
+      declare(builder, 50 * MiB, '2001:db8:aa:1::1', anyCookie),
+      declare(builder, 50 * MiB, '2001:db8:aa:1:ffff::2', anyCookie),
+    ];
+    await until(() => handled === 2);
+    expect(bodyBytesInFlight('2001:db8:aa:1::/64')).toBe(100 * MiB);
+    // A third address of the same /64 is past the share, though it never sent before.
+    expect((await declare(builder, 50 * MiB, '2001:db8:aa:1::3', anyCookie).response)?.status).toBe(503);
+    // An IPv4 address written as IPv6 is that IPv4 address; another /64 is another client.
+    const others = [declare(builder, 50 * MiB, '2001:db8:aa:2::1', anyCookie), declare(`/sign/${TOKEN}`, 30 * MiB, '::ffff:198.51.100.9')];
+    await until(() => handled === 4);
+    expect(bodyBytesInFlight('198.51.100.9')).toBe(30 * MiB);
+    for (const sent of [...held, ...others]) sent.drop();
+    answerAll();
+    await until(() => bodyBytesInFlight() === 0);
+  });
+
   it('counts clients whose address cannot be believed as one', async () => {
     // No proxy headers at all (the app reached directly): every such client is "unknown", one share between them.
     const held = [declare(builder, 50 * MiB, null, anyCookie), declare(builder, 50 * MiB, null, anyCookie)];

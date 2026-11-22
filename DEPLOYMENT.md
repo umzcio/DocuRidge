@@ -668,8 +668,10 @@ and job inside is cut to the time left. One that runs out is answered "ran
 out of time preparing your documents" and holds nothing more. Size the
 container's memory for twice the first figure on top of everything else
 (Next's copy of a body, and the decoded form of one an action is reading).
-The client address is the one `TRUSTED_PROXY_HOPS` yields; with no
-believable address every client shares one 100 MiB.
+The client address is the one `TRUSTED_PROXY_HOPS` yields, counted as its
+block like the per-IP rate limits (an IPv6 address by its /64, or by the
+shorter `CLIENT_IPV6_PREFIX`; an IPv4 address, also written as `::ffff:...`,
+as itself); with no believable address every client shares one 100 MiB.
 
 **What to change in an existing nginx config.** The snippet in
 `deploy/nginx/docuridge.conf` used to set `client_max_body_size 50m` on every
@@ -686,10 +688,15 @@ nginx still reads and spools up to its limit before the app can refuse, so:
    `set $docuridge_app ...` line: each must repeat both. Without the `set`,
    the variable is empty there and every request to those paths (every
    signing page among them) answers 500, although `nginx -t` passes.
-3. In `http { }`, add the `map $request_method $docuridge_upload_key` block
-   and the `limit_conn_zone` / `limit_req_zone` lines, and the `limit_conn` /
+3. In `http { }`, add the `map $binary_remote_addr $docuridge_client_block`
+   and `map $request_method $docuridge_upload_key` blocks and the
+   `limit_conn_zone` / `limit_req_zone` lines, and the `limit_conn` /
    `limit_req` lines in the two upload locations as the snippet has them.
-   They count uploads (POSTs) only, per client address: 4 at once on the
+   (A config that keys `$docuridge_upload_key` on `$binary_remote_addr`
+   counts every IPv6 address apart, so one host with a /64 had unlimited
+   allowances: key it on `$docuridge_client_block`, the IPv4 address or the
+   first 64 bits of an IPv6 one.)
+   They count uploads (POSTs) only, per client: 4 at once on the
    builder and 6 on the signing page, 60 a minute with a burst of 30. The
    signing page takes its 36 MiB without a login; these are what bound how
    much of that one client can send at once (6 x 36 MiB spooled by nginx).

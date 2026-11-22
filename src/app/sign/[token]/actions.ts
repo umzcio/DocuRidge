@@ -13,6 +13,7 @@ import {
 import { captureClientContext, getSession } from '@/lib/auth/session';
 import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { clientLimitKey } from '@/lib/util';
 import { stageRecipientAttachment, AttachmentValidationError } from '@/lib/storage';
 import { signatureImageMessage } from '@/lib/signing/signature-image';
 import { SIGNER_IMAGE_BOX } from '@/lib/signing/image-sizes';
@@ -60,7 +61,7 @@ export async function consentAction(
   const session = await loadGatedSigningSession(token);
   if (!session.ok) return { ok: false, error: sessionError(session.reason) };
 
-  const rl = await checkRateLimit(`ip:${ipAddress}`, 'signing_token');
+  const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
 
   const consented = await recordConsent({
@@ -108,7 +109,7 @@ export async function verifyRecipientAccessCodeAction(
   const headerStore = await headers();
   const { ipAddress, userAgent } = captureClientContext(headerStore);
 
-  const rl = await checkRateLimit(`ip:${ipAddress}`, 'signing_token');
+  const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
 
   const parsed = AccessCodeSchema.safeParse({
@@ -160,7 +161,7 @@ export async function submitSigningAction(
   const headerStore = await headers();
   const { ipAddress, userAgent } = captureClientContext(headerStore);
 
-  const rl = await checkRateLimit(`ip:${ipAddress}`, 'signing_token');
+  const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
 
   let parsed;
@@ -383,7 +384,7 @@ export async function uploadAttachmentAction(
   const headerStore = await headers();
   const { ipAddress, userAgent } = captureClientContext(headerStore);
 
-  const rl = await checkRateLimit(`ip:${ipAddress}`, 'signing_token');
+  const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
 
   const token = String(formData.get('token') ?? '');
@@ -505,7 +506,7 @@ export async function addCommentRecipientAction(
 ): Promise<CommentActionState> {
   const headerStore = await headers();
   const { ipAddress, userAgent } = captureClientContext(headerStore);
-  const rl = await checkRateLimit(`ip:${ipAddress}`, 'signing_token');
+  const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
 
   const parsed = CommentSchema.safeParse({
@@ -565,7 +566,7 @@ export async function reassignAction(
   const headerStore = await headers();
   const { ipAddress, userAgent } = captureClientContext(headerStore);
 
-  const rl = await checkRateLimit(`ip:${ipAddress}`, 'signing_token');
+  const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
 
   let parsed;

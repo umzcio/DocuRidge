@@ -8,6 +8,7 @@ import { completeRegistration } from '@/lib/auth/registration';
 import { childLogger } from '@/lib/logger';
 import { captureClientContext } from '@/lib/auth/session';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { clientLimitKey } from '@/lib/util';
 import { emailSchema, nameSchema, passwordSchema } from '@/lib/auth/passwords';
 
 export interface RegisterActionState {
@@ -25,7 +26,7 @@ export async function registerAction(
   const headerStore = await headers();
   const { ipAddress, userAgent } = captureClientContext(headerStore);
 
-  const rl = await checkRateLimit(`ip:${ipAddress}`, 'register');
+  const rl = await checkRateLimit(clientLimitKey(ipAddress), 'register');
   if (!rl.allowed) {
     return { ok: false, error: 'Too many registration attempts. Try again later.' };
   }

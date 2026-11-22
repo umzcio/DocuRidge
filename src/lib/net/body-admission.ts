@@ -17,7 +17,9 @@
  *    50 MiB, and anything shaped like a signing token for the signing
  *    page's 36 MiB. That bounds one request; nothing bounded all of them
  *    together. So declared body bytes are counted while they are in flight,
- *    for the whole process and for each client address:
+ *    for the whole process and for each client address (its block, as the
+ *    per-IP rate limits count it: an IPv6 address by its /64, since one host
+ *    can send from any address of its /64; util.ts `clientAddressBlock`):
  *
  *   - a request whose Content-Length is over COUNTED_BODY_MIN is admitted
  *     once the bytes in flight, with it, fit the total
@@ -92,7 +94,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { fairGate, newFairGateState, type FairGateHolding, type FairGateState } from '../fair-gate';
 import { builderSaveTimeoutMs } from '../envelopes/document-work';
 import { BUILDER_BODY_LIMIT, BUILDER_PATH, bodyRefusal, signingBodyLimit } from './body-limits';
-import { getClientIp } from '../util';
+import { clientAddressBlock, getClientIp, getClientIpv6Prefix } from '../util';
 
 const MiB = 1024 * 1024;
 
@@ -315,7 +317,9 @@ export function admitRequest(req: IncomingMessage, res: ServerResponse, handle: 
   const gone = new AbortController();
   const onGone = () => gone.abort();
   res.once('close', onGone);
-  void admitBody(getClientIp(forwarded), declared, kind, gone.signal).then((admitted) => {
+  // Counted per client block (an IPv6 address by its /64), as the rate limits are.
+  const address = clientAddressBlock(getClientIp(forwarded), getClientIpv6Prefix());
+  void admitBody(address, declared, kind, gone.signal).then((admitted) => {
     res.off('close', onGone);
     if (!admitted.ok) {
       if (!gone.signal.aborted && !res.destroyed) {

@@ -30,8 +30,23 @@ export type Action =
   /** "Retry sealing" (a full seal build each), per user and envelope: its own bucket, so downloads and comments cannot hold a retry back. */
   | 'seal_retry'
   /** Adding a webhook subscription (one name lookup each), per org. */
-  | 'webhook_create';
+  | 'webhook_create'
+  /**
+   * A password-reset token and its mail, per user (so per address mailed), whoever asks and from
+   * wherever: an hourly window (HOURLY), not a minute's.
+   */
+  | 'password_reset_mail'
+  /** A registration's mail (verification link or existing-account notice), per address mailed: hourly. */
+  | 'registration_mail';
 
+/**
+ * Actions counted per clock hour rather than per minute: the mail one address
+ * receives, which a requester who changes address (or a botnet) must not be
+ * able to multiply. Their limit is per hour.
+ */
+const HOURLY: ReadonlySet<Action> = new Set<Action>(['password_reset_mail', 'registration_mail']);
+
+/** Requests allowed per minute (per hour for the HOURLY actions). */
 const LIMITS_PER_MIN: Record<Action, () => number> = {
   login: () => getEnv().RL_LOGIN_PER_MIN,
   login_account: () => getEnv().RL_LOGIN_ACCOUNT_PER_MIN,
@@ -53,6 +68,9 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   seal_retry: () => 5,
   // The per-org subscription limit by default (WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG), so an admin can set an org up in one go.
   webhook_create: () => 10,
+  // Per hour (HOURLY). Room for someone who asks again because a mail is slow, and no more.
+  password_reset_mail: () => getEnv().RL_ACCOUNT_MAIL_PER_HOUR,
+  registration_mail: () => getEnv().RL_ACCOUNT_MAIL_PER_HOUR,
 };
 
 export interface RateLimitResult {
@@ -65,15 +83,16 @@ export interface RateLimitResult {
   retryAfterSeconds: number;
 }
 
-function bucketStart(): Date {
+function bucketStart(hourly: boolean): Date {
   const now = new Date();
-  now.setSeconds(0, 0);
+  if (hourly) now.setMinutes(0, 0, 0);
+  else now.setSeconds(0, 0);
   return now;
 }
 
-function secondsUntilNextBucket(): number {
+function secondsUntilNextBucket(hourly: boolean): number {
   const now = new Date();
-  return 60 - now.getSeconds();
+  return hourly ? 3600 - now.getMinutes() * 60 - now.getSeconds() : 60 - now.getSeconds();
 }
 
 /**
@@ -85,7 +104,8 @@ export async function checkRateLimit(
   action: Action,
 ): Promise<RateLimitResult> {
   const limit = LIMITS_PER_MIN[action]();
-  const bucket = bucketStart();
+  const hourly = HOURLY.has(action);
+  const bucket = bucketStart(hourly);
 
   const updated = await prisma.rateLimit.upsert({
     where: { key_action_bucket: { key, action, bucket } },
@@ -97,7 +117,7 @@ export async function checkRateLimit(
     allowed: updated.count <= limit,
     count: updated.count,
     limit,
-    retryAfterSeconds: secondsUntilNextBucket(),
+    retryAfterSeconds: secondsUntilNextBucket(hourly),
   };
 
   maybeCleanup();
@@ -106,7 +126,8 @@ export async function checkRateLimit(
 }
 
 /**
- * Best-effort cleanup of buckets older than 1 hour. Call from a periodic
+ * Best-effort cleanup of buckets older than 1 hour (an hourly bucket is older
+ * than that only once its hour is over). Call from a periodic
  * background job; safe to skip on a fresh stack.
  */
 export async function cleanupOldBuckets(): Promise<number> {

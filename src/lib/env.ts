@@ -170,6 +170,25 @@ const Schema = z.object({
   RL_LOGIN_ACCOUNT_PER_MIN: z.coerce.number().int().positive().default(10),
   RL_REGISTER_PER_MIN: z.coerce.number().int().positive().default(5),
   RL_PASSWORD_RESET_PER_MIN: z.coerce.number().int().positive().default(3),
+  /**
+   * Account mail one address receives per hour, whoever asks and from
+   * wherever: password-reset links (per user) and registration mail
+   * (verification links and existing-account notices, per address). The
+   * per-IP limits above bound one requester; this bounds what any number of
+   * requesters can send one mailbox.
+   */
+  RL_ACCOUNT_MAIL_PER_HOUR: z.coerce.number().int().positive().default(3),
+  /**
+   * How many leading bits of an IPv6 address name one client for the per-IP
+   * limits and the per-address upload share (32 to 64). Read directly by
+   * `src/lib/util.ts`.
+   */
+  CLIENT_IPV6_PREFIX: z.coerce.number().int().min(32).max(64).default(64),
+  /**
+   * Password hashes and verifies (Argon2id, 64 MiB each) running at once in
+   * the process; more wait their turn. Read directly by `src/lib/auth/argon.ts`.
+   */
+  ARGON2_CONCURRENCY: z.coerce.number().int().positive().default(2),
   RL_SIGNING_TOKEN_PER_MIN: z.coerce.number().int().positive().default(30),
   RL_SHARE_VIEW_PER_MIN: z.coerce.number().int().positive().default(20),
   /**
