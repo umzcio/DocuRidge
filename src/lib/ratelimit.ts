@@ -30,7 +30,11 @@ export type Action =
   /** "Retry sealing" (a full seal build each), per user and envelope: its own bucket, so downloads and comments cannot hold a retry back. */
   | 'seal_retry'
   /** Adding a webhook subscription (one name lookup each), per org. */
-  | 'webhook_create';
+  | 'webhook_create'
+  /** Saving a default signature or initials image from settings (an image inspection each), per user. */
+  | 'default_signature'
+  /** The same, per org: all its users together. */
+  | 'default_signature_org';
 
 const LIMITS_PER_MIN: Record<Action, () => number> = {
   login: () => getEnv().RL_LOGIN_PER_MIN,
@@ -53,6 +57,9 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   seal_retry: () => 5,
   // The per-org subscription limit by default (WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG), so an admin can set an org up in one go.
   webhook_create: () => 10,
+  // A person saves a signature and initials, and perhaps corrects one: a few a minute at most.
+  default_signature: () => 10,
+  default_signature_org: () => 60,
 };
 
 export interface RateLimitResult {

@@ -75,7 +75,7 @@ describe('the bytes checked are the bytes stored and the bytes a seal embeds', (
   const sealed = (value: string, formats: Array<'png' | 'jpeg'>) => decodeStoredImageForEmbedding(value, formats).bytes;
 
   it.each(forms(png))('a signature, initials or drawing posted as %s', async (_form, value) => {
-    const checked = await checkImageSet([value], ['png'], 'sign:r1');
+    const checked = await checkImageSet([value], ['png'], { key: 'sign:r1', org: 'org:1' });
     expect(checked.ok).toBe(true);
     if (!checked.ok) return;
     // Stored bare (a signature row) and as a DRAWING field's value.
@@ -98,7 +98,7 @@ describe('the bytes checked are the bytes stored and the bytes a seal embeds', (
   it.each([...forms(png).map((f) => [...f, png] as const), ...forms(jpeg).map((f) => [...f, jpeg] as const)])(
     'a stamp posted as %s',
     async (_form, value, file) => {
-      const checked = await checkImageSet([value], ['png', 'jpeg'], 'user:u1');
+      const checked = await checkImageSet([value], ['png', 'jpeg'], { key: 'user:u1', org: 'org:1' });
       expect(checked.ok).toBe(true);
       if (!checked.ok) return;
       const stored = storedImageValue(checked.stored[0]!, 'bare')!;
@@ -124,7 +124,7 @@ describe('the bytes checked are the bytes stored and the bytes a seal embeds', (
 
   it('a JPEG is still not a drawing or a signature, under any prefix', async () => {
     for (const value of [jpeg.toString('base64'), `data:image/png;base64,${jpeg.toString('base64')}`]) {
-      expect(await checkImageSet([value], ['png'], 'sign:r1')).toMatchObject({ ok: false, reason: 'unreadable' });
+      expect(await checkImageSet([value], ['png'], { key: 'sign:r1', org: 'org:1' })).toMatchObject({ ok: false, reason: 'unreadable' });
       await expect(assertSealImagesEmbeddable(sealImageUses([], [{ type: 'DRAWING', value }]))).rejects.toMatchObject({
         limit: 'seal_image_unreadable',
       });

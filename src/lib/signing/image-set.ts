@@ -40,7 +40,11 @@
  * hold up the short ones, and reserves the bytes it will hold against the
  * process's resident-bytes budget first, as the other worker jobs do. In
  * each lane one caller runs one job at a time, and the lane serves the
- * caller that has used it least.
+ * caller that has used it least; what one party (the organisation the
+ * caller answers to) may hold of a lane is counted over all its callers
+ * together. However large a set, the time limit on its job stays under the
+ * wait the lane's other callers have (IMAGE_SET_LARGE_MAX_PIXELS), so one
+ * caller's job cannot hold a slot past everyone queued behind it.
  *
  * A verdict is remembered for a short while per caller and image
  * (IMAGE_VERDICT_TTL_MS), so the same images posted again by the same
@@ -122,6 +126,15 @@ export const SIGNING_SUBMISSION_MAX_PIXELS = 16_000_000;
  */
 export const SIGNING_SUBMISSION_TOO_LARGE_MESSAGE =
   'Your signature and drawings are too large to submit together. Clear the largest drawings and draw them again, smaller, then submit again.';
+/**
+ * The most a default signature or initials saved from the settings action
+ * may declare as it arrives. What it stores is kept within its kind's box
+ * (0.197 MP for a signature), and the signing page posts it within that
+ * box; one megapixel is room for a pad drawn at a phone's pixel ratio and
+ * posted unscaled (0.83 MP), and keeps the job in the lane for short ones
+ * (IMAGE_SET_SMALL_PIXELS).
+ */
+export const SAVED_SIGNATURE_MAX_PIXELS = 1_000_000;
 /** How long a verdict on one caller's image is remembered. */
 export const IMAGE_VERDICT_TTL_MS = 2 * 60_000;
 /** Verdicts remembered, and the most stored-image bytes they hold between them. */
@@ -130,6 +143,16 @@ const IMAGE_VERDICT_BYTES_MAX = 16 * 1024 * 1024;
 /** Longest wait for a slot in the lane for short jobs, and in the one for the rest. */
 export const IMAGE_SET_QUEUE_MS = 5_000;
 export const IMAGE_SET_LARGE_QUEUE_MS = 20_000;
+/**
+ * The most any set may declare as it arrives, whoever sends it. Its job's
+ * time limit (inspectionTimeoutMs: 15 s) is then shorter than the wait
+ * another caller has for the large-images lane (IMAGE_SET_LARGE_QUEUE_MS),
+ * so a caller queued behind the longest job a set can make is served, not
+ * refused. Two images at the per-image cap (MAX_IMAGE_PIXELS, 8 MiP) and
+ * most of a third; a signing submission is held to 16 MP, and a stamp that
+ * fits once stored as a PNG is a few megapixels.
+ */
+export const IMAGE_SET_LARGE_MAX_PIXELS = 24_000_000;
 
 /** Bytes hashed or decoded on this thread between two turns of the event loop. */
 const GIVE_WAY_BYTES = 1024 * 1024;
@@ -145,8 +168,8 @@ const verdicts: { entries: Map<string, { verdict: Verdict; at: number; bytes: nu
   globalThis as Record<symbol, unknown>
 )[VERDICTS] ??= { entries: new Map(), bytes: 0 }) as typeof verdicts;
 
-const verdictKey = (caller: string, allowed: readonly EmbeddableImageFormat[], digest: string) =>
-  `${caller.length}:${caller}:${allowed.join(',')}:${digest}`;
+const verdictKey = (caller: ImageSetCaller, allowed: readonly EmbeddableImageFormat[], digest: string) =>
+  `${caller.key.length}:${caller.key}:${allowed.join(',')}:${digest}`;
 
 function recallVerdict(key: string): Verdict | undefined {
   const entry = verdicts.entries.get(key);
@@ -182,6 +205,12 @@ export function forgetImageVerdicts(): void {
   verdicts.bytes = 0;
 }
 
+/** Who sends a set: the caller (`sign:<recipient id>`, `user:<user id>`) and the organisation it answers to. */
+export interface ImageSetCaller {
+  key: string;
+  org: string;
+}
+
 /**
  * The time limit on inspecting images that together declare `pixels`: the
  * child's start, and half a second per megapixel. Measured, the whole rule
@@ -202,8 +231,13 @@ export function inspectionTimeoutMs(pixels: number): number {
 export async function checkImageSet(
   images: ReadonlyArray<string | undefined>,
   allowed: readonly EmbeddableImageFormat[],
-  /** Who the images are from (a signing recipient, a user): one caller runs one inspection at a time. */
-  caller: string,
+  /**
+   * Who the images are from: a signing recipient or a user, which runs one
+   * inspection at a time and whose verdicts are its own, and the
+   * organisation it answers to, whose callers together are held to a share
+   * of the lanes and of the resident-bytes budget.
+   */
+  caller: ImageSetCaller,
   options: {
     /**
      * The most the images that arrive may declare together (what inspecting
@@ -269,7 +303,7 @@ export async function checkImageSet(
   if (firstOf.size === 0) return { ok: true, formats, stored: normal };
 
   // 3. Headers only: format, declared size, structure, and the pixels declared in all.
-  const arrivingLimit = options.maxPixels ?? Infinity;
+  const arrivingLimit = Math.min(options.maxPixels ?? Infinity, IMAGE_SET_LARGE_MAX_PIXELS);
   const keptLimit = getSealImagePixelLimit();
   let pixels = 0;
   let keptPixels = 0;
@@ -365,7 +399,7 @@ export async function checkImageSet(
   let reserved: ResidentBytesLease | undefined;
   if (!small) {
     try {
-      reserved = await reserveResidentBytes(freshBytes + Math.min(distinct.length * maxBytes, byteLimit), IMAGE_SET_LARGE_QUEUE_MS, { caller });
+      reserved = await reserveResidentBytes(freshBytes + Math.min(distinct.length * maxBytes, byteLimit), IMAGE_SET_LARGE_QUEUE_MS, { caller: caller.org });
     } catch (err) {
       if (err instanceof ResidentBytesBusyError) return { ok: false, reason: 'busy' };
       throw err;
@@ -376,8 +410,8 @@ export async function checkImageSet(
       'inspectImages',
       { images: distinct.map((p) => p.bytes), fit: distinct.map((p) => p.box ?? null) },
       small
-        ? { lane: 'images', caller, queueMs: IMAGE_SET_QUEUE_MS, timeoutMs: inspectionTimeoutMs(freshPixels) }
-        : { lane: 'images-large', caller, queueMs: IMAGE_SET_LARGE_QUEUE_MS, timeoutMs: inspectionTimeoutMs(freshPixels) },
+        ? { lane: 'images', caller: caller.key, party: caller.org, queueMs: IMAGE_SET_QUEUE_MS, timeoutMs: inspectionTimeoutMs(freshPixels) }
+        : { lane: 'images-large', caller: caller.key, party: caller.org, queueMs: IMAGE_SET_LARGE_QUEUE_MS, timeoutMs: inspectionTimeoutMs(freshPixels) },
     );
     results = (typeof output === 'object' && output !== null ? (output as { results?: unknown }) : {}).results;
   } catch (err) {

@@ -70,6 +70,12 @@
  * (`maxWaitingPerKey`), and, per share, a ceiling it is held to even with
  * nobody else waiting (`shareCeiling`): what that leaves free is there for
  * whoever comes next at once, however long the share's own holdings last.
+ * Where a party's fresh callers would otherwise rank level with another
+ * party's caller and win by asking first (a resource of one or two units,
+ * where a share's limits cannot keep them apart), the rank may go by the
+ * share's use first (`rankByShare`). And where the wait list must stay short
+ * (`makeRoom`), a full one makes room for a newcomer at the expense of the
+ * share best off, not of whoever asked last.
  *
  * Time a holding spends waiting on something else (another gate's line),
  * run through `whileWaiting`, is not counted as its caller's use: that line
@@ -115,6 +121,27 @@ export interface FairGateRules<C extends string> {
   maxWaitingPerKey?: number;
   /** The error a waiting request is refused with when its `signal` aborts (left out: `busy()`). */
   aborted?(): Error;
+  /**
+   * When the wait list is full (`maxWaiting`), make room for a request at
+   * the expense of a share better off than its own would be: one with more
+   * requests waiting than its share would have with it, or with as many and
+   * units held besides where its share holds none. Of those, the share with
+   * the most waiting (then the one holding units, then the one whose newest
+   * request's caller has used the most) has its newest request refused as
+   * busy. With no such share the arriving request is the one refused: it has
+   * lost nothing yet, and the request it would put out may be its share's
+   * only one. Left out: a full list refuses every arrival.
+   */
+  makeRoom?: boolean;
+  /**
+   * Rank waiting requests by what their share has used lately first, and by
+   * what their caller has used only among requests of shares that have used
+   * the same. For a resource whose shares are parties that make callers
+   * freely: a party's fresh callers have used nothing each, and would
+   * otherwise rank level with, and ahead of by asking first, another
+   * party's caller every time the first party holds nothing.
+   */
+  rankByShare?: boolean;
 }
 
 export interface FairGateRequest<C extends string> {
@@ -167,6 +194,8 @@ interface Waiting {
   /** Order of asking, for ties. */
   asked: number;
   grant: () => void;
+  /** Put out of the wait list to make room (`makeRoom`): refused as busy. */
+  evict: () => void;
 }
 
 export interface FairGateState {
@@ -174,11 +203,13 @@ export interface FairGateState {
   waiting: Waiting[];
   /** What each caller has used in holdings that ended or changed size (`amount` as of `at`, halving with age), most recently seen last. */
   used: Map<string, { amount: number; at: number }>;
+  /** The same for each share (`rankByShare`). */
+  usedByShare?: Map<string, { amount: number; at: number }>;
   asked: number;
 }
 
 export function newFairGateState(): FairGateState {
-  return { held: new Set(), waiting: [], used: new Map(), asked: 0 };
+  return { held: new Set(), waiting: [], used: new Map(), usedByShare: new Map(), asked: 0 };
 }
 
 export interface FairGate<C extends string> {
@@ -197,21 +228,27 @@ const whole = (n: number): number => (Number.isFinite(n) && n > 0 ? Math.ceil(n)
 export function fairGate<C extends string>(state: FairGateState, rules: FairGateRules<C>): FairGate<C> {
   const now = () => performance.now();
 
-  const decayed = (key: string, at: number): number => {
-    const past = state.used.get(key);
+  const shareBook = (state.usedByShare ??= new Map());
+  type Book = FairGateState['used'];
+  const decayedIn = (book: Book, id: string, at: number): number => {
+    const past = book.get(id);
     return past ? past.amount * 0.5 ** (Math.max(0, at - past.at) / rules.useHalfLifeMs) : 0;
   };
+  const decayed = (key: string, at: number): number => decayedIn(state.used, key, at);
 
-  /** Add to a caller's use, and keep the record of callers bounded. */
-  const charge = (key: string, amount: number, at: number): void => {
-    const total = decayed(key, at) + amount;
-    // Re-inserted, so the map's order is "seen most recently last".
-    state.used.delete(key);
-    state.used.set(key, { amount: total, at });
-    if (state.used.size > rules.useRemembered) {
-      for (const oldest of state.used.keys()) {
-        state.used.delete(oldest);
-        if (state.used.size <= rules.useRemembered) break;
+  /** Add to a caller's use (and its share's, where shares are ranked), and keep the records bounded. */
+  const charge = (key: string, share: string, amount: number, at: number): void => {
+    const books: Array<[Book, string]> = rules.rankByShare ? [[state.used, key], [shareBook, share]] : [[state.used, key]];
+    for (const [book, id] of books) {
+      const total = decayedIn(book, id, at) + amount;
+      // Re-inserted, so the map's order is "seen most recently last".
+      book.delete(id);
+      book.set(id, { amount: total, at });
+      if (book.size > rules.useRemembered) {
+        for (const oldest of book.keys()) {
+          book.delete(oldest);
+          if (book.size <= rules.useRemembered) break;
+        }
       }
     }
   };
@@ -235,7 +272,9 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
     const byShare = new Map<string, number>();
     const byKey = new Map<string, number>();
     const inFlight = new Map<string, number>();
+    const shareInFlight = new Map<string, number>();
     for (const h of state.held) {
+      if (h.paused === 0) shareInFlight.set(h.share, (shareInFlight.get(h.share) ?? 0) + h.units * (at - h.since));
       total += h.units;
       byClass.set(h.cls, (byClass.get(h.cls) ?? 0) + h.units);
       byShare.set(h.share, (byShare.get(h.share) ?? 0) + h.units);
@@ -251,6 +290,16 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
       if (use === undefined) {
         use = decayed(key, at) + (inFlight.get(key) ?? 0);
         useOf.set(key, use);
+      }
+      return use;
+    };
+    const shareUseOf = new Map<string, number>();
+    const shareRank = (share: string): number => {
+      if (!rules.rankByShare) return 0;
+      let use = shareUseOf.get(share);
+      if (use === undefined) {
+        use = decayedIn(shareBook, share, at) + (shareInFlight.get(share) ?? 0);
+        shareUseOf.set(share, use);
       }
       return use;
     };
@@ -285,7 +334,9 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
     };
     // In order of rank, and a grant only ever leaves less room, so a request
     // passed over stays passed over until something is given back.
-    const order = [...state.waiting].sort((a, b) => rank(a.key) - rank(b.key) || a.asked - b.asked);
+    const order = [...state.waiting].sort(
+      (a, b) => shareRank(a.share) - shareRank(b.share) || rank(a.key) - rank(b.key) || a.asked - b.asked,
+    );
     // First what each request is entitled to: within its caller's share,
     // leaving every other kind its reserve.
     const rest: Waiting[] = [];
@@ -334,7 +385,7 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
     /** Put the use so far on the caller's record (none while a wait elsewhere is in progress). */
     const settle = (): void => {
       const at = now();
-      if (held.paused === 0) charge(key, held.units * (at - held.since), at);
+      if (held.paused === 0) charge(key, share, held.units * (at - held.since), at);
       held.since = at;
     };
     return {
@@ -370,6 +421,52 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
     };
   }
 
+  /** What `key` has used lately, its holdings now included (time in `whileWaiting` aside). */
+  const usedLately = (key: string, at: number): number => {
+    let use = decayed(key, at);
+    for (const h of state.held) if (h.key === key && h.paused === 0) use += h.units * (at - h.since);
+    return use;
+  };
+
+  /**
+   * `makeRoom`: put out the newest waiting request of a share better off
+   * than `share` would be with one more waiting (it has `mine`). Whether one
+   * was put out.
+   */
+  function makeRoomFor(share: string, mine: number): boolean {
+    const counts = new Map<string, number>();
+    const newest = new Map<string, Waiting>();
+    for (const w of state.waiting) {
+      counts.set(w.share, (counts.get(w.share) ?? 0) + 1);
+      newest.set(w.share, w);
+    }
+    const holding = new Set<string>();
+    for (const h of state.held) if (h.units > 0) holding.add(h.share);
+    const at = now();
+    const newestCallersUse = (s: string) => usedLately(newest.get(s)!.key, at);
+    let heaviest: string | null = null;
+    let most = 0;
+    for (const [other, n] of counts) {
+      if (other === share) continue;
+      const betterOff = n > mine + 1 || (n === mine + 1 && holding.has(other) && !holding.has(share));
+      if (!betterOff) continue;
+      const ahead =
+        heaviest === null ||
+        n > most ||
+        (n === most &&
+          (holding.has(other) !== holding.has(heaviest) ? holding.has(other) : newestCallersUse(other) > newestCallersUse(heaviest)));
+      if (ahead) {
+        heaviest = other;
+        most = n;
+      }
+    }
+    if (heaviest === null) return false;
+    const out = newest.get(heaviest)!;
+    state.waiting.splice(state.waiting.indexOf(out), 1);
+    out.evict();
+    return true;
+  }
+
   return {
     acquire(request) {
       const { key, cls } = request;
@@ -381,12 +478,15 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
       const aborted = () => (rules.aborted ? rules.aborted() : rules.busy());
       return new Promise((resolve, reject) => {
         if (signal?.aborted) return reject(aborted());
+        const mine = state.waiting.reduce((n, w) => n + (w.share === share ? 1 : 0), 0);
         if (
-          state.waiting.length >= rules.maxWaiting ||
-          state.waiting.reduce((n, w) => n + (w.share === share ? 1 : 0), 0) >= rules.maxWaitingPerShare ||
+          mine >= rules.maxWaitingPerShare ||
           (rules.maxWaitingPerKey !== undefined &&
             state.waiting.reduce((n, w) => n + (w.key === key ? 1 : 0), 0) >= rules.maxWaitingPerKey)
         ) {
+          return reject(rules.busy());
+        }
+        if (state.waiting.length >= rules.maxWaiting && !(rules.makeRoom && makeRoomFor(share, mine))) {
           return reject(rules.busy());
         }
         /** Out of the wait list, refused with `err`; what it stood in front of may now fit. */
@@ -411,6 +511,11 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
             signal?.removeEventListener('abort', onAbort);
             resolve(hold(key, share, cls, units));
           },
+          evict: () => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', onAbort);
+            reject(rules.busy());
+          },
         };
         const timer = setTimeout(() => leave(rules.busy()), request.queueMs);
         signal?.addEventListener('abort', onAbort, { once: true });
@@ -426,13 +531,11 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
       return { held, waiting: state.waiting.length };
     },
     use(key) {
-      const at = now();
-      let use = decayed(key, at);
-      for (const h of state.held) if (h.key === key && h.paused === 0) use += h.units * (at - h.since);
-      return use;
+      return usedLately(key, now());
     },
     forgetUse() {
       state.used.clear();
+      shareBook.clear();
     },
   };
 }

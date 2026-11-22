@@ -306,7 +306,7 @@ async function createAndSend(
     parsedFields = fieldsSchema.parse(rawFields);
     // Stamp images: bounded together (count, stored bytes, declared pixels),
     // then decoded in the worker, never here.
-    const stamps = await checkStampImages(parsedFields, `user:${ctx.userId}`);
+    const stamps = await checkStampImages(parsedFields, { key: `user:${ctx.userId}`, org: ctx.orgId });
     if (!stamps.ok) {
       if (stamps.reason === 'busy') return { ok: false, error: BUSY_MESSAGE };
       const at = stamps.field !== null ? ` ${stamps.field + 1} · stampImageBase64` : '';

@@ -1,7 +1,8 @@
 'use server';
 
 import { SIGNER_IMAGE_BOX } from '@/lib/signing/image-sizes';
-import { checkImageSet, storedImageValue } from '@/lib/signing/image-set';
+import { SAVED_SIGNATURE_MAX_PIXELS, checkImageSet, storedImageValue } from '@/lib/signing/image-set';
+import { checkRateLimit } from '@/lib/ratelimit';
 import { signatureImageMessage } from '@/lib/signing/signature-image';
 import { z } from 'zod';
 import { revalidatePath } from 'next/cache';
@@ -270,10 +271,23 @@ export async function saveDefaultSignatureAction(
   // normal form: it used to be stored as it arrived, whatever it was.
   let png: string | null = null;
   if (typeof pngRaw === 'string' && pngRaw) {
+    // An image starts a worker job: counted per user and per org before
+    // anything is read from it (a save that is refused further on counts too).
+    for (const [key, action] of [
+      [`user:${session.user.id}`, 'default_signature'],
+      [`org:${session.orgId}`, 'default_signature_org'],
+    ] as const) {
+      if (!(await checkRateLimit(`sig:${key}`, action)).allowed) {
+        return { ok: false, error: 'Too many requests. Try again shortly.' };
+      }
+    }
     if (pngRaw.length > Math.ceil(MAX_SIG_BYTES / 3) * 4 + 64) return { ok: false, error: 'Signature image too large.' };
-    // Kept within the box of its kind, as it would be when posted at signing.
-    const checked = await checkImageSet([pngRaw], ['png'], `user:${session.user.id}`, {
+    // Kept within the box of its kind, as it would be when posted at signing,
+    // and held, from its header, to what a signature pad makes: never a job
+    // for the lane of long ones.
+    const checked = await checkImageSet([pngRaw], ['png'], { key: `user:${session.user.id}`, org: session.orgId }, {
       fit: [SIGNER_IMAGE_BOX[kind === 'SIGNATURE' ? 'signature' : 'initials']],
+      maxPixels: SAVED_SIGNATURE_MAX_PIXELS,
     });
     if (!checked.ok) {
       if (checked.reason === 'busy') return { ok: false, error: 'DocuRidge is busy. Try again shortly.' };
