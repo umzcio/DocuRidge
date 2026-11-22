@@ -1,4 +1,5 @@
-import { PDFDict, PDFDocument, PDFName, PDFNumber, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDict, PDFDocument, PDFName, PDFNumber, PDFObjectCopier, PDFPage, StandardFonts, rgb } from 'pdf-lib';
+import { filteredOptionalContent, pruneResources } from './edit-prune';
 import { uiToPdf } from './coords';
 import { appendUprightPages } from './upright-page';
 import { flattenPdfFormAppearances } from './form-appearance';
@@ -54,10 +55,46 @@ export async function applyPdfEdits(bytes: Uint8Array, pages: PdfPageEdit[], ann
       }
     }
   }
+  // Uploads refuse a page scaled by a /UserUnit (PDFium, which draws the
+  // canonical copy, ignores it; other viewers apply it), and so does the editor.
+  for (const edit of pages) {
+    const unit = source.getPage(edit.sourcePage - 1).node.lookup(PDFName.of('UserUnit'));
+    if (unit !== undefined && !(unit instanceof PDFNumber && unit.asNumber() === 1)) {
+      throw new Error('This PDF has a page scaled by a user unit, which DocuRidge cannot show as PDF viewers do. Print it to a new PDF and upload that instead.');
+    }
+  }
   await flattenPdfFormAppearances(source);
 
+  // Only what the kept pages draw leaves the file (edit-prune.ts): each kept
+  // page gets resources of its own holding only what its content names, its
+  // remaining annotations (ones that draw nothing) are dropped, and the
+  // pages, with the optional-content properties their layers need, are
+  // copied through one copier into a new document. The pages are then drawn
+  // upright there, and copied once more, with those properties, into the
+  // document that is written, which so holds nothing they do not reach: no
+  // deleted page, attachment, metadata stream or earlier revision.
+  const kept = pages.map((edit) => source.getPage(edit.sourcePage - 1));
+  pruneResources(kept);
+  for (const page of kept) page.node.delete(PDFName.of('Annots'));
+  const optionalContent = filteredOptionalContent(source.context, source.catalog, kept);
+
+  const staging = await PDFDocument.create({ updateMetadata: false });
+  const toStaging = PDFObjectCopier.for(source.context, staging.context);
+  const staged = kept.map((page) => {
+    const node = toStaging.copy(page.node);
+    return PDFPage.of(node, staging.context.register(node), staging);
+  });
+  if (optionalContent) staging.catalog.set(PDFName.of('OCProperties'), toStaging.copy(optionalContent));
+  await appendUprightPages(staging, staged, pages.map((edit) => edit.rotation));
+
   const out = await PDFDocument.create();
-  await appendUprightPages(out, pages.map((edit) => source.getPage(edit.sourcePage - 1)), pages.map((edit) => edit.rotation));
+  const toOut = PDFObjectCopier.for(staging.context, out.context);
+  for (const page of staging.getPages()) {
+    const node = toOut.copy(page.node);
+    out.addPage(PDFPage.of(node, out.context.register(node), out));
+  }
+  const stagedProperties = staging.catalog.get(PDFName.of('OCProperties'));
+  if (stagedProperties) out.catalog.set(PDFName.of('OCProperties'), toOut.copy(stagedProperties));
   const font = annotations.some((a) => a.kind === 'text') ? await out.embedFont(StandardFonts.Helvetica) : undefined;
   for (const annotation of annotations) {
     validateBox(annotation, pages.length);

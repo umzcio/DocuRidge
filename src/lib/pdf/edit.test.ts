@@ -3,6 +3,7 @@ import { PDFDocument, PDFName, PDFNumber, StandardFonts, degrees } from 'pdf-lib
 import { getDocument, OPS } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { UNEDITABLE_PDF_MESSAGE, applyPdfEdits, remapFieldsForPages } from './edit';
 import { encryptedPdf } from './__fixtures__/encrypted-pdf';
+import { rawPdf } from './__fixtures__/raw-pdf';
 
 async function fixture(rotation = 0, crop = false) {
   const doc = await PDFDocument.create();
@@ -51,10 +52,15 @@ describe('applyPdfEdits', () => {
     }
   });
 
-  it('preserves the physical dimensions of a nondefault UserUnit and intersects the crop with the media box', async () => {
+  it('refuses a page scaled by a /UserUnit, which uploads refuse too (PDFium ignores it, other viewers apply it)', async () => {
+    const doc = await PDFDocument.load(await fixture(90));
+    doc.getPage(0).node.set(PDFName.of('UserUnit'), PDFNumber.of(2));
+    await expect(applyPdfEdits(await doc.save(), [{ sourcePage: 1, rotation: 0 }])).rejects.toThrow(/user unit/i);
+  });
+
+  it('intersects the crop with the media box', async () => {
     const doc = await PDFDocument.load(await fixture(90));
     doc.getPage(0).setCropBox(-20, 50, 300, 700);
-    doc.getPage(0).node.set(PDFName.of('UserUnit'), PDFNumber.of(2));
     const original = await doc.save();
     const before = await inspect(original);
     const after = await inspect(await applyPdfEdits(original, [{ sourcePage: 1, rotation: 0 }]));
@@ -161,5 +167,74 @@ describe('remapFieldsForPages', () => {
   it('rejects invalid field bounds and invalid page edits', () => {
     expect(() => remapFieldsForPages([{ ...field, w: NaN }], [{ sourcePage: 2, rotation: 0 }])).toThrow();
     expect(() => remapFieldsForPages([field], [{ sourcePage: 2, rotation: 12 }])).toThrow();
+  });
+});
+
+describe('applyPdfEdits keeps only what the kept pages draw', () => {
+  const HELV = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
+  /** Every byte of the file, and every stream inflated. */
+  async function everything(bytes: Uint8Array): Promise<string> {
+    const { inflateSync } = await import('node:zlib');
+    let text = Buffer.from(bytes).toString('latin1');
+    const doc = await PDFDocument.load(bytes);
+    for (const [, object] of doc.context.enumerateIndirectObjects()) {
+      const contents = (object as { contents?: Uint8Array }).contents;
+      if (!contents) continue;
+      try { text += inflateSync(Buffer.from(contents)).toString('latin1'); } catch { /* not Flate */ }
+    }
+    return text;
+  }
+
+  it('leaves no trace of a deleted page reachable through resources the pages shared, nor attachments or metadata', async () => {
+    const pdf = rawPdf([
+      '<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(a.txt) 10 0 R] >> >> /Metadata 11 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 120] /Resources 5 0 R /Contents 6 0 R >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 120] /Resources 5 0 R /Contents 7 0 R >>',
+      '<< /Font << /F1 8 0 R >> /XObject << /Secret 9 0 R >> >>',
+      { dict: '', data: 'BT /F1 14 Tf 10 50 Td (Page one, public) Tj ET' },
+      { dict: '', data: '/Secret Do' },
+      HELV,
+      { dict: '/Type /XObject /Subtype /Form /BBox [0 0 300 120] /Resources << /Font << /F1 8 0 R >> >>', data: 'BT /F1 14 Tf 10 50 Td (CONFIDENTIAL SALARY 250000) Tj ET' },
+      '<< /Type /Filespec /F (a.txt) /EF << /F 12 0 R >> >>',
+      { dict: '/Type /Metadata /Subtype /XML', data: '<x>PRIVATE METADATA</x>' },
+      { dict: '/Type /EmbeddedFile', data: 'ATTACHED SECRET' },
+    ]);
+    const edited = await applyPdfEdits(pdf, [{ sourcePage: 1, rotation: 0 }]);
+    const all = await everything(edited);
+    expect(all).toContain('Page one, public');
+    for (const secret of ['CONFIDENTIAL', 'SALARY', 'PRIVATE METADATA', 'ATTACHED SECRET', 'Secret']) expect(all).not.toContain(secret);
+  });
+
+  it('keeps a layer that is off by default off, and the layers of deleted pages out', async () => {
+    const pdf = rawPdf([
+      '<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R 9 0 R] /D << /Order [6 0 R 9 0 R] /OFF [6 0 R] >> >> >>',
+      '<< /Type /Pages /Kids [3 0 R 7 0 R] /Count 2 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 120] /Resources << /Font << /F1 4 0 R >> /Properties << /L1 6 0 R >> >> /Contents 5 0 R >>',
+      HELV,
+      { dict: '', data: 'BT /F1 14 Tf 10 90 Td (Visible text) Tj ET /OC /L1 BDC 1 0 0 rg BT /F1 30 Tf 10 30 Td (DRAFT NOT VALID) Tj ET EMC' },
+      '<< /Type /OCG /Name (Hidden) >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 120] /Resources << /Properties << /L2 9 0 R >> >> /Contents 8 0 R >>',
+      { dict: '', data: '/OC /L2 BDC 0 g 10 10 50 50 re f EMC' },
+      '<< /Type /OCG /Name (Layer of a deleted page) >>',
+    ]);
+    const edited = await applyPdfEdits(pdf, [{ sourcePage: 1, rotation: 0 }]);
+    // As PDFium draws it (the canonical copy): no red.
+    const { flattenPdf } = await import('../flatten/flatten');
+    const { pdfiumWasmBytes } = await import('../flatten/wasm-source');
+    const { readFlattenedCopy } = await import('../flatten/writer');
+    const { decodeFlattenedPage } = await import('../flatten/__fixtures__/flatten-pdfs');
+    const red = async (bytes: Uint8Array) => {
+      const outcome = await flattenPdf(bytes, { wasm: pdfiumWasmBytes(), memoryCapBytes: 256 << 20, maxPages: 10, maxImageBytes: () => 1e12 });
+      if (!outcome.ok) throw new Error(outcome.key);
+      const page = readFlattenedCopy(outcome.bytes, { maxPages: 10 }).pages[0]!;
+      const px = decodeFlattenedPage(page);
+      let count = 0;
+      if (!page.gray) for (let i = 0; i < px.length; i += 3) if (px[i]! > 200 && px[i + 1]! < 80) count++;
+      return count;
+    };
+    expect(await red(pdf)).toBe(0);
+    expect(await red(edited)).toBe(0);
+    expect(await everything(edited)).not.toContain('Layer of a deleted page');
   });
 });
