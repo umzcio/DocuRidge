@@ -304,6 +304,74 @@ describe('SECURITY: the seal is held to what the chain recorded at signing', () 
   });
 });
 
+/** The text the sealed pages draw (pdf-lib writes it as hex strings). */
+async function drawnText(bytes: Uint8Array): Promise<string> {
+  const { PDFRawStream, decodePDFRawStream } = await import('pdf-lib');
+  const doc = await PDFDocument.load(bytes);
+  let text = '';
+  for (const [, object] of doc.context.enumerateIndirectObjects()) {
+    if (!(object instanceof PDFRawStream)) continue;
+    let content: string;
+    try {
+      content = Buffer.from(decodePDFRawStream(object).decode()).toString('latin1');
+    } catch {
+      continue;
+    }
+    for (const m of content.matchAll(/<([0-9A-Fa-f]+)>\s*Tj/g)) text += `${Buffer.from(m[1]!, 'hex').toString('latin1')}\n`;
+  }
+  return text;
+}
+
+describe('the audit page lists each attachment under the person who uploaded it, not whoever holds the row at seal time', () => {
+  /** The rows' chain with `extra` recorded after the send, every event re-signed in order. */
+  async function chainWith(env: Envelope, extra: Array<Omit<RecordEnvelopeEventArgs, 'envelopeId'>>): Promise<PreparedEnvelopeEvent[]> {
+    const base = await chain(env);
+    const sent = base.findIndex((e) => e.type === 'envelope.sent');
+    const specs = [
+      ...base.slice(0, sent + 1).map((e) => ({ type: e.type, actorUserId: e.actorUserId, actorRecipientId: e.actorRecipientId, data: e.data ?? undefined })),
+      ...extra,
+      ...base.slice(sent + 1).map((e) => ({ type: e.type, actorUserId: e.actorUserId, actorRecipientId: e.actorRecipientId, data: e.data ?? undefined })),
+    ];
+    const events: PreparedEnvelopeEvent[] = [];
+    for (const [i, event] of specs.entries()) {
+      events.push(await prepareEnvelopeEvent({
+        key: state.key, prior: events.at(-1) ?? null, createdAt: new Date(SIGNED_AT.getTime() - (specs.length - i) * 1000),
+        event: { envelopeId: 'env1', ...event } as RecordEnvelopeEventArgs,
+      }));
+    }
+    return events;
+  }
+  const upload = { fieldId: 'proof', recipientId: 'r1', filename: 'proof.pdf', sha256: 'ab'.repeat(32), sizeBytes: 2048, mimeType: 'application/pdf' };
+  const seal = async (extra: Array<Omit<RecordEnvelopeEventArgs, 'envelopeId'>>) => {
+    const env = rows();
+    env.auditEvents = await chainWith(env, extra);
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
+    return drawnText(build.bytes);
+  };
+
+  it('names the holder the upload event recorded', async () => {
+    const text = await seal([{ type: 'recipient.attachment_uploaded', actorRecipientId: 'r1', actorEmail: 'ann@example.com', actorName: 'Ann', data: upload }]);
+    expect(text).toMatch(/proof\.pdf.*by "Ann"/);
+    expect(text).not.toMatch(/proof\.pdf.*by "Alice"/);
+  });
+
+  it('for an upload recorded before holders were, names the person the row was handed away from after it', async () => {
+    const env = rows();
+    const text = await seal([
+      { type: 'recipient.attachment_uploaded', actorRecipientId: 'r1', data: upload },
+      { type: 'recipient.reassigned', actorRecipientId: 'r1', data: { fromEmail: 'ann@example.com', fromName: 'Ann', toEmail: 'alice@example.com', toName: 'Alice', reason: null, layout: layoutOf(env) } },
+    ]);
+    expect(text).toMatch(/proof\.pdf.*by "Ann"/);
+  });
+
+  it('control: the current holder\'s own upload, recorded either way, is listed under them', async () => {
+    expect(await seal([{ type: 'recipient.attachment_uploaded', actorRecipientId: 'r1', data: upload }])).toMatch(/proof\.pdf.*by "Alice"/);
+    expect(await seal([])).toMatch(/proof\.pdf.*by "Alice"/);
+  });
+});
+
 describe('SECURITY: a second commitment for one recipient, or a second send, is refused, never read as replacing the first', () => {
   /** `events` with one more event after them, signed with the org key as the application would append it. */
   const plus = async (events: PreparedEnvelopeEvent[], event: Omit<RecordEnvelopeEventArgs, 'envelopeId'>) => [
@@ -354,23 +422,6 @@ describe('SECURITY: a second commitment for one recipient, or a second send, is 
 });
 
 describe('SECURITY: rows no signing covers are held to the layout the chain last recorded', () => {
-  /** The text the sealed pages draw (pdf-lib writes it as hex strings). */
-  async function drawnText(bytes: Uint8Array): Promise<string> {
-    const { PDFRawStream, decodePDFRawStream } = await import('pdf-lib');
-    const doc = await PDFDocument.load(bytes);
-    let text = '';
-    for (const [, object] of doc.context.enumerateIndirectObjects()) {
-      if (!(object instanceof PDFRawStream)) continue;
-      let content: string;
-      try {
-        content = Buffer.from(decodePDFRawStream(object).decode()).toString('latin1');
-      } catch {
-        continue;
-      }
-      for (const m of content.matchAll(/<([0-9A-Fa-f]+)>\s*Tj/g)) text += `${Buffer.from(m[1]!, 'hex').toString('latin1')}\n`;
-    }
-    return text;
-  }
   /** Rows of an envelope sent with a copy recipient and a note placed for them. */
   function rowsWithCopy(): Envelope {
     const env = rows();

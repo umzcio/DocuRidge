@@ -37,6 +37,8 @@ vi.mock('../prisma', () => {
     envelope: {
       findFirst: async ({ where }: { where: EnvelopeFilter }) => (envelopeMatches(where) ? { id: db.envelope.id } : null),
     },
+    // The row holds no attachment for a change of hands to remove.
+    fieldAttachment: { findMany: async () => [] },
   };
   return { prisma: client };
 });

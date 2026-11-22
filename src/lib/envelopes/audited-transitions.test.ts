@@ -184,7 +184,17 @@ vi.mock('../prisma', () => {
           })),
       },
       fieldAttachment: {
-        findMany: async () => [],
+        // `fieldId: { in }` or `field: { recipientId }` (the attachments of a recipient's fields).
+        findMany: async ({ where }: { where: { fieldId?: { in: string[] }; field?: { recipientId: string } } }) =>
+          [...(holder.attachments?.values() ?? [])]
+            .filter((a) => !where.fieldId || where.fieldId.in.includes(a.fieldId as string))
+            .filter((a) => !where.field || holder.fields.some((f) => f.id === a.fieldId && f.recipientId === where.field!.recipientId))
+            .map((a) => ({ ...a })),
+        deleteMany: async ({ where }: { where: { fieldId: { in: string[] } } }) => {
+          let count = 0;
+          for (const id of where.fieldId.in) if (holder.attachments?.delete(id)) count++;
+          return { count };
+        },
         findUnique: async ({ where }: { where: { fieldId: string } }) => holder.attachments?.get(where.fieldId) ?? null,
         count: async ({ where }: { where: Record<string, unknown> }) =>
           [...(holder.attachments?.values() ?? [])].filter((a) => matches(a, where)).length,
@@ -427,7 +437,7 @@ import { dispatchWebhooks } from '../webhooks/dispatch';
 import { EnvelopeEventRepeatedError, MAX_SEAL_FENCE_MS, SEAL_FENCE_WAIT_MS, commitWithEnvelopeEvents, prepareEnvelopeEvent, recordEnvelopeEvent } from '../audit/envelope';
 import { CHAIN_APPEND_MAX, MAILS_RESERVED_PER_RECIPIENT, getChainSealMax } from '../audit/chain-budget';
 import { USER_AGENT_MAX_LENGTH } from '../util';
-import { envelopeLayout, readEnvelopeLayout, readSigningBinding, stampedField, storedValueDigest, titleDigest } from '../audit/binding';
+import { envelopeLayout, readEnvelopeLayout, readSigningBinding, signingBinding, stampedField, storedValueDigest, titleDigest } from '../audit/binding';
 import { SealBindingError, assertRecipientsMatchChain, type BindingSource } from '../audit/seal-binding';
 import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 
@@ -1848,8 +1858,103 @@ describe('a recipient attachment is recorded only for the link that is still cur
     expect(uploads()).toHaveLength(0);
   });
 
+  describe('SECURITY: a file stays with the person who attached it when the row changes hands', () => {
+    const required = () => { db.state.fields.find((f) => f.id === 'fa')!.required = true; };
+    const sign = (jti: string) => completeRecipientSigning({
+      envelopeId: 'env1', recipientId: 'r1', jti, ipAddress: '203.0.113.9', userAgent: 'vitest', fieldValues: {}, typedSignature: 'Signer',
+    });
+    const replaceBySender = () => rebindRecipient({
+      recipientId: 'r1', from: { email: 'alice@example.com' }, to: { email: 'bea@example.com', name: 'Bea' },
+      event: {
+        envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', actorRecipientId: 'r1',
+        data: { operation: 'replaceRecipient', recipientId: 'r1', from: { name: 'Alice', email: 'alice@example.com' }, to: { name: 'Bea', email: 'bea@example.com' } },
+      },
+      invite: { envelopeId: 'env1', orgId: 'org1', senderName: 'Sender', documentTitle: 'Contract' },
+    });
+    const bound = () => readSigningBinding(db.state.audit.filter((e) => e.type === 'recipient.signed').at(-1)!.data);
+
+    it('the upload event names the holder who supplied the file', async () => {
+      await attach(staged());
+      expect(uploads()[0]).toMatchObject({ actorRecipientId: 'r1', actorEmail: 'alice@example.com', actorName: 'Alice' });
+    });
+
+    it.each([
+      ['the holder reassigns the row', () => reassignRecipient(reassign)],
+      ['the sender replaces the recipient', replaceBySender],
+    ])('when %s, the previous holder\'s file is removed in the same commit, its storage released, and the new holder must attach their own', async (_how, rebind) => {
+      required();
+      await attach(staged());
+      await rebind();
+
+      expect(attachments().size).toBe(0);
+      expect(db.removeAttachmentFile).toHaveBeenCalledWith('org1/abc.pdf');
+      const handedOver = db.state.audit.filter((e) => e.type === 'recipient.reassigned' || e.type === 'envelope.corrected').at(-1)!;
+      expect(handedOver.data).toMatchObject({ attachmentsRemoved: 1 });
+      // The required field is not satisfied by the earlier holder's file.
+      await expect(sign(row().tokenJti as string)).rejects.toThrow('Required attachment not uploaded');
+      expect(row().signingStatus).toBe('NOT_SIGNED');
+
+      // Their own upload is theirs, and is what their signing binds.
+      const own = { ...staged(), relativePath: 'org1/own.pdf', filename: 'mine.pdf', sha256: 'ee'.repeat(32) };
+      await expect(attach(own, row().tokenJti as string)).resolves.toBe(true);
+      expect(uploads().at(-1)).toMatchObject({ actorEmail: row().email, actorName: row().name });
+      await sign(row().tokenJti as string);
+      expect(row().signingStatus).toBe('SIGNED');
+      expect(bound()).not.toBeNull();
+    });
+
+    it('a change of hands with no attachment removes nothing and says nothing of it', async () => {
+      await reassignRecipient(reassign);
+      expect(db.state.audit.find((e) => e.type === 'recipient.reassigned')!.data).not.toHaveProperty('attachmentsRemoved');
+      expect(db.removeAttachmentFile).not.toHaveBeenCalled();
+    });
+
+    describe('on an envelope open before this change, where the earlier holder\'s file is still on the row', () => {
+      // As the code before this change left it: the upload, then the change of hands, the attachment row kept.
+      const inheritedFile = async () => {
+        await attach(staged());
+        db.state.attachments = new Map(db.state.attachments);
+        const kept = new Map(db.state.attachments);
+        await reassignRecipient(reassign);
+        db.state.attachments = kept;
+        expect(attachments().get('fa')).toMatchObject({ sha256: 'ab'.repeat(32) });
+      };
+
+      it('a required field is not satisfied by it: the signing is refused', async () => {
+        required();
+        await inheritedFile();
+        await expect(sign(row().tokenJti as string)).rejects.toThrow('Required attachment not uploaded');
+        expect(row().signingStatus).toBe('NOT_SIGNED');
+        expect(attachments().size).toBe(1);
+      });
+
+      it('an optional field\'s file is removed with the signing, so neither the binding nor the seal lists it as the signer\'s', async () => {
+        await inheritedFile();
+        await sign(row().tokenJti as string);
+        expect(row().signingStatus).toBe('SIGNED');
+        expect(attachments().size).toBe(0);
+        expect(db.removeAttachmentFile).toHaveBeenCalledWith('org1/abc.pdf');
+        // The binding is of the rows without it: the seal's check passes on them.
+        const fa = db.state.fields.find((f) => f.id === 'fa')!;
+        expect(bound()).toEqual(readSigningBinding({ bound: signingBinding({
+          name: row().name, email: row().email, signedAt: (row() as RecipientRow & { signedAt: Date }).signedAt,
+          fields: [stampedField({ envelopeItemId: 'item1', page: 1, x: 0, y: 0, w: 0, h: 0, ...fa, attachment: null } as never)],
+          signatures: db.state.signatures.filter((x) => x.recipientId === 'r1') as never,
+        }) }));
+      });
+
+      it('control: a holder\'s own upload, with no change of hands, still counts for a required field', async () => {
+        required();
+        await attach(staged());
+        await sign(originalJti);
+        expect(row().signingStatus).toBe('SIGNED');
+        expect(attachments().get('fa')).toMatchObject({ sha256: 'ab'.repeat(32) });
+      });
+    });
+  });
+
   describe('a superseded file is deleted once no attachment row references it', () => {
-    const file = (name: string) => ({ ...staged(), relativePath: `org1/${name}.pdf`, sha256: name.repeat(32) });
+    const file = (name: string) =>({ ...staged(), relativePath: `org1/${name}.pdf`, sha256: name.repeat(32) });
     const attachTo = (fieldId: string, f: ReturnType<typeof staged>) => attachRecipientFile({
       envelopeId: 'env1', recipientId: 'r1', jti: originalJti, fieldId, file: f,
     });

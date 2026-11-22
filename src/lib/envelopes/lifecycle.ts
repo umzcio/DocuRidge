@@ -27,6 +27,7 @@ import {
 import { ENVELOPE_BINDING_VERSION, titleDigest } from '../audit/binding';
 import { SEAL_BINDING_MESSAGE, SealBindingError } from '../audit/seal-binding';
 import { assertRowsMatchLayoutInTx, envelopeLayoutInTx, recipientBindingInTx, type LayoutChecked } from './signing-binding';
+import { inheritedAttachmentFields, lastChangeOfHands } from './attachment-holder';
 import { evaluateFormula, formatFormulaValue } from '../formula/eval';
 import { sendMail } from '../mail';
 import { envelopeSentTemplate, envelopeCompletedTemplate, envelopeReminderTemplate } from '../email/templates';
@@ -997,25 +998,14 @@ export async function attachRecipientFile(args: {
     // lock in chain order, not by `createdAt`: a wall-clock stamp taken
     // outside that lock (a prepared event carries one set before its
     // append), which two transactions can write out of order or equal.
-    const rebound = await tx.auditEvent.findFirst({
-      where: {
-        envelopeId: args.envelopeId,
-        actorRecipientId: args.recipientId,
-        OR: [
-          { type: 'recipient.reassigned' },
-          { type: 'envelope.corrected', data: { path: ['operation'], equals: 'replaceRecipient' } },
-        ],
-      },
-      orderBy: { seq: 'desc' },
-      select: { seq: true },
-    });
+    const rebound = await lastChangeOfHands(tx, args.envelopeId, args.recipientId);
     const priorUploads = await tx.auditEvent.count({
       where: {
         envelopeId: args.envelopeId,
         type: 'recipient.attachment_uploaded',
         actorRecipientId: args.recipientId,
         data: { path: ['fieldId'], equals: args.fieldId },
-        ...(rebound ? { seq: { gt: rebound.seq } } : {}),
+        ...(rebound !== null ? { seq: { gt: rebound } } : {}),
       },
     });
     // Thrown, not returned, so the transaction rolls back: the recipient
@@ -1031,6 +1021,10 @@ export async function attachRecipientFile(args: {
       where: { fieldId: args.fieldId },
       select: { storagePath: true },
     });
+    // Who holds the row now (read under its lock): the row's id is reused
+    // when it changes hands, so the event names the person who supplied the
+    // file, and the seal attributes it to them (attachment-holder.ts).
+    const holder = await tx.recipient.findUnique({ where: { id: args.recipientId }, select: { name: true, email: true } });
 
     // Locks the chain after the recipient and envelope rows, as the signing
     // commit does; before the file moves, so a seal fence refusing the
@@ -1039,6 +1033,8 @@ export async function attachRecipientFile(args: {
       envelopeId: args.envelopeId,
       type: 'recipient.attachment_uploaded',
       actorRecipientId: args.recipientId,
+      actorEmail: holder?.email ?? null,
+      actorName: holder?.name ?? null,
       ipAddress: args.ipAddress ?? null,
       userAgent: args.userAgent ?? null,
       data: {
@@ -1289,11 +1285,15 @@ export async function completeRecipientSigning(args: {
   const asSubmitted = (text: string, type: string) => toDrawableText(text, { multiline: type === 'ADDRESS' }) ?? text;
 
   // Pre-load attachment rows so the required-check can see what's uploaded.
+  // A file the row's previous holder attached is not this holder's and
+  // counts as missing (a change of hands removes them since 2026-11-22; an
+  // envelope open before then can still hold one).
   const attachmentRows = await prisma.fieldAttachment.findMany({
     where: { fieldId: { in: fields.map((f) => f.id) } },
-    select: { fieldId: true },
+    select: { fieldId: true, sha256: true },
   });
-  const attachmentByFieldId = new Set(attachmentRows.map((a) => a.fieldId));
+  const inheritedAttachments = await inheritedAttachmentFields(prisma, args.envelopeId, recipient.id, attachmentRows);
+  const attachmentByFieldId = new Set(attachmentRows.filter((a) => !inheritedAttachments.has(a.fieldId)).map((a) => a.fieldId));
 
   // Conditional visibility — a field with `meta.condition` is treated as
   // hidden when its source value doesn't match. We blank its submitted value
@@ -1660,7 +1660,7 @@ export async function completeRecipientSigning(args: {
     }
   }
 
-  await commitWithEnvelopeEvents(args.envelopeId, async (tx, record) => {
+  const releasedAttachments = await commitWithEnvelopeEvents(args.envelopeId, async (tx, record) => {
     // Claim the row first: only a still-pending recipient holding the same
     // link can sign. A concurrent submit, reassignment (which re-pins the
     // jti) or removal makes this match nothing, and throwing rolls back the
@@ -1684,6 +1684,16 @@ export async function completeRecipientSigning(args: {
       data: { updatedAt: new Date() },
     });
     if (stillOpen.count === 0) throw new RecipientChangedError(ENVELOPE_CLOSED_MESSAGE);
+
+    // Files a previous holder of this row attached, read again under the
+    // row's lock: removed with this signing, so neither its binding nor the
+    // seal lists them as this signer's. Released after the commit.
+    const storedAttachments = await tx.fieldAttachment.findMany({
+      where: { fieldId: { in: fields.map((f) => f.id) } },
+      select: { fieldId: true, sha256: true, storagePath: true },
+    });
+    const notTheirs = await inheritedAttachmentFields(tx, args.envelopeId, recipient.id, storedAttachments);
+    if (notTheirs.size > 0) await tx.fieldAttachment.deleteMany({ where: { fieldId: { in: [...notTheirs] } } });
 
     // The seal's image budgets, checked under the envelope's row lock so that
     // concurrent signers are counted together. Only a submission that adds an
@@ -1819,7 +1829,9 @@ export async function completeRecipientSigning(args: {
         bound: binding.bound,
       },
     });
+    return storedAttachments.filter((a) => notTheirs.has(a.fieldId)).map((a) => a.storagePath);
   });
+  for (const path of new Set(releasedAttachments)) await releaseSupersededAttachment(path);
 
   // Advance or complete.
   return advanceOrComplete(recipient.envelopeId, args.ipAddress, args.userAgent);
@@ -2603,7 +2615,9 @@ export async function mintFreshTokenForRecipient(args: {
  * Point a pending recipient row at a different person: rewrite the identity,
  * reset send / read / consent state (consent is per-person and legally
  * meaningful) and the access-code lockout (it counts the previous holder's
- * wrong guesses), revoke every outstanding link by pinning a freshly minted jti
+ * wrong guesses), remove the files the previous holder attached to the row's
+ * ATTACHMENT fields (theirs, not the new person's; released from storage
+ * after the commit), revoke every outstanding link by pinning a freshly minted jti
  * (or clearing it when no invite follows), and append `event` — all in one
  * transaction, so the identity change is never committed without its audit
  * event or while the previous holder's link still works. The invite email is
@@ -2632,7 +2646,7 @@ export async function rebindRecipient(args: {
         notAfter: args.invite.expiresAt,
       })
     : null;
-  await commitWithEnvelopeEvents(args.event.envelopeId, async (tx, record) => {
+  const released = await commitWithEnvelopeEvents(args.event.envelopeId, async (tx, record) => {
     // The row's lock first (a no-op write), then the chain's, the order the
     // signing commit takes them in; then the rows are held to the latest
     // layout before this change rewrites one of them.
@@ -2674,10 +2688,27 @@ export async function rebindRecipient(args: {
       });
       throw new RecipientChangedError(open ? RECIPIENT_CHANGED_MESSAGE : ENVELOPE_CLOSED_MESSAGE);
     }
+    // The previous holder's uploads are theirs: the new holder neither
+    // submits them nor is sealed as having supplied them, and is not shown
+    // them as done. Removed with the change of hands, in its transaction (the
+    // event says how many); the files are released once it has committed,
+    // as a superseded upload's are.
+    const inherited = await tx.fieldAttachment.findMany({
+      where: { field: { recipientId: args.recipientId } },
+      select: { fieldId: true, storagePath: true },
+    });
+    if (inherited.length > 0) {
+      await tx.fieldAttachment.deleteMany({ where: { fieldId: { in: inherited.map((a) => a.fieldId) } } });
+    }
+    const event = inherited.length > 0
+      ? { ...args.event, data: { ...args.event.data, attachmentsRemoved: inherited.length } }
+      : args.event;
     // The row now names someone else: the event carries the envelope's
     // layout as it is after this change, which the seal holds the rows to.
-    await record(await withLayout(tx, args.event, checked));
+    await record(await withLayout(tx, event, checked));
+    return inherited.map((a) => a.storagePath);
   });
+  for (const path of new Set(released)) await releaseSupersededAttachment(path);
   if (!args.invite || !minted) return null;
   return {
     ...(await deliverSigningInvite({
