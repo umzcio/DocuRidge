@@ -195,7 +195,18 @@ const gate = fairGate<BodyKind>(state.gate, {
 export function bodyAdmissionTimes(): { holdMs: number; waitMs: number } {
   if (state.times) return state.times;
   const holdMs = builderSaveTimeoutMs() + BODY_HOLD_MARGIN_MS;
-  return { holdMs, waitMs: holdMs + BODY_WAIT_MARGIN_MS };
+  return { holdMs, waitMs: bodyQueueWaitMs(holdMs + BODY_WAIT_MARGIN_MS) };
+}
+
+/**
+ * The wait for room, shortened by BODY_QUEUE_WAIT_MS when a proxy in front
+ * gives up on an unread body sooner than the default wait (nginx's
+ * proxy_send_timeout, 60 s by default): the app should answer 503 with its
+ * own message before the proxy answers 504. Never longer than the default.
+ */
+export function bodyQueueWaitMs(defaultMs: number): number {
+  const parsed = Number.parseInt(process.env.BODY_QUEUE_WAIT_MS ?? '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.min(parsed, defaultMs) : defaultMs;
 }
 
 /** Use other times than bodyAdmissionTimes() would (tests); null goes back to them. */

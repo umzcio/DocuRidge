@@ -73,6 +73,21 @@ describe('admitBody', () => {
     expect(bodyAdmissionTimes()).toEqual({ holdMs: 120_000, waitMs: 130_000 });
   });
 
+  it('shortens the wait for room to BODY_QUEUE_WAIT_MS, never lengthens it', () => {
+    const before = process.env.BODY_QUEUE_WAIT_MS;
+    try {
+      process.env.BODY_QUEUE_WAIT_MS = '50000';
+      expect(bodyAdmissionTimes()).toEqual({ holdMs: 120_000, waitMs: 50_000 });
+      process.env.BODY_QUEUE_WAIT_MS = '500000';
+      expect(bodyAdmissionTimes()).toEqual({ holdMs: 120_000, waitMs: 130_000 });
+      process.env.BODY_QUEUE_WAIT_MS = 'nonsense';
+      expect(bodyAdmissionTimes().waitMs).toBe(130_000);
+    } finally {
+      if (before === undefined) delete process.env.BODY_QUEUE_WAIT_MS;
+      else process.env.BODY_QUEUE_WAIT_MS = before;
+    }
+  });
+
   it('keeps a signing body\'s room from builder requests, and gives it to a signer at once', async () => {
     // Builder requests from four addresses: four fit (200 MiB); a fifth would reach into the 36 MiB kept for others.
     const builders = await Promise.all(['198.51.100.11', '198.51.100.12', '198.51.100.13', '198.51.100.14'].map((a) => admitBody(a, 50 * MiB, 'builder')));
