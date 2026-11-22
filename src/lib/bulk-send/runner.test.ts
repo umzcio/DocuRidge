@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   instantiateTemplate: vi.fn(),
@@ -13,12 +13,13 @@ vi.mock('../mail', () => ({ mayMailRecipient: mocks.mayMailRecipient }));
 vi.mock('../logger', () => ({ childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) }));
 
 import { fakeDb as db } from './__fixtures__/fake-db';
-import { _resetBulkSendQueue, admitBulkSend, signalBulkSend, stopBulkSend } from './queue';
+import { _resetBulkSendQueue, admitBulkSend, isBulkSendLive, signalBulkSend, stopBulkSend } from './queue';
 import {
   MAY_HAVE_BEEN_SENT,
   MAY_STILL_BE_SENT,
   NOT_DELIVERED,
   NOT_SENT_CANCELLED,
+  NOT_SENT_DB_DOWN,
   NOT_SENT_DRAFT_LEFT,
   NOT_SENT_INTERRUPTED,
   NOT_SENT_JOB_CAP,
@@ -35,8 +36,9 @@ import {
 
 const ctx = { userId: 'u_sender', orgId: 'org_1', role: 'SENDER' as const };
 const never = { stopped: () => false };
+// Retries of a database write wait 1 ms here, not half a second and two.
 const run = (jobId: string, extra: Partial<Parameters<typeof runBulkSendJob>[0]> = {}) =>
-  runBulkSendJob({ jobId, ctx, targetRoleRecipientId: 'role_1', signal: never, ...extra });
+  runBulkSendJob({ jobId, ctx, targetRoleRecipientId: 'role_1', signal: never, retryDelaysMs: [1, 1], ...extra });
 const statuses = (jobId: string) => db.rowsOf(jobId).map((r) => r.status);
 const errors = (jobId: string) => db.rowsOf(jobId).map((r) => r.error);
 const views = (jobId: string) => db.rowsOf(jobId).map((r) => bulkRowView(r));
@@ -58,7 +60,7 @@ function runQueued(jobId: string, extra: Partial<Parameters<typeof runBulkSendJo
   return new Promise<void>((resolve, reject) => {
     admission.ticket.start(jobId, {
       run: (signal) =>
-        runBulkSendJob({ jobId, ctx, targetRoleRecipientId: 'role_1', signal, ...extra }).then(resolve, reject),
+        runBulkSendJob({ jobId, ctx, targetRoleRecipientId: 'role_1', signal, retryDelaysMs: [1, 1], ...extra }).then(resolve, reject),
       onWaitExpired: async () => undefined,
       maxRunMs: 60_000,
       onError: reject,
@@ -95,6 +97,11 @@ beforeEach(() => {
   });
   mocks.sendEnvelope.mockImplementation(async ({ envelopeId }: { envelopeId: string }) => recordSent(envelopeId));
   mocks.mayMailRecipient.mockReturnValue(true);
+});
+
+afterEach(() => {
+  // Spies on the database stand-in, with any failures still queued on them.
+  vi.restoreAllMocks();
 });
 
 describe('runBulkSendJob — an ordinary job', () => {
@@ -224,6 +231,105 @@ describe('a row whose instantiate or send throws', () => {
     expect(bulkRowView(row)).toBe('check');
     expect(row.error).toBe(`${MAY_HAVE_BEEN_SENT} (prisma: connection reset)`);
     expect(db.job(job.id)).toMatchObject({ status: 'FAILED', succeededRows: 0, failedRows: 1 });
+  });
+});
+
+describe('the database fails while a row\'s outcome is being recorded', () => {
+  /** Make the next `n` outcome transactions fail as a timed-out interactive transaction does. */
+  function failNextTransactions(n: number) {
+    const spy = vi.spyOn(db.client, '$transaction');
+    for (let i = 0; i < n; i++) {
+      spy.mockRejectedValueOnce(new Error('Transaction API error: Transaction already closed: the timeout for this transaction was 10000 ms'));
+    }
+    return spy;
+  }
+
+  it('a failure that passes is retried: the row is recorded as sent and the job goes on to its end', async () => {
+    const job = db.addJob({ rowCount: 3 });
+    mocks.sendEnvelope.mockImplementationOnce(async ({ envelopeId }: { envelopeId: string }) => {
+      recordSent(envelopeId);
+      failNextTransactions(2); // the mail has gone; recording it fails twice, then works
+    });
+    await run(job.id);
+    expect(mailed).toEqual(['env_1', 'env_2', 'env_3']);
+    expect(views(job.id)).toEqual(['sent', 'sent', 'sent']);
+    expect(db.job(job.id)).toMatchObject({ status: 'COMPLETED', succeededRows: 3, failedRows: 0 });
+  });
+
+  it('a row whose outcome cannot be recorded is left as begun, and the rows after it are still sent', async () => {
+    const job = db.addJob({ rowCount: 3 });
+    let seen: string[] = [];
+    mocks.sendEnvelope
+      .mockImplementationOnce(async ({ envelopeId }: { envelopeId: string }) => {
+        recordSent(envelopeId);
+        failNextTransactions(3); // every attempt for this row
+      })
+      .mockImplementationOnce(async ({ envelopeId }: { envelopeId: string }) => {
+        seen = views(job.id); // what the page shows while row 2 is being sent
+        recordSent(envelopeId);
+      });
+    await run(job.id);
+    // Row 1 was not called anything it was not known to be.
+    expect(seen).toEqual(['sending', 'sending', 'pending']);
+    expect(mailed).toEqual(['env_1', 'env_2', 'env_3']);
+    // And at the end of the job, with the database answering again, it is settled from its envelope.
+    expect(views(job.id)).toEqual(['sent', 'sent', 'sent']);
+    expect(db.rowsOf(job.id)[0]).toMatchObject({ status: 'DISPATCHED', envelopeId: 'env_1' });
+    expect(db.job(job.id)).toMatchObject({ status: 'COMPLETED', succeededRows: 3, failedRows: 0 });
+  });
+
+  it('three rows in a row that cannot be recorded end the job FAILED: nothing more is sent, the rest say why', async () => {
+    const job = db.addJob({ rowCount: 5 });
+    mocks.sendEnvelope.mockImplementation(async ({ envelopeId }: { envelopeId: string }) => {
+      recordSent(envelopeId);
+      if (mailed.length <= 3) failNextTransactions(3);
+    });
+    await run(job.id);
+    expect(mailed).toEqual(['env_1', 'env_2', 'env_3']);
+    expect(mocks.instantiateTemplate).toHaveBeenCalledTimes(3);
+    expect(db.job(job.id).status).toBe('FAILED');
+    expect(errors(job.id).slice(3)).toEqual([NOT_SENT_DB_DOWN, NOT_SENT_DB_DOWN]);
+    // The three that were mailed are found sent from their envelopes, not guessed.
+    expect(views(job.id)).toEqual(['sent', 'sent', 'sent', 'not_sent', 'not_sent']);
+    expect(db.job(job.id)).toMatchObject({ succeededRows: 3, failedRows: 2 });
+  });
+
+  it('a failure between two that were recorded does not count towards ending the job', async () => {
+    const job = db.addJob({ rowCount: 5 });
+    mocks.sendEnvelope.mockImplementation(async ({ envelopeId }: { envelopeId: string }) => {
+      recordSent(envelopeId);
+      if (mailed.length % 2 === 1) failNextTransactions(3); // rows 1, 3 and 5
+    });
+    await run(job.id);
+    expect(mailed).toHaveLength(5);
+    expect(views(job.id)).toEqual(['sent', 'sent', 'sent', 'sent', 'sent']);
+    expect(db.job(job.id)).toMatchObject({ status: 'COMPLETED', succeededRows: 5, failedRows: 0 });
+  });
+
+  it('a database that stays down: the loop returns, its place is free, nothing more is sent, and the next look settles everything', async () => {
+    const job = db.addJob({ rowCount: 3 });
+    mocks.sendEnvelope.mockImplementationOnce(async ({ envelopeId }: { envelopeId: string }) => {
+      recordSent(envelopeId);
+      db.fault.error = new Error('Can\'t reach database server');
+    });
+    await runQueued(job.id); // resolves: the loop does not throw
+    await sleep(5);
+    expect(isBulkSendLive(job.id)).toBe(false);
+    expect(mailed).toEqual(['env_1']);
+    expect(mocks.instantiateTemplate).toHaveBeenCalledTimes(1);
+
+    db.fault.error = null;
+    expect(db.job(job.id).status).toBe('RUNNING');
+    expect(await endInterruptedBulkSends({ orgId: 'org_1' })).toBe(1);
+    expect(views(job.id)).toEqual(['sent', 'not_sent', 'not_sent']);
+    expect(db.job(job.id)).toMatchObject({ status: 'FAILED', succeededRows: 1, failedRows: 2 });
+  });
+
+  it('a read that fails once before a row is begun is retried, and the job completes', async () => {
+    const job = db.addJob({ rowCount: 2 });
+    vi.spyOn(db.client.bulkSendJob, 'findUnique').mockRejectedValueOnce(new Error('connection reset'));
+    await run(job.id);
+    expect(db.job(job.id)).toMatchObject({ status: 'COMPLETED', succeededRows: 2, failedRows: 0 });
   });
 });
 

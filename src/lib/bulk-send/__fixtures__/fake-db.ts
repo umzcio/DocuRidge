@@ -121,6 +121,11 @@ export function createFakeDb() {
           .sort((a, b) => a.rowNumber - b.rowNumber)
           .map((r) => ({ ...r }));
       },
+      findUnique: async ({ where }: { where: Where }) => {
+        check();
+        const row = rows.find((r) => rowMatches(r, where));
+        return row ? { ...row } : null;
+      },
       update: async ({ where, data }: { where: Where; data: Partial<FakeRow> }) => {
         check();
         const row = rows.find((r) => rowMatches(r, where));
