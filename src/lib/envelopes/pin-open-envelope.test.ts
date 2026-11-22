@@ -40,11 +40,12 @@ vi.mock('../prisma', () => {
   };
   return { prisma: client };
 });
-// The envelope's layout is read with the chain lock held, by queries these
-// stand-ins do not model; what it holds is under test in audited-transitions.test.ts.
+// The envelope's layout is read, and the rows held to the chain's, with the
+// chain lock held, by queries these stand-ins do not model; what it holds is under test in audited-transitions.test.ts.
 vi.mock('./signing-binding', async (actual) => ({
   ...(await actual<typeof import('./signing-binding')>()),
   envelopeLayoutInTx: async () => ({ v: 1, roster: 'a'.repeat(64), fields: 'b'.repeat(64), standing: 'c'.repeat(64) }),
+  assertRowsMatchLayoutInTx: async (tx: unknown, envelopeId: string) => ({ tx, envelopeId }),
 }));
 vi.mock('../audit/envelope', async () => {
   const { prisma } = await import('../prisma');

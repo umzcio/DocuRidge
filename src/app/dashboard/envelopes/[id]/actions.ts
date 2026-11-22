@@ -13,6 +13,7 @@ import {
   removePendingRecipient,
   retryEnvelopeSealing,
   expireEnvelope,
+  checkLayoutBeforeChange,
   withLayout,
   type InviteOutcome,
 } from '@/lib/envelopes/lifecycle';
@@ -832,6 +833,10 @@ export async function correctEnvelopeAction(
     if (input.operation === 'addRecipient') {
       const maxOrder = env.recipients.reduce((m, r) => Math.max(m, r.signingOrder), 0);
       const recipient = await commitWithEnvelopeEvents(env.id, async (tx, record) => {
+        // The rows as they are, before this one is added, held to the layout
+        // the chain last recorded (with its lock held): only then is the
+        // layout after the change worth recording.
+        const checked = await checkLayoutBeforeChange(tx, env.id);
         const created = await tx.recipient.create({
           data: {
             envelopeId: env.id,
@@ -856,7 +861,7 @@ export async function correctEnvelopeAction(
             },
             signingOrder: created.signingOrder,
           },
-        }));
+        }, checked));
         return created;
       });
       // CC / VIEWER roles hold no signing turn — they're notified at

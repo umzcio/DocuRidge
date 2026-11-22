@@ -26,7 +26,7 @@ import {
 } from '../audit/chain-budget';
 import { ENVELOPE_BINDING_VERSION, titleDigest } from '../audit/binding';
 import { SEAL_BINDING_MESSAGE, SealBindingError } from '../audit/seal-binding';
-import { envelopeLayoutInTx, recipientBindingInTx } from './signing-binding';
+import { assertRowsMatchLayoutInTx, envelopeLayoutInTx, recipientBindingInTx, type LayoutChecked } from './signing-binding';
 import { evaluateFormula, formatFormulaValue } from '../formula/eval';
 import { sendMail } from '../mail';
 import { envelopeSentTemplate, envelopeCompletedTemplate, envelopeReminderTemplate } from '../email/templates';
@@ -2633,6 +2633,14 @@ export async function rebindRecipient(args: {
       })
     : null;
   await commitWithEnvelopeEvents(args.event.envelopeId, async (tx, record) => {
+    // The row's lock first (a no-op write), then the chain's, the order the
+    // signing commit takes them in; then the rows are held to the latest
+    // layout before this change rewrites one of them.
+    await tx.recipient.updateMany({
+      where: { id: args.recipientId, envelopeId: args.event.envelopeId, signingStatus: 'NOT_SIGNED' },
+      data: { signingStatus: 'NOT_SIGNED' },
+    });
+    const checked = await assertRowsMatchLayoutInTx(tx, args.event.envelopeId);
     // Through the one pin, inside the serialised section: a void, decline or
     // expiry that committed before this is seen here, so a closed envelope
     // gets no new holder, no link and no invite.
@@ -2668,7 +2676,7 @@ export async function rebindRecipient(args: {
     }
     // The row now names someone else: the event carries the envelope's
     // layout as it is after this change, which the seal holds the rows to.
-    await record(await withLayout(tx, args.event));
+    await record(await withLayout(tx, args.event, checked));
   });
   if (!args.invite || !minted) return null;
   return {
@@ -2761,6 +2769,13 @@ export async function removePendingRecipient(args: {
   event: RecordEnvelopeEventArgs;
 }): Promise<void> {
   await commitWithEnvelopeEvents(args.envelopeId, async (tx, record) => {
+    // The row's lock, then the chain's (the signing commit's order), then
+    // the rows held to the latest layout before any of them is deleted.
+    await tx.recipient.updateMany({
+      where: { id: args.recipientId, envelopeId: args.envelopeId, signingStatus: 'NOT_SIGNED' },
+      data: { signingStatus: 'NOT_SIGNED' },
+    });
+    const checked = await assertRowsMatchLayoutInTx(tx, args.envelopeId);
     // Field rows reference the recipient (onDelete: Restrict), so they go
     // first; attachments cascade with their field, comments SetNull.
     await tx.field.deleteMany({ where: { recipientId: args.recipientId } });
@@ -2772,7 +2787,7 @@ export async function removePendingRecipient(args: {
         'This recipient signed or changed before the removal could be saved, so nothing was removed. Reload to see the current state.',
       );
     }
-    await record(await withLayout(tx, args.event));
+    await record(await withLayout(tx, args.event, checked));
   });
 }
 
@@ -2781,10 +2796,30 @@ export async function removePendingRecipient(args: {
  * leaves it: for every event that changes who the recipients are after send
  * (a recipient added, replaced, removed or reassigned). Without it the seal
  * of an envelope sent since bindings would refuse the changed rows.
+ *
+ * `checked` is what `checkLayoutBeforeChange` returned in this same
+ * transaction before its writes: the rows were the chain's latest layout
+ * then, so the layout recorded here differs from it only by this change.
  */
-export async function withLayout(tx: Prisma.TransactionClient, event: RecordEnvelopeEventArgs): Promise<RecordEnvelopeEventArgs> {
+export async function withLayout(
+  tx: Prisma.TransactionClient,
+  event: RecordEnvelopeEventArgs,
+  checked: LayoutChecked,
+): Promise<RecordEnvelopeEventArgs> {
+  if (checked.tx !== tx || checked.envelopeId !== event.envelopeId) {
+    throw new Error('withLayout: the rows were not held to the layout in this transaction, before its change');
+  }
   return { ...event, data: { ...event.data, layout: await envelopeLayoutInTx(tx, event.envelopeId) } };
 }
+
+/**
+ * Hold the rows to the latest layout in the chain, with the chain lock
+ * held, before a change of recipients writes anything; refuses with
+ * `LayoutBindingError`, nothing written, on a difference. Its result is
+ * what `withLayout` takes. A caller that writes a recipient row locks that
+ * row first.
+ */
+export const checkLayoutBeforeChange = assertRowsMatchLayoutInTx;
 
 /**
  * Decline on behalf of the holder of `jti`. Like the signing commit, the

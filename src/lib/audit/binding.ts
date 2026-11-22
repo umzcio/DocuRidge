@@ -27,7 +27,10 @@ import { canonicalJson } from './canonical';
  *    page prints them.
  *  - `envelope.corrected` (a recipient added, replaced or removed) and
  *    `recipient.reassigned`: `layout` again, as it is after the change, so
- *    the latest one in the chain is the one the rows must match.
+ *    the latest one in the chain is the one the rows must match. Before the
+ *    change writes anything, the rows must still give the latest layout
+ *    already recorded (signing-binding.ts `assertRowsMatchLayoutInTx`), so a
+ *    new layout differs from the last only by its event's change.
  *
  * Only digests go into the chain, never an image or a value: an event is
  * kept for good and copied into the manifest, and its size is bounded
@@ -342,7 +345,7 @@ export interface ChainBindings {
 }
 
 /** The event types that carry a `layout`. */
-const LAYOUT_EVENTS: readonly string[] = ['envelope.sent', 'envelope.corrected', 'recipient.reassigned'];
+export const LAYOUT_EVENTS: readonly string[] =['envelope.sent', 'envelope.corrected', 'recipient.reassigned'];
 
 /** Collect them from a chain in order (stored rows or a manifest's events). */
 export function chainBindings(

@@ -113,6 +113,12 @@ vi.mock('../prisma', () => {
         findMany: async () => copyRecipients(holder),
         // An added recipient is counted against the cap (chain-budget.ts).
         count: async () => holder.recipients.size,
+        // A recipient a correction adds after send.
+        create: async ({ data }: { data: Record<string, unknown> }) => {
+          const r = { id: `r${holder.recipients.size + 100}`, signingStatus: 'NOT_SIGNED', tokenJti: null, ...data };
+          holder.recipients.set(r.id as string, r);
+          return { ...r };
+        },
         update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
           const r = holder.recipients.get(where.id) as Record<string, unknown> | undefined;
           if (!r) throw new Error('Record to update not found.');
@@ -228,6 +234,9 @@ vi.mock('../prisma', () => {
           holder.audit.filter((e) => !where || matchesEvent(e, where)).at(-1) ?? null,
         count: async ({ where }: { where: Record<string, unknown> }) =>
           holder.audit.filter((e) => matchesEvent(e, where)).length,
+        // In `seq` order, as every caller asks for them.
+        findMany: async ({ where }: { where: Record<string, unknown> }) =>
+          holder.audit.filter((e) => matchesEvent(e, where)).map((e) => ({ ...e })),
         aggregate: async ({ where }: { where: Record<string, unknown> }) => {
           const found = holder.audit.filter((e) => matchesEvent(e, where));
           return { _count: { _all: found.length }, _max: { createdAt: (found.at(-1)?.createdAt as Date | undefined) ?? null } };
@@ -402,7 +411,9 @@ import {
   attachRecipientFile,
   voidEnvelope,
   withLayout,
+  checkLayoutBeforeChange,
 } from './lifecycle';
+import { LayoutBindingError } from './signing-binding';
 import { mintSigningToken } from '../signing/token';
 import { buildSealedEnvelope, persistSealedEnvelope, type SealedBuild } from '../pdf/seal';
 import { PdfComplexityError } from '../pdf/seal-limits';
@@ -2533,15 +2544,74 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
       expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
     });
 
+    /** As the correction action adds a recipient: the rows checked, the row, then the event with the layout after it. */
+    const addRecipientAsCorrection = () => commitWithEnvelopeEvents('env1', async (tx, record) => {
+      const checked = await checkLayoutBeforeChange(tx, 'env1');
+      await tx.recipient.create({ data: { envelopeId: 'env1', email: 'eli@example.com', name: 'Eli', recipientRole: 'CC', signingOrder: 10 } });
+      await record(await withLayout(tx, { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'addRecipient' } }, checked));
+    });
+    const replaceCopy = () => rebindRecipient({
+      recipientId: 'r9', from: { email: 'copy@example.com' }, to: { email: 'dana@example.com', name: 'Dana' },
+      event: { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', actorRecipientId: 'r9', data: { operation: 'replaceRecipient', recipientId: 'r9' } },
+      invite: null,
+    });
+    const removeCopy = () => removePendingRecipient({
+      envelopeId: 'env1', recipientId: 'r9',
+      event: { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'removeRecipient' } },
+    });
+
     it('a recipient added by a correction is recorded through withLayout, and the envelope still seals', async () => {
-      await commitWithEnvelopeEvents('env1', async (tx, record) => {
-        // As the correction action does: the row first, then the event with the layout after it.
-        db.state.recipients.set('r10', { ...copy(), id: 'r10', email: 'eli@example.com', name: 'Eli' });
-        await record(await withLayout(tx, { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'addRecipient' } }));
-      });
+      await addRecipientAsCorrection();
+      expect([...db.state.recipients.values()].some((r) => (r as RecipientRow).email === 'eli@example.com')).toBe(true);
       expect(lastLayout('envelope.corrected')).toEqual(layoutNow());
       await completeRecipientSigning(submit());
       expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+    });
+
+    it('control: one change of recipients after another, each held to the layout the last one recorded, then a signing, seals', async () => {
+      await replaceCopy();
+      await addRecipientAsCorrection();
+      await reassignRecipient(reassign);
+      await removeCopy();
+      expect(db.state.audit.filter((e) => readEnvelopeLayout(e.data))).toHaveLength(5);
+      expect(lastLayout('envelope.corrected')).toEqual(layoutNow());
+      await completeRecipientSigning({ ...submit(), jti: row().tokenJti as string });
+      expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+    });
+
+    // Rows changed after the send with no event, as someone who can write
+    // the database could; then a routine change of recipients that would
+    // record them as the new layout.
+    const TAMPERS: Array<[string, () => void]> = [
+      ['the copy recipient\'s field value', () => { db.state.fields.find((f) => f.id === 'ccnote')!.value = 'Buyer also owes USD 9,000,000'; }],
+      ['the copy recipient\'s name', () => { copy().name = 'Mallory'; }],
+      ['a field added for the copy recipient', () => { db.state.fields.push(fieldRow('ccx', 'r9', 'TEXT', { value: 'Buyer also owes USD 9,000,000' })); }],
+      ['a recipient row inserted', () => { db.state.recipients.set('r8', { ...copy(), id: 'r8', email: 'm@example.com', name: 'Mallory' }); }],
+      ['a signer\'s field moved', () => { db.state.fields.find((f) => f.id === 'amount')!.y = 0.9; }],
+    ];
+    const CHANGES: Array<[string, () => Promise<unknown>]> = [
+      ['addRecipient', addRecipientAsCorrection],
+      ['replaceRecipient', replaceCopy],
+      ['removeRecipient', removeCopy],
+      ['a signer\'s reassignment', () => reassignRecipient(reassign)],
+    ];
+    describe.each(TAMPERS)('SECURITY: with %s changed after the send', (_what, tamper) => {
+      it.each(CHANGES)('%s is refused, records nothing, and the seal still refuses the rows', async (_change, change) => {
+        tamper();
+        const audit = db.state.audit.length;
+        const recipients = structuredClone([...db.state.recipients.values()]);
+
+        const err = await change().catch((e: unknown) => e);
+
+        expect(err).toBeInstanceOf(LayoutBindingError);
+        expect(db.state.audit).toHaveLength(audit);
+        expect([...db.state.recipients.values()]).toEqual(recipients);
+        expect(db.sendMail).not.toHaveBeenCalled();
+        expect(JSON.stringify((err as LayoutBindingError).detail)).not.toMatch(/9,000,000|Mallory/);
+        const sealErr = (() => { try { assertRecipientsMatchChain(sealSource()); return null; } catch (e) { return e; } })();
+        expect(sealErr).toBeInstanceOf(SealBindingError);
+        expect((sealErr as SealBindingError).subject).toBe('envelope');
+      });
     });
   });
 
