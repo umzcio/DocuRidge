@@ -734,6 +734,8 @@ describe('sealing a flattened copy (version 7)', () => {
     const build = await buildSealedEnvelope({ envelopeId: 'env1' });
 
     expect(jobKinds()).toEqual(['canonicalizeV6', 'seal']);
+    // Admitted as the seal's own work, for the document's organisation (fair-gate.ts).
+    expect(vi.mocked(runPdfJob).mock.calls[0]![2]).toMatchObject({ caller: state.rows.get('df1')!.orgId, forSeal: true });
     expect(state.rows.get('df1')!.canonicalVersion).toBe(COPY_CHECKS_VERSION);
     expect(sealItems().map((item) => item.flattened)).toEqual([undefined]);
     expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);

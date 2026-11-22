@@ -730,7 +730,17 @@ guarantee and its limits. What an operator notices:
   1.1 s at a peak of about 720 MB resident. PDFium's memory is capped by
   `PDF_FLATTEN_WASM_MB` (default 512); a flatten job holds that (plus up to a
   fifth on its last growth), `PDF_WORKER_HEAP_MB`, and about three times its
-  copy. The upload job's time limit (`PDF_JOB_TIMEOUT_UPLOAD_MS`, unchanged at
+  copy: about 1.5 GiB at worst at the defaults (0.6 GiB at most on the test
+  corpus), in the child. `PDF_RESIDENT_BYTES` counts only the copy the app
+  holds after the job (reserved at `PDF_MAX_SEAL_BYTES` before it starts, as
+  for every upload); the child's memory is bounded by the slots
+  (`PDF_WORKER_CONCURRENCY`) and these caps. Two flatten jobs at their worst
+  and a full resident budget come to about 4 GiB with the app, which is
+  docker-compose.yml's `mem_limit`: raise it, or lower `PDF_FLATTEN_WASM_MB`,
+  before raising the concurrency. Flatten jobs are `prepare` work under the
+  per-organisation shares of the worker slots and the resident budget; the
+  version 6 copy a seal makes of a row with none runs as the seal's own work.
+  The upload job's time limit (`PDF_JOB_TIMEOUT_UPLOAD_MS`, unchanged at
   30 s) covers 100-page documents (9.5 s for 100 pages of text, 12 s for 100
   mixed pages, in the sandboxed worker) and
   about 300 pages of text; raise it for longer documents. The decode ceilings
