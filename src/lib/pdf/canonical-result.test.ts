@@ -5,9 +5,12 @@ import { deflateSync } from 'node:zlib';
 import {
   CANONICAL_GROWTH_MESSAGE,
   CANONICAL_REFUSAL_MESSAGES,
+  COPY_CHECKS_VERSION,
   CURRENT_CANONICAL_VERSION,
+  FLATTENER_ONLY_REFUSALS,
   canonicalRefusalUploadCode,
   parseCanonicalizeResult,
+  parseLegacyCanonicalizeResult,
   unembeddedFontMessage,
   type CanonicalRefusalKey,
 } from './canonical-result';
@@ -148,5 +151,32 @@ describe('canonical refusal table', () => {
     );
     expect(CANONICAL_REFUSAL_MESSAGES.hidden_layers).toMatch(/^This PDF has hidden layers/);
     expect(CANONICAL_REFUSAL_MESSAGES.no_pages).toBe('PDF has no pages.');
+  });
+});
+
+describe('parseLegacyCanonicalizeResult (a row with no copy, at its seal)', () => {
+  const pdf = () => {
+    const bytes = new Uint8Array(64);
+    bytes.set(Buffer.from('%PDF-1.7\n', 'latin1'));
+    return bytes;
+  };
+  const answer = (version: unknown) => ({ ok: true, bytes: pdf(), pageCount: 2, sealCost: { pages: 2, objects: 40, bytes: 1000 }, version });
+
+  it('takes a version 6 answer as the version 6 canonicalizer gave it', () => {
+    expect(parseLegacyCanonicalizeResult(answer(COPY_CHECKS_VERSION))).toEqual({
+      ok: true, bytes: pdf(), pageCount: 2, sealCost: { pages: 2, objects: 40, bytes: 1000 },
+    });
+    expect(parseLegacyCanonicalizeResult({ ...answer(COPY_CHECKS_VERSION), sealCost: { pages: 3, objects: 1, bytes: 1 } }))
+      .toEqual({ ok: false, key: 'pdf_too_complex' });
+  });
+
+  it('stores nothing from a worker of another version', () => {
+    for (const version of [CURRENT_CANONICAL_VERSION, undefined, 5]) {
+      expect(() => parseLegacyCanonicalizeResult(answer(version))).toThrow(PdfWorkerError);
+    }
+  });
+
+  it('knows which refusals only the flattener makes', () => {
+    expect([...FLATTENER_ONLY_REFUSALS].sort()).toEqual(['page_size', 'unembedded_font', 'xfa_form']);
   });
 });

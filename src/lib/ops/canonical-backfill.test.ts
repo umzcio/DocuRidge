@@ -143,7 +143,8 @@ describe('canonical backfill', () => {
   it('canonicalizes legacy rows, skips finished ones, reports refusals with their envelope, and is idempotent', async () => {
     const legacy = seedLegacyDocument(db.files, uploadsDir, 'f-legacy', await pages(2));
     const { row: done } = await seedCanonicalDocument(db.files, uploadsDir, 'f-done', await pages(1, 'Done'));
-    const hidden = seedLegacyDocument(db.files, uploadsDir, 'f-hidden', unembedded());
+    // Used by a sent envelope: canonicalized the version 6 way, as its seal would be.
+    const hidden = seedLegacyDocument(db.files, uploadsDir, 'f-hidden', (await (await optionalContentPdf('off')).doc.save()));
     const orphan = seedLegacyDocument(db.files, uploadsDir, 'f-sealed-output', await pages(1, 'Sealed'));
     addItem(legacy, 'i1', 'e1', 'DRAFT', 2);
     addItem(done, 'i2', 'e2', 'COMPLETED', 1);
@@ -155,12 +156,12 @@ describe('canonical backfill', () => {
     expect(byId['f-legacy']).toMatchObject({ status: 'ok', items: [{ envelopeId: 'e1', status: 'DRAFT', title: 'i1' }] });
     expect(byId['f-done'].status).toBe('already');
     expect(byId['f-hidden']).toMatchObject({
-      status: 'refused', key: 'unembedded_font', items: [{ envelopeId: 'e3', status: 'SENT', title: 'Lease' }],
+      status: 'refused', key: 'hidden_layers', items: [{ envelopeId: 'e3', status: 'SENT', title: 'Lease' }],
     });
     expect(byId['f-sealed-output']).toBeUndefined();
     expect(db.files.get('f-sealed-output')!.canonicalSha256).toBeNull();
     expect(db.files.get('f-legacy')!.canonicalSha256).toEqual(expect.any(String));
-    expect(db.files.get('f-hidden')!.canonicalRefusal).toBe('unembedded_font');
+    expect(db.files.get('f-hidden')!.canonicalRefusal).toBe('hidden_layers');
     expect(first.lines.at(-1)).toMatchObject({ summary: true, total: 3, ok: 1, already: 1, refused: 1, busy: 0, error: 0 });
     expect(first.code).toBe(0);
 
@@ -172,7 +173,7 @@ describe('canonical backfill', () => {
 
   it('--dry-run reports the same statuses but writes no file and no row', async () => {
     const legacy = seedLegacyDocument(db.files, uploadsDir, 'f-legacy', await pages(2));
-    const hidden = seedLegacyDocument(db.files, uploadsDir, 'f-hidden', unembedded());
+    const hidden = seedLegacyDocument(db.files, uploadsDir, 'f-hidden', await (await optionalContentPdf('off')).doc.save());
     addItem(legacy, 'i1', 'e1', 'DRAFT', 1);
     addItem(hidden, 'i2', 'e2', 'SENT', 1);
     const rowsBefore = structuredClone([...db.files.values()]);
@@ -183,7 +184,7 @@ describe('canonical backfill', () => {
     expect(lines.find((l) => l.documentFileId === 'f-legacy')).toMatchObject({
       status: 'ok', pageCountFixed: [{ itemId: 'i1', from: 1, to: 2 }],
     });
-    expect(lines.find((l) => l.documentFileId === 'f-hidden')).toMatchObject({ status: 'refused', key: 'unembedded_font' });
+    expect(lines.find((l) => l.documentFileId === 'f-hidden')).toMatchObject({ status: 'refused', key: 'hidden_layers' });
     expect(lines.at(-1)).toMatchObject({ summary: true, dryRun: true });
     expect(code).toBe(0);
     expect([...db.files.values()]).toEqual(rowsBefore);
@@ -219,7 +220,8 @@ describe('canonical backfill', () => {
 
     const retried = await run('--retry-refused');
     expect(retried.lines[0]!.status).toBe('ok');
-    expect(db.files.get('f1')).toMatchObject({ canonicalRefusal: null, canonicalVersion: CURRENT_CANONICAL_VERSION });
+    // Used by a sent envelope: made the version 6 way, as its seal would make it.
+    expect(db.files.get('f1')).toMatchObject({ canonicalRefusal: null, canonicalVersion: COPY_CHECKS_VERSION });
     expect(db.clears[0]).toBe(Prisma.DbNull);
   });
 

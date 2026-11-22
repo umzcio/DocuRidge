@@ -82,6 +82,7 @@ const { makeTestKey, solidPng } = await import('../verify/__fixtures__/sealed-pd
 const { appendIncrementalUpdate } = await import('../verify/__fixtures__/pdf-surgery');
 const { geometryPdf } = await import('./__fixtures__/geometry-pdf');
 const { encryptedPdf } = await import('./__fixtures__/encrypted-pdf');
+const { opaqueSquareOverText } = await import('./__fixtures__/policy-pdfs');
 const { surplusRestorePdf, evaluatorStopPdf, EVALUATOR_STOP } = await import('./__fixtures__/divergence-pdf');
 const { appendUprightPages } = await import('./upright-page');
 const { assertGraphicsStateBalanced, isolatePageContents } = await import('./page-content');
@@ -294,8 +295,8 @@ describe('sealing from the canonical copy', () => {
   });
 
   it('a legacy item the canonicalizer refuses fails the seal, not retryable', async () => {
-    // Text in a font the PDF does not embed: the flattener's refusal.
-    const original = flattenTextPdf(flattenFont('Calibri'));
+    // A legacy row is canonicalized the version 6 way at its seal, under that version's rules.
+    const original = await (await opaqueSquareOverText()).doc.save({ useObjectStreams: false });
     const row = seedLegacyDocument(state.rows, uploadsDir, 'df1', original);
     state.envelope = envelopeOver(['df1']);
 
@@ -306,15 +307,15 @@ describe('sealing from the canonical copy', () => {
     expect((err as InstanceType<typeof CanonicalSealSourceError>).title).toBe('doc-0.pdf');
     expect((err as InstanceType<typeof CanonicalSealSourceError>).source).toBe('judged');
     expect((err as Error).message).toBe('"doc-0.pdf" could not be prepared for sealing. Replace the document and send it again.');
-    expect(row.canonicalRefusal).toBe('unembedded_font');
-    expect(vi.mocked(runPdfJob).mock.calls.map((call) => call[0])).toEqual(['canonicalize']);
+    expect(row.canonicalRefusal).toBe('visible_annotations');
+    expect(vi.mocked(runPdfJob).mock.calls.map((call) => call[0])).toEqual(['canonicalizeV6']);
   });
 
   it('a busy worker while canonicalizing a legacy item stays retryable', async () => {
     seedLegacyDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'BUSY'));
     state.envelope = envelopeOver(['df1']);
     vi.mocked(runPdfJob).mockImplementation(async (kind, ...rest) => {
-      if (kind === 'canonicalize') throw new PdfWorkerError('busy');
+      if (kind === 'canonicalizeV6') throw new PdfWorkerError('busy');
       return realRun(kind, ...rest);
     });
 
@@ -322,7 +323,7 @@ describe('sealing from the canonical copy', () => {
 
     expect(err).toBeInstanceOf(PdfWorkerError);
     expect((err as InstanceType<typeof PdfWorkerError>).reason).toBe('busy');
-    expect(vi.mocked(runPdfJob).mock.calls.map((call) => call[0])).toEqual(['canonicalize']);
+    expect(vi.mocked(runPdfJob).mock.calls.map((call) => call[0])).toEqual(['canonicalizeV6']);
   });
 
   it('a missing qpdf while canonicalizing an encrypted legacy item is a retryable worker failure', async () => {
@@ -579,13 +580,13 @@ describe('the seal-time content re-check', () => {
     await buildSealedEnvelope({ envelopeId: 'env1' });
 
     // The copy with no version is checked in its own job, like an older one;
-    // the one made while sealing is flattened, and held to its shape alone.
-    expect(jobKinds()).toEqual(['checkCopy', 'canonicalize', 'seal']);
+    // the one made while sealing (the version 6 way) is checked again inside the seal.
+    expect(jobKinds()).toEqual(['checkCopy', 'canonicalizeV6', 'seal']);
     expect(sealItemFlags()).toEqual([true, undefined]);
     const call = vi.mocked(runPdfJob).mock.calls.find((c) => c[0] === 'seal');
-    expect((call![1] as { items: Array<{ flattened?: boolean }> }).items.map((item) => item.flattened)).toEqual([undefined, true]);
-    // Only in the check job: neither copy's content is checked inside the seal.
-    expect(assertGraphicsStateBalanced).toHaveBeenCalledTimes(1);
+    expect((call![1] as { items: Array<{ flattened?: boolean }> }).items.map((item) => item.flattened)).toEqual([undefined, undefined]);
+    // Once for each of those jobs.
+    expect(assertGraphicsStateBalanced).toHaveBeenCalledTimes(3);
   });
 
   it('a seal whose older copy is waiting for its check says which document and until when, and stays retryable', async () => {
@@ -726,15 +727,28 @@ describe('sealing a flattened copy (version 7)', () => {
     expect(signHex).not.toHaveBeenCalled();
   });
 
-  it('flattens a legacy item that has no copy yet, then seals it by its shape', async () => {
+  it('makes a legacy item\'s copy the version 6 way at its seal, never flattened', async () => {
     seedLegacyDocument(state.rows, uploadsDir, 'df1', await textPdf(1, 'LEGACY'));
     state.envelope = envelopeOver(['df1']);
 
     const build = await buildSealedEnvelope({ envelopeId: 'env1' });
 
-    expect(jobKinds()).toEqual(['canonicalize', 'seal']);
-    expect(state.rows.get('df1')!.canonicalVersion).toBe(CURRENT_CANONICAL_VERSION);
-    expect(sealItems().map((item) => item.flattened)).toEqual([true]);
+    expect(jobKinds()).toEqual(['canonicalizeV6', 'seal']);
+    expect(state.rows.get('df1')!.canonicalVersion).toBe(COPY_CHECKS_VERSION);
+    expect(sealItems().map((item) => item.flattened)).toEqual([undefined]);
+    expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
+  });
+
+  it('never fails a seal for good on a refusal only the flattener makes: the row is canonicalized the version 6 way', async () => {
+    // Text in a font it does not embed: refused when a flattened copy was asked for (a sender\'s preview, say).
+    const row = seedLegacyDocument(state.rows, uploadsDir, 'df1', flattenTextPdf(flattenFont('Calibri')));
+    Object.assign(row, { canonicalRefusal: 'unembedded_font', canonicalVersion: CURRENT_CANONICAL_VERSION });
+    state.envelope = envelopeOver(['df1']);
+
+    const build = await buildSealedEnvelope({ envelopeId: 'env1' });
+
+    expect(jobKinds()).toEqual(['canonicalizeV6', 'seal']);
+    expect(state.rows.get('df1')).toMatchObject({ canonicalRefusal: null, canonicalVersion: COPY_CHECKS_VERSION });
     expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
   });
 });

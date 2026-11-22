@@ -158,17 +158,17 @@ async function dryOutcome(row: {
   canonicalSha256: string | null;
   canonicalPageCount: number | null;
   canonicalRefusal: string | null;
-}): Promise<Outcome> {
+}, legacy: boolean): Promise<Outcome> {
   if (row.canonicalRefusal !== null) return { status: 'refused', key: row.canonicalRefusal };
   if (row.canonicalSha256 !== null && row.canonicalPageCount !== null) {
     return { status: 'already', pageCount: row.canonicalPageCount };
   }
-  const result = await canonicalizeStored(await readPdfFromStorage(row.storagePath));
+  const result = await canonicalizeStored(await readPdfFromStorage(row.storagePath), { legacy });
   return result.ok ? { status: 'ok', pageCount: result.pageCount } : { status: 'refused', key: result.key };
 }
 
-async function realOutcome(id: string, hadCopy: boolean): Promise<Outcome> {
-  const doc = await ensureCanonicalDocument(id);
+async function realOutcome(id: string, hadCopy: boolean, legacy: boolean): Promise<Outcome> {
+  const doc = await ensureCanonicalDocument(id, { legacy });
   return { status: hadCopy ? 'already' : 'ok', pageCount: doc.pageCount };
 }
 
@@ -256,7 +256,12 @@ async function backfillRow(id: string, items: ItemRow[], options: Options): Prom
     if (!row) throw new CanonicalUnavailableError();
   }
   const view = clear && options.dryRun ? { ...row, canonicalSha256: null, canonicalPageCount: null, canonicalRefusal: null } : row;
-  return options.dryRun ? dryOutcome(view) : realOutcome(id, row.canonicalSha256 !== null);
+  // A row with no copy that an envelope already out uses (from before
+  // canonical copies existed) gets its copy the version 6 way, as its seal
+  // would: its signers were shown the upload, not a flattened copy
+  // (canonical-source.ts, `legacy`). A redo only ever clears drafts' rows.
+  const legacy = items.some((item) => item.envelope.type === 'DOCUMENT' && item.envelope.status !== 'DRAFT');
+  return options.dryRun ? dryOutcome(view, legacy) : realOutcome(id, row.canonicalSha256 !== null, legacy);
 }
 
 async function runBackfill(targets: Array<{ id: string }>, options: Options, stdout: (line: string) => void): Promise<number> {

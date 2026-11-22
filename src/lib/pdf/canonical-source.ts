@@ -13,12 +13,13 @@ import {
   readCanonicalPdf,
   readPdfFromStorage,
   runCanonicalizeJob,
+  runLegacyCanonicalizeJob,
   writeCanonicalPdf,
 } from '../storage';
 import { PdfWorkerError, pdfWorkerQueueMs, runPdfJob } from '../pdf-worker/runner';
 import { ResidentBytesBusyError, reserveResidentBytes, type PdfWorkFor } from '../resident-bytes';
 import { isCopyFault, type CopyFault } from './copy-fault';
-import { CANONICAL_REFUSAL_MESSAGES, type CanonicalRefusalKey, type CanonicalizeResult } from './canonical-result';
+import { CANONICAL_REFUSAL_MESSAGES, FLATTENER_ONLY_REFUSALS, type CanonicalRefusalKey, type CanonicalizeResult } from './canonical-result';
 import { PdfComplexityError, getPdfSealLimits, type PdfSealCost } from './seal-limits';
 import { PdfDecodeLimitError } from './decode-limits';
 import { SealedContentStructureError } from './page-tree';
@@ -160,10 +161,15 @@ type Canonicalized = Extract<CanonicalizeResult, { ok: true }> | { ok: false; ke
  * over the decrypt cap (decrypt.ts) is unreadable (stored). Exported for the backfill's dry run, which must report what a
  * real run would do without writing.
  */
-export async function canonicalizeStored(bytes: Uint8Array, who: PdfWorkFor = {}): Promise<Canonicalized> {
+export async function canonicalizeStored(
+  bytes: Uint8Array,
+  who: PdfWorkFor & { legacy?: boolean } = {},
+): Promise<Canonicalized> {
+  const job = who.legacy === true ? runLegacyCanonicalizeJob : runCanonicalizeJob;
+  const worker: PdfWorkFor = { caller: who.caller, forSeal: who.forSeal };
   const run = async (input: Uint8Array, ignoreEncryption: boolean): Promise<CanonicalizeResult> => {
     try {
-      return await runCanonicalizeJob(input, { ...(ignoreEncryption ? { ignoreEncryption: true } : {}), who });
+      return await job(input, { ...(ignoreEncryption ? { ignoreEncryption: true } : {}), who: worker });
     } catch (err) {
       // A child `fail` carries the child's text, which no caller may surface.
       throw err instanceof PdfWorkerError ? err : new PdfWorkerError('crashed');
@@ -202,6 +208,15 @@ export async function canonicalizeStored(bytes: Uint8Array, who: PdfWorkFor = {}
  * concurrent caller that won returns, and gets, the winner's values. A
  * refusal is stored the same way and thrown.
  *
+ * With `legacy`, the copy is made the version 6 way (`canonicalizeV6`) and
+ * recorded as version 6: for the seal of a row that has no copy, stored
+ * before canonical copies existed, whose signers were shown the upload
+ * itself; a flattened copy would be drawn otherwise. A refusal only the
+ * flattener makes (FLATTENER_ONLY_REFUSALS) is then not final: the row is
+ * canonicalized the version 6 way instead, so a font or an XFA form never
+ * turns an envelope whose signatures are collected into a seal that can
+ * never succeed.
+ *
  * Throws CanonicalUnavailableError when the row or its original cannot be
  * read, or the copy cannot be written or the row read back (not stored: the
  * file may come back; the database or file-system error's own text never
@@ -211,10 +226,15 @@ export async function canonicalizeStored(bytes: Uint8Array, who: PdfWorkFor = {}
  */
 export async function ensureCanonicalDocument(
   documentFileId: string,
-  options: { forSeal?: boolean } = {},
+  options: { forSeal?: boolean; legacy?: boolean } = {},
 ): Promise<CanonicalDocument> {
+  const legacy = options.legacy === true;
   const row = await loadRow(documentFileId);
-  const existing = settled(row);
+  // A refusal only the flattener makes is no verdict on a copy made the
+  // version 6 way: for that, the row is canonicalized again, and the
+  // refusal replaced (conditionally, below) by what that gives.
+  const retryRefusal = legacy && row.canonicalRefusal !== null && FLATTENER_ONLY_REFUSALS.has(row.canonicalRefusal as CanonicalRefusalKey);
+  const existing = retryRefusal ? null : settled(row);
   if (existing) return existing;
 
   let original: Buffer;
@@ -224,8 +244,9 @@ export async function ensureCanonicalDocument(
     throw new CanonicalUnavailableError();
   }
 
-  const result = await canonicalizeStored(original, { caller: row.orgId, forSeal: options.forSeal });
-  const unset = { id: row.id, canonicalSha256: null, canonicalRefusal: null };
+  const result = await canonicalizeStored(original, { caller: row.orgId, forSeal: options.forSeal, legacy });
+  const unset = { id: row.id, canonicalSha256: null, canonicalRefusal: retryRefusal ? row.canonicalRefusal : null };
+  const version = legacy ? COPY_CHECKS_VERSION : CURRENT_CANONICAL_VERSION;
   if (result.ok) {
     let written: Awaited<ReturnType<typeof writeCanonicalPdf>>;
     try {
@@ -240,15 +261,16 @@ export async function ensureCanonicalDocument(
       data: {
         canonicalStoragePath: written.relativePath,
         canonicalSha256: written.sha256,
-        canonicalVersion: CURRENT_CANONICAL_VERSION,
+        canonicalVersion: version,
         canonicalPageCount: result.pageCount,
         canonicalSealCost: { ...result.sealCost },
+        ...(retryRefusal ? { canonicalRefusal: null } : {}),
       },
     });
   } else {
     await prisma.documentFile.updateMany({
       where: unset,
-      data: { canonicalRefusal: result.key, canonicalVersion: CURRENT_CANONICAL_VERSION },
+      data: { canonicalRefusal: result.key, canonicalVersion: version },
     });
   }
 
@@ -653,12 +675,15 @@ async function checkStoredCopyHeld(doc: CanonicalDocument, who: PdfWorkFor): Pro
  */
 export async function ensureCanonicalChecked(
   documentFileId: string,
-  options: { record?: boolean; retry?: boolean; anonymous?: boolean; forSeal?: boolean } = {},
+  options: { record?: boolean; retry?: boolean; anonymous?: boolean; forSeal?: boolean; legacy?: boolean } = {},
 ): Promise<{ document: CanonicalDocument; rechecked: boolean }> {
   const row = await loadRow(documentFileId);
-  const existing = settled(row);
-  // No copy yet: the one made now is this version's own.
-  if (!existing) return { document: await ensureCanonicalDocument(documentFileId, { forSeal: options.forSeal }), rechecked: false };
+  const legacy = options.legacy === true;
+  const flattenerRefusal = legacy && row.canonicalRefusal !== null && FLATTENER_ONLY_REFUSALS.has(row.canonicalRefusal as CanonicalRefusalKey);
+  const existing = flattenerRefusal ? null : settled(row);
+  // No copy yet: the one made now is this version's own (the version 6
+  // way, with `legacy`: see ensureCanonicalDocument).
+  if (!existing) return { document: await ensureCanonicalDocument(documentFileId, { forSeal: options.forSeal, legacy }), rechecked: false };
   if (needsNoCopyCheck(row.canonicalVersion)) return { document: existing, rechecked: false };
   const retry = options.retry === true;
   const anonymous = options.anonymous === true && !retry;

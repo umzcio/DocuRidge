@@ -8,6 +8,7 @@ import {
   CANONICAL_REFUSAL_MESSAGES,
   canonicalRefusalUploadCode,
   parseCanonicalizeResult,
+  parseLegacyCanonicalizeResult,
   type CanonicalizeResult,
 } from './pdf/canonical-result';
 import { getPdfSealLimits, type PdfSealCost } from './pdf/seal-limits';
@@ -57,6 +58,27 @@ export async function runCanonicalizeJob(
   return parseCanonicalizeResult(
     await runPdfJob(
       'canonicalize',
+      {
+        bytes: new Uint8Array(bytes),
+        ...(opts.ignoreEncryption ? { ignoreEncryption: true } : {}),
+      },
+      { caller: opts.who?.caller, forSeal: opts.who?.forSeal },
+    ),
+  );
+}
+
+/**
+ * Run the version 6 canonicalize job (`canonicalizeV6`) and validate its
+ * answer: only for a row that reaches its seal with no copy
+ * (canonical-source.ts).
+ */
+export async function runLegacyCanonicalizeJob(
+  bytes: Uint8Array,
+  opts: { ignoreEncryption?: boolean; who?: PdfWorkFor } = {},
+): Promise<CanonicalizeResult> {
+  return parseLegacyCanonicalizeResult(
+    await runPdfJob(
+      'canonicalizeV6',
       {
         bytes: new Uint8Array(bytes),
         ...(opts.ignoreEncryption ? { ignoreEncryption: true } : {}),

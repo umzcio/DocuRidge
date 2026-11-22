@@ -5,6 +5,7 @@
 
 import { readFileSync } from 'node:fs';
 import { COPY_CHECKS_VERSION } from '../pdf/canonical-result';
+import { CANONICALIZER_VERSION, canonicalizeUploadedPdf } from '../pdf/canonicalize';
 import { checkStoredCopy } from '../pdf/copy-checks';
 import { PdfDecodeLimitError } from '../pdf/decode-limits';
 import { SealedContentStructureError } from '../pdf/page-tree';
@@ -21,6 +22,13 @@ type HandlerTable = { [K in PdfJobKind]?: PdfJobHandler<K> };
  * the flatten bundle's (flatten-jobs.ts).
  */
 const HANDLERS: HandlerTable = {
+  // The version 6 canonicalizer, for a row that reaches its seal with no
+  // copy (canonical-source.ts): with the version it was built with, which
+  // the parent checks (parseLegacyCanonicalizeResult).
+  canonicalizeV6: async (input) => ({
+    ...(await canonicalizeUploadedPdf(input.bytes, { ignoreEncryption: input.ignoreEncryption === true })),
+    version: CANONICALIZER_VERSION,
+  }),
   // The checks are the version 6 canonicalizer's own, run on stored copies
   // older than version 7, so they carry COPY_CHECKS_VERSION: the parent
   // records a copy as checked only by the version it expects. A

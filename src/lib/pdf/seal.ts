@@ -308,8 +308,12 @@ async function canonicalSealSource(
 ): Promise<{ document: CanonicalDocument; bytes: Buffer; rechecked: boolean }> {
   try {
     // For the seal: the check (or the making of a missing copy) runs in the
-    // worker slot and the room kept for seals, not behind uploads.
-    const { document, rechecked } = await ensureCanonicalChecked(item.documentFileId, { forSeal: true });
+    // worker slot and the room kept for seals, not behind uploads. A row with
+    // no copy reaches its seal only from before canonical copies existed (the
+    // signing page makes one on first view): its signers were shown the
+    // upload, so its copy is made the version 6 way, never flattened here
+    // (canonical-source.ts, `legacy`).
+    const { document, rechecked } = await ensureCanonicalChecked(item.documentFileId, { forSeal: true, legacy: true });
     return { document, bytes: await readCanonicalPdf(document), rechecked };
   } catch (err) {
     // A copy an earlier version wrote that this version's checks refuse:

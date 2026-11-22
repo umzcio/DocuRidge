@@ -68,24 +68,15 @@ beforeEach(() => {
 });
 
 describe('buildSealedEnvelope form flattening caps', () => {
-  // A stored document that never had a copy (from before canonical copies)
-  // is flattened at seal time: PDFium reads its form as it reads any, the
-  // job's time limit bounds it in the worker (a file built to take longer is
-  // refused at upload as too complex), and the page cap is checked before a
-  // page is drawn.
+  // The form is flattened when the canonical copy is made. A stored document
+  // that never had one (from before canonical copies) is canonicalized at
+  // seal time under the same caps, and a refusal fails the seal as a
+  // document to replace.
   it.each([
-    ['shared /Kids (2^16 field paths)', () => sharedKidsFormPdf(16)],
-    ['50 pages sharing one 50-entry /Annots array', () => sharedAnnotsPdf(50, 50)],
-  ] as const)('flattens and seals a legacy document with %s', async (_name, build) => {
+    ['shared /Kids (2^24 field paths)', () => sharedKidsFormPdf(24)],
+    ['500 pages sharing one 50-entry /Annots array', () => sharedAnnotsPdf(500, 50)],
+  ] as const)('fails cleanly, in bounded time, on a legacy document with %s', async (_name, build) => {
     const row = seedLegacyDocument(mocks.rows, mocks.uploadsDir, 'doc.pdf', await build());
-    expect(await sealStored()).toBeUndefined();
-    expect(row.canonicalVersion).toBe(7);
-    expect(mocks.sealed).toHaveBeenCalledTimes(1);
-  });
-
-  it('refuses, for good, a legacy document past the page cap, before drawing a page', async () => {
-    vi.stubEnv('PDF_MAX_PAGES', '100');
-    const row = seedLegacyDocument(mocks.rows, mocks.uploadsDir, 'doc.pdf', await sharedAnnotsPdf(500, 50));
     const started = Date.now();
     const err = await sealStored();
     expect(Date.now() - started).toBeLessThan(5000);

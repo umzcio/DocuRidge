@@ -23,7 +23,7 @@ import type { SealJobOutput, SealRenderInput } from '../pdf/seal-render';
 /** The one file a sandboxed child may write: its own OOM-kill priority. */
 export const OOM_SCORE_ADJ_PATH = '/proc/self/oom_score_adj';
 
-export type PdfJobKind = 'canonicalize' | 'checkCopy' | 'seal' | 'inspectImages' | 'ping' | 'flattenPing' | 'diagnostic';
+export type PdfJobKind = 'canonicalize' | 'canonicalizeV6' | 'checkCopy' | 'seal' | 'inspectImages' | 'ping' | 'flattenPing' | 'diagnostic';
 
 /**
  * The two worker bundles. `flatten` (flatten-child.ts) embeds PDFium and
@@ -79,6 +79,13 @@ export interface PdfJobInputMap {
    * caller of either version sends the same input.
    */
   canonicalize: { bytes: Uint8Array; ignoreEncryption?: boolean };
+  /**
+   * A stored upload to canonicalize the version 6 way (main bundle): only for
+   * a row that reaches its seal with no copy, from before canonical copies
+   * existed (canonical-source.ts), so that what is sealed is drawn from the
+   * upload its signers were shown, not flattened.
+   */
+  canonicalizeV6: { bytes: Uint8Array; ignoreEncryption?: boolean };
   /** A stored canonical copy, to run the copy checks on (copy-checks.ts). */
   checkCopy: { bytes: Uint8Array };
   seal: SealRenderInput;
@@ -102,6 +109,7 @@ export interface PdfJobInputMap {
 /** Job output by kind; see PdfJobInputMap. */
 export interface PdfJobOutputMap {
   canonicalize: CanonicalizeResult & { version: number };
+  canonicalizeV6: CanonicalizeResult & { version: number };
   /**
    * With the version of the checks this worker was built with, as
    * `canonicalize` reports its own. `error` is a limit the copy is over, or

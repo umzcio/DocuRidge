@@ -333,3 +333,56 @@ export function parseCanonicalizeResult(x: unknown): CanonicalizeResult {
   }
   return bad();
 }
+
+const PDF_HEADER = [0x25, 0x50, 0x44, 0x46, 0x2d]; // %PDF-
+
+/** The refusals only the flattener makes: a version 6 canonicalization of the same file may succeed. */
+export const FLATTENER_ONLY_REFUSALS: ReadonlySet<CanonicalRefusalKey> = new Set(['unembedded_font', 'xfa_form', 'page_size']);
+
+/**
+ * Validate a `canonicalizeV6` job output: a copy made the version 6 way, for
+ * a row that reaches its seal with no copy at all (one stored before
+ * canonical copies existed, whose signers were shown the upload). Held to
+ * what parseCanonicalizeResult held such an answer to before version 7: an
+ * ok result must carry `%PDF-` bytes within the seal byte cap, a page count
+ * from 1 to the page cap, and a seal cost within the caps that counts the
+ * same pages; a refusal keeps only a known key, a "flattened PDF" message on
+ * `unsupported_form`, and CANONICAL_GROWTH_MESSAGE on `pdf_too_complex`.
+ * The version must be COPY_CHECKS_VERSION, else PdfWorkerError
+ * `unavailable` (nothing is stored).
+ */
+export function parseLegacyCanonicalizeResult(x: unknown): CanonicalizeResult {
+  const bad = (): CanonicalizeResult => ({ ok: false, key: 'pdf_too_complex' });
+  if (typeof x !== 'object' || x === null) return bad();
+  const v = x as Record<string, unknown>;
+  if (v.version !== COPY_CHECKS_VERSION) {
+    throw new PdfWorkerError(
+      'unavailable',
+      `The PDF worker runs version 6 canonicalizer version ${String(v.version)}, not ${COPY_CHECKS_VERSION}; rebuild and restart it`,
+    );
+  }
+  const limits = getPdfSealLimits();
+  if (v.ok === true) {
+    const { bytes, pageCount, sealCost } = v;
+    if (!(bytes instanceof Uint8Array)) return bad();
+    if (bytes.byteLength === 0 || bytes.byteLength > limits.maxSealBytes) return bad();
+    if (!PDF_HEADER.every((byte, i) => bytes[i] === byte)) return bad();
+    if (!isCount(pageCount) || pageCount < 1 || pageCount > limits.maxPages) return bad();
+    if (typeof sealCost !== 'object' || sealCost === null) return bad();
+    const c = sealCost as Record<string, unknown>;
+    if (!isCount(c.pages) || !isCount(c.objects) || !isCount(c.bytes)) return bad();
+    if (c.pages !== pageCount) return bad();
+    if (c.objects > limits.maxSealObjects || c.bytes > limits.maxSealBytes) return bad();
+    return { ok: true, bytes, pageCount, sealCost: { pages: c.pages, objects: c.objects, bytes: c.bytes } };
+  }
+  if (v.ok === false) {
+    const key = v.key;
+    if (!isRefusalKey(key)) return bad();
+    if (key === 'unsupported_form' && typeof v.message === 'string' && v.message.length <= 300 && /flattened PDF/.test(v.message)) {
+      return { ok: false, key, message: v.message };
+    }
+    if (key === 'pdf_too_complex' && v.message === CANONICAL_GROWTH_MESSAGE) return { ok: false, key, message: v.message };
+    return { ok: false, key };
+  }
+  return bad();
+}
