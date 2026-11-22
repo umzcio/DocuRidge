@@ -23,9 +23,9 @@ vi.mock('../prisma', () => ({
 }));
 vi.mock('../audit/envelope', () => {
   const tx = {
-    field: { update: vi.fn() },
-    signature: { create: vi.fn() },
-    recipient: { updateMany: vi.fn(async () => ({ count: 1 })) },
+    field: { update: vi.fn(), findMany: async () => [] },
+    signature: { create: vi.fn(), findMany: async () => [] },
+    recipient: { updateMany: vi.fn(async () => ({ count: 1 })), findUnique: async () => ({ name: 'Signer', email: 'signer@example.com', signingStatus: 'SIGNED', signedAt: new Date() }) },
     envelope: { updateMany: vi.fn(async () => ({ count: 1 })) },
     user: { findUnique: mocks.findUser, update: mocks.updateUser },
   };

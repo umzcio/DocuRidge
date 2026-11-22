@@ -12,6 +12,7 @@ import {
   type PreparedEnvelopeEvent,
 } from '../audit/envelope';
 import { sha256Hex } from '../util';
+import { SealBindingError, assertDocumentsMatchChain, assertRecipientsMatchChain } from '../audit/seal-binding';
 import { childLogger } from '../logger';
 import { getOrCreateOrgKey, signHex } from '../crypto/org-key';
 import { PdfWorkerError, runPdfJob } from '../pdf-worker/runner';
@@ -164,7 +165,24 @@ export async function buildSealedEnvelope(args: {
   // Refuse an envelope with too many documents before reading any of them
   // (the render checks again, with the per-document and envelope-wide caps).
   assertEnvelopeItemCount(env.items.length);
-  const { input, documents } = await sealRenderInput(sealedEnv);
+  // The rows about to be stamped are held to what the chain recorded when
+  // each recipient signed, and the documents to the ones `envelope.sent`
+  // lists, before anything is rendered or signed: these rows are ordinary,
+  // writable data, and the org key must not sign what was changed since
+  // (audit/seal-binding.ts). The same on every path: a first seal, a retry,
+  // a re-seal of a COMPLETED envelope whose sealed document is gone.
+  let documents: CanonicalDocument[];
+  let input: SealRenderInput;
+  try {
+    assertRecipientsMatchChain(env);
+    ({ input, documents } = await sealRenderInput(sealedEnv));
+    assertDocumentsMatchChain(env, documents);
+  } catch (err) {
+    if (err instanceof SealBindingError) {
+      log.error({ envelopeId: env.id, subject: err.subject, ...err.detail }, 'seal refused: stored rows do not match the audit chain');
+    }
+    throw err;
+  }
   const signer = manifestSigner(sealedEnv, orgKey, documents);
   let output: unknown;
   try {

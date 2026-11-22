@@ -283,6 +283,8 @@ describe('send checks fields against the canonical page count, and records what 
         { itemId: 'item0', canonicalSha256: mocks.rows.get('df:org1/ok.pdf')!.canonicalSha256 },
         { itemId: 'item1', canonicalSha256: mocks.rows.get('df:org1/eleven.pdf')!.canonicalSha256 },
       ],
+      // Every signing of this envelope commits to what the seal will stamp.
+      binding: 1,
     });
     expect(mocks.rows.get('df:org1/ok.pdf')!.canonicalSha256).toMatch(/^[0-9a-f]{64}$/);
   });

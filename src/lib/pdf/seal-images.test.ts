@@ -77,7 +77,13 @@ function envelopeWith(recipients: unknown[], fields: unknown[]) {
     id: 'env', orgId: 'org', title: 'Envelope', sentAt: null, completedAt: null,
     org: { name: 'Org' }, createdBy: { name: 'Sender', email: 'sender@example.com' },
     items: [{ id: 'item-0', order: 0, title: 'a.pdf', pageCount: 1, documentFileId: 'df1', documentFile: mocks.rows.get('df1') }],
-    recipients, fields, auditEvents: [],
+    recipients, fields,
+    // Each recipient's signing, as the chain recorded it (the seal refuses a SIGNED recipient it has none for).
+    auditEvents: (recipients as Array<{ id: string }>).map((r, i) => ({
+      seq: i + 1, type: 'recipient.signed', createdAt: new Date('2026-10-24T12:00:00Z'), actorUserId: null, actorRecipientId: r.id,
+      actorEmail: null, actorName: null, ipAddress: null, userAgent: null, data: null,
+      prevHash: '0'.repeat(64), eventHash: 'e'.repeat(64), signature: 'sig', signedByKeyId: 'key',
+    })),
   };
 }
 

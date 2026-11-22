@@ -71,6 +71,7 @@ vi.mock('./pdfjs-content-check', async (orig) => {
 });
 
 const { buildSealedEnvelope } = await import('./seal');
+const { prepareEnvelopeEvent } = await import('../audit/envelope');
 const { SealedContentStructureError } = await import('./page-tree');
 const { CanonicalCheckDeferredError, CanonicalCopyFaultSealError, CanonicalSealSourceError } = await import('./seal-errors');
 const { runPdfJob, PdfWorkerError } = await import('../pdf-worker/runner');
@@ -97,6 +98,8 @@ const { writeCanonicalPdf } = await import('../storage');
 
 const realRun = vi.mocked(runPdfJob).getMockImplementation()!;
 const SIGNATURE_PNG = solidPng(10, 20, 30, 8).toString('base64');
+/** r1's `recipient.signed`, really hashed and signed: the sealed files are verified. */
+let signing: unknown[] = [];
 
 beforeAll(async () => {
   const test = await makeTestKey();
@@ -104,6 +107,10 @@ beforeAll(async () => {
     keyId: 'key1', fingerprint: test.fingerprint, algorithm: 'ed25519', privateKey: test.privateKey,
     publicKey: await ed.getPublicKeyAsync(test.privateKey), publicKeyPem: test.publicKeyPem,
   };
+  signing = [await prepareEnvelopeEvent({
+    key: state.key, prior: null, createdAt: new Date('2026-10-24T15:20:00.000Z'),
+    event: { envelopeId: 'env1', type: 'recipient.signed', actorRecipientId: 'r1' },
+  })];
 });
 beforeEach(() => {
   state.rows.clear();
@@ -141,7 +148,8 @@ function envelopeOver(documentFileIds: string[], fields: FieldSpec[] = []) {
       envelopeItemId: 'item0', recipientId: 'r1', value: null, meta: null, attachment: null,
       recipient: { name: 'Alice', email: 'alice@example.com' }, ...f,
     })),
-    auditEvents: [],
+    // The signing the chain recorded for r1 (the seal refuses a SIGNED recipient it has none for).
+    auditEvents: signing,
   };
 }
 

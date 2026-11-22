@@ -118,7 +118,7 @@ beforeAll(async () => {
   for (const [i, type] of types.entries()) {
     history.push(await prepareEnvelopeEvent({
       key: state.key, prior: history.at(-1) ?? null, createdAt: new Date(times[i]!),
-      event: { envelopeId: 'env1', type, actorUserId: 'u1' },
+      event: { envelopeId: 'env1', type, ...(type === 'recipient.signed' ? { actorRecipientId: 'r1' } : { actorUserId: 'u1' }) },
     }));
   }
 });

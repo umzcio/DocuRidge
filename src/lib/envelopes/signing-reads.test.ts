@@ -27,10 +27,11 @@ vi.mock('../prisma', () => ({
 }));
 vi.mock('../audit/envelope', () => {
   const tx = {
-    recipient: { updateMany: async () => ({ count: 1 }) },
+    recipient: { updateMany: async () => ({ count: 1 }), findUnique: async () => ({ name: 'Signer', email: 'signer@example.com', signingStatus: 'SIGNED', signedAt: new Date() }) },
     envelope: { updateMany: async () => ({ count: 1 }) },
-    field: { update: db.fieldUpdate },
-    signature: { create: vi.fn() },
+    // The commit reads back the signer's own rows (by `recipientId`) for the chain.
+    field: { update: db.fieldUpdate, findMany: async () => [] },
+    signature: { create: vi.fn(), findMany: async () => [] },
     user: { findUnique: async () => null },
   };
   return {

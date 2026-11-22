@@ -77,7 +77,12 @@ function envelope() {
       x: { toString: () => '0.25' }, y: { toString: () => '0.5' }, w: { toString: () => '0.2' }, h: { toString: () => '0.1' },
       value: null, meta: null, required: true, attachment: null, recipient: { name: 'Alice', email: 'alice@example.com' },
     }],
-    auditEvents: [],
+    // The signing the chain recorded for r1 (the seal refuses a SIGNED recipient it has none for).
+    auditEvents: [{
+      seq: 1, type: 'recipient.signed', createdAt: new Date('2026-10-24T12:00:00Z'), actorUserId: null, actorRecipientId: 'r1',
+      actorEmail: null, actorName: null, ipAddress: null, userAgent: null, data: null,
+      prevHash: '0'.repeat(64), eventHash: 'e'.repeat(64), signature: 'sig', signedByKeyId: 'key',
+    }],
   };
 }
 

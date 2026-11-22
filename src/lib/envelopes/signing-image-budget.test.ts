@@ -57,9 +57,26 @@ vi.mock('../prisma', () => ({
 }));
 vi.mock('../audit/envelope', () => {
   const tx = {
-    field: { update: mocks.fieldUpdate, findMany: async () => { mocks.reads('field'); return mocks.storedFields; } },
-    signature: { create: mocks.signatureCreate, findMany: async () => { mocks.reads('signature'); return mocks.storedSignatures; } },
-    recipient: { updateMany: vi.fn(async () => ({ count: 1 })) },
+    // A read by `recipientId` is the signing commit reading back the one
+    // recipient's own rows for the chain; the reads counted are those of
+    // what the whole envelope stores.
+    field: {
+      update: mocks.fieldUpdate,
+      findMany: async ({ where }: { where?: { recipientId?: string } } = {}) => {
+        if (where?.recipientId) return [];
+        mocks.reads('field');
+        return mocks.storedFields;
+      },
+    },
+    signature: {
+      create: mocks.signatureCreate,
+      findMany: async ({ where }: { where?: { recipientId?: string } } = {}) => {
+        if (where?.recipientId) return [];
+        mocks.reads('signature');
+        return mocks.storedSignatures;
+      },
+    },
+    recipient: { updateMany: vi.fn(async () => ({ count: 1 })), findUnique: async () => ({ name: 'Signer', email: 'signer@example.com', signingStatus: 'SIGNED', signedAt: new Date() }) },
     envelope: { updateMany: vi.fn(async () => ({ count: 1 })) },
     user: { findUnique: vi.fn(async () => null), update: vi.fn() },
   };

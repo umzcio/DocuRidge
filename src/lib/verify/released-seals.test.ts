@@ -50,6 +50,11 @@ describe('seals made before 2026-11-21 still verify', () => {
     expect(result.digestVersion).toBe(expected.digestVersion);
     expect(result.legacyManifest).toBe(expected.legacyManifest);
     expect(result.legacyDigest).toBe(expected.legacyDigest);
+    // Their events were hashed without a time and commit to no recipient or
+    // document: each is checked by the rule it was signed under, and nothing
+    // in the manifest's summaries is compared with them.
+    expect(result.eventTimesSigned).toBe(0);
+    expect(result.checks.some((c) => /match the signed events|envelope\.sent recorded/.test(c))).toBe(false);
   });
 
   it.each(RELEASED)('%s still verifies after a pdf-lib load and save', async (name) => {

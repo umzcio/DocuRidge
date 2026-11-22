@@ -29,6 +29,7 @@ import {
   sha256Hex,
   verifyHexSignature,
 } from '../audit/canonical';
+import { chainBindings, signerIdentityDigest, type SigningBinding } from '../audit/binding';
 import {
   CURRENT_SEALED_CONTENT_DIGEST_VERSION,
   SUPPORTED_SEALED_CONTENT_DIGEST_VERSIONS,
@@ -381,6 +382,9 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
   }
   result.checks.push('chain head matches declared head');
 
+  // 3b. The manifest's own summaries against the signed events.
+  checkManifestAgainstChain(manifest, result);
+
   // 4. Attachments: the seal attaches the manifest and nothing else, for
   //    every version (v3 also signs the rest of the set, which must be empty).
   checkAttachments(doc, attachments, manifestIndex);
@@ -441,6 +445,89 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
     }
     result.legacyDigest = true;
   }
+}
+
+// ─── Manifest summaries against the chain ────────────────────────────────
+
+/**
+ * `recipients` and `documents` are summaries the seal copies from rows; the
+ * events are what was signed when things happened. Where an event commits to
+ * what a summary says (audit/binding.ts), the two must agree:
+ *
+ *  - a recipient whose `recipient.signed` carries a binding must be listed,
+ *    as SIGNED, with the name and email the binding's digest was taken over
+ *    and the `signedAt` it records; likewise a skipped one, as SKIPPED;
+ *  - when `envelope.sent` says every signing of the envelope is bound, a
+ *    recipient listed as SIGNED or SKIPPED must have such an event, and the
+ *    documents must be, in order, the canonical copies that event lists.
+ *
+ * A chain recorded before bindings existed has none of these, so nothing is
+ * compared and a file sealed then verifies as it always did.
+ */
+function checkManifestAgainstChain(manifest: Manifest, result: VerifyResult): void {
+  const chain = chainBindings(
+    manifest.auditChain.events.map((e) => ({ type: e.type, actorRecipientId: e.actor?.recipientId ?? null, data: e.data })),
+  );
+  const unsupported = (what: string): never =>
+    fail(`${what} carries a binding this verifier cannot read; upgrade the verifier.`, 'binding_version');
+  if (chain.sent?.unreadable) return unsupported('envelope.sent');
+  const listed = new Map<string, Manifest['recipients'][number]>();
+  for (const r of Array.isArray(manifest.recipients) ? manifest.recipients : []) {
+    if (r && typeof r.id === 'string') listed.set(r.id, r);
+  }
+
+  let compared = 0;
+  const compare = (id: string, bound: SigningBinding | 'unreadable' | null, status: 'SIGNED' | 'SKIPPED') => {
+    const event = status === 'SIGNED' ? 'recipient.signed' : 'recipient.skipped_by_condition';
+    if (bound === null) return;
+    if (bound === 'unreadable') return unsupported(`The ${event} event of recipient ${printable(id)}`);
+    const r = listed.get(id);
+    const mismatch = (what: string): never =>
+      fail(`Recipient ${printable(id)} in the manifest does not match the signed ${event} event: ${what}.`, 'recipient_binding');
+    if (!r) return mismatch('the manifest does not list them');
+    if (r.signingStatus !== status) return mismatch(`listed as ${printable(r.signingStatus)}`);
+    if (typeof r.name !== 'string' || typeof r.email !== 'string' || signerIdentityDigest(r.name, r.email) !== bound.signer) {
+      return mismatch('the name or email is not the one recorded at the time');
+    }
+    if (status === 'SIGNED' && r.signedAt !== bound.signedAt) return mismatch('the signing time is not the one recorded');
+    compared += 1;
+  };
+  // A recipient signs or is skipped once; the later of the two events, if both exist, is their outcome.
+  for (const [id, bound] of chain.signed) compare(id, bound, 'SIGNED');
+  for (const [id, bound] of chain.skipped) if (!chain.signed.has(id)) compare(id, bound, 'SKIPPED');
+  if (compared > 0) result.checks.push(`${compared} recipient(s) match the signed events that recorded them`);
+
+  const sent = chain.sent;
+  if (!sent?.everySigningBound) return;
+  for (const [id, r] of listed) {
+    const events = r.signingStatus === 'SIGNED' ? chain.signed : r.signingStatus === 'SKIPPED' ? chain.skipped : null;
+    if (events && !events.get(id)) {
+      fail(
+        `Recipient ${printable(id)} is listed as ${printable(r.signingStatus)}, and no signed event in the audit chain records that.`,
+        'recipient_binding',
+      );
+    }
+  }
+  const documents = Array.isArray(manifest.documents) ? manifest.documents : [];
+  // An envelope of so many documents that the event's list was cut to its size: nothing whole to compare with.
+  const recorded = sent.documents;
+  if (!recorded) return;
+  if (documents.length !== recorded.length) {
+    fail(`The manifest lists ${documents.length} document(s); envelope.sent recorded ${recorded.length}.`, 'document_binding');
+  }
+  for (const [i, doc] of documents.entries()) {
+    if (doc?.canonicalSha256 !== recorded[i]!.canonicalSha256) {
+      fail(
+        [
+          `Document ${i + 1} is not the one sent for signature.`,
+          `  envelope.sent ${printable(recorded[i]!.canonicalSha256)}`,
+          `  manifest      ${printable(doc?.canonicalSha256)}`,
+        ],
+        'document_binding',
+      );
+    }
+  }
+  result.checks.push(`${documents.length} document(s) are the ones envelope.sent recorded`);
 }
 
 // ─── Manifest attachment ─────────────────────────────────────────────────

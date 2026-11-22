@@ -337,6 +337,7 @@ function persistInto(stored: Record<string, string>, onSignedAt?: (at: Date) => 
           onSignedAt?.(data.signedAt);
           return { count: 1 };
         }),
+        findUnique: async () => ({ name: 'Signer', email: 'signer@example.com', signingStatus: 'SIGNED', signedAt: new Date() }),
       },
       envelope: { updateMany: vi.fn(async () => ({ count: 1 })) },
       user: { findUnique: vi.fn(async () => null), update: vi.fn() },

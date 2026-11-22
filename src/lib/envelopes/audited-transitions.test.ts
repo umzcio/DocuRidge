@@ -168,6 +168,12 @@ vi.mock('../prisma', () => {
         },
         findFirst: async ({ where }: { where: Record<string, unknown> }) =>
           holder.fields.find((f) => matches(f, where)) ?? null,
+        // The signing commit reads back what it stored for one recipient, as the seal will read it.
+        findMany: async ({ where }: { where: Record<string, unknown> }) =>
+          holder.fields.filter((f) => matches(f, where)).map((f) => ({
+            envelopeItemId: 'item1', page: 1, x: 0, y: 0, w: 0, h: 0, value: null, meta: null, required: false,
+            ...f, attachment: holder.attachments?.get(f.id as string) ?? null,
+          })),
       },
       fieldAttachment: {
         findMany: async () => [],
@@ -189,7 +195,8 @@ vi.mock('../prisma', () => {
           holder.signatures.push(data);
           return data;
         },
-        findMany: async () => holder.signatures.map((s) => ({ ...s })),
+        findMany: async ({ where }: { where?: { recipientId?: string } } = {}) =>
+          holder.signatures.filter((s) => !where?.recipientId || s.recipientId === where.recipientId).map((s) => ({ ...s })),
       },
       envelope: {
         update: async ({ data }: { data: Record<string, unknown> }) => Object.assign(envelope, data),
@@ -403,6 +410,9 @@ import { dispatchWebhooks } from '../webhooks/dispatch';
 import { MAX_SEAL_FENCE_MS, SEAL_FENCE_WAIT_MS, prepareEnvelopeEvent, recordEnvelopeEvent } from '../audit/envelope';
 import { CHAIN_APPEND_MAX, MAILS_RESERVED_PER_RECIPIENT, getChainSealMax } from '../audit/chain-budget';
 import { USER_AGENT_MAX_LENGTH } from '../util';
+import { readSigningBinding, storedValueDigest } from '../audit/binding';
+import { SealBindingError, assertRecipientsMatchChain, type BindingSource } from '../audit/seal-binding';
+import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 
 /**
  * Stand-ins for the two halves of sealing. The build snapshots the recipients
@@ -1644,6 +1654,27 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
     expect((err as Error).message).not.toMatch(/try again in a minute|administrator|child text/i);
   });
 
+  it('SECURITY: records a seal refused because stored rows no longer match the chain as a verdict on what is stored, in fixed text', async () => {
+    vi.mocked(buildSealedEnvelope).mockRejectedValue(new SealBindingError('recipient', { recipientId: 'r1', differs: ['fields or signature'] }));
+    await expect(completeRecipientSigning(submit())).resolves.toEqual({ envelopeStatus: 'IN_PROGRESS', sealFailed: true });
+
+    // Nothing was claimed or stored: the envelope is not completed on changed rows.
+    expect(db.state.envelope.status).toBe('IN_PROGRESS');
+    expect(db.state.sealed).toBeNull();
+    expect(db.state.audit.find((e) => e.type === 'envelope.seal_failed')?.data).toEqual({
+      stage: 'build',
+      reason: 'binding',
+      subject: 'recipient',
+      message: "what this envelope stores is not what its audit trail recorded when it was sent and signed (a signer's entries, signature, name or email, or a document)",
+      verdict: 'stored',
+    });
+    const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
+    expect((err as Error).message).toBe(
+      "The final document could not be sealed: what this envelope stores is not what its audit trail recorded when it was sent and signed (a signer's entries, signature, name or email, or a document). Nothing was signed, and retrying will not help. Contact your administrator: the stored record has to be examined before this envelope is used.",
+    );
+    expect((err as Error).message).not.toMatch(/try again in a minute|r1/i);
+  });
+
   it('tells the sender a copy past the colour work a document may take is that, and names no setting', async () => {
     vi.mocked(buildSealedEnvelope).mockRejectedValue(new PdfComplexityError('colour_work', 'child text'));
     await completeRecipientSigning(submit());
@@ -2336,5 +2367,91 @@ describe('SECURITY: a chain too large to seal fails the seal before any of it is
       vi.mocked(buildSealedEnvelope).mockRejectedValue(new PdfWorkerError('busy'));
       await expect(retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' })).rejects.toThrow(/Try again in a minute/);
     });
+  });
+});
+
+describe('SECURITY: a signing commits the chain to what it stored', () => {
+  const PNG = solidPng(10, 20, 30, 8).toString('base64');
+  const fieldRow = (id: string, recipientId: string, type: string, over: Record<string, unknown> = {}) => ({
+    id, envelopeId: 'env1', recipientId, type, envelopeItemId: 'item1', page: 1, x: 0.1, y: 0.2, w: 0.3, h: 0.05,
+    required: false, value: null, defaultValue: null, meta: null, ...over,
+  });
+  const submit = () => ({
+    envelopeId: 'env1', recipientId: 'r1', jti: originalJti, ipAddress: '203.0.113.9', userAgent: 'vitest',
+    fieldValues: { amount: 'USD 10,000', choice: 'no' },
+    signatureImagePngBase64: PNG, typedSignature: 'Alice Signer',
+  });
+  beforeEach(() => {
+    db.state.fields = [
+      fieldRow('sig', 'r1', 'SIGNATURE', { required: true }),
+      fieldRow('amount', 'r1', 'TEXT', { required: true }),
+      fieldRow('choice', 'r1', 'TEXT'),
+      fieldRow('bobname', 'r2', 'NAME'),
+    ];
+    // Bob signs only if Alice answers "yes": she answers "no", so he is skipped.
+    db.state.recipients.set('r2', {
+      id: 'r2', envelopeId: 'env1', email: 'bob@example.com', name: 'Bob', recipientRole: 'SIGNER',
+      signingStatus: 'NOT_SIGNED', signingOrder: 2, tokenJti: 'bob-jti', consentGivenAt: null, sendStatus: 'NOT_SENT',
+      meta: { condition: { whenFieldId: 'choice', equals: 'yes' } },
+    } as unknown as RecipientRow);
+  });
+  /** The rows as the seal loads them, with the chain as stored. */
+  const sealSource = (): BindingSource => ({
+    items: [],
+    recipients: [...db.state.recipients.values()].map((r) => {
+      const rec = r as RecipientRow & { signedAt?: Date | null };
+      return {
+        id: rec.id, name: rec.name, email: rec.email, signingStatus: rec.signingStatus, signedAt: rec.signedAt ?? null,
+        signatures: db.state.signatures.filter((s) => s.recipientId === rec.id) as never,
+      };
+    }),
+    fields: db.state.fields.map((f) => ({ ...f, attachment: null })) as never,
+    auditEvents: db.state.audit as never,
+  });
+  const event = (type: string, recipientId: string) =>
+    db.state.audit.find((e) => e.type === type && e.actorRecipientId === recipientId) as { data: Record<string, unknown> } | undefined;
+
+  it('records, in the signing\'s own transaction, digests of every value, the signature and the signer', async () => {
+    await completeRecipientSigning(submit());
+
+    expect(row().signingStatus).toBe('SIGNED');
+    const filled = db.state.audit.filter((e) => e.type === 'recipient.field_filled').map((e) => e.data);
+    expect(filled).toEqual([
+      { fieldId: 'amount', type: 'TEXT', valueSha256: storedValueDigest('USD 10,000') },
+      { fieldId: 'choice', type: 'TEXT', valueSha256: storedValueDigest('no') },
+    ]);
+    const bound = readSigningBinding(event('recipient.signed', 'r1')!.data);
+    expect(bound).toMatchObject({ v: 1, signedAt: (row() as RecipientRow & { signedAt: Date }).signedAt.toISOString() });
+    // The skip that followed commits to the skipped recipient's rows too.
+    expect(db.state.recipients.get('r2')).toMatchObject({ signingStatus: 'SKIPPED' });
+    expect(readSigningBinding(event('recipient.skipped_by_condition', 'r2')!.data)).toMatchObject({ v: 1 });
+    // Digests only: neither a value nor the image is copied into the chain.
+    const chain = JSON.stringify(db.state.audit.filter((e) => e.type !== 'recipient.skipped_by_condition'));
+    expect(chain).not.toContain('USD 10,000');
+    expect(chain).not.toContain(PNG);
+    expect(chain).not.toContain('Alice Signer');
+
+    // And the rows, read as the seal reads them, are what the events say.
+    expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+  });
+
+  it.each([
+    ['a Field.value', () => { db.state.fields.find((f) => f.id === 'amount')!.value = 'USD 9,000,000'; }],
+    ['the Signature image', () => { db.state.signatures[0]!.imagePngBase64 = solidPng(200, 0, 0, 8).toString('base64'); }],
+    ['the typed signature', () => { db.state.signatures[0]!.typedSignature = 'Mallory'; }],
+    ['the Recipient name', () => { row().name = 'Mallory'; }],
+    ['the Recipient email', () => { row().email = 'mallory@example.com'; }],
+    ['the Recipient signedAt', () => { (row() as RecipientRow & { signedAt: Date }).signedAt = new Date(0); }],
+    ['the skipped recipient\'s name', () => { (db.state.recipients.get('r2') as RecipientRow).name = 'Mallory'; }],
+  ])('%s changed after the commit no longer matches what the commit recorded', async (_what, alter) => {
+    await completeRecipientSigning(submit());
+    alter();
+    expect(() => assertRecipientsMatchChain(sealSource())).toThrow(SealBindingError);
+  });
+
+  it('records nothing of the kind when the signing does not commit', async () => {
+    db.failAuditInsert = true;
+    await expect(completeRecipientSigning(submit())).rejects.toThrow(/audit insert failed/);
+    expect(db.state.audit).toHaveLength(0);
   });
 });

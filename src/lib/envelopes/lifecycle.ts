@@ -21,6 +21,9 @@ import {
   assertChainSendable,
   chainTooLargeMessage,
 } from '../audit/chain-budget';
+import { ENVELOPE_BINDING_VERSION } from '../audit/binding';
+import { SEAL_BINDING_MESSAGE, SealBindingError } from '../audit/seal-binding';
+import { recipientBindingInTx } from './signing-binding';
 import { evaluateFormula, formatFormulaValue } from '../formula/eval';
 import { sendMail } from '../mail';
 import { envelopeSentTemplate, envelopeCompletedTemplate, envelopeReminderTemplate } from '../email/templates';
@@ -279,6 +282,10 @@ export async function sendEnvelope(args: {
         // What the signers will be shown, and the seal will copy: each
         // document's canonical copy, ensured by the check above.
         documents: env.items.map((item, i) => ({ itemId: item.id, canonicalSha256: canonical[i]!.sha256 })),
+        // From this envelope on, every signing and skip commits to what the
+        // seal will stamp for it (audit/binding.ts), and the seal and the
+        // verifier hold a recipient listed as signed to such an event.
+        binding: ENVELOPE_BINDING_VERSION,
       },
     });
   });
@@ -1759,6 +1766,11 @@ export async function completeRecipientSigning(args: {
       }
     }
 
+    // What the seal will stamp for this recipient, as this transaction
+    // stored it: the events below commit to it, so a row changed afterwards
+    // no longer matches the chain and the seal refuses (audit/seal-binding.ts).
+    const binding = await recipientBindingInTx(tx, recipient.id);
+
     for (const f of fields) {
       const v = args.fieldValues[f.id];
       if (v !== undefined) {
@@ -1768,7 +1780,7 @@ export async function completeRecipientSigning(args: {
           actorRecipientId: recipient.id,
           ipAddress: args.ipAddress,
           userAgent: args.userAgent,
-          data: { fieldId: f.id, type: f.type },
+          data: { fieldId: f.id, type: f.type, valueSha256: binding.valueSha256.get(f.id) ?? null },
         });
       }
     }
@@ -1783,6 +1795,7 @@ export async function completeRecipientSigning(args: {
         hasTypedSignature: !!args.typedSignature,
         hasDrawnInitials: !!args.initialsImagePngBase64,
         hasTypedInitials: !!args.typedInitials,
+        bound: binding.bound,
       },
     });
   });
@@ -1871,6 +1884,8 @@ async function advanceOrComplete(
           sourceFieldId: s.sourceFieldId,
           expected: s.equals,
           actual: s.actual,
+          // The seal still draws a skipped recipient's fields (their name, a note, a stamp).
+          bound: (await recipientBindingInTx(tx, s.id)).bound,
         },
       });
     });
@@ -2189,6 +2204,11 @@ function sealFailureData(stage: 'build' | 'claim' | 'persist', err: unknown): Re
     };
   }
   if (err instanceof PdfWorkerError) return { stage, reason: `worker_${err.reason}` };
+  // The rows the seal would stamp are not the ones the chain recorded: fixed
+  // text (the log has the ids), and a verdict on what is stored.
+  if (err instanceof SealBindingError) {
+    return { stage, reason: 'binding', subject: err.subject, message: SEAL_BINDING_MESSAGE, verdict: 'stored' };
+  }
   // The chain itself is too large to copy into a manifest: fixed text, from
   // this process's own ceiling.
   if (err instanceof AuditChainTooLargeError) {
@@ -2251,6 +2271,11 @@ function sealFailureMessage(err: unknown, completed = false): string {
     return completed || !err.voidable
       ? `${cause} This envelope is already complete, so it cannot be voided and every signature on it is kept: ${RAISE_CHAIN_CEILING}; or clone the envelope and collect the signatures again on the copy.`
       : `${cause} Void the envelope, clone it and send the copy; or, to keep the signatures already collected, ${RAISE_CHAIN_CEILING}.`;
+  }
+  // Not a fault a retry, a setting or another upload cures, and not one to
+  // route around: what is stored was changed after it was recorded.
+  if (err instanceof SealBindingError) {
+    return `The final document could not be sealed: ${SEAL_BINDING_MESSAGE}. Nothing was signed, and retrying will not help. Contact your administrator: the stored record has to be examined before this envelope is used.`;
   }
   if (completed) {
     const cause = sealFailureCause(err);
