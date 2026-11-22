@@ -28,11 +28,20 @@ vi.mock('node:dns/promises', () => {
   return { lookup: cares.systemLookup, Resolver, default: { lookup: cares.systemLookup, Resolver } };
 });
 
-import { caresLookup, saveTimeResolver, webhookResolver, _clearWebhookDnsCache, _dnsGateStats } from './dns-gate';
+import {
+  caresLookup,
+  saveTimeResolver,
+  webhookResolver,
+  _clearWebhookDnsCache,
+  _dnsGateStats,
+  _webhookDnsCacheStats,
+} from './dns-gate';
 import {
   WEBHOOK_DNS_AAAA_GRACE_MS,
   WEBHOOK_DNS_CACHE_ENTRIES,
   WEBHOOK_DNS_CACHE_MS,
+  WEBHOOK_DNS_CACHE_SWEEP_MS,
+  WEBHOOK_DNS_MAX_ADDRESSES,
   WEBHOOK_DNS_GATE_WAIT_MS,
   WEBHOOK_DNS_TIMEOUT_MS,
   WEBHOOK_DNS_TRIES,
@@ -362,6 +371,65 @@ describe('webhookResolver — the cache of public answers', () => {
     expect(publicLookup).toHaveBeenCalledTimes(WEBHOOK_DNS_CACHE_ENTRIES + 1);
     await resolveWith(publicLookup, 'h0.example.com');
     expect(publicLookup).toHaveBeenCalledTimes(WEBHOOK_DNS_CACHE_ENTRIES + 2);
+  });
+
+  /** `count` distinct public addresses, IPv4 then IPv6, as a name's owner can publish. */
+  function huge(count: number): ResolvedAddress[] {
+    return Array.from({ length: count }, (_, i) =>
+      i % 2 === 0
+        ? { address: `93.184.${(i >> 8) & 255}.${i & 255}`, family: 4 as const }
+        : { address: `2606:2800:21f:cb07::${i.toString(16)}`, family: 6 as const },
+    );
+  }
+
+  it('SECURITY: takes at most a fixed number of addresses from one answer, the same ones every time, and stores no more', async () => {
+    const answer = huge(5000);
+    const publicLookup = vi.fn(async () => answer.map((a) => ({ ...a })));
+    // Was: all 5000 returned, vetted, pinned and cached.
+    const first = await resolveWith(publicLookup, 'wide.example.com');
+    expect(first).toEqual(answer.slice(0, WEBHOOK_DNS_MAX_ADDRESSES));
+    expect(_webhookDnsCacheStats()).toEqual({ entries: 1, addresses: WEBHOOK_DNS_MAX_ADDRESSES });
+    // From the cache: the same, still within the ceiling.
+    await expect(resolveWith(publicLookup, 'wide.example.com')).resolves.toEqual(first);
+    expect(publicLookup).toHaveBeenCalledTimes(1);
+
+    // Many such names: what the cache holds follows from the two constants.
+    for (let i = 0; i < 50; i++) await resolveWith(publicLookup, `wide${i}.example.com`);
+    const stats = _webhookDnsCacheStats();
+    expect(stats.addresses).toBe(stats.entries * WEBHOOK_DNS_MAX_ADDRESSES);
+    expect(stats.addresses).toBeLessThanOrEqual(WEBHOOK_DNS_CACHE_ENTRIES * WEBHOOK_DNS_MAX_ADDRESSES);
+  });
+
+  it('the ceiling applies to an allowlisted name too; an ordinary answer is untouched', async () => {
+    const systemLookup = vi.fn(async () => huge(300));
+    await expect(webhookResolver('org_a', never(), { systemLookup }).resolve('internal.example.com')).resolves.toHaveLength(
+      WEBHOOK_DNS_MAX_ADDRESSES,
+    );
+    const two = huge(2);
+    await expect(resolveWith(vi.fn(async () => two), 'two.example.com')).resolves.toEqual(two);
+  });
+
+  it('SECURITY: expired entries are swept within a bounded time even if their names are never looked up again', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      _clearWebhookDnsCache();
+      const publicLookup = vi.fn(async () => ANSWER);
+      for (let i = 0; i < 20; i++) await resolveWith(publicLookup, `gone${i}.example.com`);
+      await vi.advanceTimersByTimeAsync(WEBHOOK_DNS_CACHE_MS / 2);
+      for (let i = 0; i < 5; i++) await resolveWith(publicLookup, `later${i}.example.com`);
+      expect(_webhookDnsCacheStats().entries).toBe(25);
+
+      // Was: all 20 kept until the same names were looked up again or 2000 newer ones arrived.
+      await vi.advanceTimersByTimeAsync(WEBHOOK_DNS_CACHE_MS / 2 + WEBHOOK_DNS_CACHE_SWEEP_MS);
+      expect(_webhookDnsCacheStats().entries).toBe(5);
+      await vi.advanceTimersByTimeAsync(WEBHOOK_DNS_CACHE_MS / 2);
+      expect(_webhookDnsCacheStats()).toEqual({ entries: 0, addresses: 0 });
+      // With nothing left there is nothing more to sweep.
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      _clearWebhookDnsCache();
+      vi.useRealTimers();
+    }
   });
 });
 

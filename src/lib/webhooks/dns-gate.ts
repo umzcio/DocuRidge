@@ -52,6 +52,13 @@
  * sent to its previous public address (the record's own TTL is not read).
  * Allowlisted names are never cached: they are exempt from the address
  * check, so for them freshness is all there is.
+ *
+ * WHAT IT HOLDS. Whoever owns a receiver's name decides how many records it
+ * has, so every answer, on either path, is cut to its first
+ * `WEBHOOK_DNS_MAX_ADDRESSES` before it is vetted, pinned or cached, and at
+ * most `WEBHOOK_DNS_CACHE_ENTRIES` names are kept. Expired entries are swept
+ * every `WEBHOOK_DNS_CACHE_SWEEP_MS` while any are held, so a name that is
+ * never used again is not held on to either.
  */
 import { Resolver as CaresResolver } from 'node:dns/promises';
 import { classifyIp } from '../net/ip-policy';
@@ -60,8 +67,10 @@ import {
   WEBHOOK_DNS_AAAA_GRACE_MS,
   WEBHOOK_DNS_CACHE_ENTRIES,
   WEBHOOK_DNS_CACHE_MS,
+  WEBHOOK_DNS_CACHE_SWEEP_MS,
   WEBHOOK_DNS_GATE_WAIT_MS,
   WEBHOOK_DNS_GLOBAL_CONCURRENCY,
+  WEBHOOK_DNS_MAX_ADDRESSES,
   WEBHOOK_DNS_ORG_CONCURRENCY,
   WEBHOOK_DNS_TIMEOUT_MS,
   WEBHOOK_DNS_TRIES,
@@ -135,6 +144,30 @@ const cache: Map<string, CachedAnswer> = ((globalThis as Record<symbol, unknown>
   string,
   CachedAnswer
 >;
+const SWEEP = Symbol.for('docuridge.webhooks.dnsCacheSweep');
+const sweeper: { timer: NodeJS.Timeout | null } = ((globalThis as Record<symbol, unknown>)[SWEEP] ??= {
+  timer: null,
+}) as { timer: NodeJS.Timeout | null };
+
+/** The first `WEBHOOK_DNS_MAX_ADDRESSES` of an answer, the same ones for the same answer. */
+function capped(addresses: ResolvedAddress[]): ResolvedAddress[] {
+  return addresses.length > WEBHOOK_DNS_MAX_ADDRESSES ? addresses.slice(0, WEBHOOK_DNS_MAX_ADDRESSES) : addresses;
+}
+
+/** Arm the next sweep, unless one is armed or there is nothing to sweep. */
+function scheduleSweep(): void {
+  if (sweeper.timer || cache.size === 0) return;
+  sweeper.timer = setTimeout(sweep, WEBHOOK_DNS_CACHE_SWEEP_MS);
+  sweeper.timer.unref?.();
+}
+
+/** Drop every expired entry. A full pass, not just the oldest: a clock set back would leave expiries out of order. */
+function sweep(): void {
+  sweeper.timer = null;
+  const now = Date.now();
+  for (const [hostname, entry] of cache) if (entry.expires <= now) cache.delete(hostname);
+  scheduleSweep();
+}
 
 function cached(hostname: string): ResolvedAddress[] | null {
   const entry = cache.get(hostname);
@@ -150,8 +183,12 @@ function remember(hostname: string, addresses: ResolvedAddress[]): void {
   // Only an answer `guardedFetch` will accept as it stands; see the module comment.
   if (addresses.length === 0 || addresses.some((a) => classifyIp(a.address) !== null)) return;
   cache.delete(hostname);
-  cache.set(hostname, { addresses: addresses.map((a) => ({ ...a })), expires: Date.now() + WEBHOOK_DNS_CACHE_MS });
+  cache.set(hostname, {
+    addresses: capped(addresses).map((a) => ({ ...a })),
+    expires: Date.now() + WEBHOOK_DNS_CACHE_MS,
+  });
   if (cache.size > WEBHOOK_DNS_CACHE_ENTRIES) cache.delete(cache.keys().next().value!);
+  scheduleSweep();
 }
 
 // ─── Allowlisted names: gated system resolver ───────────────────────────
@@ -267,7 +304,7 @@ export function webhookResolver(
     if (!parseHostAllowlist(process.env.WEBHOOK_ALLOWED_INTERNAL_HOSTS).has(hostname)) {
       const known = cached(hostname);
       if (known) return known;
-      const answers = await (options.publicLookup ?? caresLookup)(hostname, signal);
+      const answers = capped(await (options.publicLookup ?? caresLookup)(hostname, signal));
       if (signal.aborted) throw cancelled();
       remember(hostname, answers);
       return answers;
@@ -296,7 +333,7 @@ export function webhookResolver(
   return {
     starved: () => starved,
     resolve: async (hostname) => {
-      const answers = await resolveName(hostname);
+      const answers = capped(await resolveName(hostname));
       // An answer that arrives after the caller gave up goes nowhere: its delivery has ended, and its clock with it.
       if (signal.aborted) throw cancelled();
       options.clock?.resolved();
@@ -315,7 +352,16 @@ export function _dnsGateStats(): { active: number; waiting: number } {
   return { active: gate.active, waiting: gate.waiting.length };
 }
 
+/** Test-only: names cached, and addresses held under them. */
+export function _webhookDnsCacheStats(): { entries: number; addresses: number } {
+  let addresses = 0;
+  for (const entry of cache.values()) addresses += entry.addresses.length;
+  return { entries: cache.size, addresses };
+}
+
 /** Test-only: forget every cached answer. */
 export function _clearWebhookDnsCache(): void {
   cache.clear();
+  if (sweeper.timer) clearTimeout(sweeper.timer);
+  sweeper.timer = null;
 }

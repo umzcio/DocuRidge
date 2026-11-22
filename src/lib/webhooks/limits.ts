@@ -217,6 +217,24 @@ export const WEBHOOK_DNS_AAAA_GRACE_MS = 50;
 export const WEBHOOK_DNS_CACHE_MS = 60_000;
 export const WEBHOOK_DNS_CACHE_ENTRIES = 2000;
 /**
+ * Addresses taken from one answer: the first this many (A before AAAA), the
+ * rest ignored before the answer is vetted, pinned or cached. The name's
+ * owner, a tenant, decides how many records it has, so without this one
+ * answer could be thousands of addresses, each held and checked on every
+ * use. Real receivers have a handful.
+ *
+ * So the cache holds at most WEBHOOK_DNS_CACHE_ENTRIES x
+ * WEBHOOK_DNS_MAX_ADDRESSES = 32,000 addresses under 2000 names of at most
+ * 253 characters: of the order of a few MiB with the objects around them.
+ */
+export const WEBHOOK_DNS_MAX_ADDRESSES = 16;
+/**
+ * Expired cache entries are swept this often while the cache holds any, so
+ * an entry is gone at most this long after it expires even if its name is
+ * never looked up again.
+ */
+export const WEBHOOK_DNS_CACHE_SWEEP_MS = 10_000;
+/**
  * Only names on `WEBHOOK_ALLOWED_INTERNAL_HOSTS` (operator-chosen, and often
  * in /etc/hosts, which c-ares does not read) use the system resolver
  * (`getaddrinfo`). Each such lookup occupies a libuv pool thread until it
