@@ -570,11 +570,14 @@ existing instance moves to this release. Check each before the deploy.
 
 **Locks users out if the proxy is not as the snippet has it**
 
-- [ ] **Client address.** The proxy must set BOTH `X-Real-IP` and
-  `X-Forwarded-For` (§1, `deploy/nginx/docuridge.conf`). With only one, or
-  with the two naming different addresses, every client is recorded as
-  `unknown` and all of them share one rate-limit bucket. The symptom is 429
-  on login and on signing for everybody at once. With no proxy at all, set
+- [ ] **Client address.** The address is now taken from one header only: by
+  default the entry the proxy appends to `X-Forwarded-For` (§1,
+  `deploy/nginx/docuridge.conf`). A proxy that sets `X-Real-IP` and does not
+  append to `X-Forwarded-For` needs `CLIENT_IP_HEADER=x-real-ip`; without it
+  every client is seen at the proxy's own address and all of them share one
+  rate-limit bucket. The symptom is 429 on login and on signing for everybody
+  at once, the same private address on every new audit event, and one warning
+  in the app log naming the setting. With no proxy at all, set
   `TRUSTED_PROXY_HOPS=0`.
 
 **Works unchanged, but is not fully in force until nginx is changed**
@@ -587,8 +590,14 @@ existing instance moves to this release. Check each before the deploy.
 
 **Defaults that changed**
 
-- [ ] `SEAL_MAX_IMAGE_PIXELS`: (placeholder: default under review; this line
-  will say the old and the new default and who is affected).
+- [ ] `SEAL_MAX_IMAGE_PIXELS`: the default goes from 67,108,864 to
+  112,000,000, and it now counts the pixels of the images as stored. Signature,
+  initials and drawing images are scaled down to a fixed size when they are
+  accepted, so an envelope needs far fewer pixels than before; nobody is newly
+  refused. A value set lower in `.env` still applies.
+- [ ] Request bodies in flight are bounded together
+  (`BODY_IN_FLIGHT_MAX_BYTES`, 256 MiB; `BODY_IN_FLIGHT_PER_ADDRESS_BYTES`,
+  100 MiB): past either, an upload is answered 503 with `Retry-After`.
 
 **Limits users will notice**
 
