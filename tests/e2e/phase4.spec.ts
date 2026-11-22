@@ -200,9 +200,10 @@ test.describe.serial('phase 4 — cryptographic hardening', () => {
     // verification entirely. Flipping a byte inside a Flate-compressed
     // stream corrupts its zlib checksum, which is deterministic: probed 30
     // evenly-spaced offsets across a synthetic manifest attachment and all
-    // 30 broke `zlib.inflateSync`, which verify.ts's extractManifest falls
-    // through into a JSON.parse failure it does not catch internally — the
-    // outer catch in main() reports it as `no_manifest`.
+    // 30 broke `zlib.inflateSync`. The verifier requires the attachment to
+    // be one complete zlib stream, as the sealer stores it, and reports
+    // anything else as `manifest_encoding` (before 2026-11-21 it fell
+    // through to a JSON.parse failure, reported as `no_manifest`).
     const doc = await PDFDocument.load(original);
     const stream = await findManifestStream(doc);
     expect(stream, 'sealed PDF must carry a docuridge-manifest.json attachment').not.toBeNull();
@@ -218,7 +219,7 @@ test.describe.serial('phase 4 — cryptographic hardening', () => {
     // Named failure code, not merely /VERIFY FAILED/ — a verifier crash
     // (code 3, "verify: unexpected error") must NOT count as detection.
     expect(result.code).not.toBe(3);
-    expect(result.stderr + result.stdout).toMatch(/code:\s+no_manifest/);
+    expect(result.stderr + result.stdout).toMatch(/code:\s+manifest_encoding/);
   });
 
   test('editing page content without touching the manifest makes verify fail', async () => {

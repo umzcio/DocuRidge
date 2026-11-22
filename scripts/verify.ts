@@ -23,7 +23,10 @@
  * for an /Encrypt entry; unreferenced_payload, trailer_info for object syntax
  * outside the signed graph), so that
  * what pdf-lib reads below is what a viewer renders. Then reads the embedded
- * `docuridge-manifest.json` from the sealed PDF, checks
+ * `docuridge-manifest.json` from the sealed PDF, requires it to be stored
+ * exactly as the sealer stores it (manifest_encoding otherwise: the stream
+ * dictionary pdf-lib's attach() writes, one whole zlib stream, the text
+ * JSON.stringify writes for the manifest it holds), checks
  * that its signing key is the trusted one, walks the audit chain, recomputes
  * every event hash, verifies every signature, requires the manifest to be the
  * only embedded file (unexpected_attachment, manifest_ambiguous), and recomputes the per-page

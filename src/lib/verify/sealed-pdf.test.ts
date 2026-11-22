@@ -1,9 +1,12 @@
+import { deflateSync, inflateSync } from 'node:zlib';
 import { describe, it, expect, beforeAll, afterEach, vi } from 'vitest';
 import {
   PDFArray,
   PDFDict,
   PDFDocument,
   PDFName,
+  PDFNull,
+  PDFRawStream,
   PDFRef,
   PDFStream,
   PDFString,
@@ -14,6 +17,7 @@ import { checkPdfStructure } from './pdf-structure';
 import { PdfComplexityError } from '../pdf/seal-limits';
 import { assertParseObjectCeiling } from '../pdf/object-ceiling';
 import { sealedContentDigestFromBytes } from '../pdf/content-digest';
+import { canonicalJson } from '../audit/canonical';
 import { buildSealedPdf, makeTestKey, type TestKey } from './__fixtures__/sealed-pdf';
 
 /** The source page, embedded by the sealer as a Form XObject on the sealed page. */
@@ -376,6 +380,174 @@ describe('verifySealedPdf — embedded files', () => {
       manifestFilespec(doc).set(PDFName.of('UF'), PDFString.of('contract-final.pdf'));
     }));
     expect(result.code).toBe('unexpected_attachment');
+  });
+});
+
+/** The manifest's embedded-file stream and the reference the file specification holds to it. */
+function manifestStream(doc: PDFDocument): { ref: PDFRef; stream: PDFRawStream } {
+  const ref = manifestFilespec(doc).lookup(PDFName.of('EF'), PDFDict).get(PDFName.of('F')) as PDFRef;
+  return { ref, stream: doc.context.lookup(ref) as PDFRawStream };
+}
+
+/** Store `data` as the manifest stream's bytes, its dictionary edited by `dict`. */
+function restoreManifest(doc: PDFDocument, data: Uint8Array, dict: (dict: PDFDict) => void = () => {}): void {
+  const { ref, stream } = manifestStream(doc);
+  dict(stream.dict);
+  doc.context.assign(ref, PDFRawStream.of(stream.dict, data));
+}
+
+const manifestText = (doc: PDFDocument): string => inflateSync(manifestStream(doc).stream.contents).toString('utf8');
+
+/**
+ * Ways to store the manifest so that a viewer extracts other bytes than the
+ * verifier parsed: the verifier used to pick plain or zlib by the first
+ * byte and never read the stream's dictionary.
+ */
+const MANIFEST_ENCODING_TAMPERS: [string, (doc: PDFDocument) => void][] = [
+  ['add /DecodeParms with a predictor (a viewer un-predicts the JSON into other bytes)', (doc) => {
+    manifestStream(doc).stream.dict.set(PDFName.of('DecodeParms'), doc.context.obj({ Predictor: 12, Columns: 4 }));
+  }],
+  ['add the abbreviated /DP', (doc) => {
+    manifestStream(doc).stream.dict.set(PDFName.of('DP'), doc.context.obj({ Predictor: 12, Columns: 4 }));
+  }],
+  ['add /F null (pdf.js reads it in place of /Filter)', (doc) => {
+    manifestStream(doc).stream.dict.set(PDFName.of('F'), PDFNull);
+  }],
+  ['add /FFilter and /FDecodeParms', (doc) => {
+    manifestStream(doc).stream.dict.set(PDFName.of('FFilter'), PDFName.of('ASCIIHexDecode'));
+    manifestStream(doc).stream.dict.set(PDFName.of('FDecodeParms'), doc.context.obj({}));
+  }],
+  ['drop /Filter and keep the deflated bytes (a viewer extracts them as they are)', (doc) => {
+    manifestStream(doc).stream.dict.delete(PDFName.of('Filter'));
+  }],
+  ['store the JSON plain, without /Filter', (doc) => {
+    restoreManifest(doc, Buffer.from(manifestText(doc), 'utf8'), (dict) => dict.delete(PDFName.of('Filter')));
+  }],
+  ['store the JSON plain under /Filter /FlateDecode (a viewer fails to inflate it)', (doc) => {
+    restoreManifest(doc, Buffer.from(manifestText(doc), 'utf8'));
+  }],
+  ['write /Filter as a one-element array', (doc) => {
+    manifestStream(doc).stream.dict.set(PDFName.of('Filter'), doc.context.obj(['FlateDecode']));
+  }],
+  ['chain a second filter', (doc) => {
+    const hex = Buffer.from(`${Buffer.from(manifestStream(doc).stream.contents).toString('hex')}>`, 'latin1');
+    restoreManifest(doc, hex, (dict) => dict.set(PDFName.of('Filter'), doc.context.obj(['ASCIIHexDecode', 'FlateDecode'])));
+  }],
+  ['give /Filter by reference', (doc) => {
+    manifestStream(doc).stream.dict.set(PDFName.of('Filter'), doc.context.register(PDFName.of('FlateDecode')));
+  }],
+  ['add a key the sealer never writes', (doc) => {
+    manifestStream(doc).stream.dict.set(PDFName.of('DL'), doc.context.obj(7));
+  }],
+  ['change /Subtype', (doc) => {
+    manifestStream(doc).stream.dict.set(PDFName.of('Subtype'), PDFName.of('application/pdf'));
+  }],
+  ['change /Params /Size', (doc) => {
+    manifestStream(doc).stream.dict.lookup(PDFName.of('Params'), PDFDict).set(PDFName.of('Size'), doc.context.obj(7));
+  }],
+  ['add a /Params key the sealer never writes', (doc) => {
+    manifestStream(doc).stream.dict.lookup(PDFName.of('Params'), PDFDict).set(PDFName.of('CheckSum'), PDFString.of('x'));
+  }],
+  ['append bytes after the zlib stream (inflaters differ on what follows it)', (doc) => {
+    restoreManifest(doc, Buffer.concat([Buffer.from(manifestStream(doc).stream.contents), Buffer.from('{"forged":true}')]));
+  }],
+];
+
+/** Texts that parse to the signed manifest and are not the text the sealer signed it as. */
+const MANIFEST_TEXT_TAMPERS: [string, (text: string) => string][] = [
+  ['a duplicate member ahead of the signed one (a first-wins reader sees it)', (text) => text.replace('{"version":', '{"envelope":{"id":"env_forged","title":"Forged"},"version":')],
+  ['a duplicate member and extra whitespace', (text) => text.replace('{"version":', '{ "generator" : "Forged",\n "version":')],
+  ['extra whitespace only', (text) => text.replace('{"version":', '{ "version":')],
+  ['trailing whitespace', (text) => `${text}\n`],
+  ['an escape the sealer does not write', (text) => text.replace('"DocuRidge"', `"${BACKSLASH}u0044ocuRidge"`)],
+  ['a number spelled another way', (text) => text.replace('"version":3', '"version":3.0')],
+];
+const BACKSLASH = String.fromCharCode(0x5c);
+
+describe('verifySealedPdf — the manifest attachment is stored exactly as the sealer writes it', () => {
+  let key: TestKey;
+  const seals: Record<number, Uint8Array> = {};
+  const trusted = () => ({ trust: { publicKeys: [], fingerprints: [key.fingerprint], source: '--fingerprint' } });
+
+  beforeAll(async () => {
+    key = await makeTestKey();
+    for (const digestVersion of [1, 2, 3] as const) seals[digestVersion] = await buildSealedPdf({ key, digestVersion });
+  });
+
+  it('accepts the genuine seal and says what it checked', async () => {
+    const result = await verifySealedPdf(seals[3]!, trusted());
+    expect(result.ok, result.reason).toBe(true);
+    expect(result.checks).toContain('manifest attachment is stored as the sealer writes it, and its text is the text that was signed');
+  });
+
+  it('accepts a manifest re-deflated at another level: every inflater reads the same text from it', async () => {
+    const result = await verifySealedPdf(await tamper(seals[3]!, (doc) => {
+      restoreManifest(doc, deflateSync(Buffer.from(manifestText(doc), 'utf8'), { level: 1 }));
+    }), trusted());
+    expect(result.ok, result.reason).toBe(true);
+  });
+
+  for (const [name, edit] of MANIFEST_ENCODING_TAMPERS) {
+    for (const digestVersion of [3, 2, 1]) {
+      it(`fails with manifest_encoding after: ${name} (digest v${digestVersion})`, async () => {
+        const result = await verifySealedPdf(await tamper(seals[digestVersion]!, edit), trusted());
+        expect(result.ok).toBe(false);
+        expect(result.code).toBe('manifest_encoding');
+      });
+    }
+  }
+
+  for (const [name, rewrite] of MANIFEST_TEXT_TAMPERS) {
+    it(`fails with manifest_encoding when the text holds ${name}`, async () => {
+      let same = false;
+      const forged = await tamper(seals[3]!, (doc) => {
+        const text = manifestText(doc);
+        const rewritten = rewrite(text);
+        // The control: the parsed value, and so the signature, is unchanged.
+        same = rewritten !== text && canonicalJson(JSON.parse(rewritten)) === canonicalJson(JSON.parse(text));
+        const data = Buffer.from(rewritten, 'utf8');
+        restoreManifest(doc, deflateSync(data), (dict) => dict.lookup(PDFName.of('Params'), PDFDict).set(PDFName.of('Size'), doc.context.obj(data.length)));
+      });
+      expect(same).toBe(true);
+      const result = await verifySealedPdf(forged, trusted());
+      expect(result.ok).toBe(false);
+      expect(result.code).toBe('manifest_encoding');
+    });
+  }
+
+  /** The genuine seal with `data` as its manifest file, deflated, /Size set to match. */
+  const withManifestFile = (make: (text: string) => Buffer): Promise<Uint8Array> =>
+    tamper(seals[3]!, (doc) => {
+      const data = make(manifestText(doc));
+      restoreManifest(doc, deflateSync(data), (dict) => dict.lookup(PDFName.of('Params'), PDFDict).set(PDFName.of('Size'), doc.context.obj(data.length)));
+    });
+
+  it('fails with manifest_encoding for text that is not valid UTF-8', async () => {
+    // One byte 0xE9 inside a string: a UTF-8 reader shows U+FFFD, a Latin-1 reader an accented e.
+    const forged = await withManifestFile((text) => Buffer.from(text.replace('"Test"', `"Te${String.fromCharCode(0xe9)}st"`), 'latin1'));
+    expect((await verifySealedPdf(forged, trusted())).code).toBe('manifest_encoding');
+  });
+
+  it('fails (no_manifest, as any text that is not JSON) for a byte-order mark ahead of the text', async () => {
+    const forged = await withManifestFile((text) => Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text, 'utf8')]));
+    const result = await verifySealedPdf(forged, trusted());
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe('no_manifest');
+  });
+
+  it('accepts members in another order: the text is still one JSON.stringify writes, and holds nothing unsigned', async () => {
+    const forged = await withManifestFile((text) => {
+      const { version, generator, ...rest } = JSON.parse(text) as Record<string, unknown>;
+      return Buffer.from(JSON.stringify({ generator, version, ...rest }), 'utf8');
+    });
+    const result = await verifySealedPdf(forged, trusted());
+    expect(result.ok, result.reason).toBe(true);
+  });
+
+  it('extractManifest refuses the same files', async () => {
+    const forged = await tamper(seals[3]!, MANIFEST_ENCODING_TAMPERS[0]![1]);
+    await expect(extractManifest(forged)).rejects.toThrow(/DecodeParms/);
+    await expect(extractManifest(seals[3]!)).resolves.toMatchObject({ generator: 'DocuRidge' });
   });
 });
 

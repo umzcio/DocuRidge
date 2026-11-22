@@ -19,7 +19,7 @@
 
 import { createHash } from 'node:crypto';
 import { inflateSync } from 'node:zlib';
-import { PDFDict, PDFDocument, PDFName, PDFRawStream } from 'pdf-lib';
+import { PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream, PDFString } from 'pdf-lib';
 import {
   GENESIS_PREV_HASH,
   canonicalJson,
@@ -239,9 +239,11 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
     manifest = readManifestAttachment(attachments.entries[manifestIndex]);
   } catch (err) {
     if (err instanceof PdfDecodeLimitError) throw err;
+    if (err instanceof ManifestEncodingError) fail(err.message, err.code);
     fail('No DocuRidge manifest embedded in this PDF.', 'no_manifest');
   }
   result.manifest = manifest;
+  result.checks.push('manifest attachment is stored as the sealer writes it, and its text is the text that was signed');
 
   let publicKey: Uint8Array;
   try {
@@ -389,25 +391,120 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
 /** File specification keys pdf-lib's attach() writes for the manifest. */
 const MANIFEST_FILESPEC_KEYS = new Set(['/Type', '/F', '/UF', '/EF', '/Desc', '/AFRelationship']);
 
-/** Parse the manifest JSON out of its name-tree entry (see embedded-files.ts for which entry). */
+/** The keys of the embedded-file stream pdf-lib's attach() writes for the manifest, and of its /Params. */
+const MANIFEST_STREAM_KEYS = new Set(['/Type', '/Subtype', '/Params', '/Filter', '/Length']);
+const MANIFEST_PARAMS_KEYS = new Set(['/Size', '/CreationDate', '/ModDate']);
+/** A date as pdf-lib's attach() writes one (`PDFString.fromDate`). */
+const ATTACH_DATE = /^D:\d{14}Z$/;
+
+/**
+ * The manifest attachment is not stored the way the sealer stores it, so a
+ * viewer, or another JSON reader, could extract something other than the
+ * manifest that was checked. The message quotes nothing from the PDF but
+ * key names, which are `printable`.
+ */
+export class ManifestEncodingError extends Error {
+  readonly code = 'manifest_encoding';
+  constructor(message: string) {
+    super(message);
+    this.name = 'ManifestEncodingError';
+  }
+}
+
+/**
+ * What is wrong with the manifest's embedded-file stream dictionary, or
+ * undefined. Every released sealer attached the manifest with pdf-lib's
+ * `attach()`, which writes exactly
+ *
+ *   << /Type /EmbeddedFile /Subtype /application#2Fjson
+ *      /Params << /Size n [/CreationDate (D:...Z) /ModDate (D:...Z)] >>
+ *      /Filter /FlateDecode /Length n >>
+ *
+ * with every value direct, and a pdf-lib load and save keeps it so. Anything
+ * else is refused, because a viewer decodes the stored bytes by this
+ * dictionary: through a /DecodeParms predictor, through /F or /DP where
+ * pdf.js reads them in place of /Filter and /DecodeParms, from an external
+ * file (/F, /FFilter, /FDecodeParms), through a filter chain, or not at all
+ * when /Filter is missing. /Size is what a viewer lists as the file's size.
+ */
+function manifestStreamProblem(dict: PDFDict, decodedLength: number | undefined): string | undefined {
+  const extra = dict.keys().map((k) => k.asString()).filter((k) => !MANIFEST_STREAM_KEYS.has(k));
+  if (extra.length > 0) return `its stream dictionary has ${extra.map((k) => printable(JSON.stringify(k.slice(0, 64)))).join(', ')}, which the sealer never writes`;
+  if (dict.get(PDFName.of('Filter')) !== PDFName.of('FlateDecode')) return 'its /Filter is not a direct /FlateDecode';
+  if (dict.get(PDFName.of('Type')) !== PDFName.of('EmbeddedFile')) return 'its /Type is not /EmbeddedFile';
+  if (dict.get(PDFName.of('Subtype')) !== PDFName.of('application/json')) return 'its /Subtype is not application/json';
+  const params = dict.get(PDFName.of('Params'));
+  if (!(params instanceof PDFDict)) return 'its /Params is not a direct dictionary';
+  const extraParams = params.keys().map((k) => k.asString()).filter((k) => !MANIFEST_PARAMS_KEYS.has(k));
+  if (extraParams.length > 0) return `its /Params has ${extraParams.map((k) => printable(JSON.stringify(k.slice(0, 64)))).join(', ')}, which the sealer never writes`;
+  for (const key of ['CreationDate', 'ModDate']) {
+    const date = params.get(PDFName.of(key));
+    if (date !== undefined && !(date instanceof PDFString && ATTACH_DATE.test(date.asString()))) return `its /Params /${key} is not a date as the sealer writes one`;
+  }
+  const size = params.get(PDFName.of('Size'));
+  if (!(size instanceof PDFNumber) || (decodedLength !== undefined && size.asNumber() !== decodedLength)) {
+    return 'its /Params /Size is not the length of the file it holds';
+  }
+  return undefined;
+}
+
+/**
+ * Parse the manifest JSON out of its name-tree entry (see embedded-files.ts
+ * for which entry). Throws `ManifestEncodingError` unless the bytes any
+ * reader takes from the attachment are the bytes parsed here, and those are
+ * the text the sealer signed:
+ *
+ *   - the stream dictionary is the one the sealer writes
+ *     (`manifestStreamProblem`), so every viewer decodes the stored bytes
+ *     with one FlateDecode and nothing else;
+ *   - the stored bytes are one complete zlib stream (checksum included) and
+ *     nothing after it: inflaters differ on a bad checksum and on trailing
+ *     bytes, not on a valid stream. Which zlib encoding of the text it is
+ *     does not matter, since every inflater reads the same text from it;
+ *   - the inflated bytes are exactly `JSON.stringify` of the value they
+ *     parse to, in UTF-8, which is how every released sealer wrote the
+ *     manifest it signed. The signature is checked over a canonical
+ *     re-serialisation of the parsed value, which a text with a duplicate
+ *     member name (JSON.parse keeps the last, other readers the first),
+ *     other whitespace or another spelling of a string or number shares.
+ *     `JSON.stringify(JSON.parse(text)) === text` holds for every text
+ *     `JSON.stringify` wrote: parsing keeps member order as written
+ *     (integer-like names first, ascending, as the writer also had them)
+ *     and each number and string has one spelling. The order of members
+ *     is not held to the sealer's: a text with them in another order is
+ *     also one `JSON.stringify` writes, every reader takes the same value
+ *     from it, and it holds no member, value or byte that is not signed.
+ */
 function readManifestAttachment(entry: EmbeddedFileEntry | undefined): Manifest {
   if (!entry?.filespec) throw new Error(`${MANIFEST_ATTACHMENT_NAME} not found in PDF attachments`);
   const ef = entry.filespec.lookup(PDFName.of('EF'));
   if (!(ef instanceof PDFDict)) throw new Error('manifest attachment has no /EF');
   const stream = ef.lookup(PDFName.of('F'));
   if (!(stream instanceof PDFRawStream)) throw new Error('manifest attachment has no embedded file stream');
-  const bytes = stream.contents;
-  // pdf-lib's attach() FlateDecode-compresses the file; accept plain JSON too.
-  let text = Buffer.from(bytes).toString('utf8');
-  if (text.charAt(0) !== '{') {
-    try {
-      text = inflateSync(Buffer.from(bytes), { maxOutputLength: MAX_MANIFEST_BYTES }).toString('utf8');
-    } catch {
-      // give up; JSON.parse below fails
-    }
+  const refuse = (problem: string): never => {
+    throw new ManifestEncodingError(
+      `The ${MANIFEST_ATTACHMENT_NAME} attachment is not stored as the sealer writes it (${problem}); a viewer or another tool could extract something other than the signed manifest from it.`,
+    );
+  };
+  const dictProblem = manifestStreamProblem(stream.dict, undefined);
+  if (dictProblem) refuse(dictProblem);
+  const stored = Buffer.from(stream.contents.buffer, stream.contents.byteOffset, stream.contents.byteLength);
+  let decoded: Buffer;
+  try {
+    const inflated = inflateSync(stored, { maxOutputLength: MAX_MANIFEST_BYTES, info: true }) as unknown as { buffer: Buffer; engine: { bytesWritten: number } };
+    if (inflated.engine.bytesWritten !== stored.length) refuse('bytes follow the end of its compressed data');
+    decoded = inflated.buffer;
+  } catch (err) {
+    if (err instanceof ManifestEncodingError) throw err;
+    return refuse('its data is not one complete zlib stream');
   }
-  const manifest: unknown = JSON.parse(text);
+  const sizeProblem = manifestStreamProblem(stream.dict, decoded.length);
+  if (sizeProblem) refuse(sizeProblem);
+  const manifest: unknown = JSON.parse(decoded.toString('utf8'));
   if (typeof manifest !== 'object' || manifest === null) throw new Error('manifest is not a JSON object');
+  if (!Buffer.from(JSON.stringify(manifest), 'utf8').equals(decoded)) {
+    refuse('its text is not the text the sealer writes for the manifest it holds: a member is repeated, or the whitespace or the spelling of a value differs');
+  }
   return manifest as Manifest;
 }
 
