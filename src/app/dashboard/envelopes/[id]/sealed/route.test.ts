@@ -13,6 +13,8 @@ const state = vi.hoisted(() => ({
   audit: [] as unknown[],
   limited: [] as Array<[string, string]>,
   auditError: null as Error | null,
+  /** A rate-limit action to refuse. */
+  refuse: '',
 }));
 vi.mock('@/lib/prisma', () => ({ prisma: { envelope: { findFirst: async () => state.env } } }));
 vi.mock('@/lib/env', () => ({ getEnv: () => ({ SEALED_DIR: sealedDir, UPLOADS_DIR: sealedDir }) }));
@@ -23,23 +25,40 @@ vi.mock('@/lib/request-origin', () => ({ redirectTo: () => new Response(null, { 
 vi.mock('@/lib/ratelimit', () => ({
   checkRateLimit: async (key: string, action: string) => {
     state.limited.push([key, action]);
-    return { allowed: true, count: 1, limit: 0, retryAfterSeconds: 60 };
+    return { allowed: action !== state.refuse, count: 1, limit: 0, retryAfterSeconds: 60 };
   },
 }));
 /** Work the audit record does before it returns (a wait on the chain's lock, say), run inside the mock. */
 const slowAudit = vi.hoisted(() => ({ run: null as null | (() => Promise<void>) }));
-/** The event types the audit chain knows; a test adds the not-served type to see it recorded. */
-const eventTypes = vi.hoisted(() => ({ list: ['envelope.downloaded'] as string[] }));
-vi.mock('@/lib/audit/envelope', () => ({
-  get ENVELOPE_EVENT_TYPES() {
-    return eventTypes.list;
-  },
-  recordEnvelopeEvent: async (e: unknown) => {
+/**
+ * The chain, as far as these routes use it. `thin`: leave a repeat out, as the
+ * chain's policy does within its window (the same type, user and artifact).
+ */
+const chain = vi.hoisted(() => ({ thin: false, seen: new Set<string>() }));
+vi.mock('@/lib/audit/envelope', () => {
+  const record = async (e: { type: string; actorUserId?: string; data?: Record<string, unknown> }) => {
     if (slowAudit.run) await slowAudit.run();
     if (state.auditError) throw state.auditError;
+    const { reason: _reason, ...artifact } = e.data ?? {};
+    const key = `${e.type}|${e.actorUserId}|${JSON.stringify(artifact)}`;
+    if (chain.thin && chain.seen.has(key)) return false;
+    chain.seen.add(key);
     state.audit.push(e);
-  },
-}));
+    return true;
+  };
+  return {
+    commitWithEnvelopeEvents: async (
+      envelopeId: string,
+      fn: (tx: null, rec: (e: Parameters<typeof record>[0]) => Promise<void>) => Promise<unknown>,
+      options?: { collect?: unknown[] },
+    ) =>
+      fn(null, async (e) => {
+        if (await record(e)) options?.collect?.push({ type: e.type, envelopeId, orgId: 'orgr' });
+      }),
+    publishEnvelopeEvents: async () => undefined,
+    recordEnvelopeEvent: async (e: Parameters<typeof record>[0]) => void (await record(e)),
+  };
+});
 vi.mock('@/lib/logger', () => ({ childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) }));
 
 const { GET, HEAD } = await import('./route');
@@ -52,9 +71,12 @@ const params = { params: Promise.resolve({ id: 'e1' }) };
 const request = (method = 'GET') => new NextRequest('http://localhost/dashboard/envelopes/e1/sealed', { method });
 
 beforeEach(() => {
+  chain.thin = false;
+  chain.seen.clear();
   state.env = { id: 'e1', orgId: 'orgr', createdById: 'u1', title: 'Lease 2026', sealed: { documentFile: { storagePath: 'e1.pdf' } } };
   state.audit.length = 0;
   state.limited.length = 0;
+  state.refuse = '';
   state.auditError = null;
 });
 afterEach(() => expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 }));
@@ -67,7 +89,11 @@ describe('GET /dashboard/envelopes/[id]/sealed', () => {
     expect(res.headers.get('content-length')).toBe(String(sealed.byteLength));
     expect(res.headers.get('content-disposition')).toBe('attachment; filename="Lease_2026.signed.pdf"');
     expect(Buffer.from(await res.arrayBuffer()).equals(sealed)).toBe(true);
-    expect(state.limited).toEqual([['doc:user:u1', 'document_read']]);
+    // It appends to the envelope's chain, so the per-user-and-envelope limit first, then the read's own.
+    expect(state.limited).toEqual([
+      ['u1:e1', 'envelope_event'],
+      ['doc:user:u1', 'document_read'],
+    ]);
     expect(state.audit).toEqual([expect.objectContaining({ envelopeId: 'e1', type: 'envelope.downloaded' })]);
   });
 
@@ -138,6 +164,54 @@ describe('GET /dashboard/envelopes/[id]/sealed', () => {
     expect(res.status).toBe(410);
     expect(await res.text()).toBe('This file is no longer available.');
     expect(state.audit).toEqual([]);
-    expect(state.limited).toHaveLength(1);
+  });
+
+  it('is held to the per-user-and-envelope limit on requests that append to the chain', async () => {
+    state.refuse = 'envelope_event';
+    const res = await GET(request(), params);
+    expect(res.status).toBe(429);
+    expect(state.audit).toEqual([]);
+    expect(state.limited).toEqual([['u1:e1', 'envelope_event']]);
+  });
+
+  it('a download recorded and then refused as busy is followed by one event that names the sealed file, and thins like it', async () => {
+    chain.thin = true;
+    process.env.DOCUMENT_READ_CONCURRENCY = '1';
+    process.env.DOCUMENT_READ_QUEUE_MS = '20';
+    try {
+      // Another user holds the only slot; this user's first download is recorded and then refused.
+      const { admitDocumentRead } = await import('@/lib/documents/read-gate');
+      const held = await admitDocumentRead('user:other');
+      for (let i = 0; i < 20; i++) expect((await GET(request(), params)).status).toBe(503);
+      held.release();
+      expect(state.audit.map((e) => [(e as { type: string }).type, (e as { data?: unknown }).data])).toEqual([
+        ['envelope.downloaded', undefined],
+        // The sealed download carries no data; its follow-up names the artifact, so that the chain's
+        // policy finds the earlier one (with only a reason, each was a "first" and none was thinned).
+        ['envelope.download_not_served', { artifact: 'sealed', reason: 'busy' }],
+      ]);
+    } finally {
+      delete process.env.DOCUMENT_READ_CONCURRENCY;
+      delete process.env.DOCUMENT_READ_QUEUE_MS;
+    }
+  });
+
+  it('a download the client drops appends nothing but the download', async () => {
+    const { admitDocumentRead } = await import('@/lib/documents/read-gate');
+    process.env.DOCUMENT_READ_CONCURRENCY = '1';
+    try {
+      const held = await admitDocumentRead('user:other');
+      for (let i = 0; i < 10; i++) {
+        const gone = new AbortController();
+        const pending = GET(new NextRequest('http://localhost/dashboard/envelopes/e1/sealed', { signal: gone.signal }), params);
+        await new Promise((r) => setTimeout(r, 1));
+        gone.abort();
+        await pending;
+      }
+      held.release();
+      expect(state.audit.map((e) => (e as { type: string }).type).filter((t) => t !== 'envelope.downloaded')).toEqual([]);
+    } finally {
+      delete process.env.DOCUMENT_READ_CONCURRENCY;
+    }
   });
 });

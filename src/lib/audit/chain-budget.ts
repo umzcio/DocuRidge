@@ -556,11 +556,16 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     bound: 'first per user and artifact always (refused, not served, if it cannot be recorded); repeats one per hour, widening to one per day',
   },
   'envelope.download_not_served': {
-    // The follow-up to a recorded download that was then not served (the
-    // read gate was busy, or the file went between the check and the read):
-    // the record of a download that did not happen is corrected, not left.
+    // The follow-up to a recorded download that this server then failed to
+    // serve (the read gate was busy, or the file went between the check and
+    // the read). The caller (documents/serve.ts) appends it only when that
+    // request's own `envelope.downloaded` was appended, and never for a
+    // request the client aborted, so there is at most one per recorded
+    // download; and it carries the download's artifact (`artifact: 'sealed'`
+    // for the sealed file, whose download has no data), so this key finds
+    // the user's earlier ones and thins them by the same windows.
     kind: 'thinned', key: downloadKey, baseMs: HOUR, maxMs: DAY, actor: 'user', unrecordable: 'skip',
-    bound: 'no more often than envelope.downloaded for the same user and artifact',
+    bound: 'at most one per recorded envelope.downloaded, and thinned like it: first per user and artifact, repeats one per hour, widening to one per day',
   },
   'envelope.verified': {
     kind: 'thinned', key: userKey, baseMs: HOUR, maxMs: DAY, actor: 'user', unrecordable: 'refuse',

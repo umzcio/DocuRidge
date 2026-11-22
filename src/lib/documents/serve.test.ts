@@ -217,3 +217,25 @@ describe('responses', () => {
     expect(documentRefusalResponse({ ok: false, status: 409 }).headers.get('retry-after')).toBeNull();
   });
 });
+
+describe("the audit policy's key for a download that was not served", () => {
+  it('names the artifact for every route, so earlier ones are found and repeats are thinned', async () => {
+    const { EVENT_POLICY } = await import('../audit/chain-budget');
+    const policy = EVENT_POLICY['envelope.download_not_served'];
+    if (policy.kind !== 'thinned') throw new Error('not thinned');
+    const key = (data?: Record<string, unknown>) =>
+      JSON.stringify(policy.key({ envelopeId: 'e1', type: 'envelope.download_not_served', actorUserId: 'u1', data }));
+    // As documents/serve.ts writes them: the sealed file, an item's upload, an item's canonical copy.
+    const sealed = key({ artifact: 'sealed', reason: 'busy' });
+    expect(sealed).toContain('"artifact"');
+    expect(sealed).toBe(key({ artifact: 'sealed', reason: 'gone' }));
+    expect(key({ itemId: 'i1', variant: 'original', reason: 'busy' })).toBe(key({ itemId: 'i1', variant: 'original', reason: 'error' }));
+    expect(key({ itemId: 'i1', variant: 'original', reason: 'busy' })).not.toBe(key({ itemId: 'i1', variant: 'canonical', reason: 'busy' }));
+    expect(key({ itemId: 'i1', variant: 'original', reason: 'busy' })).not.toBe(sealed);
+    // With only a reason (what the sealed route once sent) the key asked for events with no
+    // data at all, which a not-served event never is: every one was a "first".
+    expect(key({ reason: 'busy' })).not.toBe(sealed);
+    expect(policy).toMatchObject({ unrecordable: 'skip', actor: 'user' });
+  });
+});
+

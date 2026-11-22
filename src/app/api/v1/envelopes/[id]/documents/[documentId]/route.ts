@@ -6,18 +6,20 @@ import { authorize, AuthorizationError } from '@/lib/authz/can';
 import {
   canonicalRefusal,
   documentRefusalMessage,
-  notServedReason,
-  recordDownloadNotServed,
+  recordDownload,
+  serveRecorded,
   storedPdfRefusal,
+  type CanonicalServe,
   type DocumentRefusal,
+  type StoredServe,
   downloadNotRecordedStatus,
   isHeadRequest,
   serveCanonicalDocument,
   serveStoredPdf,
   storedPdfHeadResponse,
   storedPdfResponse,
+  type RecordedDownload,
 } from '@/lib/documents/serve';
-import { recordEnvelopeEvent } from '@/lib/audit/envelope';
 import { getClientIp } from '@/lib/util';
 import { childLogger } from '@/lib/logger';
 
@@ -126,22 +128,21 @@ async function respond(req: NextRequest, { params }: RouteContext, head: boolean
   // record waits on the chain (its lock, or a seal's fence). A download that
   // cannot be recorded is not served; one recorded whose file then cannot be
   // served (409, 503) stays recorded, as one cut off partway does.
+  let recorded: RecordedDownload;
   try {
-    await recordEnvelopeEvent({ ...download, type: 'envelope.downloaded' });
+    recorded = await recordDownload(download);
   } catch (err) {
     const refused = downloadNotRecordedStatus(err);
     if (refused) return NextResponse.json({ error: refused.message }, { status: refused.status });
     throw err;
   }
-  const served =
+  // Recorded; if this server then cannot serve it (not: the client dropped it), the chain is told.
+  const served = await serveRecorded<StoredServe | CanonicalServe>(recorded, () =>
     variant === 'original'
-      ? await serveStoredPdf('upload', item.documentFile.storagePath, reader)
-      : await serveCanonicalDocument(item.documentFileId, reader);
-  if (!served.ok) {
-    // Recorded, and then not served: the chain is told what became of it.
-    await recordDownloadNotServed(download, notServedReason(served));
-    return refusal(served);
-  }
+      ? serveStoredPdf('upload', item.documentFile.storagePath, reader)
+      : serveCanonicalDocument(item.documentFileId, reader),
+  );
+  if (!served.ok) return refusal(served);
   childLogger({ route: 'api-document-download' }).info(
     { envelopeId: env.id, documentId: item.id, userId: ctx.userId },
     'document downloaded via API',

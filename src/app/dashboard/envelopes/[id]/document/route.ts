@@ -4,8 +4,8 @@ import { getEnvelopeForOwner } from '@/lib/envelopes/service';
 import {
   documentReadLimit,
   documentRefusalResponse,
-  notServedReason,
-  recordDownloadNotServed,
+  recordDownload,
+  serveRecorded,
   downloadNotRecordedStatus,
   isHeadRequest,
   serveCanonicalDocument,
@@ -13,9 +13,9 @@ import {
   storedPdfRefusal,
   storedPdfHeadResponse,
   storedPdfResponse,
+  type RecordedDownload,
 } from '@/lib/documents/serve';
 import { prisma } from '@/lib/prisma';
-import { recordEnvelopeEvent } from '@/lib/audit/envelope';
 import { getClientIp } from '@/lib/util';
 import { checkRateLimit } from '@/lib/ratelimit';
 
@@ -117,18 +117,18 @@ async function respond(
     ipAddress: getClientIp(req.headers),
     userAgent: req.headers.get('user-agent') ?? 'unknown',
   };
+  let recorded: RecordedDownload;
   try {
-    await recordEnvelopeEvent({ ...download, type: 'envelope.downloaded' });
+    recorded = await recordDownload(download);
   } catch (err) {
     const refused = downloadNotRecordedStatus(err);
     if (refused) return new Response(refused.message, { status: refused.status });
     throw err;
   }
-  const served = await serveStoredPdf('upload', item.documentFile.storagePath, { ...reader, limited: true });
-  if (!served.ok) {
-    // Recorded, and then not served: the chain is told what became of it.
-    await recordDownloadNotServed(download, notServedReason(served));
-    return documentRefusalResponse(served);
-  }
+  // Recorded; if this server then cannot serve it (not: the client dropped it), the chain is told.
+  const served = await serveRecorded(recorded, () =>
+    serveStoredPdf('upload', item.documentFile.storagePath, { ...reader, limited: true }),
+  );
+  if (!served.ok) return documentRefusalResponse(served);
   return storedPdfResponse(served.body, headers);
 }

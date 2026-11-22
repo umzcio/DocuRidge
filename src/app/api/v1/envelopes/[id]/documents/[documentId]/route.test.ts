@@ -14,7 +14,7 @@ import {
 /** The API download: canonical by default, the original only with ?original=1; both audited. */
 
 const uploadsDir = mkdtempSync(join(tmpdir(), 'docuridge-api-doc-route-'));
-const state = vi.hoisted(() => ({ rows: new Map<string, Row>(), env: null as Record<string, unknown> | null, audit: [] as unknown[] }));
+const state = vi.hoisted(() => ({ rows: new Map<string, Row>(), env: null as Record<string, unknown> | null, audit: [] as unknown[], actor: 'u1' }));
 vi.mock('@/lib/prisma', async () => {
   const { fakeDocumentFileTable } = await import('@/lib/documents/__fixtures__/stored-documents');
   return {
@@ -29,7 +29,7 @@ vi.mock('@/lib/api/guard', () => ({
   guardApiRequest: async () => ({ ok: true, auth: { token: { id: 'tok1', orgId: 'orgr', userId: 'u1' } } }),
   notFoundJson: (m: string) => NextResponse.json({ error: m }, { status: 404 }),
 }));
-vi.mock('@/lib/api/auth', () => ({ resolveApiActor: async () => ({ userId: 'u1', orgId: 'orgr', role: 'OWNER' }) }));
+vi.mock('@/lib/api/auth', () => ({ resolveApiActor: async () => ({ userId: state.actor, orgId: 'orgr', role: 'OWNER' }) }));
 vi.mock('@/lib/authz/can', () => ({
   authorize: () => undefined,
   AuthorizationError: class extends Error {},
@@ -38,18 +38,35 @@ vi.mock('@/lib/authz/can', () => ({
 const auditFailure = vi.hoisted(() => ({ error: null as Error | null }));
 /** Work the audit record does before it returns (a wait on the chain's lock, say), run inside the mock. */
 const slowAudit = vi.hoisted(() => ({ run: null as null | (() => Promise<void>) }));
-/** The event types the audit chain knows; a test adds the not-served type to see it recorded. */
-const eventTypes = vi.hoisted(() => ({ list: ['envelope.downloaded'] as string[] }));
-vi.mock('@/lib/audit/envelope', () => ({
-  get ENVELOPE_EVENT_TYPES() {
-    return eventTypes.list;
-  },
-  recordEnvelopeEvent: async (e: unknown) => {
+/**
+ * The chain, as far as these routes use it. `thin`: leave a repeat out, as the
+ * chain's policy does within its window (the same type, user and artifact).
+ */
+const chain = vi.hoisted(() => ({ thin: false, seen: new Set<string>() }));
+vi.mock('@/lib/audit/envelope', () => {
+  const record = async (e: { type: string; actorUserId?: string; data?: Record<string, unknown> }) => {
     if (slowAudit.run) await slowAudit.run();
     if (auditFailure.error) throw auditFailure.error;
+    const { reason: _reason, ...artifact } = e.data ?? {};
+    const key = `${e.type}|${e.actorUserId}|${JSON.stringify(artifact)}`;
+    if (chain.thin && chain.seen.has(key)) return false;
+    chain.seen.add(key);
     state.audit.push(e);
-  },
-}));
+    return true;
+  };
+  return {
+    commitWithEnvelopeEvents: async (
+      envelopeId: string,
+      fn: (tx: null, rec: (e: Parameters<typeof record>[0]) => Promise<void>) => Promise<unknown>,
+      options?: { collect?: unknown[] },
+    ) =>
+      fn(null, async (e) => {
+        if (await record(e)) options?.collect?.push({ type: e.type, envelopeId, orgId: 'orgr' });
+      }),
+    publishEnvelopeEvents: async () => undefined,
+    recordEnvelopeEvent: async (e: Parameters<typeof record>[0]) => void (await record(e)),
+  };
+});
 vi.mock('@/lib/pdf-worker/runner', async (orig) => {
   const actual = await orig<typeof import('@/lib/pdf-worker/runner')>();
   return { ...actual, runPdfJob: vi.fn(actual.runPdfJob) };
@@ -75,6 +92,9 @@ function envelopeOf(id: string) {
 }
 
 beforeEach(() => {
+  chain.thin = false;
+  chain.seen.clear();
+  state.actor = 'u1';
   state.rows.clear();
   state.audit.length = 0;
   auditFailure.error = null;
@@ -148,9 +168,13 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
       expect(res.headers.get('retry-after')).toBe('30');
       expect(await res.json()).toEqual({ error: UNAVAILABLE });
       // The download is recorded before a slot is asked for (so that no slot waits on the audit
-      // chain), so the refused attempt is on record too. Until the audit policy has an event for
-      // "recorded, then not served", what became of it is in the application log.
-      expect(state.audit).toHaveLength(2);
+      // chain), so the refused attempt is on record, followed by what became of it.
+      expect(state.audit.map((e) => (e as { type: string }).type)).toEqual([
+        'envelope.downloaded',
+        'envelope.downloaded',
+        'envelope.download_not_served',
+      ]);
+      expect((state.audit[2] as { data: unknown }).data).toMatchObject({ itemId: 'item1', reason: 'busy' });
 
       // The first download's stream holds the slot until it has been read.
       expect(held.headers.get('content-length')).toBe(String((await held.arrayBuffer()).byteLength));
@@ -228,25 +252,54 @@ describe('GET /api/v1/envelopes/[id]/documents/[documentId]', () => {
     },
   );
 
-  it('once the audit chain knows the event, a download recorded and then refused as busy is followed by what became of it', async () => {
-    eventTypes.list = ['envelope.downloaded', 'envelope.download_not_served'];
-    try {
+  describe('a download recorded and then not served', () => {
+    const types = () => state.audit.map((e) => (e as { type: string }).type);
+    const fillGate = async () => {
       process.env.DOCUMENT_READ_CONCURRENCY = '1';
-      process.env.DOCUMENT_READ_QUEUE_MS = '30';
+      process.env.DOCUMENT_READ_QUEUE_MS = '20';
       seedLegacyDocument(state.rows, uploadsDir, 'dfn', await generatedTextFormPdf({ text: 'Busy' }));
       state.env = envelopeOf('dfn');
       const held = await get('?original=1');
-      const res = await get('?original=1');
-      expect(res.status).toBe(503);
-      expect(state.audit.map((e) => [(e as { type: string }).type, (e as { data: unknown }).data])).toEqual([
-        ['envelope.downloaded', { itemId: 'item1', variant: 'original' }],
-        ['envelope.downloaded', { itemId: 'item1', variant: 'original' }],
-        ['envelope.download_not_served', { itemId: 'item1', variant: 'original', reason: 'busy' }],
-      ]);
+      expect(held.status).toBe(200);
+      return held;
+    };
+
+    it('is not followed by anything when the client dropped the request: that is not a failure to serve', async () => {
+      const held = await fillGate();
+      // Start a download and abort it, over and over: each used to append "not served (busy)".
+      for (let i = 0; i < 20; i++) {
+        const gone = new AbortController();
+        const pending = GET(
+          new NextRequest('http://localhost/api/v1/envelopes/e1/documents/item1?original=1', { signal: gone.signal }),
+          { params: Promise.resolve({ id: 'e1', documentId: 'item1' }) },
+        );
+        await new Promise((r) => setTimeout(r, 1));
+        gone.abort();
+        await pending;
+      }
+      expect(types().filter((t) => t === 'envelope.download_not_served')).toEqual([]);
       await held.arrayBuffer();
-    } finally {
-      eventTypes.list = ['envelope.downloaded'];
-    }
+    });
+
+    it('is followed by one event when the server was busy, and only if this download was itself recorded', async () => {
+      // The chain leaves a repeat out within its window, as it does for downloads.
+      chain.thin = true;
+      const held = await fillGate();
+      for (let i = 0; i < 20; i++) expect((await get('?original=1')).status).toBe(503);
+      // One download on record (the repeats were left out), so nothing to correct: no follow-up at all.
+      expect(types()).toEqual(['envelope.downloaded']);
+      await held.arrayBuffer();
+
+      // Another user's first download is recorded, then refused as busy: one follow-up, however often it repeats.
+      const held2 = await get('?original=1');
+      state.actor = 'u2';
+      for (let i = 0; i < 20; i++) expect((await get('?original=1')).status).toBe(503);
+      expect(state.audit.slice(1).map((e) => [(e as { type: string }).type, (e as { actorUserId: string }).actorUserId, (e as { data: unknown }).data])).toEqual([
+        ['envelope.downloaded', 'u2', { itemId: 'item1', variant: 'original' }],
+        ['envelope.download_not_served', 'u2', { itemId: 'item1', variant: 'original', reason: 'busy' }],
+      ]);
+      await held2.arrayBuffer();
+    });
   });
 
   it('answers 410, recording nothing, for an upload whose file is gone (it was a 500)', async () => {

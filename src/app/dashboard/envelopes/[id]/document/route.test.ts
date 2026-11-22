@@ -57,19 +57,36 @@ vi.mock('@/lib/auth/session', () => ({
 vi.mock('@/lib/envelopes/service', () => ({ getEnvelopeForOwner: async () => state.env }));
 /** Work the audit record does before it returns (a wait on the chain's lock, say), run inside the mock. */
 const slowAudit = vi.hoisted(() => ({ run: null as null | (() => Promise<void>) }));
-/** The event types the audit chain knows; a test adds the not-served type to see it recorded. */
-const eventTypes = vi.hoisted(() => ({ list: ['envelope.downloaded'] as string[] }));
-vi.mock('@/lib/audit/envelope', () => ({
-  get ENVELOPE_EVENT_TYPES() {
-    return eventTypes.list;
-  },
-  recordEnvelopeEvent: async (e: unknown) => {
+/**
+ * The chain, as far as these routes use it. `thin`: leave a repeat out, as the
+ * chain's policy does within its window (the same type, user and artifact).
+ */
+const chain = vi.hoisted(() => ({ thin: false, seen: new Set<string>() }));
+vi.mock('@/lib/audit/envelope', () => {
+  const record = async (e: { type: string; actorUserId?: string; data?: Record<string, unknown> }) => {
     if (slowAudit.run) await slowAudit.run();
     if (state.auditError) throw state.auditError;
     if (state.auditFails) throw new Error('audit chain unavailable');
+    const { reason: _reason, ...artifact } = e.data ?? {};
+    const key = `${e.type}|${e.actorUserId}|${JSON.stringify(artifact)}`;
+    if (chain.thin && chain.seen.has(key)) return false;
+    chain.seen.add(key);
     state.audit.push(e);
-  },
-}));
+    return true;
+  };
+  return {
+    commitWithEnvelopeEvents: async (
+      envelopeId: string,
+      fn: (tx: null, rec: (e: Parameters<typeof record>[0]) => Promise<void>) => Promise<unknown>,
+      options?: { collect?: unknown[] },
+    ) =>
+      fn(null, async (e) => {
+        if (await record(e)) options?.collect?.push({ type: e.type, envelopeId, orgId: 'orgr' });
+      }),
+    publishEnvelopeEvents: async () => undefined,
+    recordEnvelopeEvent: async (e: Parameters<typeof record>[0]) => void (await record(e)),
+  };
+});
 
 const { GET, HEAD } = await import('./route');
 const { documentReadsInFlight } = await import('@/lib/documents/read-gate');
@@ -83,6 +100,8 @@ const get = (query = '') =>
 const body = async (res: Response) => Buffer.from(await res.arrayBuffer());
 
 beforeEach(() => {
+  chain.thin = false;
+  chain.seen.clear();
   state.rows.clear();
   state.sealed = null;
   state.env = null;

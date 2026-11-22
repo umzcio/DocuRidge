@@ -23,9 +23,10 @@ import { checkRateLimit } from '../ratelimit';
 import { stat } from 'node:fs/promises';
 import { chainRefusalMessage } from '../audit/chain-budget';
 import {
-  ENVELOPE_EVENT_TYPES,
+  commitWithEnvelopeEvents,
+  publishEnvelopeEvents,
   recordEnvelopeEvent,
-  type EnvelopeEventType,
+  type AppendedEnvelopeEvent,
   type RecordEnvelopeEventArgs,
 } from '../audit/envelope';
 import {
@@ -74,6 +75,11 @@ export interface DocumentRefusal {
   status: 409 | 410 | 429 | 503;
   /** For Retry-After on a 429 or 503. */
   retryAfterSeconds?: number;
+  /**
+   * The request was aborted (the client went away): nothing failed on the
+   * server, nobody reads the answer, and nothing about it is recorded.
+   */
+  aborted?: true;
 }
 
 export type StoredServe = { ok: true; body: StoredPdfBody } | DocumentRefusal;
@@ -125,7 +131,7 @@ async function admitted<T extends { body: StoredPdfBody }>(
     if (over) return over;
   }
   // Nobody is listening for the answer to an aborted request; it is given one all the same.
-  const aborted: DocumentRefusal = { ok: false, status: 503, retryAfterSeconds: CANONICAL_RETRY_AFTER_SECONDS };
+  const aborted: DocumentRefusal = { ok: false, status: 503, retryAfterSeconds: CANONICAL_RETRY_AFTER_SECONDS, aborted: true };
   let slot: DocumentReadSlot;
   try {
     // With the signal: an aborted request leaves the wait list at once, and
@@ -258,33 +264,64 @@ export async function storedPdfRefusal(kind: 'sealed' | 'upload', relativePath: 
   return { ok: false, status: 410 };
 }
 
-/** The event type that corrects a recorded download that was then not served, once the audit policy has it. */
-const NOT_SERVED_EVENT = 'envelope.download_not_served';
+/** A download as it was recorded, and whether the chain took it (a repeat within its window is left out). */
+export interface RecordedDownload {
+  download: Omit<RecordEnvelopeEventArgs, 'type'>;
+  appended: boolean;
+}
 
 /**
- * A download was recorded (`envelope.downloaded`, before its read slot was
- * taken, so that nothing is served unrecorded) and then could not be served:
- * the read gate was busy, or the file went missing or failed its check in
- * between. The chain is append-only, so the record stands; this adds what
- * became of it, so that it is not a record of something that did not happen.
- *
- * It appends `envelope.download_not_served`, carrying the download's own
- * `data` and the reason, when the audit chain knows that type (it needs an
- * entry in audit/chain-budget.ts's EVENT_POLICY, which decides how often it
- * may be recorded); until then, and whenever the append fails, the outcome
- * is in the application log. Never throws: the response is already decided.
+ * Record `envelope.downloaded` before the file is served (so that nothing is
+ * served unrecorded), and say whether this request's event was appended.
+ * Throws what the chain throws when it cannot record a first download.
  */
-export async function recordDownloadNotServed(
-  download: Omit<RecordEnvelopeEventArgs, 'type'>,
-  reason: 'busy' | 'unavailable' | 'gone' | 'error',
-): Promise<void> {
-  log.warn({ envelopeId: download.envelopeId, userId: download.actorUserId ?? null, reason }, 'a recorded download was not served');
-  if (!(ENVELOPE_EVENT_TYPES as readonly string[]).includes(NOT_SERVED_EVENT)) return;
+export async function recordDownload(download: Omit<RecordEnvelopeEventArgs, 'type'>): Promise<RecordedDownload> {
+  const appended: AppendedEnvelopeEvent[] = [];
+  await commitWithEnvelopeEvents(
+    download.envelopeId,
+    (_tx, record) => record({ ...download, type: 'envelope.downloaded' }),
+    { collect: appended },
+  );
+  await publishEnvelopeEvents(appended);
+  return { download, appended: appended.length > 0 };
+}
+
+/**
+ * A download was recorded and the server then failed to serve it: the read
+ * gate was busy, or the file went missing or failed its check in between.
+ * The chain is append-only, so the record stands; this adds
+ * `envelope.download_not_served` with the reason, so that it is not left as
+ * a record of something that did not happen.
+ *
+ * It is a correction of this server's own record, and only that:
+ *   - nothing is appended unless this request's download event was itself
+ *     appended. A repeat the chain left out has no record to correct, so
+ *     these can never outnumber the downloads they follow;
+ *   - nothing is appended for a request the client aborted. That is the
+ *     client's act, not a failure to serve, and recording it would let
+ *     anyone write "downloaded, then not served" into an envelope's chain
+ *     at will by starting downloads and dropping them;
+ *   - it carries the download's own artifact (the item and variant, or
+ *     `artifact: 'sealed'` for the sealed file, whose download carries no
+ *     data), so the chain's policy can thin repeats per user and artifact
+ *     as it thins the downloads themselves.
+ * The application log has a line either way. Never throws: the response is
+ * already decided.
+ */
+export async function recordDownloadNotServed(recorded: RecordedDownload, refusal: DocumentRefusal | 'error'): Promise<void> {
+  if (refusal !== 'error' && refusal.aborted) return;
+  const { download } = recorded;
+  const reason = refusal === 'error' ? 'error' : notServedReason(refusal);
+  log.warn(
+    { envelopeId: download.envelopeId, userId: download.actorUserId ?? null, reason, recorded: recorded.appended },
+    'a download was not served',
+  );
+  if (!recorded.appended) return;
   try {
     await recordEnvelopeEvent({
       ...download,
-      type: NOT_SERVED_EVENT as EnvelopeEventType,
-      data: { ...(download.data ?? {}), reason },
+      type: 'envelope.download_not_served',
+      data: { ...(download.data ?? { artifact: 'sealed' }), reason },
     });
   } catch (err) {
     log.error(
@@ -294,8 +331,28 @@ export async function recordDownloadNotServed(
   }
 }
 
+/**
+ * Serve a download that has been recorded: `serve`'s answer, with the
+ * chain told (`recordDownloadNotServed`) when the server could not serve it
+ * after all, whether by a refusal or by a thrown error (which propagates).
+ */
+export async function serveRecorded<T extends { ok: true } | DocumentRefusal>(
+  recorded: RecordedDownload,
+  serve: () => Promise<T>,
+): Promise<T> {
+  let served: T;
+  try {
+    served = await serve();
+  } catch (err) {
+    await recordDownloadNotServed(recorded, 'error');
+    throw err;
+  }
+  if (!served.ok) await recordDownloadNotServed(recorded, served);
+  return served;
+}
+
 /** The reason to record for a refusal that came after the download was recorded. */
-export function notServedReason(refusal: DocumentRefusal): 'busy' | 'unavailable' | 'gone' {
+function notServedReason(refusal: DocumentRefusal): 'busy' | 'unavailable' | 'gone' {
   return refusal.status === 410 ? 'gone' : refusal.status === 409 ? 'unavailable' : 'busy';
 }
 

@@ -1,3 +1,4 @@
+import { checkRateLimit } from '@/lib/ratelimit';
 import { NextRequest, NextResponse } from 'next/server';
 import { redirectTo } from '@/lib/request-origin';
 import { getSession } from '@/lib/auth/session';
@@ -6,16 +7,16 @@ import { authorize } from '@/lib/authz/can';
 import {
   documentReadLimit,
   documentRefusalResponse,
-  notServedReason,
-  recordDownloadNotServed,
+  recordDownload,
+  serveRecorded,
   downloadNotRecordedStatus,
   isHeadRequest,
   serveStoredPdf,
   storedPdfRefusal,
   storedPdfHeadResponse,
   storedPdfResponse,
+  type RecordedDownload,
 } from '@/lib/documents/serve';
-import { recordEnvelopeEvent } from '@/lib/audit/envelope';
 import { childLogger } from '@/lib/logger';
 import { getClientIp } from '@/lib/util';
 
@@ -66,6 +67,15 @@ async function respond(
   // be recorded is not served; one recorded whose file then cannot be opened
   // stays recorded, as one cut off partway does.
   const reader = { key: `user:${ctx.userId}`, signal: req.signal };
+  // This download appends to the envelope's chain, like the upload download
+  // and the audit export: the same per-user-and-envelope limit, first.
+  const events = await checkRateLimit(`${ctx.userId}:${env.id}`, 'envelope_event');
+  if (!events.allowed) {
+    return new NextResponse('Too many requests', {
+      status: 429,
+      headers: { 'retry-after': String(events.retryAfterSeconds) },
+    });
+  }
   const over = await documentReadLimit(reader);
   if (over) return documentRefusalResponse(over);
   // A file that is gone is refused before anything is recorded.
@@ -77,19 +87,18 @@ async function respond(
     ipAddress: getClientIp(req.headers),
     userAgent: req.headers.get('user-agent') ?? 'unknown',
   };
+  let recorded: RecordedDownload;
   try {
-    await recordEnvelopeEvent({ ...download, type: 'envelope.downloaded' });
+    recorded = await recordDownload(download);
   } catch (err) {
     const refused = downloadNotRecordedStatus(err);
     if (refused) return new Response(refused.message, { status: refused.status });
     throw err;
   }
-  const served = await serveStoredPdf('sealed', env.sealed.documentFile.storagePath, { ...reader, limited: true });
-  if (!served.ok) {
-    // Recorded, and then not served: the chain is told what became of it.
-    await recordDownloadNotServed(download, notServedReason(served));
-    return documentRefusalResponse(served);
-  }
+  // Recorded; if this server then cannot serve it (not: the client dropped it), the chain is told.
+  const sealedPath = env.sealed.documentFile.storagePath;
+  const served = await serveRecorded(recorded, () => serveStoredPdf('sealed', sealedPath, { ...reader, limited: true }));
+  if (!served.ok) return documentRefusalResponse(served);
   childLogger({ route: 'envelope-sealed-download' }).info(
     { envelopeId: env.id, userId: ctx.userId },
     'sealed PDF downloaded',
