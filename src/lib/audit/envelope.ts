@@ -680,17 +680,19 @@ export class ChainVerifyAbortedError extends Error {
 }
 
 /**
- * An envelope's events from `seq` 1 through `throughSeq`, in order, a page
- * (CHAIN_PAGE_EVENTS) at a time: each page is one indexed range read, and
- * the caller holds one page. The chain is append-only, so bounding the read
- * by a `seq` read beforehand gives the chain as it was at that moment.
+ * An envelope's events after `afterSeq` (from `seq` 1 by default) through
+ * `throughSeq`, in order, a page (CHAIN_PAGE_EVENTS) at a time: each page is
+ * one indexed range read, and the caller holds one page. The chain is
+ * append-only, so bounding the read by a `seq` read beforehand gives the
+ * chain as it was at that moment.
  */
 export async function* auditEventPages(
   envelopeId: string,
   throughSeq: number,
   pageSize: number = CHAIN_PAGE_EVENTS,
+  afterSeq = 0,
 ): AsyncGenerator<StoredAuditEvent[]> {
-  for (let after = 0; after < throughSeq; ) {
+  for (let after = afterSeq; after < throughSeq; ) {
     const page = await prisma.auditEvent.findMany({
       where: { envelopeId, seq: { gt: after, lte: throughSeq } },
       orderBy: { seq: 'asc' },
@@ -723,6 +725,24 @@ export interface VerifiedChain {
 }
 
 /**
+ * Where a verification stopped at its `maxEvents` (`verifyEnvelopeChainSlice`)
+ * goes on from: the chain as it was when the verification began (its length
+ * and head, which later appends do not change), the last `seq` covered and
+ * the hash the next event must follow. Plain data, handed back as it is.
+ */
+export interface ChainVerifyResume {
+  length: number;
+  head: { seq: number; eventHash: string };
+  afterSeq: number;
+  prevHash: string;
+  /** Events checked so far. */
+  verified: number;
+}
+
+/** One slice of a verification: the verdict, or where the next slice goes on from. */
+export type ChainVerifyStep = { done: true; chain: VerifiedChain } | { done: false; resume: ChainVerifyResume };
+
+/**
  * Verify the chain end-to-end for a single envelope: every event's
  * eventHash matches its body and prevHash (and, for an event recorded since
  * body version 2, its stored time), the chain is unbroken by
@@ -749,34 +769,64 @@ export async function verifyEnvelopeChainPaged(
   envelopeId: string,
   options: { signal?: AbortSignal; pageSize?: number } = {},
 ): Promise<VerifiedChain> {
+  let step = await verifyEnvelopeChainSlice(envelopeId, options);
+  while (!step.done) step = await verifyEnvelopeChainSlice(envelopeId, { ...options, resume: step.resume });
+  return step.chain;
+}
+
+/**
+ * `verifyEnvelopeChainPaged`, a slice at a time: the same checks of the same
+ * events in the same order, stopping after at most `maxEvents` of them
+ * (unbounded by default) with where to go on from (`resume`), so a caller
+ * can verify a chain of any length in slices of bounded cost, each in a
+ * place of its own in the verification gate, giving the place up between
+ * them. Pass `resume` back as it came to verify the next slice; the verdict
+ * comes with the slice that reaches the head the first one read. Each slice
+ * reads the org's keys again (a key the volume stops vouching for meanwhile
+ * fails the slices after), and holds one page of events, like the whole.
+ */
+export async function verifyEnvelopeChainSlice(
+  envelopeId: string,
+  options: { signal?: AbortSignal; pageSize?: number; maxEvents?: number; resume?: ChainVerifyResume } = {},
+): Promise<ChainVerifyStep> {
+  const verdict = (chain: VerifiedChain): ChainVerifyStep => ({ done: true, chain });
   const envelope = await prisma.envelope.findUnique({
     where: { id: envelopeId },
     select: { orgId: true },
   });
-  if (!envelope) return { verification: { ok: false, reason: 'envelope not found' }, length: 0, head: null };
+  if (!envelope) return verdict({ verification: { ok: false, reason: 'envelope not found' }, length: 0, head: null });
 
   const keys = await getOrgVerifyKeys(envelope.orgId);
 
-  const head = await prisma.auditEvent.findFirst({
-    where: { envelopeId },
-    orderBy: { seq: 'desc' },
-    select: { seq: true, eventHash: true },
-  });
-  if (!head) return { verification: { ok: true }, length: 0, head: null };
-  const length = await prisma.auditEvent.count({ where: { envelopeId, seq: { lte: head.seq } } });
+  let from = options.resume;
+  if (!from) {
+    const head = await prisma.auditEvent.findFirst({
+      where: { envelopeId },
+      orderBy: { seq: 'desc' },
+      select: { seq: true, eventHash: true },
+    });
+    if (!head) return verdict({ verification: { ok: true }, length: 0, head: null });
+    const length = await prisma.auditEvent.count({ where: { envelopeId, seq: { lte: head.seq } } });
+    from = { length, head, afterSeq: 0, prevHash: GENESIS_PREV_HASH, verified: 0 };
+  }
+  const { length, head } = from;
   // Events exist and nothing can check their signatures: said as such, never as a verified chain.
   if (keys.trusted.size === 0) {
-    return { verification: { ok: false, reason: NO_TRUSTED_KEY_REASON }, length, head };
+    return verdict({ verification: { ok: false, reason: NO_TRUSTED_KEY_REASON }, length, head });
   }
-  const broken = (e: StoredAuditEvent, reason: string): VerifiedChain => ({
+  const broken = (e: StoredAuditEvent, reason: string): ChainVerifyStep => verdict({
     verification: { ok: false, brokenAtSeq: e.seq, reason },
     length,
     head,
   });
 
-  let prev = GENESIS_PREV_HASH;
-  let done = 0;
-  for await (const page of auditEventPages(envelopeId, head.seq, options.pageSize)) {
+  let prev = from.prevHash;
+  let done = from.verified;
+  const most = options.maxEvents === undefined ? Number.POSITIVE_INFINITY : Math.max(1, Math.floor(options.maxEvents));
+  // By `seq`, which runs from 1 without a gap in a sound chain: a gap is a
+  // prevHash mismatch at the event after it, in whichever slice that falls.
+  const throughSeq = Math.min(head.seq, from.afterSeq + most);
+  for await (const page of auditEventPages(envelopeId, throughSeq, options.pageSize, from.afterSeq)) {
     for (const e of page) {
       if (++done % VERIFY_YIELD_EVERY === 0) await eventLoopTurn();
       if (options.signal?.aborted) throw new ChainVerifyAbortedError();
@@ -800,7 +850,10 @@ export async function verifyEnvelopeChainPaged(
       prev = e.eventHash;
     }
   }
-  return { verification: { ok: true }, length, head };
+  if (throughSeq < head.seq) {
+    return { done: false, resume: { length, head, afterSeq: throughSeq, prevHash: prev, verified: done } };
+  }
+  return verdict({ verification: { ok: true }, length, head });
 }
 
 /** `verifyEnvelopeChainPaged`, for a caller that wants the verdict alone. */

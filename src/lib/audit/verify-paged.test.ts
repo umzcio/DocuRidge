@@ -51,6 +51,7 @@ import {
   auditEventPages,
   verifyEnvelopeChain,
   verifyEnvelopeChainPaged,
+  verifyEnvelopeChainSlice,
   type StoredAuditEvent,
 } from './envelope';
 import { AuditExportChangedError, exportStream } from './export';
@@ -241,6 +242,81 @@ describe('verifyEnvelopeChainPaged', () => {
     for await (const page of auditEventPages('env1', 20, 8)) pages.push(page);
     expect(pages.map((p) => p.length)).toEqual([8, 8, 4]);
     expect(pages.flat().map((e) => e.seq)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+  });
+});
+
+describe('SECURITY: verifyEnvelopeChainSlice verifies a chain in slices exactly as verifyEnvelopeChainPaged does whole', () => {
+  /** Every slice in turn, with the events each read; the last step's verdict. */
+  async function inSlices(maxEvents: number) {
+    const slices: number[] = [];
+    let step = await verifyEnvelopeChainSlice('env1', { maxEvents });
+    for (;;) {
+      slices.push(step.done ? -1 : step.resume.afterSeq);
+      if (step.done) return { chain: step.chain, slices };
+      step = await verifyEnvelopeChainSlice('env1', { maxEvents, resume: step.resume });
+    }
+  }
+  const LENGTH = 2 * CHAIN_PAGE_EVENTS + 61;
+
+  it.each([1, 7, CHAIN_PAGE_EVENTS, CHAIN_PAGE_EVENTS + 3, LENGTH, 10 * LENGTH])(
+    'reaches the same verdict, length and head in slices of %i, reading no slice past its size',
+    async (maxEvents) => {
+      await seed(LENGTH, true);
+      const whole = await verifyEnvelopeChainPaged('env1');
+      expect(whole.verification).toEqual({ ok: true });
+      mocks.largestRead = 0;
+      const sliced = await inSlices(maxEvents);
+      expect(sliced.chain).toEqual(whole);
+      expect(sliced.slices).toHaveLength(Math.ceil(LENGTH / maxEvents));
+      expect(mocks.largestRead).toBeLessThanOrEqual(Math.min(maxEvents, CHAIN_PAGE_EVENTS));
+    },
+  );
+
+  it.each([
+    ['a changed event', (i: number) => { mocks.rows[i] = { ...mocks.rows[i]!, userAgent: 'forged' }; }],
+    ['a forged signature', (i: number) => { mocks.rows[i] = { ...mocks.rows[i]!, signature: 'ab'.repeat(64) }; }],
+    ['a missing signature', (i: number) => { mocks.rows[i] = { ...mocks.rows[i]!, signature: '' }; }],
+    ['a removed event', (i: number) => { mocks.rows.splice(i, 1); }],
+    ['a moved time on an event that signs it', (i: number) => { mocks.rows[i] = { ...mocks.rows[i]!, createdAt: new Date(1_600_000_000_000) }; }],
+  ])('breaks at the same event for %s, wherever it falls against the slices', async (_what, tamper) => {
+    await seed(CHAIN_PAGE_EVENTS + 10, true, 1);
+    const pristine = mocks.rows.map((r) => ({ ...r }));
+    for (const at of [0, 99, 100, 101, CHAIN_PAGE_EVENTS + 9]) {
+      mocks.rows.splice(0, mocks.rows.length, ...pristine.map((r) => ({ ...r })));
+      tamper(at);
+      const whole = await verifyEnvelopeChainPaged('env1');
+      // (Removing the last event leaves a shorter chain that is whole: truncation is not something a chain can show.)
+      expect(whole.verification.ok, `${at}`).toBe(_what === 'a removed event' && at === CHAIN_PAGE_EVENTS + 9);
+      for (const maxEvents of [1, 100]) expect((await inSlices(maxEvents)).chain, `${at} in ${maxEvents}`).toEqual(whole);
+    }
+  }, 60_000);
+
+  it('REGRESSION: a chain recorded before times were signed, and a mixed one, verify in slices as before', async () => {
+    await seed(120, true);
+    expect((await inSlices(50)).chain.verification).toEqual({ ok: true });
+    await seed(120, true, 61);
+    expect((await inSlices(50)).chain.verification).toEqual({ ok: true });
+  });
+
+  it('holds to the head the first slice read, whatever is appended between slices', async () => {
+    await seed(30, true);
+    const first = await verifyEnvelopeChainSlice('env1', { maxEvents: 20 });
+    if (first.done) throw new Error('expected a second slice');
+    // Ten more events are appended (here: a longer chain that extends this one).
+    const before = mocks.rows.slice();
+    await seed(40, true);
+    expect(mocks.rows.slice(0, 30).map((r) => r.eventHash)).toEqual(before.map((r) => r.eventHash));
+    const last = await verifyEnvelopeChainSlice('env1', { maxEvents: 20, resume: first.resume });
+    expect(last).toEqual({ done: true, chain: { verification: { ok: true }, length: 30, head: { seq: 30, eventHash: before.at(-1)!.eventHash } } });
+  });
+
+  it('SECURITY: a slice after the org\'s key is gone from the volume does not report the chain verified', async () => {
+    await seed(30, true);
+    const first = await verifyEnvelopeChainSlice('env1', { maxEvents: 10 });
+    if (first.done) throw new Error('expected a second slice');
+    mocks.key = null;
+    const next = await verifyEnvelopeChainSlice('env1', { maxEvents: 10, resume: first.resume });
+    expect(next).toEqual({ done: true, chain: { verification: { ok: false, reason: NO_TRUSTED_KEY_REASON }, length: 30, head: first.resume.head } });
   });
 });
 
