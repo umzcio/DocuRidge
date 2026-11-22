@@ -97,6 +97,12 @@ export interface FairGateRequest<C extends string> {
   units: number;
   /** Longest wait before the request is refused as busy. */
   queueMs: number;
+  /**
+   * Withdraws the request while it waits (its caller has gone away): it is
+   * refused as busy, and no longer stands in the way of others. No effect
+   * once granted; release the holding instead.
+   */
+  signal?: AbortSignal;
 }
 
 export interface FairGateHolding {
@@ -294,7 +300,9 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
       // fits an idle process.
       const units = Math.min(whole(request.units), ceiling(rules.capacity(), cls));
       return new Promise((resolve, reject) => {
+        const { signal } = request;
         if (
+          signal?.aborted ||
           state.waiting.length >= rules.maxWaiting ||
           state.waiting.reduce((n, w) => n + (w.share === share ? 1 : 0), 0) >= rules.maxWaitingPerShare
         ) {
@@ -308,6 +316,7 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
           asked: state.asked++,
           grant: () => {
             clearTimeout(timer);
+            signal?.removeEventListener('abort', withdraw);
             resolve(hold(key, share, cls, units));
           },
         };
@@ -315,8 +324,19 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
           const at = state.waiting.indexOf(entry);
           if (at < 0) return;
           state.waiting.splice(at, 1);
+          signal?.removeEventListener('abort', withdraw);
           reject(rules.busy());
         }, request.queueMs);
+        function withdraw(): void {
+          const at = state.waiting.indexOf(entry);
+          if (at < 0) return;
+          state.waiting.splice(at, 1);
+          clearTimeout(timer);
+          reject(rules.busy());
+          // A request that waited may have kept others to their shares.
+          admit();
+        }
+        signal?.addEventListener('abort', withdraw, { once: true });
         // Through the wait list even when there is room: the order of rank
         // decides between this request and whatever is waiting.
         state.waiting.push(entry);

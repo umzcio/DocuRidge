@@ -6,11 +6,15 @@ import {
   COUNTED_BODY_MIN,
   admitBody,
   admitRequest,
+  bodiesWaiting,
+  bodyAdmissionTimes,
   bodyBytesInFlight,
   bodyInFlightLimits,
   installBodyAdmission,
   resetBodiesInFlight,
+  setBodyAdmissionTimesForTests,
 } from './body-admission';
+import { builderPreviewTimeoutMs, builderSaveTimeoutMs } from '../envelopes/document-work';
 
 /**
  * Request bodies in flight are bounded for the whole process and per client
@@ -30,33 +34,58 @@ afterEach(() => {
   delete process.env.BODY_IN_FLIGHT_MAX_BYTES;
   delete process.env.BODY_IN_FLIGHT_PER_ADDRESS_BYTES;
   delete process.env.TRUSTED_PROXY_HOPS;
+  setBodyAdmissionTimesForTests(null);
 });
 
 describe('admitBody', () => {
-  it('holds all addresses together to the total, and each to its share', () => {
+  it('holds all addresses together to the total, and each to its share', async () => {
     expect(bodyInFlightLimits()).toEqual({ total: 256 * MiB, perAddress: 100 * MiB });
     // One address: two uploads of the largest size, and no third.
-    const first = admitBody('198.51.100.1', 50 * MiB);
-    const second = admitBody('198.51.100.1', 50 * MiB);
+    const first = await admitBody('198.51.100.1', 50 * MiB);
+    const second = await admitBody('198.51.100.1', 50 * MiB);
     expect(first.ok && second.ok).toBe(true);
-    expect(admitBody('198.51.100.1', 1 * MiB)).toEqual({ ok: false });
+    expect(await admitBody('198.51.100.1', 1 * MiB)).toEqual({ ok: false });
     expect(bodyBytesInFlight('198.51.100.1')).toBe(100 * MiB);
     // Others still have room, until the total is reached.
-    const others = ['198.51.100.2', '198.51.100.3', '198.51.100.4'].map((address) => admitBody(address, 50 * MiB));
+    const others = await Promise.all(['198.51.100.2', '198.51.100.3', '198.51.100.4'].map((address) => admitBody(address, 50 * MiB)));
     expect(others.map((o) => o.ok)).toEqual([true, true, true]);
     expect(bodyBytesInFlight()).toBe(250 * MiB);
-    expect(admitBody('198.51.100.5', 6 * MiB)).toEqual({ ok: true, release: expect.any(Function) });
-    expect(admitBody('198.51.100.6', 1)).toEqual({ ok: false });
-    // Whatever many addresses declare, never more than the total is admitted.
+    expect(await admitBody('198.51.100.5', 6 * MiB)).toEqual({ ok: true, release: expect.any(Function) });
+    // Whatever many addresses declare, never more than the total is admitted: one more waits for room.
+    const waiting = admitBody('198.51.100.6', 50 * MiB);
+    await new Promise((r) => setTimeout(r, 5));
+    expect(bodiesWaiting()).toBe(1);
     expect(bodyBytesInFlight()).toBe(256 * MiB);
 
-    // Released once, however often the release is called.
+    // Released once, however often the release is called, and the room goes to the one waiting.
     if (!first.ok) throw new Error('not admitted');
     first.release();
     first.release();
-    expect(bodyBytesInFlight()).toBe(206 * MiB);
+    expect((await waiting).ok).toBe(true);
+    expect(bodyBytesInFlight()).toBe(256 * MiB);
     expect(bodyBytesInFlight('198.51.100.1')).toBe(50 * MiB);
-    expect(admitBody('198.51.100.6', 50 * MiB).ok).toBe(true);
+  });
+
+  it('sizes how long a body may be held from the builder\'s own limits, and waits longer than that', () => {
+    // A preview: one job's wait and its time limit (30 s + 30 s); a Save/Send: 100 s.
+    expect(builderPreviewTimeoutMs()).toBe(60_000);
+    expect(builderSaveTimeoutMs()).toBe(100_000);
+    expect(bodyAdmissionTimes()).toEqual({ holdMs: 120_000, waitMs: 130_000 });
+  });
+
+  it('keeps a signing body\'s room from builder requests, and gives it to a signer at once', async () => {
+    // Builder requests from four addresses: four fit (200 MiB); a fifth would reach into the 36 MiB kept for others.
+    const builders = await Promise.all(['198.51.100.11', '198.51.100.12', '198.51.100.13', '198.51.100.14'].map((a) => admitBody(a, 50 * MiB, 'builder')));
+    expect(builders.every((b) => b.ok)).toBe(true);
+    const fifth = admitBody('198.51.100.15', 50 * MiB, 'builder');
+    await new Promise((r) => setTimeout(r, 5));
+    expect(bodiesWaiting()).toBe(1);
+    // A signing submission of the largest size fits at once.
+    const signer = await admitBody('198.51.100.16', 36 * MiB, 'other');
+    expect(signer.ok).toBe(true);
+    expect(bodyBytesInFlight()).toBe(236 * MiB);
+    for (const b of [...builders, signer]) if (b.ok) b.release();
+    expect((await fifth).ok).toBe(true);
   });
 
   it('cannot be configured below the largest body one path takes', () => {
@@ -72,6 +101,10 @@ describe('admitBody', () => {
 describe('the HTTP server with the bound installed', () => {
   // A server whose handler answers when told to, like an action that is still working.
   const pending: Array<() => void> = [];
+  /** Which requests reached the handler, by their `x-id`, in order. */
+  const reached: string[] = [];
+  /** The answer of each request that reached the handler with an `x-id`. */
+  const answers = new Map<string, () => void>();
   let handled = 0;
   let server: http.Server;
   let port = 0;
@@ -82,8 +115,12 @@ describe('the HTTP server with the bound installed', () => {
     installBodyAdmission(http);
     server = http.createServer((req, res) => {
       handled++;
+      const id = String(req.headers['x-id'] ?? '');
+      reached.push(id);
       req.resume();
-      pending.push(() => res.end('handled'));
+      const answer = () => res.end('handled');
+      pending.push(answer);
+      if (id) answers.set(id, answer);
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     port = (server.address() as AddressInfo).port;
@@ -95,6 +132,7 @@ describe('the HTTP server with the bound installed', () => {
   });
   beforeEach(() => {
     handled = 0;
+    reached.length = 0;
   });
 
   const answerAll = () => pending.splice(0).forEach((answer) => answer());
@@ -110,7 +148,7 @@ describe('the HTTP server with the bound installed', () => {
    * all the bound goes by. `address`: as the proxy reports the client (null:
    * no proxy headers at all).
    */
-  function declare(path: string, length: number, address: string | null, cookie?: string): Sent {
+  function declare(path: string, length: number, address: string | null, cookie?: string, id?: string): Sent {
     const request = http.request({
       host: '127.0.0.1',
       port,
@@ -122,6 +160,7 @@ describe('the HTTP server with the bound installed', () => {
         'content-length': String(length),
         ...(address ? { 'x-real-ip': address, 'x-forwarded-for': address } : {}),
         ...(cookie ? { cookie } : {}),
+        ...(id ? { 'x-id': id } : {}),
       },
     });
     const response = new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string } | null>((resolve) => {
@@ -139,6 +178,16 @@ describe('the HTTP server with the bound installed', () => {
   const until = async (condition: () => boolean) => {
     for (let i = 0; i < 400 && !condition(); i++) await new Promise((r) => setTimeout(r, 5));
     expect(condition()).toBe(true);
+  };
+  /** Answer every request as it reaches the handler, until all of `sents` have their answers. */
+  const settle = async (sents: Sent[]) => {
+    let done = false;
+    const all = Promise.all(sents.map((sent) => sent.response)).finally(() => (done = true));
+    while (!done) {
+      answerAll();
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    return all;
   };
   const builder = '/dashboard/envelopes/new';
   // Any value at all: the middleware cannot tell.
@@ -174,19 +223,108 @@ describe('the HTTP server with the bound installed', () => {
     await until(() => bodyBytesInFlight() === 0);
   });
 
-  it('holds every address together to the total', async () => {
-    process.env.BODY_IN_FLIGHT_MAX_BYTES = String(120 * MiB);
-    const held = [declare(builder, 50 * MiB, '203.0.113.20', anyCookie), declare(builder, 50 * MiB, '203.0.113.21', anyCookie)];
+  it('holds every address together to the total: one over it waits, unread, and is served when room comes free', async () => {
+    process.env.BODY_IN_FLIGHT_MAX_BYTES = String(136 * MiB);
+    const held = [declare(builder, 50 * MiB, '203.0.113.20', anyCookie, 'a'), declare(builder, 50 * MiB, '203.0.113.21', anyCookie, 'b')];
     await until(() => handled === 2);
-    // A third address, with a share of its own to spare, is over the total.
-    expect((await declare(builder, 50 * MiB, '203.0.113.30', anyCookie).response)?.status).toBe(503);
-    // A smaller one still fits.
+    // A third address, with a share of its own to spare, is over the total: it waits.
+    const third = declare(builder, 50 * MiB, '203.0.113.30', anyCookie, 'c');
+    await until(() => bodiesWaiting() === 1);
+    expect(handled).toBe(2);
+    // A smaller one, not the builder's, still fits (36 MiB are kept for those).
     const small = declare(`/sign/${TOKEN}`, 20 * MiB, '203.0.113.30');
     await until(() => handled === 3);
     expect(bodyBytesInFlight()).toBe(120 * MiB);
+    // One holding ends: the one waiting is served.
+    answers.get('a')!();
+    expect((await held[0]!.response)?.status).toBe(200);
+    await until(() => handled === 4);
+    expect(reached.at(-1)).toBe('c');
+    await settle([...held, third, small]);
+    for (const sent of [...held, third, small]) sent.drop();
+    await until(() => bodyBytesInFlight() === 0);
+  });
+
+  it('serves another tenant and a signer while six accounts on three addresses hold the builder\'s largest requests', async () => {
+    // Two 50 MiB Save/Sends per address, each answered only when told, as a request still preparing its documents.
+    const attackers = ['203.0.113.60', '203.0.113.61', '203.0.113.62'];
+    const held: Sent[] = [];
+    for (const round of ['a', 'b']) {
+      for (const [i, address] of attackers.entries()) {
+        const before = handled + bodiesWaiting();
+        held.push(declare(builder, 50 * MiB, address, `docuridge_session=attacker-${i}${round}`, `attacker-${i}${round}`));
+        await until(() => handled + bodiesWaiting() === before + 1);
+      }
+    }
+    // Four fit (200 MiB); two wait, as the room left is kept for others than the builder.
+    expect(handled).toBe(4);
+    expect(bodiesWaiting()).toBe(2);
+    // A signer's submission of the largest size is not kept waiting at all.
+    const signer = declare(`/sign/${TOKEN}`, 36 * MiB, '198.51.100.70', undefined, 'signer');
+    await until(() => reached.includes('signer'));
+    // Another tenant's upload waits for room, and is not refused.
+    const tenant = declare(builder, 50 * MiB, '198.51.100.71', 'docuridge_session=tenant', 'tenant');
+    await until(() => bodiesWaiting() === 3);
+    // The first attacker request to end gives its room to the tenant, ahead of the attackers'
+    // waiting ones: their addresses have held room all along, the tenant's none.
+    const first = reached.find((id) => id.startsWith('attacker'))!;
+    answers.get(first)!();
+    await until(() => reached.includes('tenant'));
+    expect(reached.filter((id) => id.startsWith('attacker'))).toHaveLength(4);
+    for (const answer of await settle([...held, signer, tenant])) expect(answer?.status).toBe(200);
+    for (const sent of [...held, signer, tenant]) sent.drop();
+    await until(() => bodyBytesInFlight() === 0 && bodiesWaiting() === 0);
+  });
+
+  it('cuts off a request that holds its room past the hold limit, and gives that room to the one waiting', async () => {
+    setBodyAdmissionTimesForTests({ holdMs: 300, waitMs: 5_000 });
+    process.env.BODY_IN_FLIGHT_MAX_BYTES = String(86 * MiB);
+    // Never answered: an action that would run on for ever.
+    const stuck = declare(builder, 50 * MiB, '203.0.113.80', anyCookie, 'stuck');
+    await until(() => handled === 1);
+    const next = declare(builder, 50 * MiB, '203.0.113.81', anyCookie, 'next');
+    await until(() => bodiesWaiting() === 1);
+    // At the hold limit the stuck request's connection is closed, unanswered.
+    expect(await stuck.response).toBeNull();
+    await until(() => reached.includes('next'));
+    expect(bodyBytesInFlight()).toBe(50 * MiB);
     answerAll();
-    await Promise.all([...held, small].map((sent) => sent.response));
-    for (const sent of [...held, small]) sent.drop();
+    expect((await next.response)?.status).toBe(200);
+    next.drop();
+    await until(() => bodyBytesInFlight() === 0);
+  });
+
+  it('answers 503 once a request has waited its whole wait with no room', async () => {
+    setBodyAdmissionTimesForTests({ holdMs: 60_000, waitMs: 100 });
+    process.env.BODY_IN_FLIGHT_MAX_BYTES = String(86 * MiB);
+    const holder = declare(builder, 50 * MiB, '203.0.113.90', anyCookie);
+    await until(() => handled === 1);
+    const refused = await declare(builder, 50 * MiB, '203.0.113.91', anyCookie).response;
+    expect(refused).toMatchObject({ status: 503, body: expect.stringMatching(/Try again shortly/) });
+    expect(refused!.headers['retry-after']).toBe(String(BODY_BUSY_RETRY_AFTER_SECONDS));
+    expect(handled).toBe(1);
+    expect(bodiesWaiting()).toBe(0);
+    answerAll();
+    await holder.response;
+    holder.drop();
+    await until(() => bodyBytesInFlight() === 0);
+  });
+
+  it('withdraws a waiting request whose client goes away: it holds nothing and keeps nobody waiting', async () => {
+    // Room for two builder bodies, which two addresses hold.
+    process.env.BODY_IN_FLIGHT_MAX_BYTES = String(136 * MiB);
+    const holders = [declare(builder, 50 * MiB, '203.0.113.94', anyCookie), declare(builder, 50 * MiB, '203.0.113.95', anyCookie)];
+    await until(() => handled === 2);
+    const gone = declare(builder, 50 * MiB, '203.0.113.96', anyCookie);
+    await until(() => bodiesWaiting() === 1);
+    gone.drop();
+    await until(() => bodiesWaiting() === 0);
+    // Its address's share is whole again: two more of its uploads (its whole 100 MiB) may wait.
+    const again = [declare(builder, 50 * MiB, '203.0.113.96', anyCookie), declare(builder, 50 * MiB, '203.0.113.96', anyCookie)];
+    await until(() => bodiesWaiting() === 2);
+    for (const answer of await settle([...holders, ...again])) expect(answer?.status).toBe(200);
+    expect(handled).toBe(4);
+    for (const sent of [...holders, gone, ...again]) sent.drop();
     await until(() => bodyBytesInFlight() === 0);
   });
 
@@ -271,14 +409,19 @@ describe('the HTTP server with the bound installed', () => {
 
 describe('admitRequest', () => {
   it('lets through a request with no body to speak of, and answers one whose length cannot be held to anything', () => {
-    const res = { writeHead: () => undefined, end: () => undefined, once: () => undefined } as unknown as http.ServerResponse;
+    const answered: number[] = [];
+    const res = { writeHead: (status: number) => answered.push(status), end: () => undefined, once: () => undefined } as unknown as http.ServerResponse;
     const request = (headers: object) => ({ method: 'POST', url: '/dashboard/envelopes/new', headers }) as unknown as http.IncomingMessage;
-    // No body declared at all, or none to speak of: on it goes.
-    for (const headers of [{}, { 'content-length': '0' }, { 'content-length': '512' }]) expect(admitRequest(request(headers), res)).toBe(true);
+    let handled = 0;
+    // No body declared at all, or none to speak of: on it goes, at once.
+    for (const headers of [{}, { 'content-length': '0' }, { 'content-length': '512' }]) admitRequest(request(headers), res, () => handled++);
+    expect(handled).toBe(3);
     // What the path's rule refuses is answered here.
     for (const headers of [{ 'content-length': 'many' }, { 'content-length': '-5' }, { 'transfer-encoding': 'chunked' }]) {
-      expect(admitRequest(request(headers), res)).toBe(false);
+      admitRequest(request(headers), res, () => handled++);
     }
+    expect(handled).toBe(3);
+    expect(answered).toEqual([400, 400, 411]);
     expect(bodyBytesInFlight()).toBe(0);
   });
 });

@@ -154,6 +154,13 @@ const Schema = z.object({
    */
   BODY_IN_FLIGHT_MAX_BYTES: z.coerce.number().int().positive().default(268435456),
   BODY_IN_FLIGHT_PER_ADDRESS_BYTES: z.coerce.number().int().positive().default(104857600),
+  /**
+   * The overall time limit of a builder Save/Send, never less than a
+   * preview's (PDF_WORKER_QUEUE_MS + PDF_JOB_TIMEOUT_UPLOAD_MS). Read directly
+   * by `src/lib/envelopes/document-work.ts`; body admission holds a body at
+   * most this plus 20 s.
+   */
+  BUILDER_SAVE_TIMEOUT_MS: z.coerce.number().int().positive().default(100000),
 
   RL_LOGIN_PER_MIN: z.coerce.number().int().positive().default(10),
   /**

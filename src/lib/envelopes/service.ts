@@ -12,6 +12,7 @@ import {
   type PreparedUpload,
 } from '../storage';
 import { childLogger } from '../logger';
+import type { RequestDeadline } from '../request-deadline';
 import { assertCanAddField } from './field-caps';
 import { getEnvelopeSealLimits, type PdfSealCost } from '../pdf/seal-limits';
 import { EnvelopeNotSealableError, assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
@@ -74,11 +75,12 @@ async function assertSealableWith(
  *
  * The copy stays counted in the resident-bytes budget until the caller calls
  * `release` (once its response has carried the bytes out); a refusal releases
- * it before it is thrown.
+ * it before it is thrown. `deadline`: the preview's overall time limit, to
+ * which its waits and its job are cut (prepareUploadedPdf).
  */
-export async function previewEnvelopeFile(args: { ctx: AuthnContext; buffer: Buffer }) {
+export async function previewEnvelopeFile(args: { ctx: AuthnContext; buffer: Buffer; deadline?: RequestDeadline }) {
   authorize(args.ctx, 'envelope:create', { orgId: args.ctx.orgId, createdById: args.ctx.userId });
-  const prepared = await prepareUploadedPdf(args.buffer, { orgId: args.ctx.orgId });
+  const prepared = await prepareUploadedPdf(args.buffer, { orgId: args.ctx.orgId, deadline: args.deadline });
   try {
     const { canonical } = prepared;
     // The envelope-wide caps on this document alone; the save checks it with

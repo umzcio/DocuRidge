@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   createDraft: vi.fn(), addEnvelopeFile: vi.fn(), addRecipient: vi.fn(),
@@ -31,8 +31,9 @@ vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: auth.checkRateLimit }));
 vi.mock('@/lib/logger', () => ({ childLogger: () => ({ warn: vi.fn(), error: vi.fn() }) }));
 
 import { createAndSendEnvelopeAction, previewDocumentAction } from './actions';
-import { UploadValidationError } from '@/lib/storage';
+import { OUT_OF_TIME_MESSAGE, UploadValidationError } from '@/lib/storage';
 import { reserveResidentBytes, residentBytesHeld } from '@/lib/resident-bytes';
+import type { RequestDeadline } from '@/lib/request-deadline';
 import { makePng, maximalPng } from '@/lib/signing/__fixtures__/images';
 
 /** The sha256 of the canonical copy the builder reviewed. */
@@ -316,7 +317,7 @@ describe('previewDocumentAction', () => {
     const result = await previewDocumentAction(pdf());
     expect(result).toEqual({ ok: true, canonical: new Uint8Array(Buffer.from('%PDF-canonical')), sha256: REVIEWED, pageCount: 3 });
     expect(mocks.previewEnvelopeFile).toHaveBeenCalledWith({
-      ctx: { userId: 'user', orgId: 'org', role: 'ADMIN' }, buffer: Buffer.from('%PDF-original'),
+      ctx: { userId: 'user', orgId: 'org', role: 'ADMIN' }, buffer: Buffer.from('%PDF-original'), deadline: expect.anything(),
     });
     expect(auth.checkRateLimit).toHaveBeenCalledWith('preview:org:user', 'document_preview');
     // Nothing is created.
@@ -593,6 +594,74 @@ describe('the room a Save/Send request reserves', () => {
     // One document: the per-document maximum (128 MiB by default).
     expect(during).toBe(128 * 1024 * 1024);
     expect(residentBytesHeld()).toBe(before);
+  });
+});
+
+describe('the overall time limit of a builder request', () => {
+  const pdf = () => {
+    const data = new FormData();
+    data.set('document', new File(['%PDF-original'], 'contract.pdf', { type: 'application/pdf' }));
+    return data;
+  };
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it('gives a preview one job\'s wait and time limit in all, and its work runs under it', async () => {
+    mocks.previewEnvelopeFile.mockResolvedValue({ bytes: Buffer.from('%PDF-canonical'), sha256: REVIEWED, pageCount: 1, release: vi.fn() });
+    expect(await previewDocumentAction(pdf())).toMatchObject({ ok: true });
+    const { deadline } = mocks.previewEnvelopeFile.mock.calls[0]![0] as { deadline: RequestDeadline };
+    expect(deadline.ms).toBe(60_000);
+    expect(deadline.remaining()).toBeGreaterThan(59_000);
+  });
+
+  it('gives a Save/Send 100 s in all, under which every document is prepared', async () => {
+    const deadlines: RequestDeadline[] = [];
+    const prepare = auth.prepareUploadedPdf.getMockImplementation()!;
+    auth.prepareUploadedPdf.mockImplementation(async (buffer: Buffer, opts: { deadline: RequestDeadline }) => {
+      deadlines.push(opts.deadline);
+      return prepare(buffer);
+    });
+    await expect(createAndSendEnvelopeAction({ ok: false }, submission())).rejects.toThrow('REDIRECT:');
+    expect(deadlines).toHaveLength(1);
+    expect(deadlines[0]!.ms).toBe(100_000);
+  });
+
+  it('ends a Save/Send whose time is up before its documents are prepared, holding nothing, and frees the user', async () => {
+    // A preview may take 20 ms here (10 ms wait + 10 ms job); a Save/Send 30 ms.
+    vi.stubEnv('PDF_WORKER_QUEUE_MS', '10');
+    vi.stubEnv('PDF_JOB_TIMEOUT_UPLOAD_MS', '10');
+    vi.stubEnv('BUILDER_SAVE_TIMEOUT_MS', '30');
+    const before = residentBytesHeld();
+    auth.checkRateLimit.mockImplementationOnce(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+      return { allowed: true, count: 1, limit: 20, retryAfterSeconds: 60 };
+    });
+    expect(await createAndSendEnvelopeAction({ ok: false }, submission())).toEqual({ ok: false, error: OUT_OF_TIME_MESSAGE });
+    expect(auth.prepareUploadedPdf).not.toHaveBeenCalled();
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+    expect(residentBytesHeld()).toBe(before);
+    // The user's slot is free again.
+    mocks.previewEnvelopeFile.mockResolvedValue({ bytes: Buffer.from('%PDF-canonical'), sha256: REVIEWED, pageCount: 1, release: vi.fn() });
+    expect(await previewDocumentAction(pdf())).toMatchObject({ ok: true });
+  });
+
+  it('lets go of every copy and its reservation when a document runs out of the request\'s time', async () => {
+    const before = residentBytesHeld();
+    const release = vi.fn();
+    let calls = 0;
+    auth.prepareUploadedPdf.mockImplementation(async (buffer: Buffer) => {
+      if (++calls === 2) throw new UploadValidationError('busy', OUT_OF_TIME_MESSAGE);
+      return { buffer, canonical: { bytes: new Uint8Array(), sha256: REVIEWED, pageCount: 1, sealCost: { pages: 1, objects: 1, bytes: 1 } }, release };
+    });
+    const data = submission();
+    data.append('document', new File(['%PDF-test'], 'second.pdf', { type: 'application/pdf' }));
+    data.set('documents', JSON.stringify([
+      { clientId: 'document', filename: 'test.pdf', order: 1, canonicalSha256: REVIEWED },
+      { clientId: 'second', filename: 'second.pdf', order: 2, canonicalSha256: REVIEWED },
+    ]));
+    expect(await createAndSendEnvelopeAction({ ok: false }, data)).toEqual({ ok: false, error: `second.pdf: ${OUT_OF_TIME_MESSAGE}` });
+    expect(release).toHaveBeenCalled();
+    expect(residentBytesHeld()).toBe(before);
+    expect(mocks.createDraft).not.toHaveBeenCalled();
   });
 });
 

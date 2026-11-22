@@ -150,7 +150,9 @@ async function sizeOf(path: string): Promise<number> {
  * a friendly "open in a reader and re-save without the password" error.
  *
  * qpdf runs at most QPDF_CONCURRENCY at a time (QpdfBusyError after
- * QPDF_QUEUE_MS), and its output is measured on disk before it is read: one
+ * `queueMs`, QPDF_QUEUE_MS by default) for at most `timeoutMs`
+ * (QPDF_TIMEOUT_MS by default; a caller with less time left passes less),
+ * and its output is measured on disk before it is read: one
  * larger than `maxOutputBytes` throws QpdfOutputTooLargeError, so the parent
  * never holds more than the cap.
  *
@@ -159,7 +161,7 @@ async function sizeOf(path: string): Promise<number> {
  */
 export async function decryptPdf(
   input: Buffer,
-  opts: { maxOutputBytes: number; queueMs?: number },
+  opts: { maxOutputBytes: number; queueMs?: number; timeoutMs?: number },
 ): Promise<Buffer> {
   const release = await acquireSlot(opts.queueMs ?? QPDF_QUEUE_MS);
   const dir = await mkdtemp(join(tmpdir(), 'docuridge-qpdf-')).catch((err) => {
@@ -177,7 +179,7 @@ export async function decryptPdf(
       await execFileAsync(
         '/bin/sh',
         ['-c', QPDF_WRAPPER, 'qpdf', String(fileBlocks), String(QPDF_MAX_MEMORY_KIB), ...QPDF_ARGS, inPath, outPath],
-        { timeout: QPDF_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+        { timeout: Math.max(1, opts.timeoutMs ?? QPDF_TIMEOUT_MS), maxBuffer: 1024 * 1024 },
       );
     } catch (err) {
       const e = err as { code?: string | number; signal?: string; stderr?: string };

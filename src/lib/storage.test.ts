@@ -28,7 +28,8 @@ vi.mock('./pdf-worker/runner', async (orig) => {
   return { ...actual, runPdfJob: vi.fn(actual.runPdfJob) };
 });
 
-const { CanonicalIntegrityError, CanonicalUnavailableError, prepareUploadedPdf, readCanonicalPdf, saveUploadedPdf, UploadValidationError, writeCanonicalPdf } = await import('./storage');
+const { CanonicalIntegrityError, CanonicalUnavailableError, OUT_OF_TIME_MESSAGE, prepareUploadedPdf, readCanonicalPdf, saveUploadedPdf, UploadValidationError, writeCanonicalPdf } = await import('./storage');
+const { requestDeadline } = await import('./request-deadline');
 const { canonicalizeByFlattening } = await import('./flatten/canonicalize-job');
 const { unembeddedFontMessage } = await import('./pdf/canonical-result');
 const { runPdfJob, PdfWorkerError } = await import('./pdf-worker/runner');
@@ -195,6 +196,72 @@ describe('saveUploadedPdf worker integration', () => {
     const err = await saveUploadedPdf({ orgId: 'org4', buffer: await ordinary(), declaredMime: 'application/pdf' }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(UploadValidationError);
     expect((err as InstanceType<typeof UploadValidationError>).code).toBe('pdf_too_complex');
+  });
+
+  describe('under a request\'s overall time limit', () => {
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    it('cuts the wait for a worker, and the job\'s time limit, to the time the request has left', async () => {
+      await prepareUploadedPdf(await ordinary(), { orgId: 'org4', deadline: requestDeadline(10_000) });
+      const opts = vi.mocked(runPdfJob).mock.calls[0]![2] as { queueMs: number; timeoutMs: number };
+      expect(opts.queueMs).toBeGreaterThan(9_000);
+      expect(opts.queueMs).toBeLessThanOrEqual(10_000);
+      expect(opts.timeoutMs).toBeGreaterThan(9_000);
+      expect(opts.timeoutMs).toBeLessThanOrEqual(10_000);
+      // With more time left than they need, they keep their own limits (30 s each by default).
+      vi.mocked(runPdfJob).mockClear();
+      await prepareUploadedPdf(await ordinary(), { orgId: 'org4', deadline: requestDeadline(100_000) });
+      expect(vi.mocked(runPdfJob).mock.calls[0]![2]).toMatchObject({ queueMs: 30_000, timeoutMs: 30_000 });
+    });
+
+    it('refuses a job stopped by the request\'s time running out as out of time, not as too complex', async () => {
+      vi.mocked(runPdfJob).mockRejectedValue(new PdfWorkerError('timeout'));
+      const before = residentBytesHeld();
+      const err = await prepareUploadedPdf(await ordinary(), { orgId: 'org4', deadline: requestDeadline(5_000) }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(UploadValidationError);
+      expect(err).toMatchObject({ code: 'busy', message: OUT_OF_TIME_MESSAGE });
+      expect(residentBytesHeld()).toBe(before);
+      // A job that had its whole time limit and ran out is still a verdict on the file.
+      const own = await prepareUploadedPdf(await ordinary(), { orgId: 'org4', deadline: requestDeadline(100_000) }).catch((e: unknown) => e);
+      expect(own).toMatchObject({ code: 'pdf_too_complex' });
+    });
+
+    it('starts nothing once the time is up', async () => {
+      const before = residentBytesHeld();
+      const err = await prepareUploadedPdf(await ordinary(), { orgId: 'org4', deadline: requestDeadline(0) }).catch((e: unknown) => e);
+      expect(err).toMatchObject({ code: 'busy', message: OUT_OF_TIME_MESSAGE });
+      expect(runPdfJob).not.toHaveBeenCalled();
+      expect(residentBytesHeld()).toBe(before);
+    });
+
+    it('waits for room in the resident budget no longer than the time left', async () => {
+      // 600 MiB, 100 of them kept for seals; another organisation holds 400, so an upload's 128 does not fit.
+      vi.stubEnv('PDF_RESIDENT_BYTES', String(600 * MiB));
+      vi.stubEnv('PDF_WORKER_QUEUE_MS', '60000');
+      const other = await reserveResidentBytes(400 * MiB - residentBytesHeld(), 10, { caller: 'another-org' });
+      try {
+        const started = performance.now();
+        const err = await prepareUploadedPdf(await ordinary(), { orgId: 'org4', deadline: requestDeadline(50) }).catch((e: unknown) => e);
+        expect(err).toMatchObject({ code: 'busy', message: 'DocuRidge is busy processing other documents. Try again in a minute.' });
+        expect(performance.now() - started).toBeLessThan(5_000);
+        expect(runPdfJob).not.toHaveBeenCalled();
+      } finally {
+        other.release();
+      }
+    });
+
+    it('cuts qpdf\'s wait and time limit too, and a decrypt stopped by the time running out is not called unreadable', async () => {
+      const original = Buffer.from(await encryptedPdf('aes'));
+      mocks.decryptPdf.mockImplementation(async () => {
+        await new Promise((r) => setTimeout(r, 80));
+        throw new Error('Command failed: killed');
+      });
+      const err = await prepareUploadedPdf(original, { orgId: 'org4', deadline: requestDeadline(60) }).catch((e: unknown) => e);
+      const [, opts] = mocks.decryptPdf.mock.calls[0]! as [Buffer, { queueMs: number; timeoutMs: number }];
+      expect(opts.queueMs).toBeLessThanOrEqual(60);
+      expect(opts.timeoutMs).toBeLessThanOrEqual(60);
+      expect(err).toMatchObject({ code: 'busy', message: OUT_OF_TIME_MESSAGE });
+    });
   });
 
   it('a busy worker stores nothing', async () => {
