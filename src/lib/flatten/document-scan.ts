@@ -37,7 +37,8 @@
  */
 
 import { PDFArray, PDFDict, PDFDocument, PDFName, PDFNumber, PDFRef, PDFStream, type PDFObject } from 'pdf-lib';
-import { withPdfDecodeBudget } from '../pdf/decode-limits';
+import { PdfDecodeLimitError, withPdfDecodeBudget } from '../pdf/decode-limits';
+import { PdfComplexityError } from '../pdf/seal-limits';
 import { assertParseObjectCeiling, getParseObjectCeiling, withParseObjectCeiling } from '../pdf/object-ceiling';
 import { STANDARD_FONT_NAMES } from './font-check';
 
@@ -70,10 +71,10 @@ export interface DocumentScan {
 /** Objects the walk visits at most; past it the file is too complex to check. */
 export const SCAN_MAX_OBJECTS = 2_000_000;
 
-/** More objects reachable than the scan visits. */
+/** More objects reachable than the scan visits, or a parse or decode ceiling met while reading. */
 export class DocumentScanLimitError extends Error {
   constructor() {
-    super(`The PDF reaches more than ${SCAN_MAX_OBJECTS} objects`);
+    super(`The PDF is past a parse or decode ceiling, or reaches more than ${SCAN_MAX_OBJECTS} objects`);
     this.name = 'DocumentScanLimitError';
   }
 }
@@ -86,8 +87,8 @@ function nameOf(dict: PDFDict, key: string): string | undefined {
 /**
  * Read `bytes` with pdf-lib and walk everything reachable from its catalog.
  * Throws DocumentScanError when the file cannot be read (refused as
- * unreadable: its fonts cannot be checked), DocumentScanLimitError past
- * SCAN_MAX_OBJECTS.
+ * unreadable: its fonts cannot be checked), DocumentScanLimitError past a
+ * parse or decode ceiling or SCAN_MAX_OBJECTS (too complex).
  */
 export async function scanDocument(
   bytes: Uint8Array,
@@ -102,6 +103,8 @@ export async function scanDocument(
       withParseObjectCeiling(() => PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false }), max),
     );
   } catch (err) {
+    // Past a parse or decode ceiling (a decompression bomb in an object stream): too complex, not unreadable.
+    if (err instanceof PdfDecodeLimitError || err instanceof PdfComplexityError) throw new DocumentScanLimitError();
     throw new DocumentScanError(err);
   }
   const { context } = doc;

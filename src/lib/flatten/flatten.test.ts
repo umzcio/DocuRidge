@@ -174,6 +174,12 @@ describe('flattenPdf: refusals and limits', () => {
     expect(await flattenPdf(noPages, options())).toEqual({ ok: false, key: 'no_pages' });
   });
 
+  it('refuses a file whose object stream is a decompression bomb as too complex, when pdf-lib reads it for its fonts', async () => {
+    const { buildBombPdf, doubleFlate } = await import('../pdf/__fixtures__/bomb-pdf');
+    const outcome = await flattenPdf(buildBombPdf('objstm', doubleFlate(1024 * 1024 * 1024)), options());
+    expect(outcome).toMatchObject({ ok: false, key: 'pdf_too_complex' });
+  });
+
   it('refuses more pages than the cap', async () => {
     expect(await flattenPdf(manyPagesPdf(3), options({ maxPages: 2 }))).toEqual({ ok: false, key: 'pdf_too_complex', limit: 'pages' });
   });
