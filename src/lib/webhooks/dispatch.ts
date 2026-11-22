@@ -828,6 +828,12 @@ interface Slot {
   charged: number;
   /** Counted in `overrunActive` (the org's standing when the task started). */
   overrun: boolean;
+  /**
+   * Given back: its task has ended and the counts above no longer include
+   * it. Anything still holding the slot (a late timer of the delivery that
+   * had it) finds it here and does nothing (see `releaseSlot`).
+   */
+  released: boolean;
 }
 
 type Task = (slot: Slot) => Promise<void>;
@@ -1005,7 +1011,7 @@ function start(heap: WaitingHeap): void {
   if (overruns === 0) state.lanes[lane].vtime = Math.max(state.lanes[lane].vtime, tag);
   org.standing.tag[lane] = tag + charged;
   org.standing.lastServed = ++state.seq;
-  const slot: Slot = { org, lane, startedAt: Date.now(), charged, overrun: overruns > 0 };
+  const slot: Slot = { org, lane, startedAt: Date.now(), charged, overrun: overruns > 0, released: false };
   org.active[lane]++;
   state.lanes[lane].active++;
   if (slot.overrun) state.overrunActive++;
@@ -1016,13 +1022,24 @@ function start(heap: WaitingHeap): void {
       log.error({ orgId: org.id, err: err instanceof Error ? err.message : String(err) }, 'webhook task failed');
     })
     .finally(() => {
-      settleCharge(slot);
-      org.active[slot.lane]--;
-      state.lanes[slot.lane].active--;
-      leaveStandingSlots(slot);
+      releaseSlot(slot);
       reconsider(org);
       pump();
     });
+}
+
+/**
+ * Give the slot back: once, and from then on the slot is inert. Lane
+ * accounting is process-wide, so one change made for a slot no longer held
+ * (say by a timer of a delivery that has ended) would be wrong for good.
+ */
+function releaseSlot(slot: Slot): void {
+  if (slot.released) return;
+  slot.released = true;
+  settleCharge(slot);
+  slot.org.active[slot.lane]--;
+  state.lanes[slot.lane].active--;
+  leaveStandingSlots(slot);
 }
 
 function leaveStandingSlots(slot: Slot): void {
@@ -1043,7 +1060,7 @@ function settleCharge(slot: Slot): void {
  * overruns could take the whole slow lane this way.
  */
 function moveToSlowLane(slot: Slot): boolean {
-  if (slot.lane !== 'quick') return false;
+  if (slot.released || slot.lane !== 'quick') return false;
   if (state.lanes.slow.active >= WEBHOOK_SLOW_CONCURRENCY) return false;
   if (slot.org.active.slow >= WEBHOOK_ORG_SLOW_CONCURRENCY) return false;
   settleCharge(slot);
@@ -1232,18 +1249,26 @@ let transport: Transport = realTransport;
  * counted afresh, from the start of the connection attempt. All stopped
  * while the delivery waits for something shared (see `dns-gate.ts`) and
  * started afresh afterwards.
+ *
+ * `stop` is for good. A lookup or a wait can still report in after its
+ * delivery has ended (it is cancelled, not awaited), and a timer armed then
+ * would outlive the slot: so once stopped, nothing arms a timer or calls
+ * either callback again.
  */
 function receiverClock(slot: Slot, resolving: boolean, onOverrun: () => void, onDeadline: () => void) {
   let allowance: NodeJS.Timeout | undefined;
   let deadline: NodeJS.Timeout | undefined;
   let connectingSince = 0;
+  let stopped = false;
   const allow = (ms: number) => {
     clearTimeout(allowance);
-    if (slot.lane === 'quick') allowance = setTimeout(onOverrun, ms);
+    if (!stopped && slot.lane === 'quick') allowance = setTimeout(() => stopped || onOverrun(), ms);
   };
   const clock = {
     resume() {
-      deadline = setTimeout(onDeadline, WEBHOOK_DELIVERY_TIMEOUT_MS);
+      if (stopped) return;
+      clearTimeout(deadline);
+      deadline = setTimeout(() => stopped || onDeadline(), WEBHOOK_DELIVERY_TIMEOUT_MS);
       if (resolving) allow(WEBHOOK_QUICK_DNS_MS);
       else clock.resolved();
     },
@@ -1252,12 +1277,14 @@ function receiverClock(slot: Slot, resolving: boolean, onOverrun: () => void, on
       clearTimeout(deadline);
     },
     resolved() {
+      if (stopped) return;
       resolving = false;
       connectingSince = Date.now();
       allow(WEBHOOK_QUICK_MS);
     },
     /** Stop for good; returns how long the connection attempt took, or null if it never started. */
     stop(): number | null {
+      stopped = true;
       clock.pause();
       return connectingSince === 0 ? null : Date.now() - connectingSince;
     },
@@ -1328,6 +1355,8 @@ async function deliver(job: Job, slot: Slot): Promise<boolean> {
     slot,
     needsLookup(sub.url),
     () => {
+      // A slot already given back is no longer this delivery's to move or count against.
+      if (slot.released) return;
       // Its time in the quick lane is up, whatever happens to the request.
       overran = true;
       addOne(health.overruns, WEBHOOK_SUB_OVERRUN_DECAY_MS, WEBHOOK_SLOW_AFTER_OVERRUNS + 5);
@@ -1574,6 +1603,10 @@ export function _resetWebhookHealth(): void {
 export function _webhookTurnedAway(): { orgs: number; uncounted: number } {
   return { orgs: state.turnedAway.size, uncounted: state.turnedAwayUncounted };
 }
+
+/** Test-only: the timers of one delivery, and the move of a slot to the slow lane. */
+export const _receiverClock = receiverClock;
+export const _moveToSlowLane = moveToSlowLane;
 
 /** Test-only: replace `fetch` and the lookups (null restores the real ones). */
 export function _setWebhookTransport(replacement: Transport | null): void {

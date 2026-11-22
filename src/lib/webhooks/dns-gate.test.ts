@@ -114,6 +114,28 @@ describe('caresLookup — names off the allowlist', () => {
     await expect(result).rejects.toMatchObject({ code: 'ECANCELLED' });
     expect(cares.instances[0]!.cancelled).toBe(true);
   });
+
+  // Was: cancelling failed only the query still pending, and the lookup went
+  // on to answer with the family already in. Its caller had given up, so that
+  // answer reached a delivery that had already ended (see dispatch-contention).
+  it('SECURITY: aborted with the AAAA answer in and the A query pending, it fails rather than answer with AAAA', async () => {
+    const deadline = new AbortController();
+    const result = caresLookup('v6-in.example.com', deadline.signal);
+    cares.instances[0]!.settle6(['2606:2800:21f:cb07:6820:80da:af6b:8b2c']);
+    await tick();
+    deadline.abort();
+    await expect(result).rejects.toMatchObject({ code: 'ECANCELLED' });
+    expect(cares.instances[0]!.cancelled).toBe(true);
+  });
+
+  it('SECURITY: aborted with the A answer in, during the AAAA grace wait, it fails rather than answer with A', async () => {
+    const deadline = new AbortController();
+    const result = caresLookup('v4-in.example.com', deadline.signal);
+    cares.instances[0]!.settle4(['93.184.215.14']);
+    await tick();
+    deadline.abort();
+    await expect(result).rejects.toMatchObject({ code: 'ECANCELLED' });
+  });
 });
 
 describe('webhookResolver', () => {
@@ -229,6 +251,34 @@ describe('webhookResolver — the receiver\'s clock', () => {
       throw NODATA();
     });
     await expect(webhookResolver('org_a', never(), { publicLookup, clock }).resolve('nowhere.example.com')).rejects.toBeTruthy();
+    expect(clock.resolved).not.toHaveBeenCalled();
+  });
+
+  it('SECURITY: is not told so, and nothing is kept, when the answer comes after its caller gave up', async () => {
+    const clock = { pause: vi.fn(), resume: vi.fn(), resolved: vi.fn() };
+    const gaveUp = new AbortController();
+    let answer!: (a: ResolvedAddress[]) => void;
+    // A lookup that ignores the signal and answers anyway.
+    const publicLookup = vi.fn(() => new Promise<ResolvedAddress[]>((resolve) => (answer = resolve)));
+    const result = webhookResolver('org_a', gaveUp.signal, { publicLookup, clock }).resolve('late.example.com');
+    await tick();
+    gaveUp.abort();
+    answer(ANSWER);
+    await expect(result).rejects.toThrow(/cancelled/);
+    expect(clock.resolved).not.toHaveBeenCalled();
+    // Not cached either: the next delivery asks again.
+    await webhookResolver('org_a', never(), { publicLookup: vi.fn(async () => ANSWER), clock }).resolve('late.example.com');
+    expect(clock.resolved).toHaveBeenCalledTimes(1);
+    expect(publicLookup).toHaveBeenCalledTimes(1);
+  });
+
+  it('SECURITY: the same on the gated system path, and for a cached answer', async () => {
+    const clock = { pause: vi.fn(), resume: vi.fn(), resolved: vi.fn() };
+    const gone = new AbortController();
+    gone.abort();
+    await expect(webhookResolver('org_a', gone.signal, { systemLookup: vi.fn(async () => ANSWER), clock }).resolve('internal.example.com')).rejects.toBeTruthy();
+    await webhookResolver('org_a', never(), { publicLookup: vi.fn(async () => ANSWER) }).resolve('cached.example.com');
+    await expect(webhookResolver('org_a', gone.signal, { clock }).resolve('cached.example.com')).rejects.toThrow(/cancelled/);
     expect(clock.resolved).not.toHaveBeenCalled();
   });
 });

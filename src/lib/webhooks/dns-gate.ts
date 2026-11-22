@@ -79,15 +79,24 @@ function settled(query: Promise<string[]>): Promise<Settled> {
   );
 }
 
+/** What a lookup whose caller has given up ends with, whatever answers had already arrived. */
+function cancelled(): Error {
+  return Object.assign(new Error('lookup cancelled'), { code: 'ECANCELLED' });
+}
+
 /**
  * Resolve a name with a resolver of its own, cancelled when `signal` aborts.
  * The A answer decides: with one in hand the AAAA answer gets a short grace
  * and is otherwise done without (the socket is pinned to what is returned,
  * so an address not returned is simply never connected to). Only a name
  * with no A answer waits for AAAA.
+ *
+ * Once `signal` has aborted it fails, even if one family had answered
+ * before: cancelling fails only the query still pending, and an answer
+ * built from the other would reach a delivery that has already ended.
  */
 export async function caresLookup(hostname: string, signal: AbortSignal): Promise<ResolvedAddress[]> {
-  if (signal.aborted) throw new Error('lookup cancelled');
+  if (signal.aborted) throw cancelled();
   const resolver = new CaresResolver({ timeout: WEBHOOK_DNS_TIMEOUT_MS, tries: WEBHOOK_DNS_TRIES });
   const cancel = () => resolver.cancel();
   signal.addEventListener('abort', cancel, { once: true });
@@ -101,6 +110,7 @@ export async function caresLookup(hostname: string, signal: AbortSignal): Promis
       grace = setTimeout(() => resolve(null), WEBHOOK_DNS_AAAA_GRACE_MS);
     });
     const v6Answer = answers.length > 0 ? await Promise.race([v6, late]) : await v6;
+    if (signal.aborted) throw cancelled();
     if (v6Answer === null) resolver.cancel();
     else if (v6Answer.ok) for (const address of v6Answer.addresses) answers.push({ address, family: 6 });
     if (answers.length === 0) throw v4.ok ? new Error('no addresses') : v4.error;
@@ -258,6 +268,7 @@ export function webhookResolver(
       const known = cached(hostname);
       if (known) return known;
       const answers = await (options.publicLookup ?? caresLookup)(hostname, signal);
+      if (signal.aborted) throw cancelled();
       remember(hostname, answers);
       return answers;
     }
@@ -286,6 +297,8 @@ export function webhookResolver(
     starved: () => starved,
     resolve: async (hostname) => {
       const answers = await resolveName(hostname);
+      // An answer that arrives after the caller gave up goes nowhere: its delivery has ended, and its clock with it.
+      if (signal.aborted) throw cancelled();
       options.clock?.resolved();
       return answers;
     },
