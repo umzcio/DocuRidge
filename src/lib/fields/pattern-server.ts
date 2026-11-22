@@ -11,7 +11,9 @@
  *
  *   - Timing a pattern. In a worker like the one that matches, the pattern
  *     is run against values of the longest length that is matched, built
- *     from the pattern itself (pattern-probe.ts), and is slow when one of
+ *     from the pattern itself (pattern-probe.ts; worked out in that worker
+ *     too, as that runs expressions made from the pattern's parts, and a
+ *     request's worth of it was most of a second), and is slow when one of
  *     them takes more than `FIELD_PATTERN_SLOW_MS`. The answer is kept by
  *     pattern text. A sender may not save a pattern whose worst value takes
  *     more than `FIELD_PATTERN_SAVE_MS` (`checkFieldPatternSpeeds`); the gap
@@ -91,7 +93,7 @@
 
 import { Worker } from 'node:worker_threads';
 import { MAX_PATTERNED_VALUE_LENGTH, slowStoredPatternWarning, type SlowPatternContext } from './pattern';
-import { PROBE_TAILS, probeUnitsFor } from './pattern-probe';
+import { PROBE_TAILS, PROBE_UNITS_SOURCE } from './pattern-probe';
 
 /** Longest one pattern may run against one value (CPU time where reported). */
 export const FIELD_PATTERN_TIMEOUT_MS = 50;
@@ -276,15 +278,19 @@ parentPort.postMessage(outcome);
 `;
 
 // Times patterns (see the header). For each: the units of its probe values
-// come from the parent; the values are built here. One vm call per pattern
-// and length, for its watchdog: a pattern that is slow enough never returns
-// from one value, and the watchdog is what ends it. Stopped by the watchdog
-// with the CPU limit unspent, the host was busy and the pattern is left
-// untimed. Each result is posted as it is known, so a run the parent ends
-// early keeps what it found.
+// are worked out here (pattern-probe.ts), never on the request thread, and
+// the values built from them. One vm call per pattern and length, for its
+// watchdog: a pattern that is slow enough never returns from one value, and
+// the watchdog is what ends it. Stopped by the watchdog with the CPU limit
+// unspent, the host was busy and the pattern is left untimed. Working out
+// the units is under the run's wall-clock limit, which the parent enforces
+// by ending the worker: a pattern not reached by then is left untimed. Each
+// result is posted as it is known, so a run the parent ends early keeps what
+// it found.
 const PROBE_WORKER_SOURCE = `
 const { parentPort, workerData } = require('node:worker_threads');
 const { Script, createContext } = require('node:vm');
+${PROBE_UNITS_SOURCE}
 
 const { patterns, length, tails, slowMs, levelWallMs, tickMs } = workerData;
 const clock = typeof process.threadCpuUsage === 'function'
@@ -331,7 +337,7 @@ function valuesAt(units, length) {
 
 for (let index = 0; index < patterns.length; index++) {
   try {
-    compiled = new RegExp(patterns[index].pattern);
+    compiled = new RegExp(patterns[index]);
   } catch {
     // Never matched (the matcher skips it), so never slow.
     parentPort.postMessage({ index, slow: false, worstMs: 0 });
@@ -346,7 +352,7 @@ for (let index = 0; index < patterns.length; index++) {
   compiled.test('a');
   compiled.test('\u4e2d');
   compiled.test('\u4e2d');
-  values = valuesAt(patterns[index].units, length);
+  values = valuesAt(probeUnitsFor(patterns[index]), length);
   worst = 0;
   const started = clock();
   try {
@@ -676,14 +682,11 @@ async function runInWorker(
  * left without one, for the next call.
  */
 async function timePatterns(patterns: Iterable<string>, wallMs: number): Promise<void> {
-  const untimed = [...new Set(patterns)].filter((pattern) => !slots.speeds.has(pattern));
-  if (untimed.length === 0) return;
-  const work: Array<{ pattern: string; units: string[] }> = [];
-  for (let i = 0; i < untimed.length; i++) {
-    work.push({ pattern: untimed[i]!, units: probeUnitsFor(untimed[i]!) });
-    // Building the units is quick, but not nothing: let other requests in.
-    if (i % 16 === 15) await new Promise<void>((resolve) => setImmediate(resolve));
-  }
+  // The patterns go to the worker as they are: working out what to time
+  // them on runs regular expressions built from them (pattern-probe.ts), and
+  // a request's worth of that is most of a second, so it is the worker's.
+  const work = [...new Set(patterns)].filter((pattern) => !slots.speeds.has(pattern));
+  if (work.length === 0) return;
   let worker: Worker;
   try {
     worker = new Worker(PROBE_WORKER_SOURCE, {
@@ -716,7 +719,7 @@ async function timePatterns(patterns: Iterable<string>, wallMs: number): Promise
         if (!at || typeof m.slow !== 'boolean' || typeof m.worstMs !== 'number') return;
         // The oldest goes first: never one this run has just timed.
         if (slots.speeds.size >= SPEEDS_KEPT) slots.speeds.delete(slots.speeds.keys().next().value as string);
-        slots.speeds.set(at.pattern, { slow: m.slow, worstMs: m.worstMs });
+        slots.speeds.set(at, { slow: m.slow, worstMs: m.worstMs });
       });
       worker.once('error', end);
       worker.once('exit', end);

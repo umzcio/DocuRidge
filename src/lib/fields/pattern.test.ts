@@ -177,6 +177,55 @@ describe('timing a pattern before it is saved or used', () => {
   });
 });
 
+describe('preparing a pattern for its timing', () => {
+  afterEach(() => _resetFieldPatternLimits());
+
+  // The most patterns one envelope can carry, each of the longest length, and
+  // every one of their parts different from the last 2,000 met: working out
+  // the values to time them on compiles one regular expression per part and
+  // runs it 100 times, which on the request thread was most of a second of it
+  // (2 microseconds a part, 400,000 parts) on a quick host. Each pattern
+  // starts at a different place in a cycle of a prime number of characters,
+  // so no two are the same.
+  const allPartsDifferent = (count: number) => Array.from({ length: count }, (_, i) =>
+    Array.from({ length: MAX_FIELD_PATTERN_LENGTH }, (_, k) =>
+      String.fromCharCode(0x4e00 + ((i * MAX_FIELD_PATTERN_LENGTH + k) % 20_011))).join(''));
+
+  // This thread's CPU: about 1,000, 850 and 100 ms when it worked the units
+  // out itself, about 60, 45 and 10 ms now (handing the patterns over and
+  // keeping the answers).
+  it.each([
+    ['a save', () => checkFieldPatternSpeeds(allPartsDifferent(2000), { sender: 'org-many-parts' }), 4000, 250],
+    ['a page', () => slowStoredPatternWarnings(
+      allPartsDifferent(2000).map((pattern, i) => ({ where: `field ${i}`, pattern })),
+      { sender: 'org-many-parts', queueMs: 250, wallMs: 1500 },
+    ), 1500, 250],
+    ['a signing submission', () => evaluateFieldPatterns(
+      allPartsDifferent(200).map((pattern) => ({ pattern, value: 'x' })),
+      { sender: 'org-many-parts' },
+    ), FIELD_PATTERN_WALL_MS, 40],
+  ] as const)('does it off this thread for %s, inside the timing\'s wall-clock limit', async (_, work, wallMs, cpuMsMost) => {
+    for (const pattern of allPartsDifferent(1)) expect(checkFieldPattern(pattern)).toEqual({ ok: true });
+    const watched = await watchThisThread<unknown>(work);
+    // Whatever was not prepared and timed in time is left untimed (refused at
+    // save, `starved` at signing); either way the run ends on the clock.
+    expect(watched.elapsed).toBeLessThan(wallMs + 1500);
+    if (watched.cpu !== null) expect(watched.cpu).toBeLessThan(cpuMsMost);
+    expect(watched.tickShare).toBeGreaterThan(0.25);
+  }, 60_000);
+
+  it('leaves a pattern it could not prepare within the wall-clock limit untimed: refused at save, starved at signing', async () => {
+    const patterns = allPartsDifferent(2000);
+    const saved = await checkFieldPatternSpeeds(patterns, { sender: 'org-many-parts', wallMs: 100 });
+    expect(saved.slow).toEqual([]);
+    expect(saved.untimed.length).toBeGreaterThan(0);
+    expect(await evaluateFieldPatterns(
+      patterns.slice(-200).map((pattern) => ({ pattern, value: 'x' })),
+      { sender: 'org-many-parts', wallMs: 30 },
+    )).toEqual({ status: 'starved' });
+  });
+});
+
 // Quick enough to be saved (three repeats sharing the digits), and against
 // SLOW_VALUE, which is inside the matched length, it backtracks for
 // milliseconds before its second branch matches.

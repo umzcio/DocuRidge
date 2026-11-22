@@ -377,18 +377,6 @@ async function createAndSend(
     throw err;
   }
 
-  // Whether a pattern is slow is measured, in a worker, against values built
-  // from the pattern (src/lib/fields/pattern-server.ts). One that is slow is
-  // refused here, where the sender can change it, before anything is created.
-  const fieldPatterns = parsedFields.map((f) => f.pattern).filter((p): p is string => !!p);
-  if (fieldPatterns.length > 0) {
-    const speeds = await checkFieldPatternSpeeds(fieldPatterns, { sender: session.orgId });
-    if (speeds.slow.length > 0) return { ok: false, error: slowPatternMessage(speeds.slow[0]!) };
-    if (speeds.untimed.length > 0) {
-      return { ok: false, error: 'The validation patterns could not be checked just now. Try again shortly.' };
-    }
-  }
-
   // Validate every field references a known document and recipient. Each
   // field's page is checked against the stored page count after upload.
   const docByClientId = new Map(parsedDocs.map((d) => [d.clientId, d]));
@@ -421,6 +409,21 @@ async function createAndSend(
       if (!has) {
         return { ok: false, error: `Recipient "${r.name || r.email}" has no fields assigned.` };
       }
+    }
+  }
+
+  // Whether a pattern is slow is measured, in a worker, against values built
+  // from the pattern (src/lib/fields/pattern-server.ts). One that is slow is
+  // refused here, where the sender can change it, before anything is created.
+  // After every check above, which cost nothing next to it: a request they
+  // refuse never takes a turn in the senders' timing lane. Before the
+  // documents are prepared, which costs more.
+  const fieldPatterns = parsedFields.map((f) => f.pattern).filter((p): p is string => !!p);
+  if (fieldPatterns.length > 0) {
+    const speeds = await checkFieldPatternSpeeds(fieldPatterns, { sender: session.orgId });
+    if (speeds.slow.length > 0) return { ok: false, error: slowPatternMessage(speeds.slow[0]!) };
+    if (speeds.untimed.length > 0) {
+      return { ok: false, error: 'The validation patterns could not be checked just now. Try again shortly.' };
     }
   }
 
