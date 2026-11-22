@@ -468,9 +468,61 @@ describe('runPdfJob lanes', () => {
     // And it runs as soon as a slot frees, ahead of everything queued before it by callers no fresher than it.
     expect(Date.now() - started).toBeLessThan(4000);
     const results = await Promise.all(outcomes);
+    // One job was put out, and it was the second of a caller's two: no caller lost its only one.
     expect(results.filter((r) => r === 'busy')).toHaveLength(1);
+    const lost = results.indexOf('busy');
+    expect(lost % waitingPerCaller).toBe(waitingPerCaller - 1);
     await Promise.all(holders);
-    // A caller that is itself the one with the most waiting is the one refused.
+  }, 60_000);
+
+  it("never puts out a caller's only waiting job for a newcomer: the newcomer is refused, having lost nothing yet", async () => {
+    forgetPdfWorkerLaneUse();
+    const { maxWaiting } = PDF_WORKER_LANES.images;
+    // A signer whose submission was refused further on a moment ago, and who is trying again: it has
+    // used the lane lately, more than anyone waiting.
+    await spin({ lane: 'images', caller: 'sign:retrying', timeoutMs: 300 });
+    const holders = [spin({ lane: 'images', caller: 'sign:h1', timeoutMs: 1500 }), spin({ lane: 'images', caller: 'sign:h2', timeoutMs: 1500 })];
+    await new Promise((r) => setTimeout(r, 150));
+    // The wait is full of callers with one job each, the retrying signer among them.
+    const waiting: Array<Promise<string>> = [];
+    const outcome = (caller: string) =>
+      pid({ lane: 'images', caller, queueMs: 8000 }).then(() => 'ran', (e: PdfWorkerError) => e.reason);
+    waiting.push(outcome('sign:retrying'));
+    for (let k = 1; k < maxWaiting; k++) waiting.push(outcome(`sign:w${k}`));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(pdfWorkerLaneState('images').waiting).toBe(maxWaiting);
+
+    // Newcomers, each fresh (no use of the lane at all): each used to put out the waiting job of
+    // the caller with the most recent use, which is the signer. Now each is refused, at once.
+    for (let n = 0; n < 5; n++) {
+      const started = Date.now();
+      expect(await workerReason(pid({ lane: 'images', caller: `sign:new${n}`, queueMs: 8000 }))).toBe('busy');
+      expect(Date.now() - started).toBeLessThan(100);
+    }
+    expect(pdfWorkerLaneState('images').waiting).toBe(maxWaiting);
+    // Everyone who was waiting runs, the signer included.
+    expect(await Promise.all(waiting)).toEqual(Array.from({ length: maxWaiting }, () => 'ran'));
+    await Promise.all(holders);
+  }, 60_000);
+
+  it("may put out the only waiting job of a caller that holds a slot, for a newcomer that holds nothing", async () => {
+    forgetPdfWorkerLaneUse();
+    const { maxWaiting } = PDF_WORKER_LANES.images;
+    const holders = [spin({ lane: 'images', caller: 'sign:h1', timeoutMs: 1500 }), spin({ lane: 'images', caller: 'sign:h2', timeoutMs: 1500 })];
+    await new Promise((r) => setTimeout(r, 150));
+    const outcome = (caller: string) =>
+      pid({ lane: 'images', caller, queueMs: 8000 }).then(() => 'ran', (e: PdfWorkerError) => e.reason);
+    // One of the callers running a job has another waiting; the rest of the wait is one job each.
+    const second = outcome('sign:h1');
+    const others = Array.from({ length: maxWaiting - 1 }, (_, k) => outcome(`sign:w${k}`));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(pdfWorkerLaneState('images').waiting).toBe(maxWaiting);
+    // It is being served already: its second job gives way to someone who has had nothing.
+    const newcomer = outcome('sign:newcomer');
+    expect(await second).toBe('busy');
+    expect(await newcomer).toBe('ran');
+    expect(await Promise.all(others)).toEqual(others.map(() => 'ran'));
+    await Promise.all(holders);
   }, 60_000);
 
   it('a child ended for idling is not handed to a job that arrives before its exit is reported', async () => {

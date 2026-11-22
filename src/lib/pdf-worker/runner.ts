@@ -26,10 +26,17 @@
  * every PDF_WORKER_LANE_USE_HALF_LIFE_MS and remembered after the job ends),
  * then to the job that has waited longest: a caller that keeps asking does
  * not stand ahead of one that has had nothing. The jobs waiting in a lane
- * are bounded in all; when a job arrives at a full lane, the newest waiting
- * job of the caller with the most waiting is put out (refused as busy) to
- * make room, and the newcomer is refused only if it is itself that caller.
- * So a few callers cannot fill a lane's wait against the rest.
+ * are bounded in all; when a job arrives at a full lane, room is made for
+ * it only at the expense of a caller that is better off than it would be:
+ * one with more jobs waiting than the newcomer would have, or one with as
+ * many that also has a job running where the newcomer has none. That
+ * caller's newest waiting job is put out (refused as busy). Otherwise the
+ * newcomer is the one refused: it has lost nothing yet, whereas the job it
+ * would displace is the only one some caller has (a signer who was served
+ * a moment ago and is submitting again is such a caller, and fresh
+ * arrivals used to put its job out, one after another). So a few callers
+ * cannot fill a lane's wait against the rest, and no caller's only job is
+ * given up for someone who arrived later.
  *
  * Failures of the worker itself reject with PdfWorkerError:
  *   timeout        the job ran past its limit; the child got SIGKILL
@@ -309,25 +316,35 @@ function acquireLaneSlot(lane: PdfWorkerLane, caller: string, queueMs: number): 
     const mine = waitingOf(caller);
     if (mine >= rules.waitingPerCaller) return reject(new PdfWorkerError('busy'));
     if (pool.waiting.length >= rules.maxWaiting) {
-      // Full: the caller with the most waiting gives up its newest, unless
-      // that is no more than this caller would have.
+      // Full. This job would give its caller `mine + 1` waiting. Room is
+      // made only by a caller better off than that: more waiting, or as
+      // many and a job running besides, where this caller has none running.
+      // Of those, the one with the most waiting gives up its newest (then
+      // the one that holds a slot, then the one that has used the lane
+      // most). If there is none, this job is the one refused.
       const counts = new Map<string, number>();
       for (const w of pool.waiting) counts.set(w.caller, (counts.get(w.caller) ?? 0) + 1);
       const at = performance.now();
-      let heaviest = '';
+      const holdsSlot = (who: string) => pool.running.has(who);
+      let heaviest: string | null = null;
       let most = 0;
       for (const [who, n] of counts) {
-        if (n > most || (n === most && laneUse(pool, who, at) > laneUse(pool, heaviest, at))) {
+        if (who === caller) continue;
+        const betterOff = n > mine + 1 || (n === mine + 1 && holdsSlot(who) && !holdsSlot(caller));
+        if (!betterOff) continue;
+        const ahead =
+          heaviest === null ||
+          n > most ||
+          (n === most &&
+            (holdsSlot(who) !== holdsSlot(heaviest)
+              ? holdsSlot(who)
+              : laneUse(pool, who, at) > laneUse(pool, heaviest, at)));
+        if (ahead) {
           heaviest = who;
           most = n;
         }
       }
-      // This job would give its caller `mine + 1` waiting. It is the one
-      // refused when no caller has more than that, unless one has as many
-      // and has used the lane more.
-      if (most < mine + 1 || (most === mine + 1 && laneUse(pool, heaviest, at) <= laneUse(pool, caller, at))) {
-        return reject(new PdfWorkerError('busy'));
-      }
+      if (heaviest === null) return reject(new PdfWorkerError('busy'));
       for (let i = pool.waiting.length - 1; i >= 0; i--) {
         if (pool.waiting[i]!.caller === heaviest) {
           pool.waiting.splice(i, 1)[0]!.evict();
