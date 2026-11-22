@@ -147,6 +147,13 @@ const Schema = z.object({
     .toLowerCase()
     .pipe(z.enum(['x-forwarded-for', 'x-real-ip']))
     .default('x-forwarded-for'),
+  /**
+   * Declared request-body bytes in flight, for the whole process and for one
+   * client address. Read directly by `src/lib/net/body-admission.ts`, which
+   * runs at the HTTP server, before this loader.
+   */
+  BODY_IN_FLIGHT_MAX_BYTES: z.coerce.number().int().positive().default(268435456),
+  BODY_IN_FLIGHT_PER_ADDRESS_BYTES: z.coerce.number().int().positive().default(104857600),
 
   RL_LOGIN_PER_MIN: z.coerce.number().int().positive().default(10),
   /**

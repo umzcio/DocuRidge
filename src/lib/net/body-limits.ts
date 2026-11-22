@@ -1,9 +1,9 @@
 /**
- * How large a request body may be, by where it is sent. Checked in the
- * middleware against the declared Content-Length, before anything reads the
- * body.
+ * How large a request body may be, by where it is sent, from its declared
+ * Content-Length. Applied at the HTTP server before anything reads the body
+ * (body-admission.ts), and again in the middleware.
  *
- * Next keeps a copy of every body that passes the middleware, up to
+ * Next copies every body that reaches the middleware, up to
  * `middlewareClientMaxBodySize` (next.config.js), which has to be as large
  * as the largest upload or uploads are cut short. Left at that, a POST of
  * 50 MB to any path at all, signed in or not, read by nothing, was held in
@@ -16,18 +16,22 @@
  *   /sign/<token>              a signing submission (its images are held to
  *                              SEAL_MAX_IMAGE_BYTES, 32 MiB of base64) and
  *                              an attachment upload (MAX_ATTACHMENT_BYTES,
- *                              10 MiB): the larger, with room for the form
+ *                              10 MiB): the larger, with room for the form.
+ *                              Only where <token> has the shape of a signing
+ *                              token and nothing follows it
  *   /dashboard/bulk-send       the recipients CSV (1 MiB) and its form
  *   /api/ai/field-suggestions  one rendered page (6 MiB), with a session cookie
  *   everything else            DEFAULT_BODY_LIMIT: forms, JSON, the REST
  *                              API's create call, avatars and logos
  *                              (200 KB), a saved signature
  *
- * A session cookie's presence is all the middleware can know (it is not
- * verified here); it keeps a signed-out sender's paths at the small limit.
- * The signing page takes no session, so its limit applies to anyone: the
- * proxy's per-address connection and request limits are what stand in
- * front of that (deploy/nginx/docuridge.conf).
+ * Neither condition is proof of anything: a session cookie's presence is
+ * all the middleware can know (it cannot verify one: no database here), and
+ * a token's shape can be copied. They keep stray and careless requests at
+ * the small limit. What bounds the bodies of someone who forges both is the
+ * count of body bytes in flight, for the process and per client address
+ * (body-admission.ts), and in front of that the proxy's per-address
+ * connection and request limits (deploy/nginx/docuridge.conf).
  *
  * Edge-safe: no Node imports. `pathname` is the path without the base path
  * (`req.nextUrl.pathname`).
@@ -58,9 +62,22 @@ export function signingBodyLimit(): number {
   return Math.min(BUILDER_BODY_LIMIT, Math.max(images, attachment) + FORM_OVERHEAD);
 }
 
+/**
+ * The shape of a signing token (signing/token.ts): a compact JWS, which is
+ * a header (base64url of a JSON object, so it begins `eyJ`), a payload, and
+ * an HS256 signature (32 bytes: 43 characters). Shape only: it is verified
+ * where the page and its actions load the session.
+ */
+const SIGNING_TOKEN_SHAPE = /^eyJ[A-Za-z0-9_-]{10,200}\.[A-Za-z0-9_-]{40,1024}\.[A-Za-z0-9_-]{43}$/;
+
+/** Whether `pathname` is the signing page of something shaped like a token: `/sign/<token>`, nothing after. */
+export function isSigningPagePath(pathname: string): boolean {
+  return pathname.startsWith('/sign/') && SIGNING_TOKEN_SHAPE.test(pathname.slice('/sign/'.length));
+}
+
 /** The most bytes a request to `pathname` may carry. */
 export function bodyLimitFor(pathname: string, hasSessionCookie: boolean): number {
-  if (pathname.startsWith('/sign/')) return signingBodyLimit();
+  if (isSigningPagePath(pathname)) return signingBodyLimit();
   if (hasSessionCookie) {
     if (pathname === '/dashboard/envelopes/new') return BUILDER_BODY_LIMIT;
     if (pathname === '/dashboard/bulk-send' || pathname.startsWith('/dashboard/bulk-send/')) return BULK_SEND_BODY_LIMIT;

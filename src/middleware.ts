@@ -9,14 +9,17 @@ import { bodyRefusal } from '@/lib/net/body-limits';
  *
  *   2. Origin allowlist for state-changing requests.
  *
- *   3. A limit on the request body by path, from its declared length,
- *      before anything reads it (src/lib/net/body-limits.ts). Next keeps a
- *      copy of every body that passes here, up to 50 MB so that uploads
- *      arrive whole; without this an unread 50 MB POST to any path was held
- *      in memory. Every path stays in the matcher, upload paths included:
- *      a path left out would skip the copy, but also this check and the
- *      Origin check, and its body would be read to the same 50 MB by the
- *      server action anyway.
+ *   3. A limit on the request body by path, from its declared length
+ *      (src/lib/net/body-limits.ts). This is the second of two places the
+ *      rule is applied, and not the one that saves memory: Next copies a
+ *      body as it arrives, up to 50 MB so that uploads arrive whole, and
+ *      waits for its end before it uses this code's answer, so a refusal
+ *      from here comes after the body was held. The rule is applied first
+ *      at the HTTP server, unread (src/lib/net/body-admission.ts, which also
+ *      bounds all bodies in flight together); here it stops the request
+ *      going any further should that not be installed (`next dev`, tests).
+ *      Every path stays in the matcher, upload paths included: a path left
+ *      out would skip this check and the Origin check.
  *
  * Server Actions in Next.js 15 already validate Origin against
  * `experimental.serverActions.allowedOrigins` in next.config.js — that is

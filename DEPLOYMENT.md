@@ -607,14 +607,27 @@ existing instance moves to this release. Check each before the deploy.
 ## 7. Request body limits (2026-11)
 
 The app holds a request body to a limit set by its path, from the declared
-`Content-Length`, before anything reads it (`src/middleware.ts`,
-`src/lib/net/body-limits.ts`): 50 MiB for the envelope builder
+`Content-Length`, before anything reads it (`src/lib/net/body-limits.ts`,
+applied at the HTTP server by `src/lib/net/body-admission.ts` and again in
+`src/middleware.ts`): 50 MiB for the envelope builder
 (`/dashboard/envelopes/new`, signed in), 36 MiB for the signing page
 (`/sign/<token>`: the larger of `SEAL_MAX_IMAGE_BYTES` and
 `MAX_ATTACHMENT_BYTES`, plus 4 MiB), 2 MiB for bulk send, about 6 MiB for AI
 field suggestions, and 1 MiB for everything else. A larger body gets 413; a
 body with no `Content-Length` (chunked) gets 411. Before this, Next held a
 copy of any body up to 50 MB sent to any path, read or not.
+
+The bodies in flight are also bounded together, since the large limits are
+granted on what can be seen without a database (any session cookie; anything
+shaped like a signing token): a request declaring more than 64 KiB is
+admitted only while the declared bytes in flight stay within
+`BODY_IN_FLIGHT_MAX_BYTES` (256 MiB) for the whole app and
+`BODY_IN_FLIGHT_PER_ADDRESS_BYTES` (100 MiB) for its client address, and is
+otherwise answered `503` with `Retry-After: 5`. Size the container's memory
+for twice the first figure on top of everything else (Next's copy of a body,
+and the decoded form of one an action is reading). The client address is the
+one `TRUSTED_PROXY_HOPS` yields; with no believable address every client
+shares one 100 MiB.
 
 **What to change in an existing nginx config.** The snippet in
 `deploy/nginx/docuridge.conf` used to set `client_max_body_size 50m` on every

@@ -13,6 +13,9 @@ import {
 } from './body-limits';
 
 const MiB = 1024 * 1024;
+/** Shaped like a signing token (a compact JWS with an HS256 signature); it verifies as nothing. */
+const TOKEN =
+  'eyJhbGciOiJIUzI1NiJ9.eyJlbnZlbG9wZUlkIjoiZTEiLCJyZWNpcGllbnRJZCI6InIxIiwianRpIjoiajEiLCJpYXQiOjEsImV4cCI6Mn0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 
 afterEach(() => {
   delete process.env.SEAL_MAX_IMAGE_BYTES;
@@ -25,7 +28,7 @@ describe('bodyLimitFor', () => {
     expect(bodyLimitFor('/dashboard/bulk-send', true)).toBe(BULK_SEND_BODY_LIMIT);
     expect(bodyLimitFor('/dashboard/bulk-send/abc', true)).toBe(BULK_SEND_BODY_LIMIT);
     expect(bodyLimitFor('/api/ai/field-suggestions', true)).toBe(FIELD_SUGGESTIONS_BODY_LIMIT);
-    expect(bodyLimitFor('/sign/some-token', false)).toBe(36 * MiB);
+    expect(bodyLimitFor(`/sign/${TOKEN}`, false)).toBe(36 * MiB);
     expect(BUILDER_BODY_LIMIT).toBe(50 * MiB);
     expect(DEFAULT_BODY_LIMIT).toBe(MiB);
   });
@@ -38,6 +41,38 @@ describe('bodyLimitFor', () => {
   ])('holds %s to the small limit, signed in or not', (pathname) => {
     expect(bodyLimitFor(pathname, true)).toBe(DEFAULT_BODY_LIMIT);
     expect(bodyLimitFor(pathname, false)).toBe(DEFAULT_BODY_LIMIT);
+  });
+
+  it('gives the signing limit only to the signing page of something shaped like a token', async () => {
+    const { isSigningPagePath } = await import('./body-limits');
+    // A token as it is minted has the shape.
+    const { SignJWT } = await import('jose');
+    const minted = await new SignJWT({ envelopeId: 'cm4x9y2k10000abcd1234efgh', recipientId: 'cm4x9y2k10001abcd1234efgh', jti: crypto.randomUUID() })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setIssuedAt()
+      .setIssuer('docuridge')
+      .setAudience('envelope-signing')
+      .setExpirationTime('14d')
+      .sign(new TextEncoder().encode('k'.repeat(32)));
+    expect(isSigningPagePath(`/sign/${minted}`)).toBe(true);
+    expect(bodyLimitFor(`/sign/${minted}`, false)).toBe(36 * MiB);
+    // Anything else under /sign/ took 36 MiB from anyone; now it takes the small limit.
+    for (const pathname of [
+      '/sign/anything',
+      '/sign/tok',
+      '/sign/a.b.c',
+      `/sign/${TOKEN}/document`,
+      `/sign/${TOKEN}/`,
+      `/sign/${TOKEN.slice(0, -1)}`,
+      `/sign/${TOKEN}A`,
+      `/sign/x${TOKEN}`,
+      `/sign/${TOKEN.replace('.', '')}`,
+      `/sign/${'a'.repeat(5000)}`,
+      '/sign/',
+    ]) {
+      expect(isSigningPagePath(pathname), pathname).toBe(false);
+      expect(bodyLimitFor(pathname, true), pathname).toBe(DEFAULT_BODY_LIMIT);
+    }
   });
 
   it("holds a sender's upload paths to the small limit without a session cookie", () => {
@@ -102,8 +137,8 @@ describe('the middleware', () => {
 
   it('lets each upload path take a body up to its own limit', () => {
     expect(middleware(request('/dashboard/envelopes/new', { length: 50 * MiB, session: true })).status).toBe(200);
-    expect(middleware(request('/sign/tok', { length: 36 * MiB })).status).toBe(200);
-    expect(middleware(request('/sign/tok', { length: 36 * MiB + 1 })).status).toBe(413);
+    expect(middleware(request(`/sign/${TOKEN}`, { length: 36 * MiB })).status).toBe(200);
+    expect(middleware(request(`/sign/${TOKEN}`, { length: 36 * MiB + 1 })).status).toBe(413);
     expect(middleware(request('/dashboard/bulk-send', { length: 2 * MiB, session: true })).status).toBe(200);
     expect(middleware(request('/dashboard/bulk-send', { length: 2 * MiB + 1, session: true })).status).toBe(413);
     expect(middleware(request('/api/ai/field-suggestions', { length: 6 * MiB, session: true })).status).toBe(200);
@@ -118,7 +153,7 @@ describe('the middleware', () => {
 
   it('refuses a body with no declared length, whatever the method', () => {
     expect(middleware(request('/login', { length: null, chunked: true })).status).toBe(411);
-    expect(middleware(request('/sign/tok', { length: null, chunked: true })).status).toBe(411);
+    expect(middleware(request(`/sign/${TOKEN}`, { length: null, chunked: true })).status).toBe(411);
     expect(middleware(request('/dashboard', { method: 'GET', length: 2 * MiB })).status).toBe(413);
   });
 

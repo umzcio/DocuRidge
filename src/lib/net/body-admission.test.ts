@@ -1,0 +1,284 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import {
+  BODY_BUSY_RETRY_AFTER_SECONDS,
+  COUNTED_BODY_MIN,
+  admitBody,
+  admitRequest,
+  bodyBytesInFlight,
+  bodyInFlightLimits,
+  installBodyAdmission,
+  resetBodiesInFlight,
+} from './body-admission';
+
+/**
+ * Request bodies in flight are bounded for the whole process and per client
+ * address, at the HTTP server, where a request's end is seen as well as its
+ * beginning.
+ */
+
+const MiB = 1024 * 1024;
+/** Shaped like a signing token; it verifies as nothing. */
+const TOKEN =
+  'eyJhbGciOiJIUzI1NiJ9.eyJlbnZlbG9wZUlkIjoiZTEiLCJyZWNpcGllbnRJZCI6InIxIiwianRpIjoiajEiLCJpYXQiOjEsImV4cCI6Mn0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+
+beforeEach(() => {
+  resetBodiesInFlight();
+});
+afterEach(() => {
+  delete process.env.BODY_IN_FLIGHT_MAX_BYTES;
+  delete process.env.BODY_IN_FLIGHT_PER_ADDRESS_BYTES;
+  delete process.env.TRUSTED_PROXY_HOPS;
+});
+
+describe('admitBody', () => {
+  it('holds all addresses together to the total, and each to its share', () => {
+    expect(bodyInFlightLimits()).toEqual({ total: 256 * MiB, perAddress: 100 * MiB });
+    // One address: two uploads of the largest size, and no third.
+    const first = admitBody('198.51.100.1', 50 * MiB);
+    const second = admitBody('198.51.100.1', 50 * MiB);
+    expect(first.ok && second.ok).toBe(true);
+    expect(admitBody('198.51.100.1', 1 * MiB)).toEqual({ ok: false });
+    expect(bodyBytesInFlight('198.51.100.1')).toBe(100 * MiB);
+    // Others still have room, until the total is reached.
+    const others = ['198.51.100.2', '198.51.100.3', '198.51.100.4'].map((address) => admitBody(address, 50 * MiB));
+    expect(others.map((o) => o.ok)).toEqual([true, true, true]);
+    expect(bodyBytesInFlight()).toBe(250 * MiB);
+    expect(admitBody('198.51.100.5', 6 * MiB)).toEqual({ ok: true, release: expect.any(Function) });
+    expect(admitBody('198.51.100.6', 1)).toEqual({ ok: false });
+    // Whatever many addresses declare, never more than the total is admitted.
+    expect(bodyBytesInFlight()).toBe(256 * MiB);
+
+    // Released once, however often the release is called.
+    if (!first.ok) throw new Error('not admitted');
+    first.release();
+    first.release();
+    expect(bodyBytesInFlight()).toBe(206 * MiB);
+    expect(bodyBytesInFlight('198.51.100.1')).toBe(50 * MiB);
+    expect(admitBody('198.51.100.6', 50 * MiB).ok).toBe(true);
+  });
+
+  it('cannot be configured below the largest body one path takes', () => {
+    process.env.BODY_IN_FLIGHT_MAX_BYTES = '1000';
+    process.env.BODY_IN_FLIGHT_PER_ADDRESS_BYTES = '10';
+    expect(bodyInFlightLimits()).toEqual({ total: 50 * MiB, perAddress: 50 * MiB });
+    process.env.BODY_IN_FLIGHT_MAX_BYTES = String(80 * MiB);
+    process.env.BODY_IN_FLIGHT_PER_ADDRESS_BYTES = String(500 * MiB);
+    expect(bodyInFlightLimits()).toEqual({ total: 80 * MiB, perAddress: 80 * MiB });
+  });
+});
+
+describe('the HTTP server with the bound installed', () => {
+  // A server whose handler answers when told to, like an action that is still working.
+  const pending: Array<() => void> = [];
+  let handled = 0;
+  let server: http.Server;
+  let port = 0;
+
+  beforeAll(async () => {
+    installBodyAdmission(http);
+    // Twice is once.
+    installBodyAdmission(http);
+    server = http.createServer((req, res) => {
+      handled++;
+      req.resume();
+      pending.push(() => res.end('handled'));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as AddressInfo).port;
+  });
+  afterAll(async () => {
+    answerAll();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  beforeEach(() => {
+    handled = 0;
+  });
+
+  const answerAll = () => pending.splice(0).forEach((answer) => answer());
+
+  interface Sent {
+    /** The answer, or null when the connection ended without one. */
+    response: Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string } | null>;
+    /** Drop the connection, as a client that goes away does. */
+    drop: () => void;
+  }
+  /**
+   * Declare a body of `length` to `path` and send none of it: the headers are
+   * all the bound goes by. `address`: as the proxy reports the client (null:
+   * no proxy headers at all).
+   */
+  function declare(path: string, length: number, address: string | null, cookie?: string): Sent {
+    const request = http.request({
+      host: '127.0.0.1',
+      port,
+      path,
+      method: 'POST',
+      // A connection of its own, so that dropping one is dropping that one.
+      agent: false,
+      headers: {
+        'content-length': String(length),
+        ...(address ? { 'x-real-ip': address, 'x-forwarded-for': address } : {}),
+        ...(cookie ? { cookie } : {}),
+      },
+    });
+    const response = new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string } | null>((resolve) => {
+      request.on('response', (res) => {
+        let body = '';
+        res.on('data', (chunk: Buffer) => (body += chunk.toString()));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+        res.on('error', () => resolve(null));
+      });
+      request.on('error', () => resolve(null));
+    });
+    request.flushHeaders();
+    return { response, drop: () => request.destroy() };
+  }
+  const until = async (condition: () => boolean) => {
+    for (let i = 0; i < 400 && !condition(); i++) await new Promise((r) => setTimeout(r, 5));
+    expect(condition()).toBe(true);
+  };
+  const builder = '/dashboard/envelopes/new';
+  // Any value at all: the middleware cannot tell.
+  const anyCookie = 'docuridge_session=not-a-session';
+
+  it('refuses, unread, what would take one address past its share, with 503 and Retry-After; others are served', async () => {
+    const held = [declare(builder, 50 * MiB, '203.0.113.7', anyCookie), declare(`/sign/${TOKEN}`, 36 * MiB, '203.0.113.7')];
+    await until(() => handled === 2);
+    expect(bodyBytesInFlight('203.0.113.7')).toBe(86 * MiB);
+
+    const refused = await declare(builder, 50 * MiB, '203.0.113.7', anyCookie).response;
+    expect(refused).toMatchObject({ status: 503, body: expect.stringMatching(/Try again shortly/) });
+    expect(refused!.headers['retry-after']).toBe(String(BODY_BUSY_RETRY_AFTER_SECONDS));
+    expect(refused!.headers.connection).toBe('close');
+    // It never reached the handler, and holds nothing.
+    expect(handled).toBe(2);
+    expect(bodyBytesInFlight('203.0.113.7')).toBe(86 * MiB);
+
+    // Another address is not affected.
+    const other = declare(builder, 50 * MiB, '203.0.113.8', anyCookie);
+    await until(() => handled === 3);
+    expect(bodyBytesInFlight()).toBe(136 * MiB);
+
+    // When the responses are done, the bytes are given back, and the address is served again.
+    answerAll();
+    for (const sent of [...held, other]) expect((await sent.response)?.status).toBe(200);
+    await until(() => bodyBytesInFlight() === 0);
+    const again = declare(builder, 50 * MiB, '203.0.113.7', anyCookie);
+    await until(() => handled === 4);
+    answerAll();
+    expect((await again.response)?.status).toBe(200);
+    for (const sent of [...held, other, again]) sent.drop();
+    await until(() => bodyBytesInFlight() === 0);
+  });
+
+  it('holds every address together to the total', async () => {
+    process.env.BODY_IN_FLIGHT_MAX_BYTES = String(120 * MiB);
+    const held = [declare(builder, 50 * MiB, '203.0.113.20', anyCookie), declare(builder, 50 * MiB, '203.0.113.21', anyCookie)];
+    await until(() => handled === 2);
+    // A third address, with a share of its own to spare, is over the total.
+    expect((await declare(builder, 50 * MiB, '203.0.113.30', anyCookie).response)?.status).toBe(503);
+    // A smaller one still fits.
+    const small = declare(`/sign/${TOKEN}`, 20 * MiB, '203.0.113.30');
+    await until(() => handled === 3);
+    expect(bodyBytesInFlight()).toBe(120 * MiB);
+    answerAll();
+    await Promise.all([...held, small].map((sent) => sent.response));
+    for (const sent of [...held, small]) sent.drop();
+    await until(() => bodyBytesInFlight() === 0);
+  });
+
+  it('gives the bytes back when the client goes away without finishing', async () => {
+    const gone = declare(builder, 50 * MiB, '203.0.113.40', anyCookie);
+    await until(() => handled === 1);
+    expect(bodyBytesInFlight()).toBe(50 * MiB);
+    gone.drop();
+    await until(() => bodyBytesInFlight() === 0);
+    answerAll();
+  });
+
+  it('refuses a body its path will not take here, unread: 413, and it never reaches the handler', async () => {
+    // No session cookie; not a signing token; not an upload path; over its path's limit. The
+    // middleware has the same rule, but Next reads the whole body (twice over) before it uses the
+    // middleware's answer: the 413 came only after 40 MiB had been sent and held.
+    const stray = [
+      declare(builder, 40 * MiB, '203.0.113.50'),
+      declare('/sign/anything', 30 * MiB, '203.0.113.50'),
+      declare(`/sign/${TOKEN}/document`, 30 * MiB, '203.0.113.50'),
+      declare('/login', 40 * MiB, '203.0.113.50', anyCookie),
+      declare(builder, 60 * MiB, '203.0.113.50', anyCookie),
+      declare('/api/v1/envelopes', 2 * MiB, '203.0.113.50'),
+    ];
+    // None of the bodies is ever sent: each is answered from its headers alone.
+    for (const sent of stray) {
+      const answer = await sent.response;
+      expect(answer).toMatchObject({ status: 413, body: 'Request body too large' });
+      expect(answer!.headers.connection).toBe('close');
+    }
+    expect(handled).toBe(0);
+    expect(bodyBytesInFlight()).toBe(0);
+    // So such requests cannot use up the room of real uploads, however many there are.
+    const real = declare(builder, 50 * MiB, '203.0.113.50', anyCookie);
+    await until(() => handled === 1);
+    real.drop();
+    answerAll();
+    await until(() => bodyBytesInFlight() === 0);
+  });
+
+  it('refuses a body with no declared length (411) and a length that is not a number (400) here too', async () => {
+    const raw = (headers: http.OutgoingHttpHeaders) =>
+      new Promise<number | null>((resolve) => {
+        const request = http.request({ host: '127.0.0.1', port, path: builder, method: 'POST', agent: false, headers });
+        request.on('response', (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode ?? 0));
+        });
+        request.on('error', () => resolve(null));
+        request.flushHeaders();
+        setTimeout(() => request.destroy(), 1000);
+      });
+    expect(await raw({ 'transfer-encoding': 'chunked', cookie: anyCookie })).toBe(411);
+    expect(handled).toBe(0);
+  });
+
+  it('does not count small bodies, and counts a real one from its path alone', async () => {
+    // A form, a JSON call: not counted, however many.
+    const forms = Array.from({ length: 20 }, () => declare('/login', COUNTED_BODY_MIN, '203.0.113.50'));
+    await until(() => handled === 20);
+    expect(bodyBytesInFlight()).toBe(0);
+    // Whatever its query and other cookies.
+    const real = declare(`${builder}?x=1`, 2 * MiB, '203.0.113.50', `other=1; ${anyCookie}`);
+    await until(() => handled === 21);
+    expect(bodyBytesInFlight('203.0.113.50')).toBe(2 * MiB);
+    for (const sent of [...forms, real]) sent.drop();
+    answerAll();
+    await until(() => bodyBytesInFlight() === 0);
+  });
+
+  it('counts clients whose address cannot be believed as one', async () => {
+    // No proxy headers at all (the app reached directly): every such client is "unknown", one share between them.
+    const held = [declare(builder, 50 * MiB, null, anyCookie), declare(builder, 50 * MiB, null, anyCookie)];
+    await until(() => handled === 2);
+    expect(bodyBytesInFlight('unknown')).toBe(100 * MiB);
+    expect((await declare(builder, 50 * MiB, null, anyCookie).response)?.status).toBe(503);
+    for (const sent of held) sent.drop();
+    answerAll();
+    await until(() => bodyBytesInFlight() === 0);
+  });
+});
+
+describe('admitRequest', () => {
+  it('lets through a request with no body to speak of, and answers one whose length cannot be held to anything', () => {
+    const res = { writeHead: () => undefined, end: () => undefined, once: () => undefined } as unknown as http.ServerResponse;
+    const request = (headers: object) => ({ method: 'POST', url: '/dashboard/envelopes/new', headers }) as unknown as http.IncomingMessage;
+    // No body declared at all, or none to speak of: on it goes.
+    for (const headers of [{}, { 'content-length': '0' }, { 'content-length': '512' }]) expect(admitRequest(request(headers), res)).toBe(true);
+    // What the path's rule refuses is answered here.
+    for (const headers of [{ 'content-length': 'many' }, { 'content-length': '-5' }, { 'transfer-encoding': 'chunked' }]) {
+      expect(admitRequest(request(headers), res)).toBe(false);
+    }
+    expect(bodyBytesInFlight()).toBe(0);
+  });
+});
