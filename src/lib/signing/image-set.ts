@@ -45,7 +45,9 @@
  * A verdict is remembered for a short while per caller and image
  * (IMAGE_VERDICT_TTL_MS), so the same images posted again by the same
  * caller (a submission repeated because something else in it was refused,
- * or repeated on purpose) cost no job. It is never shared between callers.
+ * or repeated on purpose) cost no job. A job that ran out of time or memory
+ * is a verdict too, on the set it was given. It is never shared between
+ * callers.
  * Between steps that touch bytes it gives way to other requests about every
  * MiB. The caller has already capped the number of images.
  *
@@ -86,8 +88,13 @@ export type ImageSetCheck =
    * person is shown for it.
    */
   | { ok: false; reason: 'unreadable'; index: number | null; check: SignatureImageCheck }
-  /** Over the stored-bytes or declared-pixels budget. */
-  | { ok: false; reason: 'too_large' }
+  /**
+   * Too large. `over` says of what, so that the person can be told what to
+   * change: `image`: one image (at `index`) is over the size limit for one
+   * image in the form it is stored in; `set`: the images together are over
+   * the stored-bytes or declared-pixels budget.
+   */
+  | { ok: false; reason: 'too_large'; over: 'image' | 'set'; index: number | null }
   /** The worker had no slot, or cannot start: nothing was decided about the images. */
   | { ok: false; reason: 'busy' };
 
@@ -193,6 +200,7 @@ export async function checkImageSet(
     maxPixels?: number;
   } = {},
 ): Promise<ImageSetCheck> {
+  const tooLargeSet: ImageSetCheck = { ok: false, reason: 'too_large', over: 'set', index: null };
   // 1. Every copy's stored size, from the strings' lengths alone.
   const byteLimit = getSealImageByteLimit();
   const longest = maxImageBase64Length();
@@ -202,7 +210,7 @@ export async function checkImageSet(
     const base64 = images[i];
     if (!base64) continue;
     stored += base64.length;
-    if (stored > byteLimit) return { ok: false, reason: 'too_large' };
+    if (stored > byteLimit) return tooLargeSet;
     if (overlong < 0 && base64.length > longest) overlong = i;
   }
   // One string longer than any image may be is refused here, by the check
@@ -258,7 +266,7 @@ export async function checkImageSet(
       return { ok: false, reason: 'unreadable', index, check: failed.ok ? IMAGE_UNREADABLE_CHECK : failed };
     }
     pixels += check.width * check.height;
-    if (pixels > pixelLimit) return { ok: false, reason: 'too_large' };
+    if (pixels > pixelLimit) return tooLargeSet;
     formatOf.set(digest, check.format);
     distinct.push({ index, digest, bytes: check.bytes, width: check.width, height: check.height });
   }
@@ -269,13 +277,14 @@ export async function checkImageSet(
     index,
     check: IMAGE_UNREADABLE_CHECK,
   });
+  const tooLargeImage = (index: number): ImageSetCheck => ({ ok: false, reason: 'too_large', over: 'image', index });
   // What this caller's same images were found to be a moment ago is not worked out again.
   const all = distinct;
   const fresh: typeof distinct = [];
   for (const sent of all) {
     const known = recallVerdict(verdictKey(caller, allowed, sent.digest));
     if (!known) fresh.push(sent);
-    else if (!known.ok) return known.tooLarge ? { ok: false, reason: 'too_large' } : unreadable(sent.index);
+    else if (!known.ok) return known.tooLarge ? tooLargeImage(sent.index) : unreadable(sent.index);
     else storedOf.set(sent.digest, known.stored);
   }
   const finish = (): ImageSetCheck => {
@@ -287,13 +296,25 @@ export async function checkImageSet(
       formats[i] = formatOf.get(digest);
       normal[i] = storedOf.get(digest);
       toStore += normal[i]?.length ?? 0;
-      if (toStore > byteLimit) return { ok: false, reason: 'too_large' };
+      if (toStore > byteLimit) return tooLargeSet;
     }
     return { ok: true, formats, stored: normal };
   };
   if (fresh.length === 0) return finish();
   distinct.length = 0;
   distinct.push(...fresh);
+  // Nor is a set that ran out of time or memory a moment ago run again: the
+  // same images would use the lane for the whole time limit on every
+  // repeat (a builder's Save pressed again, a client retrying). It is
+  // remembered for the set, not for each image: which of them it was is not
+  // known, and the others are not at fault.
+  const setKey = verdictKey(
+    caller,
+    allowed,
+    `set:${createHash('sha256').update(distinct.map((sent) => sent.digest).join(',')).digest('hex')}`,
+  );
+  const only = distinct.length === 1 ? distinct[0]!.index : null;
+  if (recallVerdict(setKey)) return unreadable(only);
   const freshPixels = distinct.reduce((sum, sent) => sum + sent.width * sent.height, 0);
   const freshBytes = distinct.reduce((sum, sent) => sum + sent.bytes.byteLength, 0);
   const maxBytes = maxImageBytes();
@@ -326,8 +347,12 @@ export async function checkImageSet(
     if (err instanceof PdfWorkerError && (err.reason === 'busy' || err.reason === 'unavailable')) {
       return { ok: false, reason: 'busy' };
     }
-    // Out of time or memory on these images, or a failed job: not images to store.
-    return unreadable(null);
+    // Out of time or memory on these images, or a failed job: not images to
+    // store. Running out is a verdict on the set, and is remembered as one.
+    if (err instanceof PdfWorkerError && (err.reason === 'timeout' || err.reason === 'out_of_memory')) {
+      rememberVerdict(setKey, { ok: false, tooLarge: false });
+    }
+    return unreadable(only);
   } finally {
     reserved?.release();
   }
@@ -343,7 +368,7 @@ export async function checkImageSet(
       const tooLarge = typeof verdict === 'object' && verdict !== null && verdict.tooLarge === true;
       // A verdict the worker gave is remembered; a malformed answer is not one.
       if (typeof verdict === 'object' && verdict !== null && verdict.ok === false) rememberVerdict(key, { ok: false, tooLarge });
-      return tooLarge ? { ok: false, reason: 'too_large' } : unreadable(sent.index);
+      return tooLarge ? tooLargeImage(sent.index) : unreadable(sent.index);
     }
     const bytes = verdict.bytes;
     if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > maxBytes) return unreadable(sent.index);

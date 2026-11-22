@@ -34,7 +34,7 @@ vi.mock('../pdf-worker/runner', async (orig) => {
   };
 });
 
-const { STAMPS_TOO_LARGE_MESSAGE, STAMP_UNREADABLE_MESSAGE, checkStampImages: checkStampImagesFor } = await import('./stamp-images');
+const { STAMPS_TOO_LARGE_MESSAGE, STAMP_TOO_LARGE_MESSAGE, STAMP_UNREADABLE_MESSAGE, checkStampImages: checkStampImagesFor } = await import('./stamp-images');
 const checkStampImages = (fields: Parameters<typeof checkStampImagesFor>[0]) => checkStampImagesFor(fields, 'user:u1');
 const { runPdfJob, PdfWorkerError } = await import('../pdf-worker/runner');
 const { IMAGE_VERDICT_TTL_MS, checkImageSet, forgetImageVerdicts } = await import('../signing/image-set');
@@ -46,7 +46,7 @@ const { assertSealImagePixels, checkEmbeddableImage, inspectEmbeddableImageHeade
 const png = (bytes: Buffer) => ({ stampImageBase64: bytes.toString('base64'), stampMimeType: 'image/png' as const });
 const jpeg = (bytes: Buffer) => ({ stampImageBase64: bytes.toString('base64'), stampMimeType: 'image/jpeg' as const });
 const unreadableAt = (field: number | null) => ({ ok: false, reason: 'unreadable', field, message: STAMP_UNREADABLE_MESSAGE });
-const tooLarge = { ok: false, reason: 'too_large', message: STAMPS_TOO_LARGE_MESSAGE };
+const tooLarge = { ok: false, reason: 'too_large', field: null, message: STAMPS_TOO_LARGE_MESSAGE };
 const jobImages = () => vi.mocked(runPdfJob).mock.calls.map(([, input]) => (input as { images: Uint8Array[] }).images);
 
 beforeEach(() => {
@@ -266,11 +266,56 @@ describe('checkStampImages', () => {
       expect(await checkStampImages(fields)).toEqual({ ok: false, reason: 'busy' });
     }
     for (const reason of ['timeout', 'out_of_memory', 'crashed'] as const) {
+      forgetImageVerdicts();
       vi.mocked(runPdfJob).mockRejectedValueOnce(new PdfWorkerError(reason));
-      expect(await checkStampImages(fields)).toEqual(unreadableAt(null));
+      // One image was sent, so it is the one at fault.
+      expect(await checkStampImages(fields)).toEqual(unreadableAt(0));
     }
     vi.mocked(runPdfJob).mockRejectedValueOnce(new Error('the child said something'));
-    expect(await checkStampImages(fields)).toEqual(unreadableAt(null));
+    expect(await checkStampImages(fields)).toEqual(unreadableAt(0));
+    const two = [...fields, png(makePng({ width: 10, height: 10, tag: 'b' }))];
+    vi.mocked(runPdfJob).mockRejectedValueOnce(new PdfWorkerError('crashed'));
+    expect(await checkStampImages(two)).toEqual(unreadableAt(null));
+  });
+
+  it('remembers a set that ran out of time or memory, so the same Save pressed again costs no job', async () => {
+    const slow = png(makePng({ width: 10, height: 10 }));
+    const other = png(makePng({ width: 10, height: 10, tag: 'b' }));
+    for (const reason of ['timeout', 'out_of_memory'] as const) {
+      forgetImageVerdicts();
+      vi.mocked(runPdfJob).mockClear();
+      vi.mocked(runPdfJob).mockRejectedValueOnce(new PdfWorkerError(reason));
+      expect(await checkStampImages([slow, other])).toEqual(unreadableAt(null));
+      // Again, and again: refused from memory. (It was one job at the full time limit each time.)
+      for (let i = 0; i < 5; i++) expect(await checkStampImages([slow, other])).toEqual(unreadableAt(null));
+      expect(runPdfJob).toHaveBeenCalledTimes(1);
+      // It was a verdict on that set, for that caller: the other image alone is still looked at, and is sound,
+      // and another caller's same set is looked at too.
+      expect((await checkStampImages([other])).ok).toBe(true);
+      expect((await checkStampImagesFor([slow, other], 'user:u2')).ok).toBe(true);
+      expect(runPdfJob).toHaveBeenCalledTimes(3);
+    }
+    // A crash, or a worker with no slot, is not a verdict: the next attempt runs.
+    for (const reason of ['crashed', 'busy'] as const) {
+      forgetImageVerdicts();
+      vi.mocked(runPdfJob).mockClear();
+      vi.mocked(runPdfJob).mockRejectedValueOnce(new PdfWorkerError(reason));
+      expect((await checkStampImages([slow, other])).ok).toBe(false);
+      expect((await checkStampImages([slow, other])).ok).toBe(true);
+    }
+  });
+
+  it('says which stamp is too large once stored, and that fewer pixels is the way out', async () => {
+    const first = makePng({ width: 10, height: 10 });
+    const fields = [png(first), png(makePng({ width: 10, height: 10, tag: 'b' }))];
+    vi.mocked(runPdfJob).mockResolvedValueOnce({
+      results: [{ ok: true, width: 10, height: 10, bytes: new Uint8Array(first) }, { ok: false, tooLarge: true }],
+    } as never);
+    const refused = await checkStampImages(fields);
+    expect(refused).toEqual({ ok: false, reason: 'too_large', field: 1, message: STAMP_TOO_LARGE_MESSAGE });
+    expect(STAMP_TOO_LARGE_MESSAGE).toMatch(/smaller pixel dimensions/);
+    // Over the envelope's budget for all copies together, the message names both ways out.
+    expect(STAMPS_TOO_LARGE_MESSAGE).toMatch(/smaller pixel dimensions, or put it on fewer fields/);
   });
 
   it('takes nothing the worker says on trust', async () => {
@@ -305,7 +350,7 @@ describe('checkStampImages', () => {
     expect(await checkStampImages(fields)).toEqual(unreadableAt(1));
     forgetImageVerdicts();
     vi.mocked(runPdfJob).mockResolvedValueOnce({ results: [good(first), { ok: false, tooLarge: true }] } as never);
-    expect(await checkStampImages(fields)).toEqual(tooLarge);
+    expect(await checkStampImages(fields)).toEqual({ ok: false, reason: 'too_large', field: 1, message: STAMP_TOO_LARGE_MESSAGE });
     // What is stored is what the worker handed back, not what arrived.
     forgetImageVerdicts();
     vi.mocked(runPdfJob).mockResolvedValueOnce({ results: [good(second), good(first)] } as never);
@@ -441,7 +486,7 @@ describe('the cost of a set of images', () => {
 
   it('a caller may hold a set to fewer pixels than the envelope budget (a signing submission does)', async () => {
     const two = [maximalPng('a'), maximalPng('b')].map((b) => b.toString('base64'));
-    expect(await checkImageSet(two, ['png'], 'sign:r1', { maxPixels: 16_000_000 })).toEqual({ ok: false, reason: 'too_large' });
+    expect(await checkImageSet(two, ['png'], 'sign:r1', { maxPixels: 16_000_000 })).toEqual({ ok: false, reason: 'too_large', over: 'set', index: null });
     expect(runPdfJob).not.toHaveBeenCalled();
     expect(await checkImageSet(two, ['png'], 'sign:r1')).toMatchObject({ ok: true });
   }, 20_000);

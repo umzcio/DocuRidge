@@ -2099,8 +2099,9 @@ function StampSection({
       setError('Stamp image must be under 200 KB.');
       return;
     }
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      setError('Stamp must be PNG, JPEG, or WebP.');
+    // The server takes PNG and JPEG only (nothing else can be drawn into the sealed PDF).
+    if (!['image/png', 'image/jpeg'].includes(file.type)) {
+      setError('Stamp must be PNG or JPEG.');
       return;
     }
     setError(null);
@@ -2114,7 +2115,10 @@ function StampSection({
   }
 
   return (
-    <PropField label="Stamp image" hint="PNG, JPEG, or WebP. Max 200 KB. Sender-uploaded; recipient sees it as static.">
+    <PropField
+      label="Stamp image"
+      hint="PNG or JPEG, up to 200 KB. Recipients see it as static. A JPEG is kept without loss as a PNG of its pixels (about six times its size for a photograph), and every field keeps its own copy: a photographic stamp of 1000 x 400 pixels fits on about 90 fields, one of 2000 x 1200 on about 20. For a stamp on many fields, use smaller pixel dimensions."
+    >
       <div className="space-y-2">
         {dataUrl ? (
           <div className="rounded-md border border-border bg-muted/30 p-3 flex items-center gap-3">
@@ -2133,7 +2137,7 @@ function StampSection({
         <input
           ref={inputRef}
           type="file"
-          accept="image/png,image/jpeg,image/webp"
+          accept="image/png,image/jpeg"
           onChange={onFile}
           className="text-[12px] text-foreground file:inline-flex file:h-8 file:items-center file:px-3 file:rounded-md file:border file:border-border file:bg-card file:text-[12px] file:font-medium file:text-foreground hover:file:bg-muted/60 file:mr-2"
         />

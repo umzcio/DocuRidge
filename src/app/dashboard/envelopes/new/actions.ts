@@ -309,7 +309,7 @@ async function createAndSend(
     const stamps = await checkStampImages(parsedFields, `user:${ctx.userId}`);
     if (!stamps.ok) {
       if (stamps.reason === 'busy') return { ok: false, error: BUSY_MESSAGE };
-      const at = stamps.reason === 'unreadable' && stamps.field !== null ? ` ${stamps.field + 1} · stampImageBase64` : '';
+      const at = stamps.field !== null ? ` ${stamps.field + 1} · stampImageBase64` : '';
       return { ok: false, error: `Fields${at}: ${stamps.message}` };
     }
     // What is stored is the image as it was checked, in normal form, not the

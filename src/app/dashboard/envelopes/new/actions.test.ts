@@ -668,7 +668,7 @@ describe('Save/Send: who may ask, how often, and what its stamp images may cost'
     expect(performance.now() - started).toBeLessThan(3000);
     expect(result).toEqual({
       ok: false,
-      error: 'Fields: The stamp images on this envelope are too large to seal together. Use fewer or smaller stamp images.',
+      error: 'Fields: The stamp images on this envelope take too much room together (each field keeps its own copy). Use a stamp with smaller pixel dimensions, or put it on fewer fields.',
     });
     expect(auth.prepareUploadedPdf).not.toHaveBeenCalled();
     expect(mocks.createDraft).not.toHaveBeenCalled();
@@ -679,7 +679,7 @@ describe('Save/Send: who may ask, how often, and what its stamp images may cost'
     const started = performance.now();
     const result = await createAndSendEnvelopeAction({ ok: false }, submission({ fields }));
     expect(performance.now() - started).toBeLessThan(1500);
-    expect(result.error).toMatch(/^Fields: The stamp images on this envelope are too large/);
+    expect(result.error).toMatch(/^Fields: The stamp images on this envelope take too much room together/);
     expect(auth.prepareUploadedPdf).not.toHaveBeenCalled();
   });
 
