@@ -29,6 +29,18 @@ vi.mock('@/lib/storage', async (importOriginal) => ({
 }));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: auth.checkRateLimit }));
 vi.mock('@/lib/logger', () => ({ childLogger: () => ({ warn: vi.fn(), error: vi.fn() }) }));
+// The real timing, counted: a request refused for what it says should never get as far.
+const timing = vi.hoisted(() => ({ calls: 0 }));
+vi.mock('@/lib/fields/pattern-server', async (importOriginal) => {
+  const real = await importOriginal<typeof import('@/lib/fields/pattern-server')>();
+  return {
+    ...real,
+    checkFieldPatternSpeeds: (...args: Parameters<typeof real.checkFieldPatternSpeeds>) => {
+      timing.calls++;
+      return real.checkFieldPatternSpeeds(...args);
+    },
+  };
+});
 
 import { createAndSendEnvelopeAction, previewDocumentAction } from './actions';
 import { UploadValidationError } from '@/lib/storage';
@@ -55,6 +67,7 @@ function submission(options: { recipients?: object[]; fields?: object[]; intent?
 
 beforeEach(() => {
   vi.resetAllMocks();
+  timing.calls = 0;
   auth.session = { user: { id: 'user' }, orgId: 'org', role: 'ADMIN' };
   auth.checkRateLimit.mockResolvedValue({ allowed: true, count: 1, limit: 30, retryAfterSeconds: 60 });
   // The canonical copy made at save is the one the builder reviewed.
@@ -246,6 +259,20 @@ describe('create-and-send validation before persistence', () => {
         .rejects.toThrow('REDIRECT:/dashboard/envelopes/envelope');
       expect(mocks.addField).toHaveBeenCalledWith(expect.objectContaining({ meta: expect.objectContaining({ pattern }) }));
     }
+  });
+
+  it.each([
+    ['an unknown document', { documentClientId: 'nowhere' }, [signer], 'A field references an unknown document.'],
+    ['an unknown recipient', { recipientClientId: 'nobody' }, [signer], 'A field references an unknown recipient.'],
+    ['a place past the page', { x: 0.9, w: 0.2 }, [signer], 'A field on page 1 of test.pdf extends past page bounds. Move or resize it before continuing.'],
+    ['a signer with no fields', {}, [signer, { ...signer, clientId: 'idle', email: 'idle@example.com', signingOrder: 2 }], 'Recipient "Test Signer" has no fields assigned.'],
+  ])('refuses a patterned field set with %s before timing any pattern', async (_, change, recipients, error) => {
+    // Patterns nobody has timed, which would hold the timing lane for seconds.
+    const fields = Array.from({ length: 20 }, (_, i) => ({ ...field, id: `f${i}`, type: 'TEXT', pattern: `^(a+)+${'b'.repeat(i + 1)}$`, ...change }));
+    const result = await createAndSendEnvelopeAction({ ok: false }, submission({ fields, recipients }));
+    expect(result).toEqual({ ok: false, error });
+    expect(timing.calls).toBe(0);
+    expect(mocks.createDraft).not.toHaveBeenCalled();
   });
 
   it('stores an ordinary validation pattern', async () => {

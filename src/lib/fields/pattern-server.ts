@@ -11,7 +11,9 @@
  *
  *   - Timing a pattern. In a worker like the one that matches, the pattern
  *     is run against values of the longest length that is matched, built
- *     from the pattern itself (pattern-probe.ts), and is slow when one of
+ *     from the pattern itself (pattern-probe.ts; worked out in that worker
+ *     too, as that runs expressions made from the pattern's parts, and a
+ *     request's worth of it was most of a second), and is slow when one of
  *     them takes more than `FIELD_PATTERN_SLOW_MS`. The answer is kept by
  *     pattern text. A sender may not save a pattern whose worst value takes
  *     more than `FIELD_PATTERN_SAVE_MS` (`checkFieldPatternSpeeds`); the gap
@@ -28,9 +30,15 @@
  *     on the recipient who sent it, never on the sender's standing. No value
  *     is passed unchecked.
  *   - Timing for a sender (a save, a send) has workers of its own
- *     (`PROBE_CONCURRENCY`, one per sender), so a signer never waits behind
- *     a sender's pattern being timed. A pattern first met at signing is
- *     timed in the signing submission's own worker slot.
+ *     (`PROBE_CONCURRENCY`), so a signer never waits behind a sender's
+ *     pattern being timed. They go to the waiting sender that has lately
+ *     held them least, one per sender while another waits (fair-gate.ts),
+ *     not first come, first served. A pattern first met at signing is timed
+ *     in the signing submission's own worker slot.
+ *   - Timings are kept per pattern text, for every sender that used them,
+ *     and when there are too many the senders that keep the most give up
+ *     theirs first: one organisation timing pattern after pattern cannot
+ *     push out what another's stored patterns rely on.
  *
  *   - Every pattern of a submission runs in one disposable `worker_threads`
  *     worker. The request thread compiles and runs none of them, so it keeps
@@ -90,8 +98,9 @@
  */
 
 import { Worker } from 'node:worker_threads';
+import { fairGate, newFairGateState, type FairGateState } from '../fair-gate';
 import { MAX_PATTERNED_VALUE_LENGTH, slowStoredPatternWarning, type SlowPatternContext } from './pattern';
-import { PROBE_TAILS, probeUnitsFor } from './pattern-probe';
+import { PROBE_TAILS, PROBE_UNITS_SOURCE } from './pattern-probe';
 
 /** Longest one pattern may run against one value (CPU time where reported). */
 export const FIELD_PATTERN_TIMEOUT_MS = 50;
@@ -127,10 +136,26 @@ const PROBE_LEVEL_WALL_MS = 400;
 export const PROBE_WALL_MS = 4000;
 /** Timing runs for senders at once, process-wide. Apart from the workers that check signers' values. */
 export const PROBE_CONCURRENCY = 2;
-/** Timing runs at once for one sender. */
+/** Timing runs at once for one sender, while another sender waits for one. */
 export const PROBE_SENDER_CONCURRENCY = 1;
-/** Timings kept, by pattern text. */
-const SPEEDS_KEPT = 5000;
+/** Timing runs one sender may have waiting for the lane; one more is told the patterns could not be checked just now. */
+export const PROBE_MAX_WAITING_PER_SENDER = 32;
+/** Timing runs waiting in all, a backstop on the list's length. */
+const PROBE_MAX_WAITING = 4096;
+/**
+ * How fast a sender's use of the timing lane is forgotten: it halves in this
+ * long. Long next to a run (4 s at most), so a sender that keeps the lane
+ * busy stays behind one that used it for a moment, however many senders
+ * take turns at keeping it busy.
+ */
+const PROBE_USE_HALF_LIFE_MS = 60_000;
+/**
+ * Timings kept, counted once for each sender that has used them (a pattern
+ * two organisations use counts twice). When there are more, each sender
+ * keeps those it used most recently, as many as it has up to an even share:
+ * the senders with the most give theirs up first (`trimSpeeds`).
+ */
+export const SPEEDS_KEPT = 10_000;
 /** Wall-clock limit on the worker from its start, start-up included. */
 export const FIELD_PATTERN_WALL_MS = 2000;
 /** Workers running at once, process-wide. */
@@ -276,15 +301,19 @@ parentPort.postMessage(outcome);
 `;
 
 // Times patterns (see the header). For each: the units of its probe values
-// come from the parent; the values are built here. One vm call per pattern
-// and length, for its watchdog: a pattern that is slow enough never returns
-// from one value, and the watchdog is what ends it. Stopped by the watchdog
-// with the CPU limit unspent, the host was busy and the pattern is left
-// untimed. Each result is posted as it is known, so a run the parent ends
-// early keeps what it found.
+// are worked out here (pattern-probe.ts), never on the request thread, and
+// the values built from them. One vm call per pattern and length, for its
+// watchdog: a pattern that is slow enough never returns from one value, and
+// the watchdog is what ends it. Stopped by the watchdog with the CPU limit
+// unspent, the host was busy and the pattern is left untimed. Working out
+// the units is under the run's wall-clock limit, which the parent enforces
+// by ending the worker: a pattern not reached by then is left untimed. Each
+// result is posted as it is known, so a run the parent ends early keeps what
+// it found.
 const PROBE_WORKER_SOURCE = `
 const { parentPort, workerData } = require('node:worker_threads');
 const { Script, createContext } = require('node:vm');
+${PROBE_UNITS_SOURCE}
 
 const { patterns, length, tails, slowMs, levelWallMs, tickMs } = workerData;
 const clock = typeof process.threadCpuUsage === 'function'
@@ -331,7 +360,7 @@ function valuesAt(units, length) {
 
 for (let index = 0; index < patterns.length; index++) {
   try {
-    compiled = new RegExp(patterns[index].pattern);
+    compiled = new RegExp(patterns[index]);
   } catch {
     // Never matched (the matcher skips it), so never slow.
     parentPort.postMessage({ index, slow: false, worstMs: 0 });
@@ -346,7 +375,7 @@ for (let index = 0; index < patterns.length; index++) {
   compiled.test('a');
   compiled.test('\u4e2d');
   compiled.test('\u4e2d');
-  values = valuesAt(patterns[index].units, length);
+  values = valuesAt(probeUnitsFor(patterns[index]), length);
   worst = 0;
   const started = clock();
   try {
@@ -390,8 +419,6 @@ interface SlotPool {
   slowActive: number;
   /** Sender → the time its patterns have held slots, as of `at` (it decays). */
   used: Map<string, { ms: number; at: number }>;
-  /** Pattern text → how it timed. */
-  speeds: Map<string, FieldPatternSpeed>;
 }
 
 // Shared through globalThis, as the PDF worker's slots are: Next can hold
@@ -406,8 +433,108 @@ const slots: SlotPool = ((globalThis as Record<symbol, unknown>)[SLOTS] ??= {
   slow: new Map(),
   slowActive: 0,
   used: new Map(),
-  speeds: new Map(),
 }) as SlotPool;
+
+// ─── Timings kept ───────────────────────────────────────────────────────
+
+/**
+ * How patterns timed, by pattern text, and which senders each is kept for.
+ * One map of timings for everyone, so a pattern is timed once whoever uses
+ * it; but what is kept is counted per sender, and a sender's flood of new
+ * patterns only ever pushes out its own (and those of senders with more):
+ * the timings another organisation's stored patterns rely on stay, and its
+ * saves and sends are answered from them without a turn in the lane.
+ */
+interface SpeedCache {
+  /** Pattern text → how it timed, and how many senders it is kept for. */
+  speeds: Map<string, { speed: FieldPatternSpeed; senders: number }>;
+  /** Sender → the patterns kept for it, the one it used least recently first. */
+  bySender: Map<string, Set<string>>;
+  /** Patterns kept, added up over the senders. */
+  kept: number;
+}
+const SPEEDS = Symbol.for('docuridge.fieldPattern.speeds');
+const cache: SpeedCache = ((globalThis as Record<symbol, unknown>)[SPEEDS] ??= {
+  speeds: new Map(),
+  bySender: new Map(),
+  kept: 0,
+}) as SpeedCache;
+
+/** Who a timing is kept for when the caller names no sender. */
+const NO_SENDER = '';
+
+function hasSpeed(pattern: string): boolean {
+  return cache.speeds.has(pattern);
+}
+
+/** Keep `pattern` for `sender`, as the one it used most recently. */
+function keepFor(sender: string | undefined, pattern: string): void {
+  const key = sender ?? NO_SENDER;
+  let mine = cache.bySender.get(key);
+  if (!mine) cache.bySender.set(key, (mine = new Set()));
+  if (mine.delete(pattern)) {
+    mine.add(pattern);
+    return;
+  }
+  mine.add(pattern);
+  cache.speeds.get(pattern)!.senders++;
+  cache.kept++;
+}
+
+/** How `pattern` timed, if it is known; it is then kept for `sender`. */
+function speedFor(pattern: string, sender: string | undefined): FieldPatternSpeed | undefined {
+  const entry = cache.speeds.get(pattern);
+  if (!entry) return undefined;
+  keepFor(sender, pattern);
+  return entry.speed;
+}
+
+/** Each of `patterns` once, with how it timed if that is known (kept for `sender` then). */
+function knownSpeeds(patterns: Iterable<string>, sender: string | undefined): Map<string, FieldPatternSpeed | undefined> {
+  const out = new Map<string, FieldPatternSpeed | undefined>();
+  for (const pattern of patterns) if (!out.has(pattern)) out.set(pattern, speedFor(pattern, sender));
+  return out;
+}
+
+function rememberSpeed(pattern: string, speed: FieldPatternSpeed, sender: string | undefined): void {
+  const entry = cache.speeds.get(pattern);
+  if (entry) entry.speed = speed;
+  else cache.speeds.set(pattern, { speed, senders: 0 });
+  keepFor(sender, pattern);
+}
+
+/**
+ * When over `SPEEDS_KEPT`, back to nine tenths of it (so the work is not
+ * done again for every pattern added): every sender keeps as many of its
+ * patterns as it has, up to one level, the highest that fits, and gives up
+ * those it used least recently past it. So a sender that keeps less than an
+ * even share loses nothing, however many patterns others time. Called once a
+ * caller has read what it asked for.
+ */
+function trimSpeeds(): void {
+  if (cache.kept <= SPEEDS_KEPT) return;
+  const sizes = [...cache.bySender.values()].map((mine) => mine.size).sort((a, b) => a - b);
+  let room = Math.floor(SPEEDS_KEPT * 0.9);
+  let level = Infinity;
+  for (let i = 0; i < sizes.length; i++) {
+    const share = Math.floor(room / (sizes.length - i));
+    if (sizes[i]! > share) {
+      level = share;
+      break;
+    }
+    room -= sizes[i]!;
+  }
+  for (const [key, mine] of cache.bySender) {
+    for (const pattern of mine) {
+      if (mine.size <= level) break;
+      mine.delete(pattern);
+      cache.kept--;
+      const entry = cache.speeds.get(pattern)!;
+      if (--entry.senders === 0) cache.speeds.delete(pattern);
+    }
+    if (mine.size === 0) cache.bySender.delete(key);
+  }
+}
 
 const recipientKey = (recipient: string | undefined) => (recipient === undefined ? undefined : `r:${recipient}`);
 // An address on its own is never a key: it is cooled down per envelope.
@@ -555,9 +682,12 @@ function acquireSlot(sender: string | undefined, queueMs: number): Promise<(() =
   });
 }
 
-/** Forget every cool-down, slow-sender record and pattern timing. Tests only. */
+/** Forget every cool-down, slow-sender record, use of the slots and the lane, and pattern timing. Tests only. */
 export function _resetFieldPatternLimits(): void {
-  slots.speeds.clear();
+  cache.speeds.clear();
+  cache.bySender.clear();
+  cache.kept = 0;
+  probeLane.forgetUse();
   slots.cooling.clear();
   slots.evidence.clear();
   slots.slow.clear();
@@ -671,19 +801,23 @@ async function runInWorker(
 
 /**
  * Time the patterns among `patterns` that have no timing yet, in one worker,
- * and keep what it finds. The caller holds a slot. A pattern the run could
+ * keep what it finds for `sender`, and resolve with it: the caller answers
+ * from that, so another request trimming what is kept meanwhile never takes
+ * away this run's answer. The caller holds a slot. A pattern the run could
  * not time (the host was busy, or the run's wall-clock limit came first) is
  * left without one, for the next call.
  */
-async function timePatterns(patterns: Iterable<string>, wallMs: number): Promise<void> {
-  const untimed = [...new Set(patterns)].filter((pattern) => !slots.speeds.has(pattern));
-  if (untimed.length === 0) return;
-  const work: Array<{ pattern: string; units: string[] }> = [];
-  for (let i = 0; i < untimed.length; i++) {
-    work.push({ pattern: untimed[i]!, units: probeUnitsFor(untimed[i]!) });
-    // Building the units is quick, but not nothing: let other requests in.
-    if (i % 16 === 15) await new Promise<void>((resolve) => setImmediate(resolve));
-  }
+async function timePatterns(
+  patterns: Iterable<string>,
+  wallMs: number,
+  sender: string | undefined,
+): Promise<Map<string, FieldPatternSpeed>> {
+  const timed = new Map<string, FieldPatternSpeed>();
+  // The patterns go to the worker as they are: working out what to time
+  // them on runs regular expressions built from them (pattern-probe.ts), and
+  // a request's worth of that is most of a second, so it is the worker's.
+  const work = [...new Set(patterns)].filter((pattern) => !hasSpeed(pattern));
+  if (work.length === 0) return timed;
   let worker: Worker;
   try {
     worker = new Worker(PROBE_WORKER_SOURCE, {
@@ -700,7 +834,7 @@ async function timePatterns(patterns: Iterable<string>, wallMs: number): Promise
       resourceLimits: { maxOldGenerationSizeMb: WORKER_HEAP_MB },
     });
   } catch {
-    return;
+    return timed;
   }
   try {
     await new Promise<void>((resolve) => {
@@ -714,9 +848,9 @@ async function timePatterns(patterns: Iterable<string>, wallMs: number): Promise
         if (!m || m.done === true) return end();
         const at = typeof m.index === 'number' ? work[m.index] : undefined;
         if (!at || typeof m.slow !== 'boolean' || typeof m.worstMs !== 'number') return;
-        // The oldest goes first: never one this run has just timed.
-        if (slots.speeds.size >= SPEEDS_KEPT) slots.speeds.delete(slots.speeds.keys().next().value as string);
-        slots.speeds.set(at.pattern, { slow: m.slow, worstMs: m.worstMs });
+        const speed = { slow: m.slow, worstMs: m.worstMs };
+        timed.set(at, speed);
+        rememberSpeed(at, speed, sender);
       });
       worker.once('error', end);
       worker.once('exit', end);
@@ -724,66 +858,44 @@ async function timePatterns(patterns: Iterable<string>, wallMs: number): Promise
   } finally {
     await worker.terminate().catch(() => undefined);
   }
+  return timed;
 }
 
 // Timing runs for senders: a lane of their own, so that no number of senders
 // saving patterns that take long to time can hold the workers signers' values
-// are checked in.
-interface ProbeLane {
-  active: number;
-  bySender: Map<string, number>;
-  waiting: Waiter[];
-}
-const PROBE_LANE = Symbol.for('docuridge.fieldPattern.probeLane');
-const probeLane: ProbeLane = ((globalThis as Record<symbol, unknown>)[PROBE_LANE] ??= {
-  active: 0,
-  bySender: new Map(),
-  waiting: [],
-}) as ProbeLane;
+// are checked in. Its two slots are shared between organisations as the PDF
+// worker's are (fair-gate.ts): a free slot goes to the waiting sender that
+// has lately held the lane for the least time (slot time, halving every
+// minute), never to whoever queued first or most, and a sender holds one
+// slot while another sender waits. However many organisations keep the lane
+// full with runs that last their whole wall-clock limit, one that has used
+// little of it waits for one run to end (4 s at most), inside the 5 s a save
+// waits.
+class ProbeLaneBusy extends Error {}
+const PROBE_LANE = Symbol.for('docuridge.fieldPattern.probeLane.v2');
+const probeLane = fairGate<'timing'>(
+  ((globalThis as Record<symbol, unknown>)[PROBE_LANE] ??= newFairGateState()) as FairGateState,
+  {
+    capacity: () => PROBE_CONCURRENCY,
+    reserved: () => ({}),
+    sharePerCaller: () => PROBE_SENDER_CONCURRENCY,
+    maxWaitingPerShare: PROBE_MAX_WAITING_PER_SENDER,
+    maxWaiting: PROBE_MAX_WAITING,
+    useHalfLifeMs: PROBE_USE_HALF_LIFE_MS,
+    useRemembered: 10_000,
+    busy: () => new ProbeLaneBusy(),
+  },
+);
 
-function admitProbes(): void {
-  for (let i = 0; i < probeLane.waiting.length && probeLane.active < PROBE_CONCURRENCY; ) {
-    const waiter = probeLane.waiting[i]!;
-    if (waiter.sender !== undefined && (probeLane.bySender.get(waiter.sender) ?? 0) >= PROBE_SENDER_CONCURRENCY) {
-      i++;
-      continue;
-    }
-    probeLane.waiting.splice(i, 1);
-    waiter.grant();
+/** Resolves with a one-shot release once the lane has room for `sender`, or null after `queueMs` (or at once when its share of the wait list is full). */
+async function acquireProbeSlot(sender: string | undefined, queueMs: number): Promise<(() => void) | null> {
+  try {
+    const held = await probeLane.acquire({ key: sender ?? NO_SENDER, cls: 'timing', units: 1, queueMs });
+    return () => held.release();
+  } catch (err) {
+    if (err instanceof ProbeLaneBusy) return null;
+    throw err;
   }
-}
-
-/** Resolves with a one-shot release once the lane has room, or null after `queueMs`. */
-function acquireProbeSlot(sender: string | undefined, queueMs: number): Promise<(() => void) | null> {
-  return new Promise((resolve) => {
-    const waiter: Waiter = {
-      sender,
-      grant: () => {
-        clearTimeout(timer);
-        probeLane.active++;
-        if (sender !== undefined) probeLane.bySender.set(sender, (probeLane.bySender.get(sender) ?? 0) + 1);
-        let released = false;
-        resolve(() => {
-          if (released) return;
-          released = true;
-          probeLane.active--;
-          if (sender !== undefined) {
-            const left = (probeLane.bySender.get(sender) ?? 1) - 1;
-            if (left > 0) probeLane.bySender.set(sender, left);
-            else probeLane.bySender.delete(sender);
-          }
-          admitProbes();
-        });
-      },
-    };
-    const timer = setTimeout(() => {
-      const at = probeLane.waiting.indexOf(waiter);
-      if (at >= 0) probeLane.waiting.splice(at, 1);
-      resolve(null);
-    }, queueMs);
-    probeLane.waiting.push(waiter);
-    admitProbes();
-  });
 }
 
 /**
@@ -797,23 +909,27 @@ export async function timeFieldPatterns(
   patterns: Iterable<string>,
   opts: { sender?: string; queueMs?: number; wallMs?: number } = {},
 ): Promise<Map<string, FieldPatternSpeed>> {
-  const wanted = [...new Set(patterns)];
-  if (wanted.some((pattern) => !slots.speeds.has(pattern))) {
+  // Patterns timed already, for this sender or any other, need no turn in
+  // the lane. Read before any wait, so that what others trim meanwhile is
+  // not missed from the answer.
+  const out = knownSpeeds(patterns, opts.sender);
+  const missing = [...out].filter(([, speed]) => !speed).map(([pattern]) => pattern);
+  if (missing.length > 0) {
     const release = await acquireProbeSlot(opts.sender, opts.queueMs ?? FIELD_PATTERN_QUEUE_MS);
     if (release) {
       try {
-        await timePatterns(wanted, opts.wallMs ?? PROBE_WALL_MS);
+        const timed = await timePatterns(missing, opts.wallMs ?? PROBE_WALL_MS, opts.sender);
+        // Timed here, or by another request meanwhile.
+        for (const pattern of missing) out.set(pattern, timed.get(pattern) ?? speedFor(pattern, opts.sender));
       } finally {
         release();
       }
     }
   }
-  const out = new Map<string, FieldPatternSpeed>();
-  for (const pattern of wanted) {
-    const speed = slots.speeds.get(pattern);
-    if (speed) out.set(pattern, speed);
-  }
-  return out;
+  trimSpeeds();
+  const answered = new Map<string, FieldPatternSpeed>();
+  for (const [pattern, speed] of out) if (speed) answered.set(pattern, speed);
+  return answered;
 }
 
 /**
@@ -883,10 +999,17 @@ export async function evaluateFieldPatterns(
     // a worker the host starved.
     const timeoutMs = opts.timeoutMs ?? FIELD_PATTERN_TIMEOUT_MS;
     const wallMs = opts.wallMs ?? FIELD_PATTERN_WALL_MS;
-    await timePatterns(jobs.map((job) => job.pattern), wallMs);
+    const known = knownSpeeds(jobs.map((job) => job.pattern), opts.sender);
+    const missing = [...known].filter(([, speed]) => !speed).map(([pattern]) => pattern);
+    if (missing.length > 0) {
+      const timed = await timePatterns(missing, wallMs, opts.sender);
+      for (const pattern of missing) known.set(pattern, timed.get(pattern) ?? speedFor(pattern, opts.sender));
+    }
+    trimSpeeds();
+    const speeds = jobs.map((job) => known.get(job.pattern));
     const limited: Array<FieldPatternJob & { limitMs: number; knownSlow: boolean }> = [];
-    for (const job of jobs) {
-      const speed = slots.speeds.get(job.pattern);
+    for (const [i, job] of jobs.entries()) {
+      const speed = speeds[i];
       if (!speed) return { status: 'starved' };
       limited.push({
         pattern: job.pattern,

@@ -14,6 +14,7 @@ import {
   FIELD_PATTERN_SLOW_RULE_MS,
   FIELD_PATTERN_TIMEOUT_MS,
   PROBE_CONCURRENCY,
+  SPEEDS_KEPT,
   _resetFieldPatternLimits,
   checkFieldPatternSpeeds,
   evaluateFieldPatterns,
@@ -174,6 +175,117 @@ describe('timing a pattern before it is saved or used', () => {
     // The saves that waited in the lane are timed in their turn.
     const results = await Promise.all(saves);
     expect(results).toEqual(results.map((_, i) => ({ slow: [novel(i)], untimed: [] })));
+  });
+});
+
+describe("sharing the senders' timing lane, and the timings kept, between organisations", () => {
+  afterEach(() => _resetFieldPatternLimits());
+
+  let made = 0;
+  // Patterns nobody has timed, each held by the timing's watchdog for its
+  // full 0.4 s: ten of them hold a run until its wall-clock limit.
+  const slowAndNew = () => Array.from({ length: 10 }, () => `^(a+)+x${made++}$`);
+
+  /** Organisations that keep the lane full with runs that last their whole wall-clock limit, until stopped. */
+  function saturate(orgs: string[], wallMs: number) {
+    let stopped = false;
+    const runs = new Map(orgs.map((org) => [org, 0]));
+    const loops = orgs.map(async (org) => {
+      while (!stopped) {
+        await checkFieldPatternSpeeds(slowAndNew(), { sender: org, wallMs, queueMs: 60_000 });
+        runs.set(org, runs.get(org)! + 1);
+      }
+    });
+    return {
+      everyOneHasRun: () => [...runs.values()].every((n) => n > 0),
+      stop: async () => {
+        stopped = true;
+        await Promise.all(loops);
+      },
+    };
+  }
+
+  it('gives an organisation that has used little of it the next slot, however many others keep it full', async () => {
+    const wallMs = 1000;
+    // Three organisations' runs for each of the lane's slots: a newcomer that
+    // queued behind them first come, first served waited for two rounds.
+    const flood = saturate(Array.from({ length: 3 * PROBE_CONCURRENCY }, (_, i) => `flooding-org-${i}`), wallMs);
+    try {
+      while (!flood.everyOneHasRun()) await new Promise((resolve) => setTimeout(resolve, 50));
+      // A save with one ordinary pattern nobody has timed, waiting a little
+      // more than one run: it is timed and saved, not refused as untimed.
+      const ordinary = P`^\d{5}-quiet$`;
+      expect(await checkFieldPatternSpeeds([ordinary], { sender: 'quiet-org', queueMs: wallMs * 1.5 }))
+        .toEqual({ slow: [], untimed: [] });
+    } finally {
+      await flood.stop();
+    }
+  }, 60_000);
+
+  it("keeps the timings an organisation relies on, however many new patterns another has timed", async () => {
+    const ordinary = P`^\d{5}-kept$`;
+    expect(await checkFieldPatternSpeeds([ordinary], { sender: 'quiet-org' })).toEqual({ slow: [], untimed: [] });
+    // More new patterns than the timings kept, all from one organisation.
+    const many = Array.from({ length: SPEEDS_KEPT + 100 }, (_, i) => `^a${i}$`);
+    for (let run = 0; run < 10 && (await timeFieldPatterns(many, { sender: 'busy-org', wallMs: 60_000 })).size < many.length; run++);
+    // The lane is full meanwhile: the quiet organisation's save is answered
+    // from what was kept, without waiting for a slot.
+    const flood = saturate(Array.from({ length: PROBE_CONCURRENCY }, (_, i) => `flooding-org-${i}`), 2000);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(await checkFieldPatternSpeeds([ordinary], { sender: 'quiet-org', queueMs: 1 })).toEqual({ slow: [], untimed: [] });
+    } finally {
+      await flood.stop();
+    }
+  }, 120_000);
+});
+
+describe('preparing a pattern for its timing', () => {
+  afterEach(() => _resetFieldPatternLimits());
+
+  // The most patterns one envelope can carry, each of the longest length, and
+  // every one of their parts different from the last 2,000 met: working out
+  // the values to time them on compiles one regular expression per part and
+  // runs it 100 times, which on the request thread was most of a second of it
+  // (2 microseconds a part, 400,000 parts) on a quick host. Each pattern
+  // starts at a different place in a cycle of a prime number of characters,
+  // so no two are the same.
+  const allPartsDifferent = (count: number) => Array.from({ length: count }, (_, i) =>
+    Array.from({ length: MAX_FIELD_PATTERN_LENGTH }, (_, k) =>
+      String.fromCharCode(0x4e00 + ((i * MAX_FIELD_PATTERN_LENGTH + k) % 20_011))).join(''));
+
+  // This thread's CPU: about 1,000, 850 and 100 ms when it worked the units
+  // out itself, about 60, 45 and 10 ms now (handing the patterns over and
+  // keeping the answers).
+  it.each([
+    ['a save', () => checkFieldPatternSpeeds(allPartsDifferent(2000), { sender: 'org-many-parts' }), 4000, 250],
+    ['a page', () => slowStoredPatternWarnings(
+      allPartsDifferent(2000).map((pattern, i) => ({ where: `field ${i}`, pattern })),
+      { sender: 'org-many-parts', queueMs: 250, wallMs: 1500 },
+    ), 1500, 250],
+    ['a signing submission', () => evaluateFieldPatterns(
+      allPartsDifferent(200).map((pattern) => ({ pattern, value: 'x' })),
+      { sender: 'org-many-parts' },
+    ), FIELD_PATTERN_WALL_MS, 40],
+  ] as const)('does it off this thread for %s, inside the timing\'s wall-clock limit', async (_, work, wallMs, cpuMsMost) => {
+    for (const pattern of allPartsDifferent(1)) expect(checkFieldPattern(pattern)).toEqual({ ok: true });
+    const watched = await watchThisThread<unknown>(work);
+    // Whatever was not prepared and timed in time is left untimed (refused at
+    // save, `starved` at signing); either way the run ends on the clock.
+    expect(watched.elapsed).toBeLessThan(wallMs + 1500);
+    if (watched.cpu !== null) expect(watched.cpu).toBeLessThan(cpuMsMost);
+    expect(watched.tickShare).toBeGreaterThan(0.25);
+  }, 60_000);
+
+  it('leaves a pattern it could not prepare within the wall-clock limit untimed: refused at save, starved at signing', async () => {
+    const patterns = allPartsDifferent(2000);
+    const saved = await checkFieldPatternSpeeds(patterns, { sender: 'org-many-parts', wallMs: 100 });
+    expect(saved.slow).toEqual([]);
+    expect(saved.untimed.length).toBeGreaterThan(0);
+    expect(await evaluateFieldPatterns(
+      patterns.slice(-200).map((pattern) => ({ pattern, value: 'x' })),
+      { sender: 'org-many-parts', wallMs: 30 },
+    )).toEqual({ status: 'starved' });
   });
 });
 
