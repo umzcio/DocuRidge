@@ -779,15 +779,15 @@ type FirstObjectScan = { named: boolean; end?: number };
  * where a key is due is skipped). Says whether any name in it is
  * /Linearized, and where the dictionary ends (undefined when pdf.js would
  * stop on an error or reach the end of the file). Throws past
- * LINEARIZED_SCAN bytes.
+ * `scan` bytes (LINEARIZED_SCAN by default).
  */
-function scanFirstObject(bytes: Uint8Array, start: number): FirstObjectScan {
+function scanFirstObject(bytes: Uint8Array, start: number, scan = LINEARIZED_SCAN): FirstObjectScan {
   const from = skipSpace(bytes, start);
   const n = readToken(bytes, from);
   const g = readToken(bytes, n.end);
   const keyword = readToken(bytes, g.end);
   if (typeof n.value !== 'number' || typeof g.value !== 'number' || keyword.value !== 'obj') return { named: false };
-  const limit = Math.min(bytes.length, from + LINEARIZED_SCAN);
+  const limit = Math.min(bytes.length, from + scan);
   let at = keyword.end;
   let named = false;
   type Tok = { kind: 'cmd' | 'name' | 'other' | 'eof' | 'error'; text?: string };
@@ -887,8 +887,10 @@ function scanFirstObject(bytes: Uint8Array, start: number): FirstObjectScan {
  * lexes on from where `checkHeader` stopped, past `%PDF-`, at most 7
  * version bytes above 0x20 and the byte that stopped them (on the header
  * line, if more follows there); byte `start` when no header was found.
+ * Exported for the sealed-file structure check (verify/pdf-structure.ts),
+ * which must read the header as pdf.js does, by this same code.
  */
-function firstObjectAt(bytes: Uint8Array, start: number): number {
+export function firstObjectAt(bytes: Uint8Array, start: number): number {
   if (Buffer.from(bytes.subarray(start, start + 5)).toString('latin1') !== '%PDF-') return start;
   let at = start + 5;
   for (let taken = 0; at < bytes.length; taken++) {
@@ -896,6 +898,22 @@ function firstObjectAt(bytes: Uint8Array, start: number): number {
     if (ch <= 0x20 || taken >= 7) break;
   }
   return at;
+}
+
+/**
+ * The first object as pdf.js's `Linearization.create` reads it, from where
+ * its header check stopped (`firstObjectAt`, `scanFirstObject`): where it
+ * starts lexing, whether any name in that object is /Linearized, and where
+ * its dictionary ends. Throws `UploadXrefError` past `scan` bytes
+ * (LINEARIZED_SCAN by default, as the upload check reads it; the sealed-file
+ * check reads it whole, since a seal's first object may be its page tree,
+ * whose /Kids grows with the page count).
+ * The one reading of the header and first object that both the upload check
+ * and the sealed-file structure check (verify/pdf-structure.ts) use.
+ */
+export function pdfJsFirstObject(bytes: Uint8Array, start: number, scan = LINEARIZED_SCAN): FirstObjectScan & { lexAt: number } {
+  const lexAt = firstObjectAt(bytes, start);
+  return { lexAt, ...scanFirstObject(bytes, lexAt, scan) };
 }
 
 /**
@@ -907,9 +925,8 @@ function firstObjectAt(bytes: Uint8Array, start: number): number {
  * a plain dictionary (a stream, an invalid object) is refused.
  */
 function linearization(bytes: Uint8Array, start: number, record: UploadParseRecord): Linearization | undefined {
-  const lexAt = firstObjectAt(bytes, start);
-  const first = record.tops.get(skipSpace(bytes, lexAt))?.object;
-  const scan = scanFirstObject(bytes, lexAt);
+  const scan = pdfJsFirstObject(bytes, start);
+  const first = record.tops.get(skipSpace(bytes, scan.lexAt))?.object;
   const named = scan.named;
   const plain = first instanceof PDFDict && !(first instanceof PDFStream);
   // A mention pdf-lib did not parse as a plain dictionary's own /Linearized
