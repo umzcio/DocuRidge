@@ -12,7 +12,8 @@ import {
   type CanonicalizeResult,
 } from './pdf/canonical-result';
 import { getPdfSealLimits, type PdfSealCost } from './pdf/seal-limits';
-import { PdfWorkerError, pdfWorkerQueueMs, runPdfJob } from './pdf-worker/runner';
+import { PdfWorkerError, pdfUploadJobTimeoutMs, pdfWorkerQueueMs, runPdfJob } from './pdf-worker/runner';
+import type { RequestDeadline } from './request-deadline';
 import { ResidentBytesBusyError, reserveResidentBytes, type PdfWorkFor, type ResidentBytesGroup } from './resident-bytes';
 
 /**
@@ -53,7 +54,7 @@ export function sniffPdf(buffer: Buffer): boolean {
  */
 export async function runCanonicalizeJob(
   bytes: Uint8Array,
-  opts: { ignoreEncryption?: boolean; who?: PdfWorkFor } = {},
+  opts: { ignoreEncryption?: boolean; who?: PdfWorkFor; queueMs?: number; timeoutMs?: number } = {},
 ): Promise<CanonicalizeResult> {
   return parseCanonicalizeResult(
     await runPdfJob(
@@ -62,7 +63,12 @@ export async function runCanonicalizeJob(
         bytes: new Uint8Array(bytes),
         ...(opts.ignoreEncryption ? { ignoreEncryption: true } : {}),
       },
-      { caller: opts.who?.caller, forSeal: opts.who?.forSeal },
+      {
+        caller: opts.who?.caller,
+        forSeal: opts.who?.forSeal,
+        ...(opts.queueMs !== undefined ? { queueMs: opts.queueMs } : {}),
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      },
     ),
   );
 }
@@ -89,18 +95,39 @@ export async function runLegacyCanonicalizeJob(
 }
 
 export const BUSY_MESSAGE = 'DocuRidge is busy processing other documents. Try again in a minute.';
+/**
+ * The request's overall time limit (request-deadline.ts) passed, or cut a job
+ * short, before its documents were ready: not a verdict on any document.
+ */
+export const OUT_OF_TIME_MESSAGE =
+  'DocuRidge ran out of time preparing your documents. Try again in a minute, or send fewer documents at once.';
 
-/** Run the canonicalize job; a worker failure becomes the matching upload refusal. */
+/**
+ * Run the canonicalize job; a worker failure becomes the matching upload
+ * refusal. With a `deadline`, the wait for a worker and the job's time limit
+ * are cut to the time the request has left, and a job that runs out of time
+ * only because of that cut is refused as out of time, not as too complex.
+ */
 export async function canonicalizeInWorker(
   bytes: Uint8Array,
-  opts: { ignoreEncryption?: boolean; who?: PdfWorkFor } = {},
+  opts: { ignoreEncryption?: boolean; who?: PdfWorkFor; deadline?: RequestDeadline } = {},
 ): Promise<CanonicalizeResult> {
+  const { deadline, ...job } = opts;
+  if (deadline?.expired()) throw new UploadValidationError('busy', OUT_OF_TIME_MESSAGE);
+  const jobLimit = pdfUploadJobTimeoutMs();
+  const timeoutMs = deadline?.clamp(jobLimit);
   try {
-    return await runCanonicalizeJob(bytes, opts);
+    return await runCanonicalizeJob(bytes, {
+      ...job,
+      ...(deadline ? { queueMs: deadline.clamp(pdfWorkerQueueMs()), timeoutMs } : {}),
+    });
   } catch (err) {
     if (err instanceof PdfWorkerError) {
       if (err.reason === 'busy' || err.reason === 'unavailable') {
         throw new UploadValidationError('busy', BUSY_MESSAGE);
+      }
+      if (err.reason === 'timeout' && timeoutMs !== undefined && timeoutMs < jobLimit) {
+        throw new UploadValidationError('busy', OUT_OF_TIME_MESSAGE);
       }
       return { ok: false, key: 'pdf_too_complex' };
     }
@@ -152,11 +179,13 @@ export interface PreparedUpload {
  * the reservation before it is thrown. A caller that holds several copies at
  * once passes its `group` (reserved up front), so it never waits here while
  * holding the others. `orgId`: the uploader's organisation, which the
- * reservation and the job's turn for a worker are counted under.
+ * reservation and the job's turn for a worker are counted under. `deadline`:
+ * the request's overall time limit, to which every wait and job here is cut
+ * (a refusal for running out of it has code `busy` and OUT_OF_TIME_MESSAGE).
  */
 export async function prepareUploadedPdf(
   buffer: Buffer,
-  opts: { group?: ResidentBytesGroup; orgId?: string } = {},
+  opts: { group?: ResidentBytesGroup; orgId?: string; deadline?: RequestDeadline } = {},
 ): Promise<PreparedUpload> {
   const env = getEnv();
   if (!sniffPdf(buffer)) {
@@ -170,17 +199,19 @@ export async function prepareUploadedPdf(
   }
   const maxCanonicalBytes = getPdfSealLimits().maxSealBytes;
   const who: PdfWorkFor = { caller: opts.orgId };
+  const { deadline } = opts;
+  if (deadline?.expired()) throw new UploadValidationError('busy', OUT_OF_TIME_MESSAGE);
   let lease: Awaited<ReturnType<typeof reserveResidentBytes>>;
   try {
     lease = opts.group
       ? opts.group.lease(maxCanonicalBytes)
-      : await reserveResidentBytes(maxCanonicalBytes, pdfWorkerQueueMs(), who);
+      : await reserveResidentBytes(maxCanonicalBytes, deadline?.clamp(pdfWorkerQueueMs()) ?? pdfWorkerQueueMs(), who);
   } catch (err) {
     if (err instanceof ResidentBytesBusyError) throw new UploadValidationError('busy', BUSY_MESSAGE);
     throw err;
   }
   try {
-    const prepared = await prepareHeld(buffer, who, (decrypted) => lease.resize(maxCanonicalBytes + decrypted.byteLength));
+    const prepared = await prepareHeld(buffer, who, deadline, (decrypted) => lease.resize(maxCanonicalBytes + decrypted.byteLength));
     lease.resize(
       prepared.canonical.bytes.byteLength + (prepared.buffer === buffer ? 0 : prepared.buffer.byteLength),
     );
@@ -195,6 +226,7 @@ export async function prepareUploadedPdf(
 async function prepareHeld(
   buffer: Buffer,
   who: PdfWorkFor,
+  deadline: RequestDeadline | undefined,
   onDecrypted: (decrypted: Buffer) => void,
 ): Promise<Omit<PreparedUpload, 'release'>> {
   const env = getEnv();
@@ -211,13 +243,25 @@ async function prepareHeld(
   // are capped (measured before they are read) at DECRYPTED_OUTPUT_CAP_FACTOR
   // times the upload cap: decryption leaves object streams uncompressed.
   let workingBuffer = buffer;
-  let result = await canonicalizeInWorker(buffer, { who });
+  let result = await canonicalizeInWorker(buffer, { who, deadline });
   if (!result.ok && result.key === 'encrypted') {
-    const { DECRYPTED_OUTPUT_CAP_FACTOR, decryptPdf, QpdfBusyError, QpdfOutputTooLargeError, QpdfPasswordError } =
-      await import('./pdf/decrypt');
+    const {
+      DECRYPTED_OUTPUT_CAP_FACTOR,
+      QPDF_QUEUE_MS,
+      QPDF_TIMEOUT_MS,
+      decryptPdf,
+      QpdfBusyError,
+      QpdfOutputTooLargeError,
+      QpdfPasswordError,
+    } = await import('./pdf/decrypt');
     const maxOutputBytes = env.MAX_UPLOAD_BYTES * DECRYPTED_OUTPUT_CAP_FACTOR;
+    if (deadline?.expired()) throw new UploadValidationError('busy', OUT_OF_TIME_MESSAGE);
+    const qpdfTimeoutMs = deadline?.clamp(QPDF_TIMEOUT_MS) ?? QPDF_TIMEOUT_MS;
     try {
-      workingBuffer = await decryptPdf(buffer, { maxOutputBytes });
+      workingBuffer = await decryptPdf(buffer, {
+        maxOutputBytes,
+        ...(deadline ? { queueMs: deadline.clamp(QPDF_QUEUE_MS), timeoutMs: qpdfTimeoutMs } : {}),
+      });
     } catch (decryptErr) {
       if (decryptErr instanceof QpdfPasswordError) {
         throw new UploadValidationError(
@@ -234,13 +278,17 @@ async function prepareHeld(
       if (decryptErr instanceof QpdfBusyError) {
         throw new UploadValidationError('busy', BUSY_MESSAGE);
       }
+      // Stopped only because the request's time ran out: not a verdict on the file.
+      if (qpdfTimeoutMs < QPDF_TIMEOUT_MS && deadline?.expired()) {
+        throw new UploadValidationError('busy', OUT_OF_TIME_MESSAGE);
+      }
       throw new UploadValidationError(
         'unreadable_pdf',
         'Could not decrypt this PDF. Save a copy from your PDF tool without security restrictions and re-upload.',
       );
     }
     onDecrypted(workingBuffer);
-    result = await canonicalizeInWorker(workingBuffer, { who });
+    result = await canonicalizeInWorker(workingBuffer, { who, deadline });
   }
   if (!result.ok) {
     // Still encrypted after qpdf: treat as unreadable, as the old reload did.

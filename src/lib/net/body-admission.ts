@@ -17,15 +17,54 @@
  *    50 MiB, and anything shaped like a signing token for the signing
  *    page's 36 MiB. That bounds one request; nothing bounded all of them
  *    together. So declared body bytes are counted while they are in flight,
- *    for the whole process and for each client address:
+ *    for the whole process and for each client address (its block, as the
+ *    per-IP rate limits count it: an IPv6 address by its /64, since one host
+ *    can send from any address of its /64; util.ts `clientAddressBlock`):
  *
  *   - a request whose Content-Length is over COUNTED_BODY_MIN is admitted
- *     only if the bytes in flight, with it, stay within the total
+ *     once the bytes in flight, with it, fit the total
  *     (BODY_IN_FLIGHT_MAX_BYTES) and its address's share
- *     (BODY_IN_FLIGHT_PER_ADDRESS_BYTES); otherwise it is answered 503 with
- *     Retry-After, unread;
+ *     (BODY_IN_FLIGHT_PER_ADDRESS_BYTES);
+ *   - one that would take its address past its share, counting what the
+ *     address already has waiting, is answered 503 with Retry-After at
+ *     once, unread;
+ *   - one that does not fit the total waits, unread, for room: its body
+ *     stays with the client or the proxy (Node stops reading the connection
+ *     once a few kilobytes are buffered), so a waiting request holds almost
+ *     nothing. After `waitMs` it is answered 503;
  *   - the bytes are given back when the response is finished or the
- *     connection is gone, whichever comes first.
+ *     connection is gone, whichever comes first, and at the latest `holdMs`
+ *     after they were granted: the request is then cut off (its connection
+ *     closed) and its room goes to whoever waits.
+ *
+ * 3. Who gets room as it comes free (fair-gate.ts). Registration is open, so
+ *    a handful of accounts on a few addresses could each keep a long builder
+ *    request in flight (a Save/Send prepares its documents one after
+ *    another), post the next as each ended, and leave every other tenant's
+ *    upload and every signer's submission answered 503. So:
+ *
+ *   - room goes first to the waiting request whose address has held the
+ *     least lately (bytes x time, what it holds now included, halving every
+ *     BODY_USE_HALF_LIFE_MS), then to the one that asked first. An address
+ *     that keeps the pool full ranks behind one that holds nothing, so a
+ *     newcomer waits for ONE holding to end, never for the holders' next
+ *     requests;
+ *   - every holding ends within `holdMs`, which the app enforces whatever
+ *     the proxy does: the longest builder request's own overall limit
+ *     (envelopes/document-work.ts: a Save/Send, 100 s by default) plus
+ *     BODY_HOLD_MARGIN_MS for its body to arrive and its response to leave,
+ *     120 s by default. A request waits for room longer than that
+ *     (`waitMs`, 130 s), so it is admitted within one holding's time however
+ *     the pool is held;
+ *   - one signing body's room (the signing page's limit, 36 MiB at the
+ *     defaults) is kept for everything but the builder. Builder requests,
+ *     the long ones, never take it, so a signer's submission never waits on
+ *     them.
+ *
+ *    Keyed by client address, not by account: nothing here can verify a
+ *    session (any cookie value gets the builder's limit), so a key taken from
+ *    the cookie would be one a client mints at will. Each account already
+ *    has one builder request at a time (document-work.ts).
  *
  * Where this runs. Not in the middleware: its module state does persist in
  * the standalone server (one process, one sandbox per middleware), but the
@@ -42,19 +81,20 @@
  * bodies of at most COUNTED_BODY_MIN, which are bounded by the number of
  * connections instead.
  *
- * A reservation is for the declared length from the moment the headers
- * arrive, so a client that declares much and sends slowly holds its
- * reservation until Node's request timeout (5 minutes) ends it. Behind the
- * documented proxy that cannot happen: nginx reads a body whole before it
- * passes the request on, and limits connections per address on the upload
- * paths (deploy/nginx/docuridge.conf).
+ * A reservation is for the declared length from the moment it is granted,
+ * so a client that declares much and sends slowly holds it until `holdMs`
+ * ends it. Behind the documented proxy that cannot happen: nginx reads a
+ * body whole before it passes the request on, and limits connections per
+ * address on the upload paths (deploy/nginx/docuridge.conf).
  *
  * Node-side only.
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { BUILDER_BODY_LIMIT, bodyRefusal } from './body-limits';
-import { getClientIp } from '../util';
+import { fairGate, newFairGateState, type FairGateHolding, type FairGateState } from '../fair-gate';
+import { builderSaveTimeoutMs } from '../envelopes/document-work';
+import { BUILDER_BODY_LIMIT, BUILDER_PATH, bodyRefusal, signingBodyLimit } from './body-limits';
+import { clientAddressBlock, getClientIp, getClientIpv6Prefix } from '../util';
 
 const MiB = 1024 * 1024;
 
@@ -64,8 +104,18 @@ export const COUNTED_BODY_MIN = 64 * 1024;
 export const DEFAULT_BODY_IN_FLIGHT_MAX_BYTES = 256 * MiB;
 /** Default for one client address: two uploads of the largest size at once (a preview and a Save/Send). */
 export const DEFAULT_BODY_IN_FLIGHT_PER_ADDRESS_BYTES = 100 * MiB;
-/** What a refused client is told to wait: uploads in flight finish in seconds. */
+/** What a refused client is told to wait. */
 export const BODY_BUSY_RETRY_AFTER_SECONDS = 5;
+/** Beyond the longest builder request's own limit: time for its body to arrive and its response to leave. */
+export const BODY_HOLD_MARGIN_MS = 20_000;
+/** How much longer a request may wait for room than a holding may last, so that one always ends within the wait. */
+export const BODY_WAIT_MARGIN_MS = 10_000;
+/** Requests one address may have waiting for room; one more is answered 503 at once. */
+export const BODY_MAX_WAITING_PER_ADDRESS = 16;
+/** Requests waiting for room in all, a backstop on the connections held open here. */
+export const BODY_MAX_WAITING = 512;
+/** How fast what an address has held is forgotten: it halves in this long. */
+export const BODY_USE_HALF_LIFE_MS = 5 * 60_000;
 
 /** The session cookie's name (src/lib/auth/session.ts), as the middleware reads it. */
 const SESSION_COOKIE = 'docuridge_session';
@@ -85,34 +135,124 @@ export function bodyInFlightLimits(): { total: number; perAddress: number } {
   return { total, perAddress: Math.min(total, perAddress) };
 }
 
+/** The builder's requests (preview, Save/Send), and everything else, which keeps a signing body's room. */
+export type BodyKind = 'builder' | 'other';
+
+/**
+ * The room of `total` kept for requests that are not the builder's: one
+ * signing body, less whatever would leave no room for a builder body (a
+ * total configured down to the builder's limit keeps none).
+ */
+export function otherBodyReserve(total: number): number {
+  return Math.max(0, Math.min(signingBodyLimit(), total - BUILDER_BODY_LIMIT));
+}
+
+interface BodyState {
+  gate: FairGateState;
+  /** Declared bytes granted, in all and per address. */
+  total: number;
+  byAddress: Map<string, number>;
+  /** Declared bytes granted or waiting, per address: what its share is checked against. */
+  claimed: Map<string, number>;
+  times: { holdMs: number; waitMs: number } | null;
+}
+
 // One count for the process, whatever module instances exist.
-const STATE = Symbol.for('docuridge.bodiesInFlight');
-const state: { total: number; byAddress: Map<string, number> } = ((globalThis as Record<symbol, unknown>)[STATE] ??= {
+const STATE = Symbol.for('docuridge.bodiesInFlight.v2');
+const state: BodyState = ((globalThis as Record<symbol, unknown>)[STATE] ??= {
+  gate: newFairGateState(),
   total: 0,
   byAddress: new Map<string, number>(),
-}) as typeof state;
+  claimed: new Map<string, number>(),
+  times: null,
+} satisfies BodyState) as BodyState;
 
-/** Declared body bytes in flight: in all, and for one address. */
+/** No room within the wait, or the address's waiting list is full. */
+class BodyRoomBusyError extends Error {
+  constructor() {
+    super('No room for this request body');
+    this.name = 'BodyRoomBusyError';
+  }
+}
+
+const gate = fairGate<BodyKind>(state.gate, {
+  capacity: () => bodyInFlightLimits().total,
+  reserved: (total) => ({ other: otherBodyReserve(total) }),
+  sharePerCaller: () => bodyInFlightLimits().perAddress,
+  // Not lent (lendReserves unset): a builder holding can last `holdMs`, too
+  // long for a signer to wait out.
+  maxWaitingPerShare: BODY_MAX_WAITING_PER_ADDRESS,
+  maxWaiting: BODY_MAX_WAITING,
+  useHalfLifeMs: BODY_USE_HALF_LIFE_MS,
+  useRemembered: 10_000,
+  busy: () => new BodyRoomBusyError(),
+});
+
+/**
+ * How long a granted body may be held (`holdMs`) and how long a request may
+ * wait for room (`waitMs`), sized from the builder's overall limits.
+ */
+export function bodyAdmissionTimes(): { holdMs: number; waitMs: number } {
+  if (state.times) return state.times;
+  const holdMs = builderSaveTimeoutMs() + BODY_HOLD_MARGIN_MS;
+  return { holdMs, waitMs: holdMs + BODY_WAIT_MARGIN_MS };
+}
+
+/** Use other times than bodyAdmissionTimes() would (tests); null goes back to them. */
+export function setBodyAdmissionTimesForTests(times: { holdMs: number; waitMs: number } | null): void {
+  state.times = times;
+}
+
+/** Declared body bytes in flight (granted): in all, and for one address. */
 export function bodyBytesInFlight(address?: string): number {
   return address === undefined ? state.total : (state.byAddress.get(address) ?? 0);
 }
 
-/** Forget every reservation (tests). */
+/** Requests waiting for room right now (tests and diagnostics). */
+export function bodiesWaiting(): number {
+  return gate.inFlight().waiting;
+}
+
+/** Forget every reservation, waiting request and address's use (tests). */
 export function resetBodiesInFlight(): void {
   state.total = 0;
   state.byAddress.clear();
+  state.claimed.clear();
+  state.gate.held.clear();
+  state.gate.waiting.length = 0;
+  state.gate.used.clear();
+}
+
+function addTo(map: Map<string, number>, key: string, delta: number): void {
+  const next = (map.get(key) ?? 0) + delta;
+  if (next > 0) map.set(key, next);
+  else map.delete(key);
 }
 
 /**
- * Reserve `bytes` for `address`, or refuse. The release may be called any
- * number of times; it gives the bytes back once.
+ * Reserve `bytes` for `address`: at once when they fit, else once they do,
+ * waiting up to `waitMs` (or until `signal` aborts). Refused at once when the
+ * address's share has no room for them beside what it holds and has waiting.
+ * The release may be called any number of times; it gives the bytes back
+ * once.
  */
-export function admitBody(address: string, bytes: number): { ok: true; release: () => void } | { ok: false } {
-  const limits = bodyInFlightLimits();
-  const held = state.byAddress.get(address) ?? 0;
-  if (state.total + bytes > limits.total || held + bytes > limits.perAddress) return { ok: false };
+export async function admitBody(
+  address: string,
+  bytes: number,
+  kind: BodyKind = 'other',
+  signal?: AbortSignal,
+): Promise<{ ok: true; release: () => void } | { ok: false }> {
+  if ((state.claimed.get(address) ?? 0) + bytes > bodyInFlightLimits().perAddress) return { ok: false };
+  addTo(state.claimed, address, bytes);
+  let holding: FairGateHolding;
+  try {
+    holding = await gate.acquire({ key: address, cls: kind, units: bytes, queueMs: bodyAdmissionTimes().waitMs, signal });
+  } catch {
+    addTo(state.claimed, address, -bytes);
+    return { ok: false };
+  }
   state.total += bytes;
-  state.byAddress.set(address, held + bytes);
+  addTo(state.byAddress, address, bytes);
   let released = false;
   return {
     ok: true,
@@ -120,9 +260,9 @@ export function admitBody(address: string, bytes: number): { ok: true; release: 
       if (released) return;
       released = true;
       state.total -= bytes;
-      const left = (state.byAddress.get(address) ?? 0) - bytes;
-      if (left > 0) state.byAddress.set(address, left);
-      else state.byAddress.delete(address);
+      addTo(state.byAddress, address, -bytes);
+      addTo(state.claimed, address, -bytes);
+      holding.release();
     },
   };
 }
@@ -141,51 +281,73 @@ function pathnameOf(url: string | undefined): string {
 }
 
 /** Answer a request here, without reading its body: the connection cannot be used again. */
-function refuse(res: ServerResponse, status: number, message: string, headers: Record<string, string> = {}): false {
+function refuse(res: ServerResponse, status: number, message: string, headers: Record<string, string> = {}): void {
   res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', connection: 'close', ...headers });
   res.end(message);
-  return false;
 }
 
 /**
- * Decide one incoming request, before anything else sees it. True: go on
- * (its body, if counted, is reserved until the response is done). False: it
- * has been answered here (413, 411 or 400 by its path's limit; 503 when
- * there is no room) and must not be handled.
+ * Decide one incoming request, before anything else sees it: `handle` it (at
+ * once, or once its body has room; a counted body is then reserved until the
+ * response is done, at most `holdMs`), or answer it here (413, 411 or 400 by
+ * its path's limit; 503 when there is no room for it) and never `handle` it.
  */
-export function admitRequest(req: IncomingMessage, res: ServerResponse): boolean {
+export function admitRequest(req: IncomingMessage, res: ServerResponse, handle: () => void): void {
   const contentLength = header(req.headers['content-length']);
   const transferEncoding = header(req.headers['transfer-encoding']);
-  if (contentLength === null && transferEncoding === null) return true;
+  if (contentLength === null && transferEncoding === null) return handle();
   // A body its path will not take is refused here, unread, by the rule the
   // middleware has: it is never held, and cannot use up the room of bodies
   // that will be.
   const cookies = header(req.headers.cookie) ?? '';
-  const refusedByPath = bodyRefusal({
-    method: req.method ?? 'GET',
-    pathname: pathnameOf(req.url),
-    contentLength,
-    transferEncoding,
-    hasSessionCookie: cookies.split(';').some((part) => part.trim().startsWith(`${SESSION_COOKIE}=`)),
-  });
+  const pathname = pathnameOf(req.url);
+  const hasSessionCookie = cookies.split(';').some((part) => part.trim().startsWith(`${SESSION_COOKIE}=`));
+  const refusedByPath = bodyRefusal({ method: req.method ?? 'GET', pathname, contentLength, transferEncoding, hasSessionCookie });
   if (refusedByPath) return refuse(res, refusedByPath.status, refusedByPath.message);
   const declared = Number((contentLength ?? '0').trim());
-  if (!(declared > COUNTED_BODY_MIN)) return true;
+  if (!(declared > COUNTED_BODY_MIN)) return handle();
 
   const forwarded = new Headers();
   for (const name of ['x-forwarded-for', 'x-real-ip'] as const) {
     const value = header(req.headers[name]);
     if (value !== null) forwarded.set(name, value);
   }
-  const admitted = admitBody(getClientIp(forwarded), declared);
-  if (!admitted.ok) {
-    return refuse(res, 503, 'The server is receiving as many uploads as it can hold. Try again shortly.', {
-      'retry-after': String(BODY_BUSY_RETRY_AFTER_SECONDS),
+  const kind: BodyKind = hasSessionCookie && pathname === BUILDER_PATH ? 'builder' : 'other';
+  // A client that goes away while its request waits withdraws it.
+  const gone = new AbortController();
+  const onGone = () => gone.abort();
+  res.once('close', onGone);
+  // Counted per client block (an IPv6 address by its /64), as the rate limits are.
+  const address = clientAddressBlock(getClientIp(forwarded), getClientIpv6Prefix());
+  void admitBody(address, declared, kind, gone.signal).then((admitted) => {
+    res.off('close', onGone);
+    if (!admitted.ok) {
+      if (!gone.signal.aborted && !res.destroyed) {
+        refuse(res, 503, 'The server is receiving as many uploads as it can hold. Try again shortly.', {
+          'retry-after': String(BODY_BUSY_RETRY_AFTER_SECONDS),
+        });
+      }
+      return;
+    }
+    if (gone.signal.aborted || res.destroyed) return admitted.release();
+    // The longest this request may keep its room: then it is cut off, whatever
+    // it is doing. The builder's own limits end its work before this.
+    const cutOff = setTimeout(() => {
+      admitted.release();
+      res.destroy();
+    }, bodyAdmissionTimes().holdMs);
+    cutOff.unref?.();
+    // 'close' comes after a finished response and after a connection that went away.
+    res.once('close', () => {
+      clearTimeout(cutOff);
+      admitted.release();
     });
-  }
-  // 'close' comes after a finished response and after a connection that went away.
-  res.once('close', admitted.release);
-  return true;
+    try {
+      handle();
+    } catch {
+      res.destroy();
+    }
+  });
 }
 
 const INSTALLED = Symbol.for('docuridge.bodyAdmissionInstalled');
@@ -205,8 +367,10 @@ export function installBodyAdmission(http: { Server: { prototype: { emit: (...ar
   prototype.emit = function (this: unknown, event: string | symbol, ...args: unknown[]): boolean {
     if (event === 'request') {
       const [req, res] = args as [IncomingMessage, ServerResponse];
-      // Answered here: the event counts as handled.
-      if (!admitRequest(req, res)) return true;
+      // Handled now, once its body has room, or never (answered here):
+      // either way the event counts as handled.
+      admitRequest(req, res, () => emit.call(this, event, ...args));
+      return true;
     }
     return emit.call(this, event, ...args);
   };

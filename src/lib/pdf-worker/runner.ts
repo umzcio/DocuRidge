@@ -96,6 +96,7 @@ import { getLogger } from '../logger';
 import { resolvePdfWorkerEntry, type PdfWorkerEntry } from './entry';
 import { PdfWorkerError, reviveError, serializeErrorForChild, type PdfWorkerFailure } from './errors';
 import { getPdfJobHandler } from './jobs';
+import { pdfUploadJobTimeoutMs, pdfWorkerQueueMs } from './timing';
 import {
   OOM_SCORE_ADJ_PATH,
   parseChildMessage,
@@ -115,8 +116,7 @@ export { OOM_SCORE_ADJ_PATH, type PdfJobInput, type PdfJobKind, type PdfJobOutpu
 
 export const DEFAULT_PDF_WORKER_HEAP_MB = 512;
 export const DEFAULT_PDF_WORKER_CONCURRENCY = 2;
-export const DEFAULT_PDF_WORKER_QUEUE_MS = 30_000;
-export const DEFAULT_PDF_JOB_TIMEOUT_UPLOAD_MS = 30_000;
+export { DEFAULT_PDF_JOB_TIMEOUT_UPLOAD_MS, DEFAULT_PDF_WORKER_QUEUE_MS, pdfUploadJobTimeoutMs, pdfWorkerQueueMs } from './timing';
 export const DEFAULT_PDF_JOB_TIMEOUT_SEAL_MS = 60_000;
 
 /** Bytes of child stderr kept to classify an exit. */
@@ -183,7 +183,7 @@ function defaultTimeoutMs(kind: PdfJobKind): number {
   // of the same file cost more.
   return kind === 'seal' || kind === 'checkCopy'
     ? positiveInt('PDF_JOB_TIMEOUT_SEAL_MS', DEFAULT_PDF_JOB_TIMEOUT_SEAL_MS)
-    : positiveInt('PDF_JOB_TIMEOUT_UPLOAD_MS', DEFAULT_PDF_JOB_TIMEOUT_UPLOAD_MS);
+    : pdfUploadJobTimeoutMs();
 }
 
 const CHILD_ENV_NAMES = new Set([
@@ -259,11 +259,6 @@ const slots = fairGate<PdfWorkerWork>(
     busy: () => new PdfWorkerError('busy'),
   },
 );
-
-/** The configured slot wait (PDF_WORKER_QUEUE_MS). */
-export function pdfWorkerQueueMs(): number {
-  return positiveInt('PDF_WORKER_QUEUE_MS', DEFAULT_PDF_WORKER_QUEUE_MS);
-}
 
 /** The configured seal job limit (PDF_JOB_TIMEOUT_SEAL_MS). */
 export function pdfSealJobTimeoutMs(): number {

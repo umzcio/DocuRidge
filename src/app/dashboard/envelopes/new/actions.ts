@@ -16,7 +16,14 @@ import {
 import { sendEnvelope } from '@/lib/envelopes/lifecycle';
 import { prisma } from '@/lib/prisma';
 import { childLogger } from '@/lib/logger';
-import { BUSY_MESSAGE, CHANGED_SINCE_REVIEW_MESSAGE, prepareUploadedPdf, UploadValidationError, type PreparedUpload } from '@/lib/storage';
+import {
+  BUSY_MESSAGE,
+  CHANGED_SINCE_REVIEW_MESSAGE,
+  OUT_OF_TIME_MESSAGE,
+  prepareUploadedPdf,
+  UploadValidationError,
+  type PreparedUpload,
+} from '@/lib/storage';
 import { ResidentBytesBusyError, reserveResidentGroup, type ResidentBytesGroup } from '@/lib/resident-bytes';
 import { pdfWorkerQueueMs } from '@/lib/pdf-worker/runner';
 import { can } from '@/lib/authz/can';
@@ -29,7 +36,13 @@ import { checkFieldPattern, slowPatternMessage } from '@/lib/fields/pattern';
 import { checkFieldPatternSpeeds } from '@/lib/fields/pattern-server';
 import { FieldCapError, assertFieldCaps, assertFieldCount, assertPatternFieldCap } from '@/lib/envelopes/field-caps';
 import { checkStampImages } from '@/lib/envelopes/stamp-images';
-import { DOCUMENT_WORK_BUSY_MESSAGE, beginDocumentWork } from '@/lib/envelopes/document-work';
+import {
+  DOCUMENT_WORK_BUSY_MESSAGE,
+  beginDocumentWork,
+  builderPreviewTimeoutMs,
+  builderSaveTimeoutMs,
+} from '@/lib/envelopes/document-work';
+import { requestDeadline, type RequestDeadline } from '@/lib/request-deadline';
 import { EnvelopeNotSealableError, assertEnvelopeCostsSealable } from '@/lib/pdf/envelope-seal-check';
 import type { PdfSealCost } from '@/lib/pdf/seal-limits';
 
@@ -163,6 +176,9 @@ export async function previewDocumentAction(formData: FormData): Promise<Documen
   }
   const file = formData.get('document');
   if (!(file instanceof File) || file.size === 0) return { ok: false, error: 'Attach a PDF.' };
+  // The whole preview's time limit (document-work.ts): its wait for room, its
+  // wait for a worker and its job are each cut to what is left of it.
+  const deadline = requestDeadline(builderPreviewTimeoutMs());
   // One at a time per user, with Save/Send and clones (document-work.ts),
   // taken before the rate limit so a refused request spends no slot of it.
   // Released when this returns: the builder sends its next preview only
@@ -175,7 +191,7 @@ export async function previewDocumentAction(formData: FormData): Promise<Documen
       return { ok: false, error: 'Too many documents added in a short time. Wait a minute, then add this one again.' };
     }
     try {
-      const preview = await previewEnvelopeFile({ ctx, buffer: Buffer.from(await file.arrayBuffer()) });
+      const preview = await previewEnvelopeFile({ ctx, buffer: Buffer.from(await file.arrayBuffer()), deadline });
       releaseAfterResponse(preview.release);
       return { ok: true, canonical: new Uint8Array(preview.bytes), sha256: preview.sha256, pageCount: preview.pageCount };
     } catch (err) {
@@ -239,7 +255,7 @@ export async function createAndSendEnvelopeAction(
   // a thrown error or the redirect.
   const endWork = beginDocumentWork(session.user.id);
   if (!endWork) return { ok: false, error: DOCUMENT_WORK_BUSY_MESSAGE };
-  const holding: Holding = { copies: [] };
+  const holding: Holding = { copies: [], deadline: requestDeadline(builderSaveTimeoutMs()) };
   try {
     return await createAndSend(session, formData, holding);
   } finally {
@@ -255,6 +271,13 @@ interface Holding {
   copies: Array<PreparedUpload | undefined>;
   /** Its up-front reservation, which the copies draw on (resident-bytes.ts). */
   group?: ResidentBytesGroup;
+  /**
+   * Its overall time limit (document-work.ts), until the envelope is written:
+   * every wait for room or a worker and every job is cut to what is left, so
+   * the request ends, and lets all of this go, by then. The writes that
+   * follow are not cut off part way, which would leave half an envelope.
+   */
+  deadline: RequestDeadline;
 }
 
 async function createAndSend(
@@ -263,6 +286,7 @@ async function createAndSend(
   holding: Holding,
 ): Promise<CreateEnvelopeState> {
   const prepared = holding.copies;
+  const { deadline } = holding;
   const log = childLogger({ action: 'envelope_create_and_send' });
   const headerStore = await headers();
   const { ipAddress } = captureClientContext(headerStore);
@@ -446,8 +470,13 @@ async function createAndSend(
   const stillToCome = (remaining: number, costBytes: number) =>
     remaining <= 0 ? 0 : Math.min(remaining * maxCopyBytes, Math.max(0, envelopeMaxBytes - costBytes) + maxCopyBytes);
   let room = stillToCome(files.length, 0);
+  // The checks above wait for workers of their own (stamp images, patterns).
+  if (deadline.expired()) {
+    log.warn('out of time before preparing the documents');
+    return { ok: false, error: OUT_OF_TIME_MESSAGE };
+  }
   try {
-    holding.group = await reserveResidentGroup(room, pdfWorkerQueueMs(), { caller: session.orgId });
+    holding.group = await reserveResidentGroup(room, deadline.clamp(pdfWorkerQueueMs()), { caller: session.orgId });
   } catch (err) {
     if (!(err instanceof ResidentBytesBusyError)) throw err;
     log.warn('no room to prepare the documents');
@@ -458,7 +487,11 @@ async function createAndSend(
     const desc = parsedDocs[i]!;
     let copy: PreparedUpload;
     try {
-      copy = await prepareUploadedPdf(Buffer.from(await files[i]!.arrayBuffer()), { group: holding.group, orgId: session.orgId });
+      copy = await prepareUploadedPdf(Buffer.from(await files[i]!.arrayBuffer()), {
+        group: holding.group,
+        orgId: session.orgId,
+        deadline,
+      });
     } catch (err) {
       if (!(err instanceof UploadValidationError)) throw err;
       log.warn({ code: err.code }, 'upload validation failed');

@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   mintToken: vi.fn(),
   sendMail: vi.fn(),
   recordUserSecurityEvent: vi.fn(),
+  checkRateLimit: vi.fn(),
 }));
 
 vi.mock('@/lib/prisma', () => {
@@ -37,8 +38,19 @@ vi.mock('@/lib/logger', () => ({
   childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
 vi.mock('@/lib/env', () => ({ getEnv: () => ({ PUBLIC_URL: 'https://docuridge.example.com/DocuRidge' }) }));
+vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: mocks.checkRateLimit }));
 
 import { completeRegistration } from './registration';
+
+/** Stand-in for the bucket table: `limit` per key and action. */
+function perKeyBuckets(limit: number) {
+  const counts = new Map<string, number>();
+  return async (key: string, action: string) => {
+    const count = (counts.get(`${action}:${key}`) ?? 0) + 1;
+    counts.set(`${action}:${key}`, count);
+    return { allowed: count <= limit, count, limit, retryAfterSeconds: 3600 };
+  };
+}
 
 const request = {
   name: 'New Person',
@@ -59,6 +71,32 @@ beforeEach(() => {
     expiresAt: new Date('2026-10-24T00:00:00.000Z'),
   });
   mocks.sendMail.mockResolvedValue({ delivered: true, refusedByAllowlist: false });
+  mocks.checkRateLimit.mockImplementation(perKeyBuckets(3));
+});
+
+describe('completeRegistration: mail to one address', () => {
+  it('sends one address at most RL_ACCOUNT_MAIL_PER_HOUR mails an hour, however many register it, from wherever', async () => {
+    const existing = { id: 'user-9', name: 'Victim', deletedAt: null, emailVerifiedAt: new Date(), passwordHash: 'h', memberships: [] };
+    mocks.userFindUnique.mockResolvedValue(existing);
+    const outcomes = [];
+    for (let i = 0; i < 10; i++) {
+      outcomes.push(await completeRegistration({ ...request, email: 'victim@example.com', ipAddress: `2001:db8:${i}::1` }));
+    }
+    expect(outcomes.filter((o) => o === 'notified')).toHaveLength(3);
+    expect(outcomes.slice(3).every((o) => o === 'ignored')).toBe(true);
+    expect(mocks.sendMail).toHaveBeenCalledTimes(3);
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith('email:victim@example.com', 'registration_mail');
+    // Another address is not held back by it.
+    await expect(completeRegistration({ ...request, email: 'someone@example.com' })).resolves.toBe('notified');
+  });
+
+  it('creates nothing for a new address past the limit', async () => {
+    mocks.checkRateLimit.mockResolvedValue({ allowed: false, count: 4, limit: 3, retryAfterSeconds: 3600 });
+    mocks.userFindUnique.mockResolvedValue(null);
+    await expect(completeRegistration(request)).resolves.toBe('ignored');
+    expect(mocks.userCreate).not.toHaveBeenCalled();
+    expect(mocks.sendMail).not.toHaveBeenCalled();
+  });
 });
 
 describe('completeRegistration', () => {

@@ -75,11 +75,14 @@ export function isSigningPagePath(pathname: string): boolean {
   return pathname.startsWith('/sign/') && SIGNING_TOKEN_SHAPE.test(pathname.slice('/sign/'.length));
 }
 
+/** The builder's path: its document preview and Save/Send post here. */
+export const BUILDER_PATH = '/dashboard/envelopes/new';
+
 /** The most bytes a request to `pathname` may carry. */
 export function bodyLimitFor(pathname: string, hasSessionCookie: boolean): number {
   if (isSigningPagePath(pathname)) return signingBodyLimit();
   if (hasSessionCookie) {
-    if (pathname === '/dashboard/envelopes/new') return BUILDER_BODY_LIMIT;
+    if (pathname === BUILDER_PATH) return BUILDER_BODY_LIMIT;
     if (pathname === '/dashboard/bulk-send' || pathname.startsWith('/dashboard/bulk-send/')) return BULK_SEND_BODY_LIMIT;
     if (pathname === '/api/ai/field-suggestions') return FIELD_SUGGESTIONS_BODY_LIMIT;
   }

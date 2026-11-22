@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   hashPassword: vi.fn(),
   completeRegistration: vi.fn(),
   checkRateLimit: vi.fn(),
+  ip: { current: '203.0.113.1' },
 }));
 
 vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
@@ -16,7 +17,7 @@ vi.mock('next/server', () => ({
 vi.mock('@/lib/auth/argon', () => ({ hashPassword: mocks.hashPassword }));
 vi.mock('@/lib/auth/registration', () => ({ completeRegistration: mocks.completeRegistration }));
 vi.mock('@/lib/auth/session', () => ({
-  captureClientContext: () => ({ ipAddress: '203.0.113.1', userAgent: 'vitest' }),
+  captureClientContext: () => ({ ipAddress: mocks.ip.current, userAgent: 'vitest' }),
 }));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: mocks.checkRateLimit }));
 vi.mock('@/lib/logger', () => ({
@@ -37,6 +38,7 @@ function form(email: string): FormData {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  mocks.ip.current = '203.0.113.1';
   mocks.deferred.length = 0;
   mocks.hashPassword.mockResolvedValue('argon-hash');
   mocks.checkRateLimit.mockResolvedValue({ allowed: true, count: 1, limit: 5, retryAfterSeconds: 60 });
@@ -86,5 +88,29 @@ describe('registerAction account-existence oracle', () => {
     expect(result.fieldErrors?.email).toBeDefined();
     expect(mocks.hashPassword).not.toHaveBeenCalled();
     expect(mocks.deferred).toHaveLength(0);
+  });
+});
+
+describe('registerAction per-client limit', () => {
+  it('counts every address of one IPv6 /64 as one client, and another /64 or IPv4 address apart', async () => {
+    const counts = new Map<string, number>();
+    mocks.checkRateLimit.mockImplementation(async (key: string) => {
+      const count = (counts.get(key) ?? 0) + 1;
+      counts.set(key, count);
+      return { allowed: count <= 5, count, limit: 5, retryAfterSeconds: 60 };
+    });
+    const results = [];
+    for (let i = 1; i <= 6; i++) {
+      mocks.ip.current = `2001:db8:abcd:12::${i.toString(16)}:${(i * 7919).toString(16)}`;
+      results.push(await registerAction({ ok: false }, form(`person${i}@example.com`)));
+    }
+    expect(results.map((r) => r.ok)).toEqual([true, true, true, true, true, false]);
+    expect(mocks.checkRateLimit).toHaveBeenLastCalledWith('ip:2001:db8:abcd:12::/64', 'register');
+    // The sixth was refused before any Argon2 work.
+    expect(mocks.hashPassword).toHaveBeenCalledTimes(5);
+    mocks.ip.current = '2001:db8:abcd:13::1';
+    expect((await registerAction({ ok: false }, form('other@example.com'))).ok).toBe(true);
+    mocks.ip.current = '198.51.100.20';
+    expect((await registerAction({ ok: false }, form('other2@example.com'))).ok).toBe(true);
   });
 });

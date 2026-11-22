@@ -154,15 +154,20 @@ function getClientIpHeader(): ClientIpHeader {
 
 /**
  * What an address counts as when it is used to tell clients apart: an IPv4
- * address is itself; an IPv6 address is its /64, the smallest block one
- * customer is given (one host can use any of its 2^64 addresses, so the
- * full address would make every request a new client); an IPv4 address
- * written as IPv6 (`::ffff:203.0.113.5`) is the IPv4 address. Anything that
- * is not an address is returned as it is.
+ * address is itself; an IPv6 address is its /64 (or the shorter `prefix`
+ * given), the smallest block one customer is given (one host can use any of
+ * its 2^64 addresses, so the full address would make every request a new
+ * client); an IPv4 address written as IPv6 (`::ffff:203.0.113.5`) is the
+ * IPv4 address. Every way of writing one address gives the same text.
+ * Anything that is not an address is returned as it is.
  */
-export function clientAddressBlock(address: string): string {
+export function clientAddressBlock(address: string, prefix = 64): string {
   const text = address.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/%.*$/, '');
-  if (!text.includes(':')) return text;
+  if (!text.includes(':')) {
+    // Dotted IPv4 with leading zeros or not (`203.0.113.05`): one text.
+    const octets = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text)?.slice(1).map(Number);
+    return octets && octets.every((o) => o <= 255) ? octets.join('.') : text;
+  }
   // An embedded IPv4 tail takes the place of the last two groups.
   const v4 = /^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text);
   let groupsText = text;
@@ -184,5 +189,36 @@ export function clientAddressBlock(address: string): string {
   if (n.slice(0, 5).every((g) => g === 0) && n[5] === 0xffff) {
     return `${n[6]! >> 8}.${n[6]! & 255}.${n[7]! >> 8}.${n[7]! & 255}`;
   }
-  return `${n.slice(0, 4).map((g) => g.toString(16)).join(':')}::/64`;
+  const bits = Math.min(64, Math.max(0, Math.floor(prefix)));
+  const network = n.slice(0, 4).map((g, i) => {
+    const keep = Math.min(16, Math.max(0, bits - i * 16));
+    return keep === 0 ? 0 : g & (0xffff << (16 - keep)) & 0xffff;
+  });
+  return `${network.map((g) => g.toString(16)).join(':')}::/${bits}`;
+}
+
+/** The shortest IPv6 prefix CLIENT_IPV6_PREFIX may set: a /32 is a whole provider's allocation. */
+export const CLIENT_IPV6_PREFIX_MIN = 32;
+
+/**
+ * CLIENT_IPV6_PREFIX, read as TRUSTED_PROXY_HOPS is: how many leading bits of
+ * an IPv6 address name one client for the per-client limits. 64 by default
+ * (one customer's block); a shorter prefix (down to /32, as for providers that
+ * give each customer a /56 or a /48) puts more of the address space in one
+ * client. Anything else, or unset: 64.
+ */
+export function getClientIpv6Prefix(): number {
+  const raw = Number(process.env.CLIENT_IPV6_PREFIX?.trim() || '64');
+  return Number.isInteger(raw) && raw >= CLIENT_IPV6_PREFIX_MIN && raw <= 64 ? raw : 64;
+}
+
+/**
+ * The key under which a client's address is counted by the per-client rate
+ * limits (`ip:` keys of checkRateLimit): its block (`clientAddressBlock`,
+ * CLIENT_IPV6_PREFIX for IPv6), so one host cannot have a fresh bucket for
+ * each of its addresses. The full address is still what audit events and
+ * session rows store.
+ */
+export function clientLimitKey(address: string): string {
+  return `ip:${clientAddressBlock(address, getClientIpv6Prefix())}`;
 }

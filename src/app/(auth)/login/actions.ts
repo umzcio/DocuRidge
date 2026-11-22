@@ -14,7 +14,7 @@ import { recordUserSecurityEvent } from '@/lib/audit/user-security';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { childLogger } from '@/lib/logger';
 import { emailSchema } from '@/lib/auth/passwords';
-import { getClientIp } from '@/lib/util';
+import { clientLimitKey, getClientIp } from '@/lib/util';
 
 export interface LoginActionState {
   ok: boolean;
@@ -36,7 +36,7 @@ export async function loginAction(
   const { ipAddress, userAgent } = captureClientContext(headerStore);
 
   // Rate limit by IP first.
-  const rl = await checkRateLimit(`ip:${ipAddress}`, 'login');
+  const rl = await checkRateLimit(clientLimitKey(ipAddress), 'login');
   if (!rl.allowed) {
     log.warn({ ipAddress, count: rl.count, limit: rl.limit }, 'login rate-limited');
     return { ok: false, error: 'Too many attempts. Try again in a minute.' };

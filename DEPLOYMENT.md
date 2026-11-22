@@ -620,7 +620,12 @@ existing instance moves to this release. Check each before the deploy.
   refused. A value set lower in `.env` still applies.
 - [ ] Request bodies in flight are bounded together
   (`BODY_IN_FLIGHT_MAX_BYTES`, 256 MiB; `BODY_IN_FLIGHT_PER_ADDRESS_BYTES`,
-  100 MiB): past either, an upload is answered 503 with `Retry-After`.
+  100 MiB): past its address's share an upload is answered 503 with
+  `Retry-After`; past the whole app's figure it waits for room, up to 130 s.
+- [ ] A builder preview may take 60 s in all and a Save/Send 100 s
+  (`BUILDER_SAVE_TIMEOUT_MS`); a request body is held at most 120 s, then
+  its request is cut off. Raise nginx's timeouts on the two upload locations
+  (§7, step 3).
 
 **Limits users will notice**
 
@@ -654,12 +659,28 @@ granted on what can be seen without a database (any session cookie; anything
 shaped like a signing token): a request declaring more than 64 KiB is
 admitted only while the declared bytes in flight stay within
 `BODY_IN_FLIGHT_MAX_BYTES` (256 MiB) for the whole app and
-`BODY_IN_FLIGHT_PER_ADDRESS_BYTES` (100 MiB) for its client address, and is
-otherwise answered `503` with `Retry-After: 5`. Size the container's memory
-for twice the first figure on top of everything else (Next's copy of a body,
-and the decoded form of one an action is reading). The client address is the
-one `TRUSTED_PROXY_HOPS` yields; with no believable address every client
-shares one 100 MiB.
+`BODY_IN_FLIGHT_PER_ADDRESS_BYTES` (100 MiB) for its client address. One
+that would take its address past its share (counting what that address has
+waiting) is answered `503` with `Retry-After: 5` at once. One that does not
+fit the whole app's figure waits for room, unread, up to 130 s, then gets
+the same 503; room goes first to the address that has held least lately,
+and 36 MiB (one signing body) is kept for requests other than the builder's,
+so a signer never waits on builder requests. Each body is held at most
+120 s after it is admitted (`BUILDER_SAVE_TIMEOUT_MS` + 20 s); past that its
+request is cut off and its room given to whoever waits. The builder's own
+limits end its work first: a preview has 60 s in all (one flatten job's
+30 s wait and 30 s time limit; a 100-page document flattens in 9.5 to 12 s),
+a Save/Send 100 s (`BUILDER_SAVE_TIMEOUT_MS`; it flattens each document again,
+one after another, so 100 s is about eight 100-page documents, or the
+roughly 1,000 pages of text the envelope's 256 MiB cap admits), and every wait
+and job inside is cut to the time left. One that runs out is answered "ran
+out of time preparing your documents" and holds nothing more. Size the
+container's memory for twice the first figure on top of everything else
+(Next's copy of a body, and the decoded form of one an action is reading).
+The client address is the one `TRUSTED_PROXY_HOPS` yields, counted as its
+block like the per-IP rate limits (an IPv6 address by its /64, or by the
+shorter `CLIENT_IPV6_PREFIX`; an IPv4 address, also written as `::ffff:...`,
+as itself); with no believable address every client shares one 100 MiB.
 
 **What to change in an existing nginx config.** The snippet in
 `deploy/nginx/docuridge.conf` used to set `client_max_body_size 50m` on every
@@ -676,13 +697,23 @@ nginx still reads and spools up to its limit before the app can refuse, so:
    `set $docuridge_app ...` line: each must repeat both. Without the `set`,
    the variable is empty there and every request to those paths (every
    signing page among them) answers 500, although `nginx -t` passes.
-3. In `http { }`, add the `map $request_method $docuridge_upload_key` block
-   and the `limit_conn_zone` / `limit_req_zone` lines, and the `limit_conn` /
+3. In `http { }`, add the `map $binary_remote_addr $docuridge_client_block`
+   and `map $request_method $docuridge_upload_key` blocks and the
+   `limit_conn_zone` / `limit_req_zone` lines, and the `limit_conn` /
    `limit_req` lines in the two upload locations as the snippet has them.
-   They count uploads (POSTs) only, per client address: 4 at once on the
+   (A config that keys `$docuridge_upload_key` on `$binary_remote_addr`
+   counts every IPv6 address apart, so one host with a /64 had unlimited
+   allowances: key it on `$docuridge_client_block`, the IPv4 address or the
+   first 64 bits of an IPv6 one.)
+   They count uploads (POSTs) only, per client: 4 at once on the
    builder and 6 on the signing page, 60 a minute with a burst of 30. The
    signing page takes its 36 MiB without a login; these are what bound how
    much of that one client can send at once (6 x 36 MiB spooled by nginx).
+   Those two locations also raise `proxy_send_timeout` to 140s and
+   `proxy_read_timeout` to 250s: an upload may wait up to 130 s for room
+   with its body unread (nginx's send stalls meanwhile) and then run for up
+   to 120 s, and with the 60s/120s inherited from the main location nginx
+   would answer 504 first. Raise them with `BUILDER_SAVE_TIMEOUT_MS`.
    Page loads are deliberately not counted: a signing page fetches up to 25
    documents at once, over HTTP/2 nginx counts each as a connection, and
    several signers may share one office address. A signer posts only a

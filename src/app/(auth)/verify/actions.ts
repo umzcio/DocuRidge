@@ -10,6 +10,7 @@ import { reserveLoginAttempt, clearFailedAttempts } from '@/lib/auth/lockout';
 import { captureClientContext } from '@/lib/auth/session';
 import { recordUserSecurityEvent } from '@/lib/audit/user-security';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { clientLimitKey } from '@/lib/util';
 import { childLogger } from '@/lib/logger';
 
 export interface VerifyEmailState {
@@ -34,7 +35,7 @@ export async function confirmEmailAction(
   const log = childLogger({ action: 'verify_email' });
   const { ipAddress, userAgent } = captureClientContext(await headers());
 
-  const rl = await checkRateLimit(`ip:${ipAddress}`, 'login');
+  const rl = await checkRateLimit(clientLimitKey(ipAddress), 'login');
   if (!rl.allowed) {
     return { ok: false, error: 'Too many attempts. Try again in a minute.' };
   }

@@ -75,6 +75,26 @@ describe('fairGate', () => {
     await vi.advanceTimersByTimeAsync(2000);
   });
 
+  it('withdraws a waiting request when its signal aborts: refused as busy, and no longer keeping others to their shares', async () => {
+    make({ capacity: () => 10, reserved: () => ({}), sharePerCaller: () => 4 });
+    const big = await ask('a', { units: 6 });
+    // `b` waits for more than is left, so `a` is held to its share...
+    const gone = new AbortController();
+    const withdrawn = gate.acquire({ key: 'b', cls: 'other', units: 5, queueMs: 60_000, signal: gone.signal });
+    const outcome = withdrawn.then(() => 'granted', (err: unknown) => err);
+    const more = ask('a', { units: 1, name: 'a-more' });
+    await flush();
+    expect(gate.inFlight()).toEqual({ held: 6, waiting: 2 });
+    // ...until `b` goes away: it is refused at once, and `a` has its unit.
+    gone.abort();
+    expect(await outcome).toBeInstanceOf(Busy);
+    (await more).release();
+    expect(gate.inFlight()).toEqual({ held: 6, waiting: 0 });
+    // An aborted signal is refused before it waits at all.
+    await expect(gate.acquire({ key: 'c', cls: 'other', units: 1, queueMs: 1000, signal: gone.signal })).rejects.toBeInstanceOf(Busy);
+    big.release();
+  });
+
   it('holds a caller to its share once another caller waits, and lets a caller that holds nothing have one request of any size', async () => {
     make({ capacity: () => 10, reserved: () => ({}), sharePerCaller: () => 4 });
     // Larger than the share: granted, since the caller holds nothing.
