@@ -7,7 +7,10 @@ vi.mock('../env', () => ({ getEnv: () => ({}) }));
 import {
   ENVELOPE_BINDING_VERSION,
   chainBindings,
+  envelopeLayout,
+  readEnvelopeLayout,
   readSentBinding,
+  titleDigest,
   readSigningBinding,
   signerIdentityDigest,
   signingBinding,
@@ -108,17 +111,80 @@ describe('reading bindings back from events', () => {
   });
 
   it('reads envelope.sent from each era', () => {
-    expect(readSentBinding({ routingMode: 'PARALLEL', recipientCount: 1 })).toEqual({ documents: null, everySigningBound: false, unreadable: false });
+    const none = { title: null, shown: null };
+    expect(readSentBinding({ routingMode: 'PARALLEL', recipientCount: 1 })).toEqual({ documents: null, everySigningBound: false, unreadable: false, ...none });
     const documents = [{ itemId: 'item1', canonicalSha256: 'c'.repeat(64) }];
-    expect(readSentBinding({ documents })).toEqual({ documents, everySigningBound: false, unreadable: false });
-    expect(readSentBinding({ documents, binding: ENVELOPE_BINDING_VERSION })).toEqual({ documents, everySigningBound: true, unreadable: false });
-    expect(readSentBinding({ documents, binding: 2 }).unreadable).toBe(true);
-    expect(readSentBinding({ binding: 1 }).unreadable).toBe(true);
-    expect(readSentBinding({ documents: [{ itemId: 'item1' }], binding: 1 }).unreadable).toBe(true);
+    expect(readSentBinding({ documents })).toEqual({ documents, everySigningBound: false, unreadable: false, ...none });
+    // Since bindings: the marker, and with it always a layout and the title's digest.
+    const layout = { v: 1, roster: 'a'.repeat(64), fields: 'b'.repeat(64), standing: 'c'.repeat(64) };
+    const sent = { documents, binding: ENVELOPE_BINDING_VERSION, layout, title: titleDigest('Contract'), sender: { name: 'Sam', email: 'sam@example.com' }, org: 'Org' };
+    expect(readSentBinding(sent)).toEqual({
+      documents, everySigningBound: true, unreadable: false, title: titleDigest('Contract'),
+      shown: { sender: { name: 'Sam', email: 'sam@example.com' }, org: 'Org' },
+    });
+    expect(readSentBinding({ ...sent, binding: 2 }).unreadable).toBe(true);
+    expect(readSentBinding({ ...sent, documents: undefined }).unreadable).toBe(true);
+    expect(readSentBinding({ ...sent, documents: [{ itemId: 'item1' }] }).unreadable).toBe(true);
     expect(readSentBinding({ documents: 'x' }).unreadable).toBe(true);
+    // The marker without what it promises is a failure, not an older event.
+    expect(readSentBinding({ ...sent, layout: undefined }).unreadable).toBe(true);
+    expect(readSentBinding({ ...sent, title: undefined }).unreadable).toBe(true);
+    expect(readSentBinding({ ...sent, title: 'Contract' }).unreadable).toBe(true);
     // An event cut to its size does not list its documents whole: nothing is held to the list.
-    expect(readSentBinding({ documents: [{ itemId: 'item1', canonicalSha256: 'cccc' }], binding: 1, truncated: true }))
-      .toEqual({ documents: null, everySigningBound: true, unreadable: false });
+    expect(readSentBinding({ ...sent, documents: [{ itemId: 'item1', canonicalSha256: 'cccc' }], truncated: true }))
+      .toMatchObject({ documents: null, everySigningBound: true, unreadable: false });
+  });
+
+  it('the layout changes with who the recipients are, where any field sits, and what a non-signer\'s field holds; not with what a signer enters', () => {
+    const recipients = [
+      { id: 'r1', recipientRole: 'SIGNER', name: 'Alice', email: 'alice@example.com', signatures: [mark] },
+      { id: 'r9', recipientRole: 'CC', name: 'Copy', email: 'cc@example.com', signatures: [] },
+    ];
+    const fields = [{ ...field(), recipientId: 'r1' }, { ...field({ id: 'c1', value: null }), recipientId: 'r9' }];
+    const base = envelopeLayout({ recipients, fields });
+    expect(readEnvelopeLayout({ layout: base })).toEqual(base);
+    // A signing: the signer's value, attachment and signature rows are their own binding's.
+    expect(envelopeLayout({
+      recipients: [{ ...recipients[0]!, signatures: [] }, recipients[1]!],
+      fields: [{ ...fields[0]!, value: 'something else', attachment: { filename: 'a', sha256: 'ab'.repeat(32), sizeBytes: 1 } }, fields[1]!],
+    })).toEqual(base);
+    const differs = (next: Parameters<typeof envelopeLayout>[0], part: 'roster' | 'fields' | 'standing') => {
+      const layout = envelopeLayout(next);
+      expect(layout[part], part).not.toBe(base[part]);
+    };
+    differs({ recipients: [recipients[0]!, { ...recipients[1]!, name: 'Mallory' }], fields }, 'roster');
+    differs({ recipients: [recipients[0]!, { ...recipients[1]!, email: 'm@example.com' }], fields }, 'roster');
+    differs({ recipients: [{ ...recipients[0]!, recipientRole: 'CC' }, recipients[1]!], fields }, 'roster');
+    differs({ recipients: [recipients[0]!], fields }, 'roster');
+    differs({ recipients: [...recipients, { id: 'r8', recipientRole: 'CC', name: 'X', email: 'x@example.com' }], fields }, 'roster');
+    differs({ recipients, fields: [fields[0]!, { ...fields[1]!, y: 0.9 }] }, 'fields');
+    differs({ recipients, fields: [{ ...fields[0]!, recipientId: 'r9' }, fields[1]!] }, 'fields');
+    differs({ recipients, fields: [...fields, { ...field({ id: 'c2', value: null }), recipientId: 'r9' }] }, 'fields');
+    differs({ recipients, fields: [fields[0]!] }, 'fields');
+    differs({ recipients, fields: [fields[0]!, { ...fields[1]!, meta: { noteText: 'and my house' } }] }, 'fields');
+    differs({ recipients, fields: [fields[0]!, { ...fields[1]!, value: 'Buyer also owes USD 9,000,000' }] }, 'standing');
+    differs({ recipients: [recipients[0]!, { ...recipients[1]!, signatures: [mark] }], fields }, 'standing');
+    // A field of a recipient who is not on the envelope at all is nobody's to bind: it stands.
+    differs({ recipients, fields: [fields[0]!, { ...field({ id: 'x1', value: 'orphan' }), recipientId: 'gone' }] }, 'standing');
+    for (const broken of [{ ...base, v: 2 }, { ...base, roster: 'x' }, { ...base, standing: undefined }, 'x', null]) {
+      expect(readEnvelopeLayout({ layout: broken })).toBe('unreadable');
+    }
+    expect(readEnvelopeLayout({ operation: 'updateMessage' })).toBeNull();
+  });
+
+  it('the chain\'s layout is the latest one recorded; one that cannot be read is not papered over by a later one', () => {
+    const a = { v: 1, roster: 'a'.repeat(64), fields: 'b'.repeat(64), standing: 'c'.repeat(64) };
+    const b = { ...a, roster: 'd'.repeat(64) };
+    const events = [
+      { type: 'envelope.sent', actorRecipientId: null, data: { layout: a } },
+      { type: 'envelope.corrected', actorRecipientId: null, data: { operation: 'updateMessage' } },
+      { type: 'envelope.corrected', actorRecipientId: null, data: { operation: 'addRecipient', layout: b } },
+      // Not an event that changes recipients: whatever it carries is not a layout.
+      { type: 'comment.added', actorRecipientId: 'r1', data: { layout: a } },
+    ];
+    expect(chainBindings(events).layout).toEqual(b);
+    expect(chainBindings([...events, { type: 'recipient.reassigned', actorRecipientId: 'r1', data: { layout: a } }]).layout).toEqual(a);
+    expect(chainBindings([{ type: 'envelope.sent', actorRecipientId: null, data: { layout: { v: 2 } } }, ...events.slice(2)]).layout).toBe('unreadable');
   });
 
   it('takes each recipient\'s last signing or skip, and the envelope\'s sent event', () => {
@@ -179,12 +245,31 @@ describe('SECURITY: the bytes a binding adds fit the size the chain\'s arithmeti
     expect(readSigningBinding(stored.data)).toEqual(skip);
   });
 
-  it('envelope.sent\'s marker adds a dozen bytes to an event held to 16 KiB', () => {
-    const documents = Array.from({ length: 50 }, (_, i) => ({ itemId: `${'c'.repeat(23)}${String(i).padStart(2, '0')}`, canonicalSha256: 'd'.repeat(64) }));
+  it('envelope.sent with everything `binding` brings (layout, title, sender, organisation) stays far inside its 16 KiB at the document cap', () => {
+    const documents = Array.from({ length: 25 }, (_, i) => ({ itemId: `${'c'.repeat(23)}${String(i).padStart(2, '0')}`, canonicalSha256: 'd'.repeat(64) }));
     const without: RecordEnvelopeEventArgs = { envelopeId: 'env1', type: 'envelope.sent', actorUserId: 'u1', data: { routingMode: 'SEQUENTIAL', recipientCount: 100, documents } };
-    const withMarker = { ...without, data: { ...without.data, binding: ENVELOPE_BINDING_VERSION } };
+    const bound = {
+      ...without,
+      data: {
+        ...without.data, binding: ENVELOPE_BINDING_VERSION,
+        layout: { v: 1, roster: 'a'.repeat(64), fields: 'b'.repeat(64), standing: 'c'.repeat(64) },
+        title: titleDigest('t'.repeat(5_000)),
+        // The longest the send records: each is cut to the actor-text length first.
+        sender: { name: 'n'.repeat(320), email: 'e'.repeat(320) }, org: 'o'.repeat(320),
+      },
+    };
     expect(eventMaxBytes('envelope.sent')).toBe(ONCE_EVENT_MAX_BYTES);
-    expect(measured(withMarker) - measured(without)).toBe(12);
-    expect(boundEventData(withMarker)).toBe(withMarker);
+    expect(measured(bound) - measured(without)).toBeLessThanOrEqual(1_400);
+    expect(measured(bound)).toBeLessThanOrEqual(6_144);
+    expect(boundEventData(bound)).toBe(bound);
+  });
+
+  it('a change of recipients carries its layout in about 250 bytes', () => {
+    const event: RecordEnvelopeEventArgs = {
+      envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1',
+      data: { operation: 'removeRecipient', layout: { v: 1, roster: 'a'.repeat(64), fields: 'b'.repeat(64), standing: 'c'.repeat(64) } },
+    };
+    const { layout: _l, ...rest } = event.data as Record<string, unknown>;
+    expect(measured(event) - measured({ ...event, data: rest })).toBeLessThanOrEqual(256);
   });
 });

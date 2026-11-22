@@ -13,6 +13,7 @@ import {
 } from '../audit/envelope';
 import { sha256Hex } from '../util';
 import { SealBindingError, assertDocumentsMatchChain, assertRecipientsMatchChain } from '../audit/seal-binding';
+import { chainBindings } from '../audit/binding';
 import { childLogger } from '../logger';
 import { getOrCreateOrgKey, signHex } from '../crypto/org-key';
 import { PdfWorkerError, runPdfJob } from '../pdf-worker/runner';
@@ -132,18 +133,30 @@ export async function buildSealedEnvelope(args: {
   /** Tighter worker limits (completion's fenced attempt, which audit appends wait for). */
   worker?: SealWorkerLimits;
 }): Promise<SealedBuild> {
-  const env = await prisma.envelope.findUnique({
-    where: { id: args.envelopeId },
-    include: {
-      org: true,
-      createdBy: true,
-      items: { include: { documentFile: true }, orderBy: { order: 'asc' } },
-      recipients: { orderBy: { signingOrder: 'asc' }, include: { signatures: true } },
-      fields: { include: { attachment: true, recipient: { select: { name: true, email: true } } } },
-      auditEvents: { orderBy: { seq: 'asc' } },
-    },
-  });
-  if (!env) throw new Error('Envelope not found for sealing');
+  // The rows about to be stamped are held to what the chain recorded
+  // (audit/seal-binding.ts) before anything is rendered or signed: they are
+  // ordinary, writable data, and the org key must not sign what was changed
+  // since. The same on every path: a first seal, a retry, a re-seal of a
+  // COMPLETED envelope whose sealed document is gone.
+  //
+  // The rows and the events are separate reads, so a change that commits
+  // between them (a correction, with the event that records it) can make
+  // one read disagree with itself. A mismatch is therefore read a second
+  // time before it is believed: rows that really were changed behind the
+  // chain's back fail both times.
+  let env = await loadEnvelopeToSeal(args.envelopeId);
+  try {
+    assertRecipientsMatchChain(env);
+  } catch (err) {
+    if (!(err instanceof SealBindingError)) throw err;
+    env = await loadEnvelopeToSeal(args.envelopeId);
+    try {
+      assertRecipientsMatchChain(env);
+    } catch (again) {
+      if (again instanceof SealBindingError) logSealRefusal(env.id, again);
+      throw again;
+    }
+  }
   const orgKey = await getOrCreateOrgKey(env.orgId);
   const head = env.auditEvents[env.auditEvents.length - 1];
   const completionEvent = args.completion
@@ -156,8 +169,14 @@ export async function buildSealedEnvelope(args: {
     : undefined;
   const auditEvents = completionEvent ? [...env.auditEvents, completionEvent] : env.auditEvents;
   // What the seal records: the manifest, the Events page and the chain head.
+  // The sender and organisation as `envelope.sent` recorded them (an
+  // envelope sent since bindings): what was sent, not what a profile or an
+  // organisation row says today, so neither a rename nor an edited row
+  // changes the sealed audit page.
+  const shown = chainBindings(env.auditEvents).sent?.shown ?? null;
   const sealedEnv = {
     ...env,
+    ...(shown ? { createdBy: shown.sender ? { ...env.createdBy, ...shown.sender } : null, org: { ...env.org, name: shown.org ?? '' } } : {}),
     completedAt: args.completion?.completedAt ?? env.completedAt ?? null,
     auditEvents,
   };
@@ -165,22 +184,13 @@ export async function buildSealedEnvelope(args: {
   // Refuse an envelope with too many documents before reading any of them
   // (the render checks again, with the per-document and envelope-wide caps).
   assertEnvelopeItemCount(env.items.length);
-  // The rows about to be stamped are held to what the chain recorded when
-  // each recipient signed, and the documents to the ones `envelope.sent`
-  // lists, before anything is rendered or signed: these rows are ordinary,
-  // writable data, and the org key must not sign what was changed since
-  // (audit/seal-binding.ts). The same on every path: a first seal, a retry,
-  // a re-seal of a COMPLETED envelope whose sealed document is gone.
-  let documents: CanonicalDocument[];
-  let input: SealRenderInput;
+  // And the documents to the ones `envelope.sent` lists (an item's list and
+  // its sent event do not change after send, so this needs no second read).
+  const { input, documents } = await sealRenderInput(sealedEnv);
   try {
-    assertRecipientsMatchChain(env);
-    ({ input, documents } = await sealRenderInput(sealedEnv));
     assertDocumentsMatchChain(env, documents);
   } catch (err) {
-    if (err instanceof SealBindingError) {
-      log.error({ envelopeId: env.id, subject: err.subject, ...err.detail }, 'seal refused: stored rows do not match the audit chain');
-    }
+    if (err instanceof SealBindingError) logSealRefusal(env.id, err);
     throw err;
   }
   const signer = manifestSigner(sealedEnv, orgKey, documents);
@@ -223,6 +233,28 @@ export async function buildSealedEnvelope(args: {
     sourceDocumentCount: env.items.length,
     recipients: signed.recipients,
   };
+}
+
+/** The envelope with every row the seal stamps or lists, and its audit chain. */
+async function loadEnvelopeToSeal(envelopeId: string) {
+  const env = await prisma.envelope.findUnique({
+    where: { id: envelopeId },
+    include: {
+      org: true,
+      createdBy: true,
+      items: { include: { documentFile: true }, orderBy: { order: 'asc' } },
+      recipients: { orderBy: { signingOrder: 'asc' }, include: { signatures: true } },
+      fields: { include: { attachment: true, recipient: { select: { name: true, email: true } } } },
+      auditEvents: { orderBy: { seq: 'asc' } },
+    },
+  });
+  if (!env) throw new Error('Envelope not found for sealing');
+  return env;
+}
+
+/** Ids and fixed words only (`SealBindingError.detail`): never a stored value. */
+function logSealRefusal(envelopeId: string, err: SealBindingError): void {
+  log.error({ envelopeId, subject: err.subject, ...err.detail }, 'seal refused: stored rows do not match the audit chain');
 }
 
 /** The parts of the loaded envelope the render input is made from. */

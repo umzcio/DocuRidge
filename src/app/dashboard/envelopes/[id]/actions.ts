@@ -13,6 +13,7 @@ import {
   removePendingRecipient,
   retryEnvelopeSealing,
   expireEnvelope,
+  withLayout,
   type InviteOutcome,
 } from '@/lib/envelopes/lifecycle';
 import { createDraft, addEnvelopeFile, addRecipient, addField } from '@/lib/envelopes/service';
@@ -840,7 +841,8 @@ export async function correctEnvelopeAction(
             signingOrder: maxOrder + 1,
           },
         });
-        await record({
+        // With the layout as it is now, which the seal holds the recipients to.
+        await record(await withLayout(tx, {
           envelopeId: env.id,
           type: 'envelope.corrected',
           actorUserId: session.user.id,
@@ -854,7 +856,7 @@ export async function correctEnvelopeAction(
             },
             signingOrder: created.signingOrder,
           },
-        });
+        }));
         return created;
       });
       // CC / VIEWER roles hold no signing turn — they're notified at

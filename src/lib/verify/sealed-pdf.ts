@@ -29,7 +29,7 @@ import {
   sha256Hex,
   verifyHexSignature,
 } from '../audit/canonical';
-import { chainBindings, signerIdentityDigest, type SigningBinding } from '../audit/binding';
+import { ACTIONABLE_ROLES, chainBindings, rosterDigest, signerIdentityDigest, titleDigest, type SigningBinding } from '../audit/binding';
 import {
   CURRENT_SEALED_CONTENT_DIGEST_VERSION,
   SUPPORTED_SEALED_CONTENT_DIGEST_VERSIONS,
@@ -458,7 +458,10 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
  *    as SIGNED, with the name and email the binding's digest was taken over
  *    and the `signedAt` it records; likewise a skipped one, as SKIPPED;
  *  - when `envelope.sent` says every signing of the envelope is bound, a
- *    recipient listed as SIGNED or SKIPPED must have such an event, and the
+ *    recipient listed as SIGNED or SKIPPED must have such an event, one
+ *    listed with a signing role must be one or the other, the list as a
+ *    whole (ids, roles, names, emails) must give the roster digest of the
+ *    latest `layout` in the chain, the title must be the one sent, and the
  *    documents must be, in order, the canonical copies that event lists.
  *
  * A chain recorded before bindings existed has none of these, so nothing is
@@ -508,6 +511,28 @@ function checkManifestAgainstChain(manifest: Manifest, result: VerifyResult): vo
       );
     }
   }
+  // Who the recipients are, as the chain last recorded it: a row added,
+  // removed, renamed or given another role after that is not in the digest.
+  const layout = chain.layout;
+  if (layout === null || layout === 'unreadable') return unsupported('envelope.sent, or a later change of recipients,');
+  const roster: Array<{ id: string; role: string; name: string; email: string }> = [];
+  for (const r of Array.isArray(manifest.recipients) ? manifest.recipients : []) {
+    if (!r || typeof r.id !== 'string' || typeof r.role !== 'string' || typeof r.name !== 'string' || typeof r.email !== 'string') {
+      fail('A recipient in the manifest is not listed in full, so the list cannot be compared with the one the audit chain recorded.', 'recipient_binding');
+    }
+    if (ACTIONABLE_ROLES.includes(r.role) && r.signingStatus !== 'SIGNED' && r.signingStatus !== 'SKIPPED') {
+      fail(`Recipient ${printable(r.id)} has a signing role and is listed as neither signed nor skipped.`, 'recipient_binding');
+    }
+    roster.push({ id: r.id, role: r.role, name: r.name, email: r.email });
+  }
+  if (rosterDigest(roster) !== layout.roster) {
+    fail('The recipients the manifest lists (who they are, and in which role) are not the ones the audit chain last recorded.', 'recipient_binding');
+  }
+  result.checks.push(`${roster.length} recipient(s) are the ones the audit chain recorded, in the roles it recorded`);
+  if (typeof manifest.envelope?.title !== 'string' || titleDigest(manifest.envelope.title) !== sent.title) {
+    fail('The envelope title in the manifest is not the title that was sent for signature.', 'envelope_binding');
+  }
+
   const documents = Array.isArray(manifest.documents) ? manifest.documents : [];
   // An envelope of so many documents that the event's list was cut to its size: nothing whole to compare with.
   const recorded = sent.documents;

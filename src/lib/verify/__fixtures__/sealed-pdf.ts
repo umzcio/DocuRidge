@@ -130,6 +130,8 @@ export async function buildSealedPdf(opts: {
   events?: ManifestChainEvent[];
   /** The manifest's `recipients` (default none). */
   recipients?: Array<Record<string, unknown>>;
+  /** The manifest's envelope title (default `Test`). */
+  title?: string;
 }): Promise<Uint8Array> {
   const source = await buildSource();
   const out = await PDFDocument.create();
@@ -158,7 +160,7 @@ export async function buildSealedPdf(opts: {
   const manifest = {
     version: opts.legacyManifest ? 1 : 3,
     generator: 'DocuRidge',
-    envelope: { id: 'env_test', orgId: 'org_test', title: 'Test', sentAt: null, completedAt: null },
+    envelope: { id: 'env_test', orgId: 'org_test', title: opts.title ?? 'Test', sentAt: null, completedAt: null },
     signedBy: { keyId: 'key_test', fingerprint: opts.key.fingerprint, algorithm: 'ed25519', publicKeyPem: opts.key.publicKeyPem },
     documents: opts.documents ?? [],
     ...(opts.legacyManifest ? {} : { sealedContent }),

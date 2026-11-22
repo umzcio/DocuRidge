@@ -74,6 +74,22 @@ function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
   return a.length === b.length && Buffer.from(a).equals(Buffer.from(b));
 }
 
+/**
+ * An organisation id as it may appear in a file name on the key volume:
+ * letters, digits, `_` and `-`, which is every id the application makes.
+ * Every path this module builds from an org id goes through `keyVolumePath`,
+ * so an id written into the database with a path separator or `..` in it can
+ * neither read nor create a file outside KEYS_DIR.
+ */
+const ORG_ID_IN_FILENAME = /^[A-Za-z0-9_-]+$/;
+
+function keyVolumePath(orgId: string, filename: string): string {
+  if (!ORG_ID_IN_FILENAME.test(orgId) || !/^[A-Za-z0-9_.-]+$/.test(filename) || filename.includes('..')) {
+    throw new Error('Refusing a key file name that is not a plain file name on the key volume.');
+  }
+  return join(getEnv().KEYS_DIR, filename);
+}
+
 function defaultKeyFilename(orgId: string): string {
   return `org_${orgId}_ed25519.key`;
 }
@@ -91,12 +107,12 @@ function publicKeyRecordName(orgId: string, fingerprint: string): string {
 
 /** The public key the key volume records under `fingerprint` for this org, or null. A record that does not hold the key its name gives is refused. */
 function readPublicKeyRecord(orgId: string, fingerprint: string): Uint8Array | null {
-  if (!FINGERPRINT_HEX.test(fingerprint) || !/^[A-Za-z0-9_-]+$/.test(orgId)) return null;
+  if (!FINGERPRINT_HEX.test(fingerprint) || !ORG_ID_IN_FILENAME.test(orgId)) return null;
   const cached = recordCache.get(`${orgId}:${fingerprint}`);
   if (cached) return cached;
   let pem: string;
   try {
-    pem = readFileSync(join(getEnv().KEYS_DIR, publicKeyRecordName(orgId, fingerprint)), 'utf8');
+    pem = readFileSync(keyVolumePath(orgId, publicKeyRecordName(orgId, fingerprint)), 'utf8');
   } catch {
     return null;
   }
@@ -119,10 +135,8 @@ function readPublicKeyRecord(orgId: string, fingerprint: string): Uint8Array | n
 function writePublicKeyRecord(orgId: string, publicKey: Uint8Array): void {
   const fingerprint = fingerprintOf(publicKey);
   recordCache.set(`${orgId}:${fingerprint}`, publicKey);
-  // An id that could not be read back as a record name is not written as one.
-  if (!/^[A-Za-z0-9_-]+$/.test(orgId)) return;
-  const path = join(getEnv().KEYS_DIR, publicKeyRecordName(orgId, fingerprint));
   try {
+    const path = keyVolumePath(orgId, publicKeyRecordName(orgId, fingerprint));
     if (existsSync(path)) return;
     writeFileSync(path, wrapPem(Buffer.from(publicKey).toString('base64')), { mode: 0o600, flag: 'wx' });
   } catch (err) {
@@ -136,7 +150,7 @@ async function publicKeyOfKeyFile(orgId: string, keyFilename: string): Promise<U
   if (!isOrgKeyFilename(orgId, keyFilename)) return null;
   let raw: Buffer;
   try {
-    raw = readFileSync(join(getEnv().KEYS_DIR, keyFilename));
+    raw = readFileSync(keyVolumePath(orgId, keyFilename));
   } catch {
     return null;
   }
@@ -212,6 +226,12 @@ async function verifierOnVolume(row: KeyRow): Promise<OrgKeyVerifier | null> {
 export async function getOrCreateOrgKey(orgId: string): Promise<OrgKeyMaterial> {
   const cached = cache.get(orgId);
   if (cached) return cached;
+  // Before anything is looked up or written for it: an org id that is not a
+  // plain name gets no key file (`keyVolumePath` refuses each path as well).
+  if (!ORG_ID_IN_FILENAME.test(orgId)) {
+    log.error({ orgId }, 'organisation id is not usable in a key file name; refusing to load or create a signing key for it');
+    throw new Error('This organisation id cannot be used for a signing key file. Refusing to create one: investigate before continuing.');
+  }
 
   const env = getEnv();
   if (!existsSync(env.KEYS_DIR)) {
@@ -230,7 +250,7 @@ export async function getOrCreateOrgKey(orgId: string): Promise<OrgKeyMaterial> 
         `Org signing key row ${existing.id} names a key file that is not this organisation's. Refusing to sign with it: investigate before continuing.`,
       );
     }
-    const path = join(env.KEYS_DIR, existing.keyFilename);
+    const path = keyVolumePath(orgId, existing.keyFilename);
     if (!existsSync(path)) {
       throw new Error(
         `Org signing key file missing on disk: ${existing.keyFilename}. Refusing to silently regenerate — investigate before continuing.`,
@@ -280,10 +300,10 @@ export async function getOrCreateOrgKey(orgId: string): Promise<OrgKeyMaterial> 
   const privateKey = ed.utils.randomPrivateKey();
   const publicKey = await ed.getPublicKeyAsync(privateKey);
   const fingerprint = fingerprintOf(publicKey);
-  const keyFilename = existsSync(join(env.KEYS_DIR, defaultKeyFilename(orgId)))
+  const keyFilename = existsSync(keyVolumePath(orgId, defaultKeyFilename(orgId)))
     ? `org_${orgId}_ed25519_${fingerprint.slice(0, 16)}.key`
     : defaultKeyFilename(orgId);
-  const path = join(env.KEYS_DIR, keyFilename);
+  const path = keyVolumePath(orgId, keyFilename);
   writeFileSync(path, Buffer.from(privateKey), { mode: 0o600, flag: 'wx' });
   chmodSync(path, 0o600);
   writePublicKeyRecord(orgId, publicKey);

@@ -20,7 +20,14 @@ import { canonicalJson } from './canonical';
  *    their adopted signature and initials (image and typed text).
  *  - `envelope.sent`: `documents` (each item's canonical copy, recorded
  *    since 2026-10-24) and `binding`, which says that every signing and skip
- *    of this envelope carries `bound`.
+ *    of this envelope carries `bound`. With `binding` it also carries what
+ *    no signer's binding covers: `layout` (who the recipients are, where
+ *    every field sits, and what the fields of recipients who never sign
+ *    hold), `title`, and the sender and organisation names as the audit
+ *    page prints them.
+ *  - `envelope.corrected` (a recipient added, replaced or removed) and
+ *    `recipient.reassigned`: `layout` again, as it is after the change, so
+ *    the latest one in the chain is the one the rows must match.
  *
  * Only digests go into the chain, never an image or a value: an event is
  * kept for good and copied into the manifest, and its size is bounded
@@ -174,6 +181,85 @@ export function readSigningBinding(data: unknown): SigningBinding | 'unreadable'
   };
 }
 
+/** Recipients with a turn in the routing: they sign (or are skipped), and their own event binds their rows. */
+export const ACTIONABLE_ROLES: readonly string[] = ['SIGNER', 'APPROVER', 'WITNESS', 'IN_PERSON_SIGNER'];
+
+/**
+ * What the seal draws that no signing commits to, as three digests:
+ *  - `roster`: every recipient's id, role, name and email;
+ *  - `fields`: every field's id, recipient, document, page, place, type,
+ *    `meta` and required flag (nothing of a field changes after send but
+ *    its value and its attachment);
+ *  - `standing`: the value and attachment of every field that belongs to no
+ *    signing recipient (a copy recipient's, or one whose recipient is not on
+ *    the envelope at all), and any signature row such a recipient has.
+ * Recorded at send, and again by every event that changes who the
+ * recipients are; a signing changes none of the three.
+ */
+export interface EnvelopeLayout {
+  v: typeof ENVELOPE_BINDING_VERSION;
+  roster: string;
+  fields: string;
+  standing: string;
+}
+
+/** The roster digest, from rows or from a manifest's `recipients`. */
+export function rosterDigest(recipients: Iterable<{ id: string; role: string; name: string; email: string }>): string {
+  const list = [...recipients]
+    .map((r) => ({ id: r.id, role: r.role, signer: signerIdentityDigest(r.name, r.email) }))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return sha256Text(canonicalJson(list));
+}
+
+export function envelopeLayout(args: {
+  recipients: ReadonlyArray<{ id: string; recipientRole: string; name: string; email: string; signatures?: ReadonlyArray<StampedSignature> }>;
+  fields: ReadonlyArray<StampedField & { recipientId: string }>;
+}): EnvelopeLayout {
+  const signing = new Set(args.recipients.filter((r) => ACTIONABLE_ROLES.includes(r.recipientRole)).map((r) => r.id));
+  const byId = <T extends { id: string }>(a: T, b: T) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const fields = [...args.fields].sort(byId);
+  return {
+    v: ENVELOPE_BINDING_VERSION,
+    roster: rosterDigest(args.recipients.map((r) => ({ id: r.id, role: r.recipientRole, name: r.name, email: r.email }))),
+    fields: sha256Text(canonicalJson(fields.map((f) => ({
+      id: f.id, recipientId: f.recipientId, type: f.type, envelopeItemId: f.envelopeItemId, page: f.page,
+      x: f.x, y: f.y, w: f.w, h: f.h,
+      meta: f.meta === null || f.meta === undefined ? null : sha256Text(canonicalJson(f.meta)),
+      required: f.required,
+    })))),
+    standing: sha256Text(canonicalJson({
+      fields: fields
+        .filter((f) => !signing.has(f.recipientId))
+        .map((f) => ({ id: f.id, value: storedValueDigest(f.value), attachment: f.attachment })),
+      signatures: args.recipients
+        .filter((r) => !signing.has(r.id))
+        .flatMap((r) => (r.signatures ?? []).map((s) => canonicalJson({
+          recipientId: r.id, fieldId: s.fieldId ?? null, image: storedValueDigest(s.imagePngBase64), typed: s.typedSignature ?? null,
+        })))
+        .sort(),
+    })),
+  };
+}
+
+/** The `layout` an event's data carries: null for none, `'unreadable'` for one that is not a version-1 layout in full. */
+export function readEnvelopeLayout(data: unknown): EnvelopeLayout | 'unreadable' | null {
+  if (typeof data !== 'object' || data === null || !('layout' in data)) return null;
+  const layout = (data as { layout: unknown }).layout;
+  if (layout === undefined) return null;
+  if (typeof layout !== 'object' || layout === null) return 'unreadable';
+  const l = layout as Record<string, unknown>;
+  if (l.v !== ENVELOPE_BINDING_VERSION) return 'unreadable';
+  for (const key of ['roster', 'fields', 'standing'] as const) {
+    if (typeof l[key] !== 'string' || !SHA256_HEX.test(l[key] as string)) return 'unreadable';
+  }
+  return { v: ENVELOPE_BINDING_VERSION, roster: l.roster as string, fields: l.fields as string, standing: l.standing as string };
+}
+
+/** The digest of an envelope's title, as `envelope.sent` carries it. */
+export function titleDigest(title: string): string {
+  return sha256Text(title);
+}
+
 /** What an `envelope.sent` event says about the envelope's documents and its signings. */
 export interface SentBinding {
   /**
@@ -187,6 +273,14 @@ export interface SentBinding {
   everySigningBound: boolean;
   /** A `binding` this reader does not know, or `documents` it cannot read: a failure, never "nothing to check". */
   unreadable: boolean;
+  /** With `binding`: the digest of the envelope's title. */
+  title: string | null;
+  /**
+   * With `binding`: the sender and the organisation as they were at send,
+   * which is what the sealed audit page prints (a profile renamed since
+   * does not change what was sent, and cannot be used to change it).
+   */
+  shown: { sender: { name: string | null; email: string | null } | null; org: string | null } | null;
 }
 
 export function readSentBinding(data: unknown): SentBinding {
@@ -209,14 +303,20 @@ export function readSentBinding(data: unknown): SentBinding {
     }
   }
   if (d.binding !== undefined && d.binding !== ENVELOPE_BINDING_VERSION) unreadable = true;
+  const bound = d.binding === ENVELOPE_BINDING_VERSION;
+  const title = bound && typeof d.title === 'string' && SHA256_HEX.test(d.title) ? d.title : null;
+  const text = (v: unknown) => (typeof v === 'string' ? v : null);
+  const sender = typeof d.sender === 'object' && d.sender !== null ? (d.sender as Record<string, unknown>) : null;
+  const shown = bound ? { sender: sender ? { name: text(sender.name), email: text(sender.email) } : null, org: text(d.org) } : null;
+  // An event with `binding` always carries the title's digest and a layout (read apart: `readEnvelopeLayout`).
+  if (bound && (title === null || readEnvelopeLayout(d) === null)) unreadable = true;
   // `truncated` is set where an event's data is cut to fit (chain-budget.ts
-  // `boundEventData`), and is part of what was signed.
-  if (d.truncated === true) {
-    return { documents: null, everySigningBound: d.binding === ENVELOPE_BINDING_VERSION, unreadable: d.binding !== undefined && d.binding !== ENVELOPE_BINDING_VERSION };
-  }
+  // `boundEventData`), and is part of what was signed: the document list of
+  // such an event is not whole, so nothing is held to it.
+  if (d.truncated === true) return { documents: null, everySigningBound: bound, unreadable, title, shown };
   // Documents were recorded before `binding` was; an event with `binding` always lists them.
-  if (d.binding === ENVELOPE_BINDING_VERSION && documents === null) unreadable = true;
-  return { documents, everySigningBound: d.binding === ENVELOPE_BINDING_VERSION, unreadable };
+  if (bound && documents === null) unreadable = true;
+  return { documents, everySigningBound: bound, unreadable, title, shown };
 }
 
 /** The events a reader needs out of a chain to check a seal against it. */
@@ -226,14 +326,24 @@ export interface ChainBindings {
   signed: Map<string, SigningBinding | 'unreadable' | null>;
   /** Per recipient id, the binding of their last `recipient.skipped_by_condition`. */
   skipped: Map<string, SigningBinding | 'unreadable' | null>;
+  /** The latest `layout` in the chain: `envelope.sent`'s, or that of the last change of recipients after it. */
+  layout: EnvelopeLayout | 'unreadable' | null;
 }
+
+/** The event types that carry a `layout`. */
+const LAYOUT_EVENTS: readonly string[] = ['envelope.sent', 'envelope.corrected', 'recipient.reassigned'];
 
 /** Collect them from a chain in order (stored rows or a manifest's events). */
 export function chainBindings(
   events: Iterable<{ type: string; actorRecipientId: string | null; data: unknown }>,
 ): ChainBindings {
-  const found: ChainBindings = { sent: null, signed: new Map(), skipped: new Map() };
+  const found: ChainBindings = { sent: null, signed: new Map(), skipped: new Map(), layout: null };
   for (const e of events) {
+    if (LAYOUT_EVENTS.includes(e.type)) {
+      const layout = readEnvelopeLayout(e.data);
+      // One that cannot be read stays: a later, readable one does not paper over it.
+      if (layout !== null && found.layout !== 'unreadable') found.layout = layout;
+    }
     if (e.type === 'envelope.sent') found.sent = readSentBinding(e.data);
     else if (e.type === 'recipient.signed' && e.actorRecipientId) found.signed.set(e.actorRecipientId, readSigningBinding(e.data));
     else if (e.type === 'recipient.skipped_by_condition' && e.actorRecipientId) found.skipped.set(e.actorRecipientId, readSigningBinding(e.data));

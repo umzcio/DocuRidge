@@ -280,6 +280,30 @@ describe('an installation from before public key records were written', () => {
   });
 });
 
+describe('SECURITY: an organisation id never takes a key file outside the key volume', () => {
+  it.each(['x/../../evil', '../evil', '..', 'a/b', 'a\\b', 'org 1', 'org\u0000', ''])('refuses to load, create or look up a key for the id %j', async (orgId) => {
+    // An id only someone writing the database could give an organisation.
+    await expect(getOrCreateOrgKey(orgId)).rejects.toThrow(/cannot be used for a signing key file/);
+    // Nothing was generated, written or registered: not here, and not beside the volume.
+    expect(readdirSync(h.keysDir)).toEqual([]);
+    expect(readdirSync(join(h.keysDir, '..')).filter((name) => name.startsWith('org_'))).toEqual([]);
+    expect(h.keyRows).toHaveLength(0);
+    expect(h.logged.some((l) => l.level === 'error' && /not usable in a key file name/.test(l.msg))).toBe(true);
+    // A row planted for such an id is followed nowhere.
+    h.keyRows.push({ ...(await attackerKey()).row, orgId, keyFilename: `org_${orgId}_ed25519.key` });
+    expect((await getOrgVerifyKeys(orgId)).trusted.size).toBe(0);
+    await expect(getOrgKeyOnVolume(orgId, 'key-attacker')).resolves.toBeNull();
+  });
+
+  it('control: the ids the application makes are accepted', async () => {
+    for (const orgId of ['org1', 'cmb1x2y3z0000abcd1234efgh', 'org-cold_2']) {
+      const key = await getOrCreateOrgKey(orgId);
+      expect(existsSync(join(h.keysDir, `org_${orgId}_ed25519.key`))).toBe(true);
+      expect(existsSync(join(h.keysDir, `org_${orgId}_${key.fingerprint}.pub`))).toBe(true);
+    }
+  });
+});
+
 describe('SECURITY: the fingerprint and public key the app shows and embeds come from the key volume', () => {
   it('derives them from the key file each time the key is loaded', async () => {
     const key = await getOrCreateOrgKey('org1');

@@ -33,6 +33,9 @@ vi.mock('../prisma', () => ({
         return { count: 1 };
       },
     },
+    // The sender and organisation as they are at send, which the event records.
+    user: { findUnique: async () => ({ name: 'Sender', email: 'sender@example.com' }) },
+    organisation: { findUnique: async () => ({ name: 'Org' }) },
     $transaction: mocks.transaction,
     // The audit chain's footprint, which send checks against its ceiling (chain-budget.ts).
     $queryRaw: async () => [mocks.chain],
@@ -41,6 +44,12 @@ vi.mock('../prisma', () => ({
 vi.mock('../storage', async (importActual) => ({
   ...(await importActual<typeof import('../storage')>()),
   readPdfFromStorage: async (path: string) => mocks.sources.get(path)!,
+}));
+// The envelope's layout is read with the chain lock held, by queries these
+// stand-ins do not model; what it holds is under test in audited-transitions.test.ts.
+vi.mock('./signing-binding', async (actual) => ({
+  ...(await actual<typeof import('./signing-binding')>()),
+  envelopeLayoutInTx: async () => ({ v: 1, roster: 'a'.repeat(64), fields: 'b'.repeat(64), standing: 'c'.repeat(64) }),
 }));
 vi.mock('../audit/envelope', () => ({
   commitWithEnvelopeEvents: mocks.commit,
@@ -52,6 +61,7 @@ vi.mock('../mail', () => ({ sendMail: vi.fn() }));
 vi.mock('../env', () => ({ getEnv: () => ({ PUBLIC_URL: 'https://docs.example.edu', UPLOADS_DIR: mocks.uploadsDir }) }));
 
 import { sendEnvelope } from './lifecycle';
+import { titleDigest } from '../audit/binding';
 import { instantiateTemplate } from '../templates/service';
 import { FieldCapError } from './field-caps';
 import { EnvelopeNotSealableError } from '../pdf/envelope-seal-check';
@@ -285,6 +295,12 @@ describe('send checks fields against the canonical page count, and records what 
       ],
       // Every signing of this envelope commits to what the seal will stamp.
       binding: 1,
+      // And what no signing covers: recipients, field placement, the fields
+      // of recipients who never sign, the title, and who sent it.
+      layout: { v: 1, roster: 'a'.repeat(64), fields: 'b'.repeat(64), standing: 'c'.repeat(64) },
+      title: titleDigest(mocks.envelope!.title as string),
+      sender: { name: 'Sender', email: 'sender@example.com' },
+      org: 'Org',
     });
     expect(mocks.rows.get('df:org1/ok.pdf')!.canonicalSha256).toMatch(/^[0-9a-f]{64}$/);
   });

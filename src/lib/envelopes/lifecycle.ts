@@ -20,10 +20,12 @@ import {
   assertChainSealable,
   assertChainSendable,
   chainTooLargeMessage,
+  clampAuditText,
+  AUDIT_ACTOR_TEXT_MAX_BYTES,
 } from '../audit/chain-budget';
-import { ENVELOPE_BINDING_VERSION } from '../audit/binding';
+import { ENVELOPE_BINDING_VERSION, titleDigest } from '../audit/binding';
 import { SEAL_BINDING_MESSAGE, SealBindingError } from '../audit/seal-binding';
-import { recipientBindingInTx } from './signing-binding';
+import { envelopeLayoutInTx, recipientBindingInTx } from './signing-binding';
 import { evaluateFormula, formatFormulaValue } from '../formula/eval';
 import { sendMail } from '../mail';
 import { envelopeSentTemplate, envelopeCompletedTemplate, envelopeReminderTemplate } from '../email/templates';
@@ -265,6 +267,11 @@ export async function sendEnvelope(args: {
       ? actionableRecipients
       : actionableRecipients.slice(0, 1);
 
+  // The sender and the organisation as they are now: recorded with the send,
+  // and what the sealed audit page prints.
+  const shownSender = await prisma.user.findUnique({ where: { id: env.createdById }, select: { name: true, email: true } });
+  const shownOrg = await prisma.organisation.findUnique({ where: { id: env.orgId }, select: { name: true } });
+
   await commitWithEnvelopeEvents(env.id, async (tx, record) => {
     // Two concurrent sends must not both dispatch invites.
     const { count } = await tx.envelope.updateMany({
@@ -286,6 +293,15 @@ export async function sendEnvelope(args: {
         // seal will stamp for it (audit/binding.ts), and the seal and the
         // verifier hold a recipient listed as signed to such an event.
         binding: ENVELOPE_BINDING_VERSION,
+        // And what no signing covers: who the recipients are, where every
+        // field sits, what the fields of recipients who never sign hold, the
+        // title, and the sender and organisation as the audit page prints
+        // them. A recipient added, replaced or removed later records the
+        // layout again with that change.
+        layout: await envelopeLayoutInTx(tx, env.id),
+        title: titleDigest(env.title),
+        sender: shownSender ? { name: clampAuditText(shownSender.name, AUDIT_ACTOR_TEXT_MAX_BYTES), email: clampAuditText(shownSender.email, AUDIT_ACTOR_TEXT_MAX_BYTES) } : null,
+        org: clampAuditText(shownOrg?.name ?? null, AUDIT_ACTOR_TEXT_MAX_BYTES),
       },
     });
   });
@@ -2633,7 +2649,9 @@ export async function rebindRecipient(args: {
       });
       throw new RecipientChangedError(open ? RECIPIENT_CHANGED_MESSAGE : ENVELOPE_CLOSED_MESSAGE);
     }
-    await record(args.event);
+    // The row now names someone else: the event carries the envelope's
+    // layout as it is after this change, which the seal holds the rows to.
+    await record(await withLayout(tx, args.event));
   });
   if (!args.invite || !minted) return null;
   return {
@@ -2737,8 +2755,18 @@ export async function removePendingRecipient(args: {
         'This recipient signed or changed before the removal could be saved, so nothing was removed. Reload to see the current state.',
       );
     }
-    await record(args.event);
+    await record(await withLayout(tx, args.event));
   });
+}
+
+/**
+ * `event` with the envelope's layout (audit/binding.ts) as this transaction
+ * leaves it: for every event that changes who the recipients are after send
+ * (a recipient added, replaced, removed or reassigned). Without it the seal
+ * of an envelope sent since bindings would refuse the changed rows.
+ */
+export async function withLayout(tx: Prisma.TransactionClient, event: RecordEnvelopeEventArgs): Promise<RecordEnvelopeEventArgs> {
+  return { ...event, data: { ...event.data, layout: await envelopeLayoutInTx(tx, event.envelopeId) } };
 }
 
 /**

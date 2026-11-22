@@ -1,7 +1,10 @@
 import {
+  ACTIONABLE_ROLES,
   chainBindings,
+  envelopeLayout,
   signingBinding,
   stampedField,
+  titleDigest,
   type ChainBindings,
   type SigningBinding,
   type StampedSignature,
@@ -14,31 +17,43 @@ import {
  * envelope alike; a difference throws `SealBindingError` and nothing is
  * signed.
  *
- * What is held to the chain:
+ * What is held to the chain, in both directions (from the rows to the
+ * events, and from the events to the rows, so that changing a row's status
+ * takes it out of neither):
  *  - every SIGNED recipient has a `recipient.signed` event; where that event
  *    carries a binding, the recipient's name, email and `signedAt`, every
  *    field of theirs as the seal reads it and their signature rows must give
  *    the same digests;
  *  - likewise a SKIPPED recipient and its `recipient.skipped_by_condition`;
- *  - on an envelope whose `envelope.sent` says every signing is bound, a
- *    SIGNED or SKIPPED recipient whose event carries no binding is refused;
+ *  - every recipient the chain records a signing of is still there as
+ *    SIGNED, and every one it records a skip of as SKIPPED;
  *  - each item's canonical copy, in order, is the one `envelope.sent` lists.
+ * On an envelope whose `envelope.sent` carries `binding` (sent since
+ * bindings), also everything else the seal draws:
+ *  - a SIGNED or SKIPPED recipient whose event carries no binding is
+ *    refused, and so, once the envelope is COMPLETED, is a recipient with a
+ *    signing role who is neither;
+ *  - the recipients (ids, roles, names, emails), every field's place, and
+ *    the content of fields that belong to no signing recipient must give the
+ *    digests of the latest `layout` in the chain; the title must be the one
+ *    sent. So no row is stamped that neither a signer's binding nor the
+ *    layout covers.
  *
  * What cannot be: a signing recorded before bindings existed committed to
- * nothing, so its rows are sealed as they are, as before. Fields assigned to
- * a recipient who neither signs nor is skipped (a copy recipient) are bound
- * by no event. And the events are read as stored: someone who can also
+ * nothing, so its rows are sealed as they are, as before, and an envelope
+ * sent before bindings has no layout to hold the rest to. And the events
+ * are read as stored: someone who can also
  * rewrite an audit row (the table refuses UPDATE by trigger) gets a seal
  * whose manifest then fails chain verification at that event.
  */
 export const SEAL_BINDING_MESSAGE =
-  "what this envelope stores is not what its audit trail recorded when it was sent and signed (a signer's entries, signature, name or email, or a document)";
+  "what this envelope stores is not what its audit trail recorded when it was sent and signed (a signer's entries, signature, name or email, a recipient, a field, or a document)";
 
 export class SealBindingError extends Error {
   readonly code = 'seal_binding';
   constructor(
     /** Which kind of row disagrees with the chain. */
-    readonly subject: 'recipient' | 'document' | 'chain',
+    readonly subject: 'recipient' | 'document' | 'envelope' | 'chain',
     /** Ids and fixed words for the log; never a value. */
     readonly detail: Record<string, unknown>,
   ) {
@@ -51,8 +66,11 @@ type FieldRow = Parameters<typeof stampedField>[0] & { recipientId: string };
 
 export interface BindingSource {
   items: ReadonlyArray<{ id: string }>;
+  title: string;
+  /** The envelope's status; the seal passes it, and a COMPLETED one has no recipient still to sign. */
+  status?: string;
   recipients: ReadonlyArray<{
-    id: string; name: string; email: string; signingStatus: string; signedAt: Date | null;
+    id: string; name: string; email: string; recipientRole: string; signingStatus: string; signedAt: Date | null;
     signatures: ReadonlyArray<StampedSignature>;
   }>;
   fields: ReadonlyArray<FieldRow>;
@@ -96,6 +114,57 @@ export function assertRecipientsMatchChain(env: BindingSource): void {
     ];
     if (differs.length > 0) throw new SealBindingError('recipient', { recipientId: r.id, event, differs });
   }
+
+  // The other direction: a row whose status was changed is not looked at
+  // above, so each signing and skip the chain records must still find its
+  // recipient, in that state. (A recipient signs or is skipped once, and
+  // nothing takes either back.) Only a signing from before bindings may
+  // have lost its row; one that is there must still be SIGNED.
+  const rows = new Map(env.recipients.map((r) => [r.id, r]));
+  for (const [events, status, event] of [
+    [chain.signed, 'SIGNED', 'recipient.signed'],
+    [chain.skipped, 'SKIPPED', 'recipient.skipped_by_condition'],
+  ] as const) {
+    for (const [id, bound] of events) {
+      if (status === 'SKIPPED' && chain.signed.has(id)) continue;
+      const row = rows.get(id);
+      if (!row) {
+        if (bound !== null) throw new SealBindingError('recipient', { recipientId: id, event, why: 'no recipient row' });
+        continue;
+      }
+      if (row.signingStatus !== status) {
+        throw new SealBindingError('recipient', { recipientId: id, event, why: `row is ${row.signingStatus}` });
+      }
+    }
+  }
+
+  if (!strict) return;
+  // Everything else the seal draws: held to the latest layout in the chain.
+  // On a COMPLETED envelope nobody with a signing role is still to sign. (On
+  // one still open, a signer the sender added a moment ago may be: that is
+  // for the completion claim to see, which then seals nothing, and is no
+  // fault of the rows. Such a recipient has no fields: none are added after
+  // send, and the field digest below would show one that was.)
+  if (env.status === 'COMPLETED') {
+    for (const r of env.recipients) {
+      if (ACTIONABLE_ROLES.includes(r.recipientRole) && r.signingStatus !== 'SIGNED' && r.signingStatus !== 'SKIPPED') {
+        throw new SealBindingError('recipient', { recipientId: r.id, why: `a ${r.recipientRole} who neither signed nor was skipped` });
+      }
+    }
+  }
+  const layout = chain.layout;
+  if (layout === null || layout === 'unreadable') throw new SealBindingError('chain', { why: 'no readable layout' });
+  const stored = envelopeLayout({
+    recipients: env.recipients,
+    fields: env.fields.map((f) => ({ ...stampedField(f), recipientId: f.recipientId })),
+  });
+  const differs = [
+    ...(stored.roster !== layout.roster ? ['recipients'] : []),
+    ...(stored.fields !== layout.fields ? ['field placement'] : []),
+    ...(stored.standing !== layout.standing ? ['fields of a recipient who does not sign'] : []),
+    ...(titleDigest(env.title) !== chain.sent?.title ? ['title'] : []),
+  ];
+  if (differs.length > 0) throw new SealBindingError('envelope', { differs });
 }
 
 /** Hold the canonical copies about to be sealed, in item order, to the ones `envelope.sent` recorded. */

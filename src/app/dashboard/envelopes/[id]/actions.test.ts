@@ -57,6 +57,8 @@ vi.mock('@/lib/envelopes/lifecycle', () => ({
   removePendingRecipient: mocks.removePendingRecipient,
   retryEnvelopeSealing: mocks.retryEnvelopeSealing,
   expireEnvelope: mocks.expireEnvelope,
+  // The layout an added recipient's event carries is lifecycle's (tested there).
+  withLayout: async (_tx: unknown, event: unknown) => event,
 }));
 vi.mock('@/lib/ratelimit', () => ({
   checkRateLimit: async (key: string, action: string) => {

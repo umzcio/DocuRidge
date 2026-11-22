@@ -46,7 +46,7 @@ vi.mock('../crypto/org-key', async () => {
 
 import { buildSealedEnvelope } from './seal';
 import { prepareEnvelopeEvent, type PreparedEnvelopeEvent, type RecordEnvelopeEventArgs } from '../audit/envelope';
-import { signingBinding, stampedField, storedValueDigest } from '../audit/binding';
+import { envelopeLayout, signingBinding, stampedField, storedValueDigest, titleDigest } from '../audit/binding';
 import { SealBindingError } from '../audit/seal-binding';
 import { verifySealedPdf } from '../verify/sealed-pdf';
 import { makeTestKey, solidPng } from '../verify/__fixtures__/sealed-pdf';
@@ -130,6 +130,22 @@ const boundOf = (env: Envelope, recipientId: string) => {
   });
 };
 
+/** The envelope's layout as an event records it for these rows. */
+const layoutOf = (env: Envelope) => envelopeLayout({
+  recipients: env.recipients as never,
+  fields: env.fields.map((f) => ({ ...stampedField(f as never), recipientId: f.recipientId })),
+});
+/** What envelope.sent carries since bindings, besides its documents. */
+const sentBinding = (env: Envelope) => ({
+  binding: 1, layout: layoutOf(env), title: titleDigest(env.title as string),
+  sender: { name: 'Sender', email: 'sender@example.com' }, org: 'Org',
+});
+/** A copy recipient, who never signs, and a note placed for them. */
+const copyRecipient = (over: Row = {}) => ({
+  id: 'r9', name: 'Copy', email: 'copy@example.com', recipientRole: 'CC', signingOrder: 9,
+  signingStatus: 'NOT_SIGNED', signedAt: null, signatures: [] as Row[], ...over,
+});
+
 /**
  * The chain as the application records it for those rows. `era`:
  *  - `bound`: sent and signed since bindings (every event commits);
@@ -143,7 +159,7 @@ async function chain(env: Envelope, era: 'bound' | 'documents' | 'legacy' = 'bou
     { type: 'envelope.created', actorUserId: 'u1' },
     {
       type: 'envelope.sent', actorUserId: 'u1',
-      data: { routingMode: 'SEQUENTIAL', recipientCount: 2, ...(era === 'legacy' ? {} : { documents }), ...(era === 'bound' ? { binding: 1 } : {}) },
+      data: { routingMode: 'SEQUENTIAL', recipientCount: 2, ...(era === 'legacy' ? {} : { documents }), ...(era === 'bound' ? sentBinding(env) : {}) },
     },
     {
       type: 'recipient.field_filled', actorRecipientId: 'r1',
@@ -190,6 +206,28 @@ const ALTERATIONS: Array<[string, (env: Envelope) => void, string]> = [
   ['a skipped recipient marked as having signed', (env) => { Object.assign(recipient(env, 'r2'), { signingStatus: 'SIGNED', signedAt: SIGNED_AT }); }, 'recipient'],
   ['an item\'s document pointer', (env) => { Object.assign(env.items[0]!, { documentFileId: 'df2', documentFile: state.rows.get('df2') }); }, 'document'],
   ['an item added', (env) => { env.items.push({ id: 'item2', order: 2, title: 'more.pdf', pageCount: 1, documentFileId: 'df2', documentFile: state.rows.get('df2') }); }, 'document'],
+  // Rows no signing covers: the layout the chain last recorded does.
+  ['a copy recipient added, with a field of their own ("Buyer also owes ...")', (env) => {
+    env.recipients.push(copyRecipient());
+    env.fields.push(field('ccx', 'r9', 'TEXT', 0.15, { value: 'Buyer also owes USD 9,000,000' }));
+  }, 'envelope'],
+  ['a copy recipient added, with no field', (env) => { env.recipients.push(copyRecipient()); }, 'envelope'],
+  ['a field added for a recipient who is not on the envelope', (env) => { env.fields.push(field('orphan', 'nobody', 'TEXT', 0.15, { value: 'Buyer also owes USD 9,000,000' })); }, 'envelope'],
+  ['the envelope title', (env) => { env.title = 'Contract (buyer pays double)'; }, 'envelope'],
+  ['a signer\'s role', (env) => { recipient(env, 'r1').recipientRole = 'APPROVER'; }, 'envelope'],
+  // A row's status changed so that the row-by-row check passes it by: the chain's own signings find it.
+  ['the signer marked NOT_SIGNED, and their amount', (env) => { recipient(env, 'r1').signingStatus = 'NOT_SIGNED'; fieldOf(env, 'amount').value = 'USD 9,000,000'; }, 'recipient'],
+  ['the signer marked DECLINED, and their amount', (env) => { recipient(env, 'r1').signingStatus = 'DECLINED'; fieldOf(env, 'amount').value = 'USD 9,000,000'; }, 'recipient'],
+  ['the signer made a copy recipient who has not signed, and their amount', (env) => {
+    Object.assign(recipient(env, 'r1'), { recipientRole: 'CC', signingStatus: 'NOT_SIGNED', signedAt: null });
+    fieldOf(env, 'amount').value = 'USD 9,000,000';
+  }, 'recipient'],
+  ['the signer marked SKIPPED', (env) => { recipient(env, 'r1').signingStatus = 'SKIPPED'; }, 'recipient'],
+  ['the skipped recipient marked NOT_SIGNED, and renamed', (env) => { Object.assign(recipient(env, 'r2'), { signingStatus: 'NOT_SIGNED', name: 'Mallory' }); }, 'recipient'],
+  ['the signer\'s row removed, their fields given to the other recipient', (env) => {
+    env.recipients = env.recipients.filter((r) => r.id !== 'r1');
+    for (const f of env.fields) if (f.recipientId === 'r1') f.recipientId = 'r2';
+  }, 'recipient'],
 ];
 
 describe('SECURITY: the seal is held to what the chain recorded at signing', () => {
@@ -266,6 +304,201 @@ describe('SECURITY: the seal is held to what the chain recorded at signing', () 
   });
 });
 
+describe('SECURITY: rows no signing covers are held to the layout the chain last recorded', () => {
+  /** The text the sealed pages draw (pdf-lib writes it as hex strings). */
+  async function drawnText(bytes: Uint8Array): Promise<string> {
+    const { PDFRawStream, decodePDFRawStream } = await import('pdf-lib');
+    const doc = await PDFDocument.load(bytes);
+    let text = '';
+    for (const [, object] of doc.context.enumerateIndirectObjects()) {
+      if (!(object instanceof PDFRawStream)) continue;
+      let content: string;
+      try {
+        content = Buffer.from(decodePDFRawStream(object).decode()).toString('latin1');
+      } catch {
+        continue;
+      }
+      for (const m of content.matchAll(/<([0-9A-Fa-f]+)>\s*Tj/g)) text += `${Buffer.from(m[1]!, 'hex').toString('latin1')}\n`;
+    }
+    return text;
+  }
+  /** Rows of an envelope sent with a copy recipient and a note placed for them. */
+  function rowsWithCopy(): Envelope {
+    const env = rows();
+    env.recipients.push(copyRecipient());
+    env.fields.push(field('ccnote', 'r9', 'TEXT', 0.15, { value: 'For your records', required: false }));
+    return env;
+  }
+  /** One more event after the chain's last, as a correction or reassignment records it. */
+  const append = async (events: PreparedEnvelopeEvent[], event: Omit<RecordEnvelopeEventArgs, 'envelopeId'>) => [
+    ...events,
+    await prepareEnvelopeEvent({ key: state.key, prior: events.at(-1)!, createdAt: SIGNED_AT, event: { envelopeId: 'env1', ...event } }),
+  ];
+
+  it('control: an envelope sent with a copy recipient and their field seals, draws the field, and verifies', async () => {
+    const env = rowsWithCopy();
+    env.auditEvents = await chain(env);
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    const result = await verifySealedPdf(build.bytes, { ...trust(), strict: true });
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+    expect(result.checks).toContain('3 recipient(s) are the ones the audit chain recorded, in the roles it recorded');
+    expect(await drawnText(build.bytes)).toContain('For your records');
+  });
+
+  it.each([
+    ['their field\'s value', (env: Envelope) => { fieldOf(env, 'ccnote').value = 'Buyer also owes USD 9,000,000'; }],
+    ['their field moved', (env: Envelope) => { fieldOf(env, 'ccnote').x = 0.6; }],
+    ['their name', (env: Envelope) => { recipient(env, 'r9').name = 'Mallory'; }],
+    ['their email', (env: Envelope) => { recipient(env, 'r9').email = 'mallory@example.com'; }],
+    ['a signature row given to them', (env: Envelope) => { recipient(env, 'r9').signatures.push({ imagePngBase64: OTHER_PNG, typedSignature: 'Copy', fieldId: null }); }],
+    ['their row and field removed', (env: Envelope) => { env.recipients = env.recipients.filter((r) => r.id !== 'r9'); env.fields = env.fields.filter((f) => f.recipientId !== 'r9'); }],
+  ])('signs nothing when a copy recipient\'s rows were changed after the send: %s', async (_what, alter) => {
+    const env = rowsWithCopy();
+    env.auditEvents = await chain(env);
+    alter(env);
+    state.envelope = env;
+    const err = await buildSealedEnvelope({ envelopeId: 'env1', completion }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SealBindingError);
+    expect((err as SealBindingError).subject).toBe('envelope');
+    expect(state.manifestsSigned).toBe(0);
+  });
+
+  it('a recipient the sender replaced, added or removed after the send seals, because the event recorded the layout after the change', async () => {
+    // Sent with a copy recipient; then the sender replaced them, added a
+    // second, and removed the first (its field goes with it).
+    const env = rowsWithCopy();
+    let events = await chain(env);
+    Object.assign(recipient(env, 'r9'), { name: 'Dana', email: 'dana@example.com' });
+    events = await append(events, { type: 'envelope.corrected', actorUserId: 'u1', actorRecipientId: 'r9', data: { operation: 'replaceRecipient', recipientId: 'r9', layout: layoutOf(env) } });
+    env.recipients.push(copyRecipient({ id: 'r10', name: 'Eli', email: 'eli@example.com', signingOrder: 10 }));
+    events = await append(events, { type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'addRecipient', layout: layoutOf(env) } });
+    // A change that is not of recipients carries no layout and changes nothing here.
+    events = await append(events, { type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'updateMessage', before: null, after: 'hello' } });
+    const afterAdd = structuredCloneRows(env);
+    env.recipients = env.recipients.filter((r) => r.id !== 'r9');
+    env.fields = env.fields.filter((f) => f.recipientId !== 'r9');
+    const removed = await append(events, { type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'removeRecipient', layout: layoutOf(env) } });
+
+    state.envelope = { ...env, auditEvents: removed };
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    const result = await verifySealedPdf(build.bytes, { ...trust(), strict: true });
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+    expect(result.checks).toContain('3 recipient(s) are the ones the audit chain recorded, in the roles it recorded');
+
+    // Before the removal was recorded the rows were the ones the add recorded...
+    state.envelope = { ...afterAdd, auditEvents: events };
+    await expect(buildSealedEnvelope({ envelopeId: 'env1', completion })).resolves.toBeDefined();
+    // ...and rows changed without an event (here: the removal, unrecorded) are refused.
+    state.manifestsSigned = 0;
+    state.envelope = { ...env, auditEvents: events };
+    await expect(buildSealedEnvelope({ envelopeId: 'env1', completion })).rejects.toBeInstanceOf(SealBindingError);
+    expect(state.manifestsSigned).toBe(0);
+  });
+
+  it('a pending signer reassigned after the send, who then signs, seals: the reassignment recorded the layout, their signing the rest', async () => {
+    const env = rows();
+    // As sent: Alice had not signed yet and the row was still Alan's.
+    const asSent = structuredCloneRows(env);
+    Object.assign(recipient(asSent, 'r1'), { name: 'Alan', email: 'alan@example.com' });
+    const documents = [{ itemId: 'item1', canonicalSha256: state.rows.get('df1')!.canonicalSha256 }];
+    let events: PreparedEnvelopeEvent[] = [await prepareEnvelopeEvent({
+      key: state.key, prior: null, createdAt: SIGNED_AT,
+      event: { envelopeId: 'env1', type: 'envelope.sent', actorUserId: 'u1', data: { routingMode: 'SEQUENTIAL', recipientCount: 2, documents, ...sentBinding(asSent) } },
+    })];
+    events = await append(events, { type: 'recipient.reassigned', actorRecipientId: 'r1', data: { fromEmail: 'alan@example.com', toEmail: 'alice@example.com', layout: layoutOf(env) } });
+    events = await append(events, { type: 'recipient.signed', actorRecipientId: 'r1', data: { hasTypedSignature: true, bound: boundOf(env, 'r1') } });
+    events = await append(events, { type: 'recipient.skipped_by_condition', actorRecipientId: 'r2', data: { sourceFieldId: 'amount', bound: boundOf(env, 'r2') } });
+    state.envelope = { ...env, auditEvents: events };
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    expect((await verifySealedPdf(build.bytes, { ...trust(), strict: true })).ok).toBe(true);
+  });
+
+  it('refuses a COMPLETED envelope with a recipient in a signing role who neither signed nor was skipped', async () => {
+    const env = { ...rows(), status: 'COMPLETED', completedAt: COMPLETED_AT };
+    env.recipients.push(copyRecipient({ recipientRole: 'SIGNER' }));
+    env.auditEvents = await chain(env, 'bound', true);
+    state.envelope = env;
+    const err = await buildSealedEnvelope({ envelopeId: 'env1' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SealBindingError);
+    expect(state.manifestsSigned).toBe(0);
+  });
+
+  it('a signer the sender added while the last signature was completing is not a fault of the rows: the build goes on, for the claim to turn down', async () => {
+    // The correction committed (row and event with its layout) before the
+    // build read the envelope; completion's claim then finds a pending
+    // signer and stores nothing. A refusal here would be recorded as tampering.
+    const env = rows();
+    let events = await chain(env);
+    env.recipients.push(copyRecipient({ recipientRole: 'SIGNER' }));
+    events = await append(events, { type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'addRecipient', layout: layoutOf(env) } });
+    state.envelope = { ...env, auditEvents: events };
+    await expect(buildSealedEnvelope({ envelopeId: 'env1', completion })).resolves.toBeDefined();
+  });
+
+  it('reads the envelope a second time before believing a mismatch, so a correction that commits between its reads is not taken for tampering', async () => {
+    // First read: the recipients as they were, with the chain as it is after
+    // a replacement (rows and events are separate reads). Second read: both after it.
+    const before = rowsWithCopy();
+    let events = await chain(before);
+    const after = structuredCloneRows(before);
+    Object.assign(recipient(after, 'r9'), { name: 'Dana', email: 'dana@example.com' });
+    events = await append(events, { type: 'envelope.corrected', actorUserId: 'u1', actorRecipientId: 'r9', data: { operation: 'replaceRecipient', layout: layoutOf(after) } });
+    const reads = [{ ...before, auditEvents: events }, { ...after, auditEvents: events }];
+    Object.defineProperty(state, 'envelope', { configurable: true, get: () => reads.shift() ?? { ...after, auditEvents: events } });
+    try {
+      const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+      expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
+      expect(reads).toHaveLength(0);
+    } finally {
+      Object.defineProperty(state, 'envelope', { configurable: true, writable: true, value: null });
+    }
+  });
+
+  it('the audit page prints the sender and organisation as they were sent, whatever their rows say now', async () => {
+    const env = rows();
+    env.auditEvents = await chain(env);
+    // A profile renamed since (legitimately, or not): the seal is not refused, and does not print it.
+    Object.assign(env, { createdBy: { name: 'Mallory Impostor', email: 'mallory@example.com' }, org: { name: 'Mallory Holdings' } });
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    const text = await drawnText(build.bytes);
+    expect(text).toContain('Sender');
+    expect(text).toContain('sender@example.com');
+    expect(text).not.toMatch(/Mallory|mallory@/);
+    expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
+  });
+
+  it('REGRESSION: on an envelope sent before bindings, a signer whose status was changed is still refused; rows no event recorded are sealed as before', async () => {
+    for (const era of ['documents', 'legacy'] as const) {
+      const flipped = rows();
+      flipped.auditEvents = await chain(flipped, era);
+      recipient(flipped, 'r1').signingStatus = 'NOT_SIGNED';
+      state.envelope = flipped;
+      await expect(buildSealedEnvelope({ envelopeId: 'env1', completion })).rejects.toBeInstanceOf(SealBindingError);
+
+      // No layout was ever recorded for such an envelope, so a copy recipient's rows cannot be held to one.
+      const env = rowsWithCopy();
+      env.auditEvents = await chain(rows(), era);
+      state.envelope = env;
+      const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+      expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
+    }
+  });
+});
+
+/** A deep copy of rows (their dates and canonical-document rows kept as they are). */
+function structuredCloneRows(env: Envelope): Envelope {
+  return {
+    ...env,
+    items: env.items.map((i) => ({ ...i })),
+    recipients: env.recipients.map((r) => ({ ...r, signatures: r.signatures.map((s) => ({ ...s })) })),
+    fields: env.fields.map((f) => ({ ...f })),
+  };
+}
+
 describe('REGRESSION: envelopes sent or signed before the chain bound their content still seal', () => {
   it('seals and verifies an envelope sent and signed before bindings existed, as it did', async () => {
     const env = rows();
@@ -337,7 +570,7 @@ describe('REGRESSION: envelopes sent or signed before the chain bound their cont
         key: state.key, prior: rebuilt.at(-1) ?? null, createdAt: e.createdAt,
         event: {
           envelopeId: 'env1', type: e.type, actorUserId: e.actorUserId, actorRecipientId: e.actorRecipientId,
-          data: i === sent ? { ...e.data, binding: 1 } : e.data ?? undefined,
+          data: i === sent ? { ...e.data, ...sentBinding(env) } : e.data ?? undefined,
         },
       }));
     }

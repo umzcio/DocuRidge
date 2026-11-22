@@ -19,7 +19,7 @@ import { assertParseObjectCeiling } from '../pdf/object-ceiling';
 import { sealedContentDigestFromBytes } from '../pdf/content-digest';
 import { canonicalJson } from '../audit/canonical';
 import { buildSealedPdf, makeTestKey, manifestChain, type TestKey } from './__fixtures__/sealed-pdf';
-import { signerIdentityDigest } from '../audit/binding';
+import { rosterDigest, signerIdentityDigest, titleDigest } from '../audit/binding';
 
 /** The source page, embedded by the sealer as a Form XObject on the sealed page. */
 function embeddedForm(doc: PDFDocument): { form: PDFStream; formRes: PDFDict } {
@@ -771,20 +771,35 @@ describe('verifySealedPdf — the manifest\'s recipients and documents against t
   const bound = (r: { name: string; email: string; signedAt: string | null }) => ({
     v: 1, signer: signerIdentityDigest(r.name, r.email), ...(r.signedAt ? { signedAt: r.signedAt } : {}), content: 'd'.repeat(64),
   });
-  /** A chain as recorded since bindings: sent with its documents and the marker, a bound signing and a bound skip. */
-  const boundChain = (over: { sent?: Record<string, unknown>; signed?: unknown; skipped?: unknown } = {}) => manifestChain(key, [
+  /** The layout an event records for these recipients (the two digests a manifest cannot show are any hex). */
+  const layoutOf = (recipients: Array<{ id: string; role: string; name: string; email: string }>) =>
+    ({ v: 1, roster: rosterDigest(recipients), fields: 'f'.repeat(64), standing: '5'.repeat(64) });
+  /**
+   * A chain as recorded since bindings: sent with its documents, the marker,
+   * the layout and the title, then a bound signing and a bound skip.
+   * `corrections`: events recorded between the send and the signing.
+   */
+  const boundChain = (over: {
+    sent?: Record<string, unknown>; signed?: unknown; skipped?: unknown;
+    corrections?: Array<{ type: string; data: Record<string, unknown> }>;
+  } = {}) => manifestChain(key, [
     { type: 'envelope.created', createdAt: T(0), userId: 'u1' },
     {
       type: 'envelope.sent', createdAt: T(1), userId: 'u1',
-      data: { routingMode: 'SEQUENTIAL', recipientCount: 3, documents: [{ itemId: 'item1', canonicalSha256: CANONICAL }], binding: 1, ...over.sent },
+      data: {
+        routingMode: 'SEQUENTIAL', recipientCount: 3, documents: [{ itemId: 'item1', canonicalSha256: CANONICAL }], binding: 1,
+        layout: layoutOf([alice, bob, cc]), title: titleDigest('Test'), sender: { name: 'Sender', email: 'sender@example.com' }, org: 'Org',
+        ...over.sent,
+      },
     },
+    ...(over.corrections ?? []).map((c) => ({ ...c, createdAt: T(1), userId: 'u1' })),
     { type: 'recipient.signed', createdAt: T(2), recipientId: 'r1', data: { hasTypedSignature: true, bound: over.signed ?? bound(alice) } },
     { type: 'recipient.skipped_by_condition', createdAt: T(3), recipientId: 'r2', data: { sourceFieldId: 'f1', bound: over.skipped ?? bound(bob) } },
     { type: 'envelope.completed', createdAt: T(4) },
   ]);
-  const verify = async (opts: { events?: Awaited<ReturnType<typeof manifestChain>>; recipients?: unknown[]; documents?: unknown[] }) =>
+  const verify = async (opts: { events?: Awaited<ReturnType<typeof manifestChain>>; recipients?: unknown[]; documents?: unknown[]; title?: string }) =>
     verifySealedPdf(await buildSealedPdf({
-      key, events: opts.events ?? await boundChain(),
+      key, title: opts.title, events: opts.events ?? await boundChain(),
       recipients: (opts.recipients ?? [alice, bob, cc]) as Array<Record<string, unknown>>,
       documents: (opts.documents ?? [document]) as Array<Record<string, unknown>>,
     }), trust());
@@ -795,6 +810,7 @@ describe('verifySealedPdf — the manifest\'s recipients and documents against t
     expect(result.ok).toBe(true);
     expect(result.checks).toContain('2 recipient(s) match the signed events that recorded them');
     expect(result.checks).toContain('1 document(s) are the ones envelope.sent recorded');
+    expect(result.checks).toContain('3 recipient(s) are the ones the audit chain recorded, in the roles it recorded');
   });
 
   // Each of these manifests is genuinely signed: what a seal made from
@@ -810,6 +826,15 @@ describe('verifySealedPdf — the manifest\'s recipients and documents against t
     ['a skipped recipient as signed', [alice, { ...bob, signingStatus: 'SIGNED', signedAt: T(3) }, cc]],
     ['a signer the chain has no signing of', [alice, bob, { ...cc, role: 'SIGNER', signingStatus: 'SIGNED', signedAt: T(3) }]],
     ['a skip the chain does not record', [alice, bob, { ...cc, signingStatus: 'SKIPPED' }]],
+    // Recipients who never sign have no event of their own: the roster the chain last recorded covers them.
+    ['a copy recipient the chain never recorded', [alice, bob, cc, { ...cc, id: 'r9', name: 'Mallory', email: 'mallory@example.com' }]],
+    ['a copy recipient left out', [alice, bob]],
+    ['another name for a copy recipient', [alice, bob, { ...cc, name: 'Mallory' }]],
+    ['another email for a copy recipient', [alice, bob, { ...cc, email: 'mallory@example.com' }]],
+    ['a signer as a copy recipient who has not signed', [{ ...alice, role: 'CC', signingStatus: 'NOT_SIGNED', signedAt: null }, bob, cc]],
+    ['a signer in another role', [{ ...alice, role: 'APPROVER' }, bob, cc]],
+    ['a copy recipient as a signer who has not signed', [alice, bob, { ...cc, role: 'SIGNER' }]],
+    ['a recipient without a role', [alice, bob, { ...cc, role: undefined }]],
   ])('SECURITY: fails with recipient_binding when the manifest lists %s', async (_what, recipients) => {
     const result = await verify({ recipients });
     expect(result.ok).toBe(false);
@@ -832,7 +857,7 @@ describe('verifySealedPdf — the manifest\'s recipients and documents against t
     // A recipient id, a status and a document hash chosen by whoever made the file.
     const signer = { ...alice, id: `r1${forged}` };
     const events = await manifestChain(key, [
-      { type: 'envelope.sent', createdAt: T(1), userId: 'u1', data: { routingMode: 'PARALLEL', recipientCount: 1, documents: [{ itemId: 'item1', canonicalSha256: `${CANONICAL}${forged}` }], binding: 1 } },
+      { type: 'envelope.sent', createdAt: T(1), userId: 'u1', data: { routingMode: 'PARALLEL', recipientCount: 1, documents: [{ itemId: 'item1', canonicalSha256: `${CANONICAL}${forged}` }], binding: 1, layout: layoutOf([signer]), title: titleDigest('Test') } },
       { type: 'recipient.signed', createdAt: T(2), recipientId: signer.id, data: { bound: bound(alice) } },
     ]);
     const failures = [
@@ -848,9 +873,36 @@ describe('verifySealedPdf — the manifest\'s recipients and documents against t
     }
   });
 
+  it('SECURITY: fails with envelope_binding when the manifest carries another title than the one sent', async () => {
+    expect(await verify({ title: 'Test (amended: buyer pays double)' })).toMatchObject({ ok: false, code: 'envelope_binding' });
+  });
+
+  it('follows a change of recipients the chain recorded after the send, and nothing it did not record', async () => {
+    // The sender replaced the copy recipient and added another: each event carries the layout after it.
+    const dave = { ...cc, name: 'Dave', email: 'dave@example.com' };
+    const erin = { ...cc, id: 'r4', name: 'Erin', email: 'erin@example.com', signingOrder: 4 };
+    const events = await boundChain({
+      corrections: [
+        { type: 'envelope.corrected', data: { operation: 'replaceRecipient', recipientId: 'r3', layout: layoutOf([alice, bob, dave]) } },
+        { type: 'envelope.corrected', data: { operation: 'updateMessage', before: null, after: 'hello' } },
+        { type: 'envelope.corrected', data: { operation: 'addRecipient', layout: layoutOf([alice, bob, dave, erin]) } },
+      ],
+    });
+    const result = await verify({ events, recipients: [alice, bob, dave, erin] });
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+    // The roster as it was at send is no longer the envelope's.
+    expect(await verify({ events, recipients: [alice, bob, cc] })).toMatchObject({ ok: false, code: 'recipient_binding' });
+    expect(await verify({ events, recipients: [alice, bob, dave] })).toMatchObject({ ok: false, code: 'recipient_binding' });
+  });
+
   it('fails with binding_version on a binding it cannot read, rather than skipping the comparison', async () => {
     expect(await verify({ events: await boundChain({ signed: { v: 2, digest: 'x' } }) })).toMatchObject({ ok: false, code: 'binding_version' });
     expect(await verify({ events: await boundChain({ sent: { binding: 2 } }) })).toMatchObject({ ok: false, code: 'binding_version' });
+    // The marker without the layout or the title it promises.
+    expect(await verify({ events: await boundChain({ sent: { layout: undefined } }) })).toMatchObject({ ok: false, code: 'binding_version' });
+    expect(await verify({ events: await boundChain({ sent: { title: undefined } }) })).toMatchObject({ ok: false, code: 'binding_version' });
+    expect(await verify({ events: await boundChain({ corrections: [{ type: 'envelope.corrected', data: { layout: { v: 2 } } }] }) })).toMatchObject({ ok: false, code: 'binding_version' });
   });
 
   it('REGRESSION: a file sealed before bindings (no event commits to anything) verifies whatever its summaries say, as before', async () => {

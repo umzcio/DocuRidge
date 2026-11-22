@@ -111,6 +111,8 @@ vi.mock('../prisma', () => {
             : null;
         },
         findMany: async () => copyRecipients(holder),
+        // An added recipient is counted against the cap (chain-budget.ts).
+        count: async () => holder.recipients.size,
         update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
           const r = holder.recipients.get(where.id) as Record<string, unknown> | undefined;
           if (!r) throw new Error('Record to update not found.');
@@ -195,8 +197,11 @@ vi.mock('../prisma', () => {
           holder.signatures.push(data);
           return data;
         },
-        findMany: async ({ where }: { where?: { recipientId?: string } } = {}) =>
-          holder.signatures.filter((s) => !where?.recipientId || s.recipientId === where.recipientId).map((s) => ({ ...s })),
+        findMany: async ({ where }: { where?: { recipientId?: string | { in: string[] } } } = {}) => {
+          const of = where?.recipientId;
+          const wanted = (id: unknown) => of === undefined || (typeof of === 'string' ? id === of : of.in.includes(id as string));
+          return holder.signatures.filter((s) => wanted(s.recipientId)).map((s) => ({ ...s }));
+        },
       },
       envelope: {
         update: async ({ data }: { data: Record<string, unknown> }) => Object.assign(envelope, data),
@@ -396,6 +401,7 @@ import {
   retryEnvelopeSealing,
   attachRecipientFile,
   voidEnvelope,
+  withLayout,
 } from './lifecycle';
 import { mintSigningToken } from '../signing/token';
 import { buildSealedEnvelope, persistSealedEnvelope, type SealedBuild } from '../pdf/seal';
@@ -407,10 +413,10 @@ import { PdfWorkerError } from '../pdf-worker/errors';
 import { VOID_REASON_MAX } from './void-reason';
 import { AttachmentValidationError } from '../storage';
 import { dispatchWebhooks } from '../webhooks/dispatch';
-import { MAX_SEAL_FENCE_MS, SEAL_FENCE_WAIT_MS, prepareEnvelopeEvent, recordEnvelopeEvent } from '../audit/envelope';
+import { MAX_SEAL_FENCE_MS, SEAL_FENCE_WAIT_MS, commitWithEnvelopeEvents, prepareEnvelopeEvent, recordEnvelopeEvent } from '../audit/envelope';
 import { CHAIN_APPEND_MAX, MAILS_RESERVED_PER_RECIPIENT, getChainSealMax } from '../audit/chain-budget';
 import { USER_AGENT_MAX_LENGTH } from '../util';
-import { readSigningBinding, storedValueDigest } from '../audit/binding';
+import { envelopeLayout, readEnvelopeLayout, readSigningBinding, stampedField, storedValueDigest, titleDigest } from '../audit/binding';
 import { SealBindingError, assertRecipientsMatchChain, type BindingSource } from '../audit/seal-binding';
 import { solidPng } from '../verify/__fixtures__/sealed-pdf';
 
@@ -1665,12 +1671,12 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
       stage: 'build',
       reason: 'binding',
       subject: 'recipient',
-      message: "what this envelope stores is not what its audit trail recorded when it was sent and signed (a signer's entries, signature, name or email, or a document)",
+      message: "what this envelope stores is not what its audit trail recorded when it was sent and signed (a signer's entries, signature, name or email, a recipient, a field, or a document)",
       verdict: 'stored',
     });
     const err = await retryEnvelopeSealing({ ctx: adminCtx, envelopeId: 'env1' }).catch((e: unknown) => e);
     expect((err as Error).message).toBe(
-      "The final document could not be sealed: what this envelope stores is not what its audit trail recorded when it was sent and signed (a signer's entries, signature, name or email, or a document). Nothing was signed, and retrying will not help. Contact your administrator: the stored record has to be examined before this envelope is used.",
+      "The final document could not be sealed: what this envelope stores is not what its audit trail recorded when it was sent and signed (a signer's entries, signature, name or email, a recipient, a field, or a document). Nothing was signed, and retrying will not help. Contact your administrator: the stored record has to be examined before this envelope is used.",
     );
     expect((err as Error).message).not.toMatch(/try again in a minute|r1/i);
   });
@@ -2398,10 +2404,12 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
   /** The rows as the seal loads them, with the chain as stored. */
   const sealSource = (): BindingSource => ({
     items: [],
+    title: 'Contract',
     recipients: [...db.state.recipients.values()].map((r) => {
       const rec = r as RecipientRow & { signedAt?: Date | null };
       return {
-        id: rec.id, name: rec.name, email: rec.email, signingStatus: rec.signingStatus, signedAt: rec.signedAt ?? null,
+        id: rec.id, name: rec.name, email: rec.email, recipientRole: rec.recipientRole,
+        signingStatus: rec.signingStatus, signedAt: rec.signedAt ?? null,
         signatures: db.state.signatures.filter((s) => s.recipientId === rec.id) as never,
       };
     }),
@@ -2447,6 +2455,94 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
     await completeRecipientSigning(submit());
     alter();
     expect(() => assertRecipientsMatchChain(sealSource())).toThrow(SealBindingError);
+  });
+
+  describe('on an envelope sent since bindings, with a copy recipient', () => {
+    /** The layout of the rows as they are, computed apart from the code under test. */
+    const layoutNow = () => {
+      const source = sealSource();
+      return envelopeLayout({
+        recipients: source.recipients,
+        fields: source.fields.map((f) => ({ ...stampedField(f), recipientId: f.recipientId })),
+      });
+    };
+    const lastLayout = (type: string) => readEnvelopeLayout(db.state.audit.filter((e) => e.type === type).at(-1)?.data);
+    const copy = () => db.state.recipients.get('r9') as RecipientRow;
+    beforeEach(async () => {
+      db.state.recipients.set('r9', {
+        id: 'r9', envelopeId: 'env1', email: 'copy@example.com', name: 'Copy', recipientRole: 'CC',
+        signingStatus: 'NOT_SIGNED', signingOrder: 9, tokenJti: null, consentGivenAt: null, sendStatus: 'NOT_SENT',
+      } as unknown as RecipientRow);
+      db.state.fields.push(fieldRow('ccnote', 'r9', 'TEXT', { value: 'For your records' }));
+      // As sendEnvelope records it (its layout is read by the same function the changes below use).
+      await recordEnvelopeEvent({
+        envelopeId: 'env1', type: 'envelope.sent', actorUserId: 'u1',
+        data: { routingMode: 'PARALLEL', recipientCount: 3, documents: [], binding: 1, layout: layoutNow(), title: titleDigest('Contract') },
+      });
+    });
+
+    it('seals after an ordinary signing, the copy recipient\'s rows untouched', async () => {
+      await completeRecipientSigning(submit());
+      expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+    });
+
+    it.each([
+      ['the copy recipient\'s field', () => { db.state.fields.find((f) => f.id === 'ccnote')!.value = 'Buyer also owes USD 9,000,000'; }],
+      ['the copy recipient\'s name', () => { copy().name = 'Mallory'; }],
+      ['a copy recipient added', () => { db.state.recipients.set('r8', { ...copy(), id: 'r8', email: 'm@example.com' }); }],
+      ['a field added for the copy recipient', () => { db.state.fields.push(fieldRow('ccx', 'r9', 'TEXT', { value: 'Buyer also owes USD 9,000,000' })); }],
+      ['the signer\'s status, and their amount', () => { row().signingStatus = 'NOT_SIGNED'; db.state.fields.find((f) => f.id === 'amount')!.value = 'USD 9,000,000'; }],
+      ['the signer\'s role', () => { row().recipientRole = 'CC'; row().signingStatus = 'NOT_SIGNED'; }],
+    ])('refuses %s changed with no event', async (_what, alter) => {
+      await completeRecipientSigning(submit());
+      alter();
+      expect(() => assertRecipientsMatchChain(sealSource())).toThrow(SealBindingError);
+    });
+
+    it('a reassignment records the layout after it, and the new holder\'s signing then seals', async () => {
+      await reassignRecipient(reassign);
+      expect(row().email).toBe('mallory@example.com');
+      expect(lastLayout('recipient.reassigned')).toEqual(layoutNow());
+      await completeRecipientSigning({ ...submit(), jti: row().tokenJti as string });
+      expect(row().signingStatus).toBe('SIGNED');
+      expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+    });
+
+    it('a replacement of the copy recipient records the layout after it, and the envelope still seals', async () => {
+      await rebindRecipient({
+        recipientId: 'r9', from: { email: 'copy@example.com' }, to: { email: 'dana@example.com', name: 'Dana' },
+        event: { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', actorRecipientId: 'r9', data: { operation: 'replaceRecipient', recipientId: 'r9' } },
+        invite: null,
+      });
+      expect(copy().name).toBe('Dana');
+      expect(lastLayout('envelope.corrected')).toEqual(layoutNow());
+      expect(db.state.audit.at(-1)?.data).toMatchObject({ operation: 'replaceRecipient', recipientId: 'r9' });
+      await completeRecipientSigning(submit());
+      expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+    });
+
+    it('a removal of the copy recipient (their field with them) records the layout after it, and the envelope still seals', async () => {
+      await removePendingRecipient({
+        envelopeId: 'env1', recipientId: 'r9',
+        event: { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'removeRecipient' } },
+      });
+      expect(db.state.recipients.has('r9')).toBe(false);
+      expect(db.state.fields.some((f) => f.id === 'ccnote')).toBe(false);
+      expect(lastLayout('envelope.corrected')).toEqual(layoutNow());
+      await completeRecipientSigning(submit());
+      expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+    });
+
+    it('a recipient added by a correction is recorded through withLayout, and the envelope still seals', async () => {
+      await commitWithEnvelopeEvents('env1', async (tx, record) => {
+        // As the correction action does: the row first, then the event with the layout after it.
+        db.state.recipients.set('r10', { ...copy(), id: 'r10', email: 'eli@example.com', name: 'Eli' });
+        await record(await withLayout(tx, { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'addRecipient' } }));
+      });
+      expect(lastLayout('envelope.corrected')).toEqual(layoutNow());
+      await completeRecipientSigning(submit());
+      expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+    });
   });
 
   it('records nothing of the kind when the signing does not commit', async () => {
