@@ -2550,10 +2550,11 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
   const sealSource = (): BindingSource => ({
     items: [],
     title: 'Contract',
+    routingMode: db.state.envelope.routingMode as string,
     recipients: [...db.state.recipients.values()].map((r) => {
       const rec = r as RecipientRow & { signedAt?: Date | null };
       return {
-        id: rec.id, name: rec.name, email: rec.email, recipientRole: rec.recipientRole,
+        id: rec.id, name: rec.name, email: rec.email, recipientRole: rec.recipientRole, signingOrder: rec.signingOrder,
         signingStatus: rec.signingStatus, signedAt: rec.signedAt ?? null,
         signatures: db.state.signatures.filter((s) => s.recipientId === rec.id) as never,
       };
@@ -2624,8 +2625,9 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
     const layoutNow = () => {
       const source = sealSource();
       return envelopeLayout({
-        recipients: source.recipients,
-        fields: source.fields.map((f) => ({ ...stampedField(f), recipientId: f.recipientId })),
+        routingMode: source.routingMode ?? 'SEQUENTIAL',
+        recipients: source.recipients.map((r) => ({ ...r, signingOrder: r.signingOrder ?? 0 })),
+        fields: source.fields.map((f) => ({ ...stampedField(f), recipientId: f.recipientId, defaultValue: f.defaultValue ?? null })),
       });
     };
     const lastLayout = (type: string) => readEnvelopeLayout(db.state.audit.filter((e) => e.type === type).at(-1)?.data);
@@ -2700,7 +2702,7 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
       const checked = await checkLayoutBeforeChange(tx, 'env1');
       const created = await tx.recipient.create({ data: { envelopeId: 'env1', email: 'eli@example.com', name: 'Eli', recipientRole: 'CC', signingOrder: 10 } });
       await record(await withLayout(tx, { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'addRecipient' } }, checked, {
-        kind: 'add', recipient: { id: created.id, recipientRole: created.recipientRole, name: created.name, email: created.email },
+        kind: 'add', recipient: { id: created.id, recipientRole: created.recipientRole, name: created.name, email: created.email, signingOrder: created.signingOrder },
       }));
     });
     const replaceCopy = () => rebindRecipient({
@@ -2741,6 +2743,10 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
       ['a field added for the copy recipient', () => { db.state.fields.push(fieldRow('ccx', 'r9', 'TEXT', { value: 'Buyer also owes USD 9,000,000' })); }],
       ['a recipient row inserted', () => { db.state.recipients.set('r8', { ...copy(), id: 'r8', email: 'm@example.com', name: 'Mallory' }); }],
       ['a signer\'s field moved', () => { db.state.fields.find((f) => f.id === 'amount')!.y = 0.9; }],
+      // Which fields a condition shows rests on these (fields/visibility.ts).
+      ['the routing mode', () => { db.state.envelope.routingMode = 'SEQUENTIAL'; }],
+      ['a signer\'s turn', () => { row().signingOrder = 5; }],
+      ['a field\'s default', () => { (db.state.fields.find((f) => f.id === 'amount') as Record<string, unknown>).defaultValue = 'USD 9,000,000'; }],
     ];
     const CHANGES: Array<[string, () => Promise<unknown>]> = [
       ['addRecipient', addRecipientAsCorrection],
@@ -2798,6 +2804,22 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
       const err = await addRecipientAsCorrection().catch((e: unknown) => e);
       expect(err).toBeInstanceOf(LayoutBindingError);
       expect((err as LayoutBindingError).detail).toMatchObject({ differs: ['fields of a recipient who does not sign'] });
+    });
+
+    it('REGRESSION: sent before the layout named the routing, turns and defaults, the envelope is held to the rest as before, and the next change records them', async () => {
+      // As envelope.sent recorded the layout until 2026-11-29.
+      const sent = db.state.audit.find((e) => e.type === 'envelope.sent')!.data as { layout: Record<string, unknown> };
+      delete sent.layout.rules;
+      row().signingOrder = 5;
+      expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+      // A change of recipients is held to what that layout records, and records the rows' rules from then on.
+      await addRecipientAsCorrection();
+      expect(lastLayout('envelope.corrected')).toEqual(layoutNow());
+      expect(lastLayout('envelope.corrected')).toHaveProperty('rules');
+      await completeRecipientSigning(submit());
+      expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+      row().signingOrder = 1;
+      expect(() => assertRecipientsMatchChain(sealSource())).toThrow(SealBindingError);
     });
 
     it('control: with nothing else changed meanwhile, each change records exactly the checked rows plus its own change', async () => {

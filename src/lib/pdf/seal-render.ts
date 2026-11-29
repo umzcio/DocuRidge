@@ -78,6 +78,13 @@ export interface SealRenderRecipient {
   signingOrder?: number;
   /** Signed before the current field rules: their fields keep the rule they were shown them under. */
   legacyVisibility?: boolean;
+  /**
+   * Signed before signature and initials were captured apart (their
+   * `recipient.signed` event records neither `hasDrawnInitials` nor
+   * `hasTypedInitials`): such a signing adopted one mark, which drew in every
+   * SIGNATURE and INITIALS field of theirs (`signatureFor`).
+   */
+  legacyMarks?: boolean;
 }
 
 /** Exactly what the audit page draws. Dates stay Dates (the IPC clone keeps them). */
@@ -557,8 +564,14 @@ function shownFields(input: SealRenderInput): Set<SealRenderField> {
 
 /**
  * The adopted signature (or initials) row a SIGNATURE or INITIALS field
- * draws: the recipient's row anchored to a field of the same type, else
- * their first (legacy data, before separate signature/initials capture).
+ * draws: the recipient's row anchored to a field of the same type. The
+ * signing commit stores a row only for a mark the signer gave, anchored to
+ * their first field of its kind, so a signer who adopted a signature and left
+ * an optional INITIALS box empty has no initials row, and that box, which
+ * their signing page showed empty, seals blank (and the reverse). Only a
+ * signing from before the two were captured apart (`legacyMarks`), which
+ * adopted one mark for both kinds, still draws its first row in a field with
+ * no row of its own type.
  */
 function signatureFor(
   field: SealRenderField,
@@ -568,7 +581,8 @@ function signatureFor(
   const recipient = recipients.find((r) => r.id === field.recipientId);
   if (!recipient) return undefined;
   const matching = recipient.signatures.find((s) => !!s.fieldId && fieldsById[s.fieldId]?.type === field.type);
-  return matching ?? recipient.signatures[0];
+  if (matching) return matching;
+  return recipient.legacyMarks === true ? recipient.signatures[0] : undefined;
 }
 
 /** The recipients with only the signature rows a drawn SIGNATURE or INITIALS field uses. */

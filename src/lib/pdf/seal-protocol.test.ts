@@ -167,6 +167,25 @@ describe('buildSealedEnvelope as the parent of the seal job', () => {
     expect(marked.items[0]!.fields[0]!.defaultValue).toBe('preset');
   });
 
+  it('lets only a signing from before separate initials capture draw its one mark in fields of the other kind', async () => {
+    // The fixture's signing recorded no initials flags: one adopted mark, as signings stored before May 2026.
+    await sealWith(honest);
+    expect((mocks.run.mock.calls[0]![1] as SealRenderInput).recipients[0]!.legacyMarks).toBe(true);
+
+    // Every signing since records both flags, whether or not the signer gave initials.
+    for (const data of [
+      { hasDrawnSignature: true, hasTypedSignature: false, hasDrawnInitials: false, hasTypedInitials: false },
+      { hasDrawnSignature: false, hasTypedSignature: true, hasDrawnInitials: true, hasTypedInitials: false },
+    ]) {
+      const current = envelope();
+      current.auditEvents[0]!.data = data as never;
+      mocks.envelopeFind.mockResolvedValue(current);
+      mocks.run.mockClear();
+      await sealWith(honest);
+      expect((mocks.run.mock.calls[0]![1] as SealRenderInput).recipients[0]!.legacyMarks).toBeUndefined();
+    }
+  });
+
   it('answers one signing request; a second one fails the job as crashed', async () => {
     const replies: unknown[] = [];
     await crashed(sealWith(async (_input, ask) => {

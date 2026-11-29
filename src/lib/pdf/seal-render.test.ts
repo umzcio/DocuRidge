@@ -389,13 +389,13 @@ describe('renderSealedEnvelope', () => {
         [{
           bytes: await sourcePdf(1, 'doc'),
           fields: [
-            field('SIGNATURE', 1),
+            field('SIGNATURE', 1, null, { id: 'f-sig' }),
             ...(which.drawing ? [field('DRAWING', 1, broken)] : []),
             ...(which.stamp ? [field('STAMP', 1, null, { meta: { stampImageBase64: broken } })] : []),
           ],
         }],
         {
-          recipients: [{ id: 'r1', name: 'Alice', email: 'alice@example.com', signatures: [{ imagePngBase64: which.signature ? broken : null, typedSignature: 'Alice', fieldId: null }] }],
+          recipients: [{ id: 'r1', name: 'Alice', email: 'alice@example.com', signatures: [{ imagePngBase64: which.signature ? broken : null, typedSignature: 'Alice', fieldId: 'f-sig' }] }],
         },
       ),
       signer(),
@@ -414,8 +414,8 @@ describe('renderSealedEnvelope', () => {
     const cut = makePng({ width: 40, height: 20, idat: whole.subarray(0, 3) }).toString('base64');
     const started = performance.now();
     const err = await renderSealedEnvelope(
-      input([{ bytes: await sourcePdf(1, 'doc'), fields: [field('SIGNATURE', 1)] }], {
-        recipients: [{ id: 'r1', name: 'Alice', email: 'alice@example.com', signatures: [{ imagePngBase64: cut, typedSignature: null, fieldId: null }] }],
+      input([{ bytes: await sourcePdf(1, 'doc'), fields: [field('SIGNATURE', 1, null, { id: 'f-sig' })] }], {
+        recipients: [{ id: 'r1', name: 'Alice', email: 'alice@example.com', signatures: [{ imagePngBase64: cut, typedSignature: null, fieldId: 'f-sig' }] }],
       }),
       signer(),
     ).catch((e: unknown) => e);
@@ -822,16 +822,25 @@ describe('SECURITY: the seal draws nothing for a field its condition hid', () =>
   const conditioned = (type: string, value: string | null, meta: Record<string, unknown>, equals = 'true') =>
     ({ ...field(type, 1, value), id: 'dep', meta: { ...meta, condition: { whenFieldId: 'cb', equals } } });
 
+  /** For an INITIALS field: the recipient adopted initials too, anchored to it (a field draws only its own kind of mark). */
+  const marks = (type: string): Partial<SealRenderInput> => type !== 'INITIALS' ? {} : {
+    recipients: [{
+      ...input([]).recipients[0]!,
+      signatures: [...input([]).recipients[0]!.signatures, { imagePngBase64: solidPng(0, 0, 200, 8).toString('base64'), typedSignature: null, fieldId: 'dep' }],
+    }],
+    fieldsById: { ...input([]).fieldsById, dep: { type: 'INITIALS' } },
+  };
+
   it.each(cases)('draws no %s whose condition was unmet, and embeds no image for it', async (type, value, meta) => {
-    const without = await rendered([box(false)]);
-    const hidden = await rendered([box(false), conditioned(type, value, meta)]);
+    const without = await rendered([box(false)], marks(type));
+    const hidden = await rendered([box(false), conditioned(type, value, meta)], marks(type));
     expect(hidden.ops).toEqual(without.ops);
     expect(hidden.images).toBe(0);
   });
 
   it.each(cases)('draws a %s whose condition was met, as before', async (type, value, meta) => {
-    const without = await rendered([box(true)]);
-    const shown = await rendered([box(true), conditioned(type, value, meta)]);
+    const without = await rendered([box(true)], marks(type));
+    const shown = await rendered([box(true), conditioned(type, value, meta)], marks(type));
     expect(shown.ops.length).toBeGreaterThan(without.ops.length);
   });
 
@@ -888,5 +897,77 @@ describe('SECURITY: the seal draws nothing for a field its condition hid', () =>
     expect((await rendered([box(false), hiddenName, signedWhen('nm', 'Alice Signer')], legacySigner)).images).toBe(1);
     const hiddenEmail = { ...hiddenName, type: 'EMAIL', id: 'em' };
     expect((await rendered([box(false), hiddenEmail, signedWhen('em', 'alice@example.com')], legacySigner)).images).toBe(1);
+  });
+});
+
+describe('SECURITY: a SIGNATURE or INITIALS field draws only the mark its recipient adopted for that kind', () => {
+  // As completeRecipientSigning stores them: the adopted signature anchored to
+  // the recipient's first SIGNATURE field, the adopted initials to their first
+  // INITIALS field, and a row only for a mark the signer gave.
+  const signatureImage = solidPng(20, 20, 20, 8).toString('base64');
+  const initialsImage = solidPng(200, 20, 20, 8).toString('base64');
+  const signatureRow = { imagePngBase64: signatureImage, typedSignature: null, fieldId: 'f-sig' };
+  const initialsRow = { imagePngBase64: initialsImage, typedSignature: null, fieldId: 'f-ini' };
+  const sig = { ...field('SIGNATURE', 1), id: 'f-sig', y: 0.3 };
+  const ini = { ...field('INITIALS', 1), id: 'f-ini', y: 0.6, required: false };
+  const fieldsById = { 'f-sig': { type: 'SIGNATURE' }, 'f-ini': { type: 'INITIALS' } };
+
+  /** Page 1's drawing operators and the sealed file's image objects. */
+  async function rendered(
+    fields: SealRenderInput['items'][number]['fields'],
+    signatures: SealRenderInput['recipients'][number]['signatures'],
+    recipient: Record<string, unknown> = {},
+  ) {
+    const blank = await PDFDocument.create();
+    blank.addPage([612, 792]);
+    const base = input([{ bytes: await canonical(await blank.save()), fields }]);
+    const bytes = await renderSealedEnvelope({
+      ...base,
+      recipients: [{ ...base.recipients[0]!, signatures, ...recipient }],
+      fieldsById,
+    }, signer());
+    const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise;
+    const ops = await pdf.getPage(1).then((page) => page.getOperatorList()).then((list) => [...list.fnArray]);
+    await pdf.destroy();
+    const sealed = await PDFDocument.load(bytes);
+    const images = sealed.context.enumerateIndirectObjects()
+      .filter(([, obj]) => obj instanceof PDFRawStream && obj.dict.get(PDFName.of('Subtype'))?.toString() === '/Image').length;
+    return { ops, images };
+  }
+
+  it('leaves an optional INITIALS box blank when the signer adopted a signature and no initials', async () => {
+    const signatureOnly = await rendered([sig], [signatureRow]);
+    const withInitialsBox = await rendered([sig, ini], [signatureRow]);
+    expect(withInitialsBox.ops).toEqual(signatureOnly.ops);
+    expect(withInitialsBox.images).toBe(1);
+  });
+
+  it('leaves it blank for a typed signature too, and embeds no image for an INITIALS box alone', async () => {
+    const typed = { imagePngBase64: null, typedSignature: 'Alice Signer', fieldId: 'f-sig' };
+    expect((await rendered([sig, ini], [typed])).ops).toEqual((await rendered([sig], [typed])).ops);
+    // The signature's own field is not on the page: nothing draws it, so nothing embeds it.
+    const alone = await rendered([ini], [signatureRow]);
+    expect(alone.images).toBe(0);
+    expect(alone.ops).toEqual((await rendered([ini], [])).ops);
+  });
+
+  it('leaves an optional SIGNATURE box blank when the signer adopted initials and no signature', async () => {
+    const initialsOnly = await rendered([ini], [initialsRow]);
+    const withSignatureBox = await rendered([{ ...sig, required: false }, ini], [initialsRow]);
+    expect(withSignatureBox.ops).toEqual(initialsOnly.ops);
+    expect(withSignatureBox.images).toBe(1);
+  });
+
+  it('draws each box with its own mark when the signer adopted both', async () => {
+    const both = await rendered([sig, ini], [signatureRow, initialsRow]);
+    expect(both.images).toBe(2);
+    expect(both.ops.length).toBeGreaterThan((await rendered([sig], [signatureRow, initialsRow])).ops.length);
+  });
+
+  it('keeps the one mark a signing from before separate capture drew in every box', async () => {
+    // Such a signing stored one row, anchored to the first SIGNATURE field, and drew it in INITIALS fields too.
+    const legacy = await rendered([sig, ini], [signatureRow], { legacyMarks: true });
+    expect(legacy.images).toBe(1);
+    expect(legacy.ops.length).toBeGreaterThan((await rendered([sig], [signatureRow], { legacyMarks: true })).ops.length);
   });
 });

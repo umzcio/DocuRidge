@@ -4,6 +4,7 @@ import {
   LAYOUT_EVENTS,
   chainBindings,
   envelopeLayout,
+  layoutDifferences,
   signingBinding,
   stampedField,
   storedValueDigest,
@@ -100,24 +101,25 @@ export interface LayoutChecked {
 
 /** The rows a layout is worked out from (audit/binding.ts `envelopeLayout`). */
 export interface LayoutRows {
+  readonly routingMode: string;
   readonly recipients: ReadonlyArray<{
-    id: string; recipientRole: string; name: string; email: string;
+    id: string; recipientRole: string; name: string; email: string; signingOrder: number;
     /** Only for a recipient who does not sign: theirs are part of the layout. */
     signatures: ReadonlyArray<StampedSignature>;
   }>;
-  readonly fields: ReadonlyArray<StampedField & { recipientId: string }>;
+  readonly fields: ReadonlyArray<StampedField & { recipientId: string; defaultValue: string | null }>;
 }
 
 /**
  * The one change of recipients an event that records a layout makes:
- *   - `add`: a recipient row, with no fields and no marks;
+ *   - `add`: a recipient row, with its turn, no fields and no marks;
  *   - `rebind`: a recipient row names someone else (name and email; the role
  *     stays), and its fields lose the files the previous holder attached;
  *   - `remove`: a recipient row and its fields (their attachments with them;
  *     a mark anchored to one of those fields keeps no anchor).
  */
 export type LayoutChange =
-  | { kind: 'add'; recipient: { id: string; recipientRole: string; name: string; email: string } }
+  | { kind: 'add'; recipient: { id: string; recipientRole: string; name: string; email: string; signingOrder: number } }
   | { kind: 'rebind'; recipientId: string; name: string; email: string }
   | { kind: 'remove'; recipientId: string };
 
@@ -125,15 +127,17 @@ export type LayoutChange =
 export function rowsAfterChange(rows: LayoutRows, change: LayoutChange): LayoutRows {
   switch (change.kind) {
     case 'add':
-      return { recipients: [...rows.recipients, { ...change.recipient, signatures: [] }], fields: rows.fields };
+      return { ...rows, recipients: [...rows.recipients, { ...change.recipient, signatures: [] }] };
     case 'rebind':
       return {
+        ...rows,
         recipients: rows.recipients.map((r) => (r.id === change.recipientId ? { ...r, name: change.name, email: change.email } : r)),
         fields: rows.fields.map((f) => (f.recipientId === change.recipientId ? { ...f, attachment: null } : f)),
       };
     case 'remove': {
       const gone = new Set(rows.fields.filter((f) => f.recipientId === change.recipientId).map((f) => f.id));
       return {
+        ...rows,
         recipients: rows.recipients
           .filter((r) => r.id !== change.recipientId)
           .map((r) => ({
@@ -144,15 +148,6 @@ export function rowsAfterChange(rows: LayoutRows, change: LayoutChange): LayoutR
       };
     }
   }
-}
-
-/** Which parts of two layouts differ, in fixed words for the log. */
-function layoutDifferences(a: EnvelopeLayout, b: EnvelopeLayout): string[] {
-  return [
-    ...(a.roster !== b.roster ? ['recipients'] : []),
-    ...(a.fields !== b.fields ? ['field placement'] : []),
-    ...(a.standing !== b.standing ? ['fields of a recipient who does not sign'] : []),
-  ];
 }
 
 /**
@@ -218,15 +213,17 @@ async function storedLayout(tx: Prisma.TransactionClient, envelopeId: string): P
 
 /** The rows a layout is worked out from, as stored; the caller holds the chain lock. */
 async function storedRows(tx: Prisma.TransactionClient, envelopeId: string): Promise<LayoutRows> {
+  const envelope = await tx.envelope.findUnique({ where: { id: envelopeId }, select: { routingMode: true } });
+  if (!envelope) throw new Error('Envelope not found');
   const recipients = await tx.recipient.findMany({
     where: { envelopeId },
-    select: { id: true, recipientRole: true, name: true, email: true },
+    select: { id: true, recipientRole: true, name: true, email: true, signingOrder: true },
   });
   const fields = await tx.field.findMany({
     where: { envelopeId },
     select: {
       id: true, recipientId: true, type: true, envelopeItemId: true, page: true, x: true, y: true, w: true, h: true,
-      value: true, meta: true, required: true,
+      value: true, meta: true, required: true, defaultValue: true,
       attachment: { select: { filename: true, sha256: true, sizeBytes: true } },
     },
   });
@@ -238,12 +235,13 @@ async function storedRows(tx: Prisma.TransactionClient, envelopeId: string): Pro
       })
     : [];
   return {
+    routingMode: envelope.routingMode,
     recipients: recipients.map((r) => ({
       ...r,
       signatures: signatures
         .filter((s) => s.recipientId === r.id)
         .map((s) => ({ fieldId: s.fieldId, imagePngBase64: s.imagePngBase64, typedSignature: s.typedSignature })),
     })),
-    fields: fields.map((f) => ({ ...stampedField(f), recipientId: f.recipientId })),
+    fields: fields.map((f) => ({ ...stampedField(f), recipientId: f.recipientId, defaultValue: f.defaultValue ?? null })),
   };
 }

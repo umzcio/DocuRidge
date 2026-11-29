@@ -2,6 +2,7 @@ import {
   ACTIONABLE_ROLES,
   chainBindings,
   envelopeLayout,
+  layoutDifferences,
   signingBinding,
   stampedField,
   titleDigest,
@@ -40,7 +41,13 @@ import {
  *    the content of fields that belong to no signing recipient must give the
  *    digests of the latest `layout` in the chain; the title must be the one
  *    sent. So no row is stamped that neither a signer's binding nor the
- *    layout covers.
+ *    layout covers;
+ *  - where that layout records `rules` (since 2026-11-29), the routing mode,
+ *    every recipient's signing order and every field's default must give
+ *    it too: they decide which fields are drawn (fields/visibility.ts), and
+ *    a seal of rows changed since would otherwise draw a field its signer
+ *    was not shown, or leave out one they filled. A layout recorded before
+ *    has no `rules`, and those rows are sealed as they are, as before.
  *
  * What cannot be: a signing recorded before bindings existed committed to
  * nothing, so its rows are sealed as they are, as before, and an envelope
@@ -65,15 +72,19 @@ export class SealBindingError extends Error {
   }
 }
 
-type FieldRow = Parameters<typeof stampedField>[0] & { recipientId: string };
+type FieldRow = Parameters<typeof stampedField>[0] & { recipientId: string; defaultValue?: string | null };
 
 export interface BindingSource {
   items: ReadonlyArray<{ id: string }>;
   title: string;
   /** The envelope's status; the seal passes it, and a COMPLETED one has no recipient still to sign. */
   status?: string;
+  /** Read as the render reads it (seal-render.ts): SEQUENTIAL when absent. */
+  routingMode?: string;
   recipients: ReadonlyArray<{
     id: string; name: string; email: string; recipientRole: string; signingStatus: string; signedAt: Date | null;
+    /** Read as the field rules read it (fields/visibility.ts): 0 when absent. */
+    signingOrder?: number;
     signatures: ReadonlyArray<StampedSignature>;
   }>;
   fields: ReadonlyArray<FieldRow>;
@@ -165,14 +176,17 @@ export function assertRecipientsMatchChain(env: BindingSource): void {
   }
   const layout = chain.layout;
   if (layout === null || layout === 'unreadable') throw new SealBindingError('chain', { why: 'no readable layout' });
+  // What decides which fields are drawn is held too, where the layout
+  // records it (`rules`, since 2026-11-29), with the values the render will
+  // read: an absent routing mode is drawn as SEQUENTIAL and an absent turn
+  // as 0, so they are digested as such.
   const stored = envelopeLayout({
-    recipients: env.recipients,
-    fields: env.fields.map((f) => ({ ...stampedField(f), recipientId: f.recipientId })),
+    routingMode: env.routingMode ?? 'SEQUENTIAL',
+    recipients: env.recipients.map((r) => ({ ...r, signingOrder: r.signingOrder ?? 0 })),
+    fields: env.fields.map((f) => ({ ...stampedField(f), recipientId: f.recipientId, defaultValue: f.defaultValue ?? null })),
   });
   const differs = [
-    ...(stored.roster !== layout.roster ? ['recipients'] : []),
-    ...(stored.fields !== layout.fields ? ['field placement'] : []),
-    ...(stored.standing !== layout.standing ? ['fields of a recipient who does not sign'] : []),
+    ...layoutDifferences(stored, layout),
     ...(titleDigest(env.title) !== chain.sent?.title ? ['title'] : []),
   ];
   if (differs.length > 0) throw new SealBindingError('envelope', { differs });

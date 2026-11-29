@@ -8,6 +8,7 @@ import {
   ENVELOPE_BINDING_VERSION,
   chainBindings,
   envelopeLayout,
+  layoutDifferences,
   readEnvelopeLayout,
   readSentBinding,
   titleDigest,
@@ -137,39 +138,68 @@ describe('reading bindings back from events', () => {
 
   it('the layout changes with who the recipients are, where any field sits, and what a non-signer\'s field holds; not with what a signer enters', () => {
     const recipients = [
-      { id: 'r1', recipientRole: 'SIGNER', name: 'Alice', email: 'alice@example.com', signatures: [mark] },
-      { id: 'r9', recipientRole: 'CC', name: 'Copy', email: 'cc@example.com', signatures: [] },
+      { id: 'r1', recipientRole: 'SIGNER', name: 'Alice', email: 'alice@example.com', signingOrder: 1, signatures: [mark] },
+      { id: 'r9', recipientRole: 'CC', name: 'Copy', email: 'cc@example.com', signingOrder: 9, signatures: [] },
     ];
-    const fields = [{ ...field(), recipientId: 'r1' }, { ...field({ id: 'c1', value: null }), recipientId: 'r9' }];
-    const base = envelopeLayout({ recipients, fields });
+    const fields = [
+      { ...field(), recipientId: 'r1', defaultValue: null },
+      { ...field({ id: 'c1', value: null }), recipientId: 'r9', defaultValue: 'For your records' },
+    ];
+    const routingMode = 'SEQUENTIAL';
+    const base = envelopeLayout({ routingMode, recipients, fields });
     expect(readEnvelopeLayout({ layout: base })).toEqual(base);
     // A signing: the signer's value, attachment and signature rows are their own binding's.
     expect(envelopeLayout({
+      routingMode,
       recipients: [{ ...recipients[0]!, signatures: [] }, recipients[1]!],
       fields: [{ ...fields[0]!, value: 'something else', attachment: { filename: 'a', sha256: 'ab'.repeat(32), sizeBytes: 1 } }, fields[1]!],
     })).toEqual(base);
-    const differs = (next: Parameters<typeof envelopeLayout>[0], part: 'roster' | 'fields' | 'standing') => {
-      const layout = envelopeLayout(next);
+    const differs = (
+      next: Omit<Parameters<typeof envelopeLayout>[0], 'routingMode'> & { routingMode?: string },
+      part: 'roster' | 'fields' | 'standing' | 'rules',
+    ) => {
+      const layout = envelopeLayout({ routingMode, ...next });
       expect(layout[part], part).not.toBe(base[part]);
     };
     differs({ recipients: [recipients[0]!, { ...recipients[1]!, name: 'Mallory' }], fields }, 'roster');
     differs({ recipients: [recipients[0]!, { ...recipients[1]!, email: 'm@example.com' }], fields }, 'roster');
     differs({ recipients: [{ ...recipients[0]!, recipientRole: 'CC' }, recipients[1]!], fields }, 'roster');
     differs({ recipients: [recipients[0]!], fields }, 'roster');
-    differs({ recipients: [...recipients, { id: 'r8', recipientRole: 'CC', name: 'X', email: 'x@example.com' }], fields }, 'roster');
+    differs({ recipients: [...recipients, { id: 'r8', recipientRole: 'CC', name: 'X', email: 'x@example.com', signingOrder: 8 }], fields }, 'roster');
     differs({ recipients, fields: [fields[0]!, { ...fields[1]!, y: 0.9 }] }, 'fields');
     differs({ recipients, fields: [{ ...fields[0]!, recipientId: 'r9' }, fields[1]!] }, 'fields');
-    differs({ recipients, fields: [...fields, { ...field({ id: 'c2', value: null }), recipientId: 'r9' }] }, 'fields');
+    differs({ recipients, fields: [...fields, { ...field({ id: 'c2', value: null }), recipientId: 'r9', defaultValue: null }] }, 'fields');
     differs({ recipients, fields: [fields[0]!] }, 'fields');
     differs({ recipients, fields: [fields[0]!, { ...fields[1]!, meta: { noteText: 'and my house' } }] }, 'fields');
     differs({ recipients, fields: [fields[0]!, { ...fields[1]!, value: 'Buyer also owes USD 9,000,000' }] }, 'standing');
     differs({ recipients: [recipients[0]!, { ...recipients[1]!, signatures: [mark] }], fields }, 'standing');
     // A field of a recipient who is not on the envelope at all is nobody's to bind: it stands.
-    differs({ recipients, fields: [fields[0]!, { ...field({ id: 'x1', value: 'orphan' }), recipientId: 'gone' }] }, 'standing');
-    for (const broken of [{ ...base, v: 2 }, { ...base, roster: 'x' }, { ...base, standing: undefined }, 'x', null]) {
+    differs({ recipients, fields: [fields[0]!, { ...field({ id: 'x1', value: 'orphan' }), recipientId: 'gone', defaultValue: null }] }, 'standing');
+    // What decides which fields a condition shows (fields/visibility.ts).
+    differs({ routingMode: 'PARALLEL', recipients, fields }, 'rules');
+    differs({ recipients: [{ ...recipients[0]!, signingOrder: 9 }, { ...recipients[1]!, signingOrder: 1 }], fields }, 'rules');
+    differs({ recipients, fields: [{ ...fields[0]!, defaultValue: 'preset' }, fields[1]!] }, 'rules');
+    differs({ recipients, fields: [fields[0]!, { ...fields[1]!, defaultValue: null }] }, 'rules');
+    for (const broken of [
+      { ...base, v: 2 }, { ...base, roster: 'x' }, { ...base, standing: undefined }, { ...base, rules: 'x' }, { ...base, rules: null }, 'x', null,
+    ]) {
       expect(readEnvelopeLayout({ layout: broken })).toBe('unreadable');
     }
+    // A layout recorded before `rules` existed reads as it always did, with none.
+    const { rules, ...before } = base;
+    expect(rules).toMatch(/^[0-9a-f]{64}$/);
+    expect(readEnvelopeLayout({ layout: before })).toEqual(before);
     expect(readEnvelopeLayout({ operation: 'updateMessage' })).toBeNull();
+  });
+
+  it('holds rows to `rules` only where the recorded layout has it', () => {
+    const recorded = { v: 1 as const, roster: 'a'.repeat(64), fields: 'b'.repeat(64), standing: 'c'.repeat(64), rules: 'd'.repeat(64) };
+    expect(layoutDifferences(recorded, recorded)).toEqual([]);
+    expect(layoutDifferences({ ...recorded, rules: 'e'.repeat(64) }, recorded)).toEqual(['routing, turns or field defaults']);
+    // Recorded before it existed: the rows' own `rules` is not compared with anything.
+    const before = { v: 1 as const, roster: recorded.roster, fields: recorded.fields, standing: recorded.standing };
+    expect(layoutDifferences({ ...recorded, rules: 'e'.repeat(64) }, before)).toEqual([]);
+    expect(layoutDifferences({ ...recorded, roster: 'e'.repeat(64) }, before)).toEqual(['recipients']);
   });
 
   it('the chain\'s layout is the latest one recorded; one that cannot be read is not papered over by a later one', () => {

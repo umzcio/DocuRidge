@@ -10,13 +10,14 @@ import { LayoutBindingError, layoutAfterChange, rowsAfterChange, type LayoutRows
 
 const field = (id: string, recipientId: string, extra: Record<string, unknown> = {}) => ({
   id, recipientId, type: 'TEXT', envelopeItemId: 'item1', page: 1, x: 0.1, y: 0.1, w: 0.2, h: 0.05,
-  value: null, meta: null, required: false, attachment: null, ...extra,
+  value: null, meta: null, required: false, attachment: null, defaultValue: null, ...extra,
 });
 const rows: LayoutRows = {
+  routingMode: 'SEQUENTIAL',
   recipients: [
-    { id: 'signer', recipientRole: 'SIGNER', name: 'Alice', email: 'alice@example.com', signatures: [] },
+    { id: 'signer', recipientRole: 'SIGNER', name: 'Alice', email: 'alice@example.com', signingOrder: 1, signatures: [] },
     {
-      id: 'cc', recipientRole: 'CC', name: 'Copy', email: 'copy@example.com',
+      id: 'cc', recipientRole: 'CC', name: 'Copy', email: 'copy@example.com', signingOrder: 2,
       signatures: [{ fieldId: 'signerText', imagePngBase64: null, typedSignature: 'Copy' }],
     },
   ],
@@ -27,11 +28,12 @@ const rows: LayoutRows = {
 };
 
 describe('rowsAfterChange', () => {
-  it('adds a recipient with no fields and no marks', () => {
-    const after = rowsAfterChange(rows, { kind: 'add', recipient: { id: 'eli', recipientRole: 'CC', name: 'Eli', email: 'eli@example.com' } });
+  it('adds a recipient, with their turn, no fields and no marks', () => {
+    const after = rowsAfterChange(rows, { kind: 'add', recipient: { id: 'eli', recipientRole: 'CC', name: 'Eli', email: 'eli@example.com', signingOrder: 3 } });
     expect(after.recipients.map((r) => r.id)).toEqual(['signer', 'cc', 'eli']);
-    expect(after.recipients[2]!.signatures).toEqual([]);
+    expect(after.recipients[2]).toMatchObject({ signingOrder: 3, signatures: [] });
     expect(after.fields).toEqual(rows.fields);
+    expect(after.routingMode).toBe('SEQUENTIAL');
   });
 
   it('points a recipient at someone else, and takes the files off their fields only', () => {
@@ -63,5 +65,25 @@ describe('layoutAfterChange', () => {
     const err = (() => { try { layoutAfterChange(rows, change, moved); return null; } catch (e) { return e; } })();
     expect(err).toBeInstanceOf(LayoutBindingError);
     expect((err as LayoutBindingError).detail).toEqual({ differs: ['field placement'], when: 'after the change', change: 'rebind' });
+  });
+
+  it.each([
+    ['the routing mode', (r: LayoutRows): LayoutRows => ({ ...r, routingMode: 'PARALLEL' })],
+    ['a signing order', (r: LayoutRows): LayoutRows => ({ ...r, recipients: r.recipients.map((x) => (x.id === 'signer' ? { ...x, signingOrder: 5 } : x)) })],
+    ['a field\'s default', (r: LayoutRows): LayoutRows => ({ ...r, fields: [{ ...r.fields[0]!, defaultValue: 'preset' }, r.fields[1]!] })],
+  ])('refuses %s changed meanwhile', (_what, alter) => {
+    const changed = envelopeLayout(rowsAfterChange(alter(rows), change));
+    const err = (() => { try { layoutAfterChange(rows, change, changed); return null; } catch (e) { return e; } })();
+    expect(err).toBeInstanceOf(LayoutBindingError);
+    expect((err as LayoutBindingError).detail).toEqual({ differs: ['routing, turns or field defaults'], when: 'after the change', change: 'rebind' });
+  });
+
+  it('records the turn of a recipient a correction adds', () => {
+    const add = { kind: 'add', recipient: { id: 'eli', recipientRole: 'SIGNER', name: 'Eli', email: 'eli@example.com', signingOrder: 3 } } as const;
+    const expected = envelopeLayout(rowsAfterChange(rows, add));
+    expect(layoutAfterChange(rows, add, expected)).toEqual(expected);
+    // Read back with another turn than the one the change made: refused.
+    const other = envelopeLayout(rowsAfterChange(rows, { ...add, recipient: { ...add.recipient, signingOrder: 0 } }));
+    expect(() => layoutAfterChange(rows, add, other)).toThrow(LayoutBindingError);
   });
 });
