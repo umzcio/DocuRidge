@@ -5,6 +5,7 @@ import {
   chainBindings,
   envelopeLayout,
   layoutDifferences,
+  routingModeDifference,
   signingBinding,
   stampedField,
   storedValueDigest,
@@ -199,7 +200,10 @@ export async function assertRowsMatchLayoutInTx(tx: Prisma.TransactionClient, en
     const layout = chain.layout;
     if (layout === null || layout === 'unreadable') throw new LayoutBindingError({ why: 'no readable layout' });
     const rows = await storedRows(tx, envelopeId);
-    const differs = layoutDifferences(envelopeLayout(rows), layout);
+    // Where that layout has no `rules`, the routing mode envelope.sent
+    // recorded, so the layout this change records does not take on a mode
+    // changed with no event.
+    const differs = [...layoutDifferences(envelopeLayout(rows), layout), ...routingModeDifference(rows.routingMode, layout, chain.sent)];
     if (differs.length > 0) throw new LayoutBindingError({ differs });
     return { tx, envelopeId, rows };
   }

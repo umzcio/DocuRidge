@@ -112,7 +112,7 @@ describe('reading bindings back from events', () => {
   });
 
   it('reads envelope.sent from each era', () => {
-    const none = { title: null, shown: null };
+    const none = { title: null, shown: null, routingMode: null };
     expect(readSentBinding({ routingMode: 'PARALLEL', recipientCount: 1 })).toEqual({ documents: null, everySigningBound: false, unreadable: false, ...none });
     const documents = [{ itemId: 'item1', canonicalSha256: 'c'.repeat(64) }];
     expect(readSentBinding({ documents })).toEqual({ documents, everySigningBound: false, unreadable: false, ...none });
@@ -121,8 +121,17 @@ describe('reading bindings back from events', () => {
     const sent = { documents, binding: ENVELOPE_BINDING_VERSION, layout, title: titleDigest('Contract'), sender: { name: 'Sam', email: 'sam@example.com' }, org: 'Org' };
     expect(readSentBinding(sent)).toEqual({
       documents, everySigningBound: true, unreadable: false, title: titleDigest('Contract'),
-      shown: { sender: { name: 'Sam', email: 'sam@example.com' }, org: 'Org' },
+      shown: { sender: { name: 'Sam', email: 'sam@example.com' }, org: 'Org' }, routingMode: null,
     });
+    // The routing mode every send has recorded, held only where the event has `binding`.
+    expect(readSentBinding({ ...sent, routingMode: 'PARALLEL' }).routingMode).toBe('PARALLEL');
+    expect(readSentBinding({ ...sent, routingMode: 'SEQUENTIAL' }).routingMode).toBe('SEQUENTIAL');
+    expect(readSentBinding({ documents, routingMode: 'PARALLEL' }).routingMode).toBeNull();
+    expect(readSentBinding({ ...sent, routingMode: 'PARALLEL', truncated: true }).routingMode).toBeNull();
+    // Anything else is held to nothing, and fails nothing that read before.
+    for (const odd of ['parallel', 'PARA', 5, null]) {
+      expect(readSentBinding({ ...sent, routingMode: odd }), String(odd)).toMatchObject({ unreadable: false, routingMode: null });
+    }
     expect(readSentBinding({ ...sent, binding: 2 }).unreadable).toBe(true);
     expect(readSentBinding({ ...sent, documents: undefined }).unreadable).toBe(true);
     expect(readSentBinding({ ...sent, documents: [{ itemId: 'item1' }] }).unreadable).toBe(true);

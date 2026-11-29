@@ -320,7 +320,19 @@ export interface SentBinding {
    * does not change what was sent, and cannot be used to change it).
    */
   shown: { sender: { name: string | null; email: string | null } | null; org: string | null } | null;
+  /**
+   * With `binding`: the routing mode the envelope was sent with, which every
+   * `envelope.sent` has recorded and which nothing in the application
+   * changes after send. A layout's `rules` (since 2026-11-29) covers it as
+   * well; for a layout recorded before, this is what still holds the mode
+   * (`routingModeDifference`). Null without `binding`, where absent, and on
+   * an event cut to its size.
+   */
+  routingMode: string | null;
 }
+
+/** The routing modes an envelope is sent with (prisma `RoutingMode`). */
+const ROUTING_MODES: readonly string[] = ['SEQUENTIAL', 'PARALLEL'];
 
 export function readSentBinding(data: unknown): SentBinding {
   const d = (typeof data === 'object' && data !== null ? data : {}) as Record<string, unknown>;
@@ -351,11 +363,34 @@ export function readSentBinding(data: unknown): SentBinding {
   if (bound && (title === null || readEnvelopeLayout(d) === null)) unreadable = true;
   // `truncated` is set where an event's data is cut to fit (chain-budget.ts
   // `boundEventData`), and is part of what was signed: the document list of
-  // such an event is not whole, so nothing is held to it.
-  if (d.truncated === true) return { documents: null, everySigningBound: bound, unreadable, title, shown };
+  // such an event is not whole, so nothing is held to it, nor to a routing
+  // mode that may have been cut.
+  if (d.truncated === true) return { documents: null, everySigningBound: bound, unreadable, title, shown, routingMode: null };
+  // Only a mode the application sends with is held. Every send has written
+  // one from the envelope's enum column, under the org key, so anything else
+  // cannot be there short of a broken chain; it is read as absent rather than
+  // made a failure, which keeps what `npm run verify` says of every sealed
+  // file exactly as before (the verifier does not read the mode).
+  const routingMode = bound && typeof d.routingMode === 'string' && ROUTING_MODES.includes(d.routingMode) ? d.routingMode : null;
   // Documents were recorded before `binding` was; an event with `binding` always lists them.
   if (bound && documents === null) unreadable = true;
-  return { documents, everySigningBound: bound, unreadable, title, shown };
+  return { documents, everySigningBound: bound, unreadable, title, shown, routingMode };
+}
+
+/**
+ * The routing mode of the rows against the one `envelope.sent` recorded,
+ * where the latest layout has no `rules` (recorded before 2026-11-29): the
+ * mode decides whose fields a condition may read (fields/visibility.ts), so
+ * rows changed since would have the seal draw a field hidden from its
+ * signer, or leave out one they filled, and a change of recipients would
+ * otherwise record the changed mode in the next layout's `rules`. A layout
+ * with `rules` holds the mode itself; a send that recorded none is read as
+ * before. The signing order and field defaults of such an envelope were
+ * never recorded and cannot be held this way.
+ */
+export function routingModeDifference(rowsMode: string, layout: EnvelopeLayout, sent: SentBinding | null): string[] {
+  if (layout.rules !== undefined || !sent?.routingMode) return [];
+  return rowsMode !== sent.routingMode ? ['routing mode'] : [];
 }
 
 /** The events a reader needs out of a chain to check a seal against it. */

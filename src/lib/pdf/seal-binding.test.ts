@@ -750,39 +750,66 @@ describe('SECURITY: which fields a condition shows is held to the routing and tu
     await expect(buildSealedEnvelope({ envelopeId: 'env1', completion })).rejects.toBeInstanceOf(SealBindingError);
   });
 
-  it('REGRESSION: an envelope whose layout was recorded before it named the routing and turns seals by the earlier rule', async () => {
-    // As envelope.sent recorded the layout until this change: no `rules`.
-    const sentBefore = async (env: Envelope) => {
-      const rebuilt: PreparedEnvelopeEvent[] = [];
-      for (const e of await chain(env)) {
-        let data = e.data ?? undefined;
-        if (e.type === 'envelope.sent') {
-          const layout: Record<string, unknown> = { ...(e.data as { layout: Record<string, unknown> }).layout };
-          delete layout.rules;
-          data = { ...e.data, layout };
-        }
-        rebuilt.push(await prepareEnvelopeEvent({
-          key: state.key, prior: rebuilt.at(-1) ?? null, createdAt: e.createdAt,
-          event: { envelopeId: 'env1', type: e.type, actorUserId: e.actorUserId, actorRecipientId: e.actorRecipientId, data },
-        }));
+  // As envelope.sent recorded the layout until 2026-11-29: no `rules`; and,
+  // for `withoutMode`, as if it had not recorded the routing mode either.
+  const sentBefore = async (env: Envelope, withoutMode = false) => {
+    const rebuilt: PreparedEnvelopeEvent[] = [];
+    for (const e of await chain(env)) {
+      let data = e.data ?? undefined;
+      if (e.type === 'envelope.sent') {
+        const layout: Record<string, unknown> = { ...(e.data as { layout: Record<string, unknown> }).layout };
+        delete layout.rules;
+        const sent: Record<string, unknown> = { ...e.data, layout };
+        if (withoutMode) delete sent.routingMode;
+        data = sent;
       }
-      return rebuilt;
-    };
+      rebuilt.push(await prepareEnvelopeEvent({
+        key: state.key, prior: rebuilt.at(-1) ?? null, createdAt: e.createdAt,
+        event: { envelopeId: 'env1', type: e.type, actorUserId: e.actorUserId, actorRecipientId: e.actorRecipientId, data },
+      }));
+    }
+    return rebuilt;
+  };
+
+  it('REGRESSION: an envelope whose layout was recorded before it named the routing and turns seals unchanged rows, and verifies', async () => {
     const env = bothSigned();
     env.auditEvents = await sentBefore(env);
     state.envelope = env;
     const unchanged = await buildSealedEnvelope({ envelopeId: 'env1', completion });
     expect((await verifySealedPdf(unchanged.bytes, { ...trust(), strict: true })).ok).toBe(true);
     expect(await drawnText(unchanged.bytes)).toContain(ACCEPTED);
-    // Nothing in its chain names them, so rows changed since are sealed as they are, as before.
-    for (const [, alter] of ROUTING) {
-      const changed = bothSigned();
-      changed.auditEvents = env.auditEvents;
-      alter(changed);
-      state.envelope = changed;
-      const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
-      expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
-      expect(await drawnText(build.bytes)).not.toContain(ACCEPTED);
-    }
+  });
+
+  it('SECURITY: such an envelope is still held to the routing mode its envelope.sent recorded', async () => {
+    const env = bothSigned();
+    env.auditEvents = await sentBefore(env);
+    env.routingMode = 'PARALLEL';
+    state.envelope = env;
+    const err = await buildSealedEnvelope({ envelopeId: 'env1', completion }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SealBindingError);
+    expect((err as SealBindingError).subject).toBe('envelope');
+    expect((err as SealBindingError).detail).toEqual({ differs: ['routing mode'] });
+    expect(state.manifestsSigned).toBe(0);
+  });
+
+  it('REGRESSION (known gap): such an envelope\'s turns were never recorded, so rows changed since are sealed as they are', async () => {
+    const env = bothSigned();
+    env.auditEvents = await sentBefore(env);
+    recipient(env, 'r1').signingOrder = 2;
+    recipient(env, 'r2').signingOrder = 1;
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
+    expect(await drawnText(build.bytes)).not.toContain(ACCEPTED);
+  });
+
+  it('REGRESSION: a chain whose envelope.sent carries no routing mode is read as before', async () => {
+    const env = bothSigned();
+    env.auditEvents = await sentBefore(env, true);
+    env.routingMode = 'PARALLEL';
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
+    expect(await drawnText(build.bytes)).not.toContain(ACCEPTED);
   });
 });

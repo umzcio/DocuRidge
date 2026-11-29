@@ -3,6 +3,7 @@ import {
   chainBindings,
   envelopeLayout,
   layoutDifferences,
+  routingModeDifference,
   signingBinding,
   stampedField,
   titleDigest,
@@ -47,7 +48,9 @@ import {
  *    it too: they decide which fields are drawn (fields/visibility.ts), and
  *    a seal of rows changed since would otherwise draw a field its signer
  *    was not shown, or leave out one they filled. A layout recorded before
- *    has no `rules`, and those rows are sealed as they are, as before.
+ *    has no `rules`: its routing mode is held to the one `envelope.sent`
+ *    recorded (every send has), and its signing order and field defaults,
+ *    which nothing recorded, are sealed as they are, as before.
  *
  * What cannot be: a signing recorded before bindings existed committed to
  * nothing, so its rows are sealed as they are, as before, and an envelope
@@ -180,13 +183,16 @@ export function assertRecipientsMatchChain(env: BindingSource): void {
   // records it (`rules`, since 2026-11-29), with the values the render will
   // read: an absent routing mode is drawn as SEQUENTIAL and an absent turn
   // as 0, so they are digested as such.
+  const routingMode = env.routingMode ?? 'SEQUENTIAL';
   const stored = envelopeLayout({
-    routingMode: env.routingMode ?? 'SEQUENTIAL',
+    routingMode,
     recipients: env.recipients.map((r) => ({ ...r, signingOrder: r.signingOrder ?? 0 })),
     fields: env.fields.map((f) => ({ ...stampedField(f), recipientId: f.recipientId, defaultValue: f.defaultValue ?? null })),
   });
   const differs = [
     ...layoutDifferences(stored, layout),
+    // A layout recorded before `rules`: the mode envelope.sent recorded.
+    ...routingModeDifference(routingMode, layout, chain.sent),
     ...(titleDigest(env.title) !== chain.sent?.title ? ['title'] : []),
   ];
   if (differs.length > 0) throw new SealBindingError('envelope', { differs });

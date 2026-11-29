@@ -2822,6 +2822,38 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
       expect(() => assertRecipientsMatchChain(sealSource())).toThrow(SealBindingError);
     });
 
+    // Sent before the layout named the routing, but envelope.sent has always
+    // carried the routing mode itself: a mode changed since is refused rather
+    // than recorded as the next layout's `rules`.
+    it.each(CHANGES)('SECURITY: sent before the layout named the routing, with the routing mode changed since, %s is refused and records nothing', async (_change, change) => {
+      const sent = db.state.audit.find((e) => e.type === 'envelope.sent')!.data as { routingMode: string; layout: Record<string, unknown> };
+      delete sent.layout.rules;
+      expect(sent.routingMode).toBe('PARALLEL');
+      db.state.envelope.routingMode = 'SEQUENTIAL';
+      const audit = db.state.audit.length;
+      const recipients = structuredClone([...db.state.recipients.values()]);
+
+      const err = await change().catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(LayoutBindingError);
+      expect((err as LayoutBindingError).detail).toEqual({ differs: ['routing mode'] });
+      expect(db.state.audit).toHaveLength(audit);
+      expect([...db.state.recipients.values()]).toEqual(recipients);
+      expect(db.sendMail).not.toHaveBeenCalled();
+      const sealErr = (() => { try { assertRecipientsMatchChain(sealSource()); return null; } catch (e) { return e; } })();
+      expect(sealErr).toBeInstanceOf(SealBindingError);
+      expect((sealErr as SealBindingError).detail).toEqual({ differs: ['routing mode'] });
+    });
+
+    it('control: sent before the layout named the routing, with the routing mode unchanged, a change of recipients records the rules and the envelope seals', async () => {
+      const sent = db.state.audit.find((e) => e.type === 'envelope.sent')!.data as { layout: Record<string, unknown> };
+      delete sent.layout.rules;
+      await reassignRecipient(reassign);
+      expect(lastLayout('recipient.reassigned')).toEqual(layoutNow());
+      await completeRecipientSigning({ ...submit(), jti: row().tokenJti as string });
+      expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+    });
+
     it('control: with nothing else changed meanwhile, each change records exactly the checked rows plus its own change', async () => {
       for (const [, change] of CHANGES) {
         await change();
