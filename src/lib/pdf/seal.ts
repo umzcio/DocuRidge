@@ -411,6 +411,7 @@ async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInpu
   // A signing recorded without the field rules' marker was checked under the
   // earlier rule, which its fields are drawn by (fields/visibility.ts).
   const legacy = legacySignerIds(env.recipients, env.auditEvents);
+  const oneMark = signedWithOneMark(env.auditEvents);
   const input: SealRenderInput = {
     fieldFont: fontKey === 'serif' || fontKey === 'mono' ? fontKey : 'sans',
     items,
@@ -426,12 +427,31 @@ async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInpu
       ...(r.recipientRole !== undefined ? { recipientRole: r.recipientRole } : {}),
       ...(r.signingOrder !== undefined ? { signingOrder: r.signingOrder } : {}),
       ...(legacy.has(r.id) ? { legacyVisibility: true } : {}),
+      ...(oneMark.has(r.id) ? { legacyMarks: true } : {}),
     })),
     fieldsById,
     ...(env.routingMode !== undefined ? { routingMode: env.routingMode } : {}),
     auditPage,
   };
   return { input, documents };
+}
+
+/**
+ * The recipients whose signing adopted one mark for SIGNATURE and INITIALS
+ * fields alike: their `recipient.signed` event records neither
+ * `hasDrawnInitials` nor `hasTypedInitials`, which every signing has recorded
+ * since the two were captured apart. Only their fields may draw a mark of the
+ * other kind (seal-render.ts `signatureFor`); every later signing's marks
+ * draw only in fields of their own kind.
+ */
+function signedWithOneMark(events: SealSource['auditEvents']): Set<string> {
+  const oneMark = new Set<string>();
+  for (const e of events) {
+    if (e.type !== 'recipient.signed' || !e.actorRecipientId) continue;
+    const data = e.data && typeof e.data === 'object' ? e.data : {};
+    if (!('hasDrawnInitials' in data) && !('hasTypedInitials' in data)) oneMark.add(e.actorRecipientId);
+  }
+  return oneMark;
 }
 
 /**
