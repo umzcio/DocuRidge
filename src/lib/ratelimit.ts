@@ -23,6 +23,11 @@ export type Action =
    */
   | 'envelope_create'
   | 'share_view'
+  /**
+   * The signing page, per recipient: each load reads the envelope's rules and the other
+   * recipients' fields they name (envelopes/field-sources.ts), and the link is all it asks for.
+   */
+  | 'signing_page'
   /** One stored PDF served (canonical copy, upload or sealed file), per signing recipient, user or share link. */
   | 'document_read'
   /** Dashboard requests that append to an envelope's audit chain (audit JSON, comments), per user and envelope. */
@@ -67,6 +72,8 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   // tries again (refused requests count).
   envelope_create: () => 20,
   share_view: () => getEnv().RL_SHARE_VIEW_PER_MIN,
+  // A signer opens the link, perhaps reloads it or opens it again from the mail: a few a minute.
+  signing_page: () => 30,
   document_read: () => getEnv().RL_DOCUMENT_READ_PER_MIN,
   envelope_event: () => 10,
   seal_retry: () => 5,

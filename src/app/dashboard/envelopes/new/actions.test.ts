@@ -46,6 +46,7 @@ vi.mock('@/lib/fields/pattern-server', async (importOriginal) => {
 });
 
 import { createAndSendEnvelopeAction, previewDocumentAction } from './actions';
+import { MAX_RULE_CHAIN_LINKS } from '@/lib/fields/rules';
 import { OUT_OF_TIME_MESSAGE, UploadValidationError } from '@/lib/storage';
 import { reserveResidentBytes, residentBytesHeld } from '@/lib/resident-bytes';
 import type { RequestDeadline } from '@/lib/request-deadline';
@@ -187,6 +188,16 @@ describe('create-and-send validation before persistence', () => {
         ],
       }));
       expect(result.error).toMatch(/does not sign before/);
+      expect(mocks.createDraft).not.toHaveBeenCalled();
+    });
+
+    it('refuses a chain of conditions longer than the limit before creating a draft, on save too', async () => {
+      const chain = Array.from({ length: MAX_RULE_CHAIN_LINKS + 2 }, (_, i) => at({
+        id: `c${i}`, type: 'CHECKBOX', y: 0.005 * i, h: 0.005,
+        ...(i > 0 ? { condition: { whenFieldId: `c${i - 1}`, equals: 'true' } } : {}),
+      }));
+      const result = await createAndSendEnvelopeAction({ ok: false }, submission({ intent: 'save', fields: [field, ...chain] }));
+      expect(result.error).toMatch(/chain of more than 100 references/);
       expect(mocks.createDraft).not.toHaveBeenCalled();
     });
 

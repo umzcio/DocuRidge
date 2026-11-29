@@ -8,6 +8,7 @@ import { captureClientContext, getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { accountDefaultsForRecipient } from '@/lib/signing/account-defaults';
 import { loadOutsideSources } from '@/lib/envelopes/field-sources';
+import { checkRateLimit } from '@/lib/ratelimit';
 import { SigningCeremony } from './ceremony';
 import { AccessCodeGate } from './access-code-gate';
 
@@ -30,6 +31,12 @@ export default async function SignPage({
     if (session.reason === 'access_code_required') return <AccessCodeGate token={token} />;
     return <ErrorState reason={session.reason} />;
   }
+
+  // Per recipient, before anything is recorded or read for the page: each
+  // load works out what this recipient's conditions and formulas read from
+  // other recipients' fields, and a GET with the link is all it takes.
+  const rl = await checkRateLimit(`sign:${session.recipient.id}`, 'signing_page');
+  if (!rl.allowed) return <ErrorState reason="rate_limited" />;
 
   // Mark opened. Refused when the link was superseded (reassigned, replaced,
   // re-sent) after loadSigningSession checked it: treat it as used.
@@ -161,6 +168,7 @@ async function ErrorState({ reason }: { reason: string }) {
     envelope_closed: 'This document is no longer awaiting your signature.',
     recipient_done: 'You have already signed or declined this document.',
     wrong_turn: 'It is not yet your turn to sign. You will be notified when the prior signers complete.',
+    rate_limited: 'This signing link has been opened too many times in a short period. Try again in a minute.',
   };
   const message = messages[reason] ?? 'This signing link cannot be used.';
   // If the visitor is signed into the dashboard, give them a way back to

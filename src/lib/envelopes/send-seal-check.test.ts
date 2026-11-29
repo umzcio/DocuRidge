@@ -64,7 +64,7 @@ import { sendEnvelope } from './lifecycle';
 import { titleDigest } from '../audit/binding';
 import { instantiateTemplate } from '../templates/service';
 import { FieldCapError } from './field-caps';
-import { FieldRuleError } from '../fields/rules';
+import { FieldRuleError, MAX_RULE_CHAIN_LINKS } from '../fields/rules';
 import { EnvelopeNotSealableError } from '../pdf/envelope-seal-check';
 import { CHAIN_SEND_MAX } from '../audit/chain-budget';
 import { solidPng } from '../verify/__fixtures__/sealed-pdf';
@@ -382,6 +382,16 @@ describe('SECURITY: send refuses conditions and formulas the server could not en
       ],
     });
     await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toThrow(FieldRuleError);
+    expect(mocks.commit).not.toHaveBeenCalled();
+    expect(mocks.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('refuses a draft (a clone, a template instance, an API envelope) with a chain of references past the limit', async () => {
+    const chain = (links: number) => Array.from({ length: links + 1 }, (_, i) =>
+      at(`c${i}`, 'CHECKBOX', 'r1', i > 0 ? { condition: { whenFieldId: `c${i - 1}`, equals: 'true' } } : null));
+    const signature = { id: 'f1', recipientId: 'r1', required: true, envelopeItemId: 'item0', type: 'SIGNATURE', page: 1 };
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], { fields: [signature, ...chain(MAX_RULE_CHAIN_LINKS + 1)] });
+    await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toThrow(/chain of more than 100 references/);
     expect(mocks.commit).not.toHaveBeenCalled();
     expect(mocks.updateMany).not.toHaveBeenCalled();
   });
