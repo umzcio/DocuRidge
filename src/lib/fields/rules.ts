@@ -16,7 +16,10 @@
  *    "Unchecked" (`'false'`, or the empty string older builders stored),
  *    which no box could meet;
  *  - a routing condition naming a field of the same recipient or of one who
- *    does not sign before them.
+ *    does not sign before them;
+ *  - a chain of references longer than MAX_RULE_CHAIN_LINKS (a field whose
+ *    condition or formula reads a field that reads another, and so on; a
+ *    routing condition reads its field's chain with one reference more).
  *
  * A reference to a field the envelope does not hold is left alone, as it
  * always was (a template's fields keep their source envelope's references):
@@ -25,6 +28,10 @@
  * Envelopes already sent are never checked again. A rule refused here that
  * one of them holds is resolved as visibility.ts says, so it is enforced
  * the same way at every step and never waits on a value that cannot come.
+ * One with a longer chain than MAX_RULE_CHAIN_LINKS (sent before the limit)
+ * is resolved in full, with nothing cut off: the server reads any chain in
+ * the same few queries (envelopes/field-sources.ts), so the limit keeps new
+ * envelopes to what a person builds by hand and is not what bounds that work.
  */
 import {
   CHECKBOX_CONDITION_VALUES,
@@ -63,6 +70,16 @@ export class FieldRuleError extends Error {
 }
 
 const label = (type: string) => type.toLowerCase().replace(/_/g, ' ');
+
+/**
+ * The longest chain of references an envelope may be saved or sent with,
+ * in references followed: a field whose condition or formula reads another
+ * field is one, and that field reading a third makes two. Far beyond a
+ * hand-built form (a running total over every row of a long table is the
+ * likeliest way to approach it), and far short of the fields an envelope
+ * may hold (2,000 by default, envelopes/field-caps.ts).
+ */
+export const MAX_RULE_CHAIN_LINKS = 100;
 
 /** The first rule of these fields and recipients that cannot be enforced, as a message for the sender; null if none. */
 export function fieldRuleProblem(args: {
@@ -108,9 +125,20 @@ export function fieldRuleProblem(args: {
       }
     }
   }
-  if (referenceOrder(edges).looped.size > 0) {
+  const { looped, order } = referenceOrder(edges);
+  if (looped.size > 0) {
     return 'Some conditions or formulas refer to one another in a loop (or a field to itself), so none of them can be worked out. Remove one of the references.';
   }
+  // The references followed from each field to the end of its longest
+  // chain: every field comes after the fields it reads (`order`).
+  const links = new Map<string, number>();
+  for (const id of order) {
+    let n = 0;
+    for (const to of edges.get(id) ?? []) n = Math.max(n, links.get(to)! + 1);
+    links.set(id, n);
+  }
+  const chainTooLong = `Some conditions or formulas rest on a chain of more than ${MAX_RULE_CHAIN_LINKS} references (a field that reads a field that reads another, and so on). Shorten the chain.`;
+  for (const n of links.values()) if (n > MAX_RULE_CHAIN_LINKS) return chainTooLong;
 
   for (const r of args.recipients) {
     // Routing only ever skips a recipient who acts in turn.

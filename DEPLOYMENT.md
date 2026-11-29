@@ -657,6 +657,15 @@ existing instance moves to this release. Check each before the deploy.
   together"; before, the seal's 112 MP limit accepted it. Scaling the stamp
   images down fixes it. The check runs when the builder saves, so an envelope
   saved before is not affected until it is saved again.
+- [ ] Conditions and formulas may chain through at most 100 references (a
+  field reading a field that reads another, and so on; `MAX_RULE_CHAIN_LINKS`
+  in `src/lib/fields/rules.ts`). A longer chain is refused at Save and at
+  send (clones, templates, bulk sends and the API too) with "Some conditions
+  or formulas rest on a chain of more than 100 references". An envelope
+  already sent with a longer chain is signed and sealed as before.
+- [ ] The signing page may be loaded 30 times a minute per recipient
+  (`signing_page` in `src/lib/ratelimit.ts`); past that it says the link has
+  been opened too many times and to try again in a minute.
 
 **Changes envelopes already in flight**
 

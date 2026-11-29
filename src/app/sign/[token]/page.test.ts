@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
   recordRecipientOpened: vi.fn(),
   findUser: vi.fn(),
   findComments: vi.fn(),
+  checkRateLimit: vi.fn(),
+  loadOutsideSources: vi.fn(),
   cookieJar: new Map<string, string>(),
 }));
 
@@ -36,6 +38,8 @@ vi.mock('@/lib/auth/session', () => ({
 vi.mock('@/lib/prisma', () => ({
   prisma: { user: { findUnique: mocks.findUser }, envelopeComment: { findMany: mocks.findComments } },
 }));
+vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: mocks.checkRateLimit }));
+vi.mock('@/lib/envelopes/field-sources', () => ({ loadOutsideSources: mocks.loadOutsideSources }));
 vi.mock('./ceremony', () => ({ SigningCeremony: function SigningCeremony() { return null; } }));
 vi.mock('./access-code-gate', () => ({ AccessCodeGate: function AccessCodeGate() { return null; } }));
 
@@ -87,6 +91,8 @@ beforeEach(() => {
   mocks.findUser.mockResolvedValue({ name: 'Sender Person', email: 'sender@example.com' });
   mocks.findComments.mockResolvedValue([]);
   mocks.recordRecipientOpened.mockResolvedValue(true);
+  mocks.checkRateLimit.mockResolvedValue({ allowed: true, count: 1, limit: 30, retryAfterSeconds: 60 });
+  mocks.loadOutsideSources.mockResolvedValue({});
 });
 
 describe('sign page with an access-code-protected recipient', () => {
@@ -140,5 +146,40 @@ describe('sign page with several documents', () => {
       { id: 'item-b', title: 'Non-compete.pdf' },
     ]);
     expect(ceremony.fields.map((f) => [f.id, f.itemId])).toEqual([['f-a', 'item-a'], ['f-b', 'item-b']]);
+  });
+});
+
+describe('sign page loads, per recipient', () => {
+  const openSession = () => {
+    const s = protectedSession();
+    return { ...s, recipient: { ...s.recipient, accessCodeHash: null } };
+  };
+
+  it('counts each load against the recipient and renders the ceremony while under the limit', async () => {
+    mocks.loadSigningSession.mockResolvedValue(openSession());
+    const out = serialise(await SignPage({ params: Promise.resolve({ token: 'tok' }) }));
+    expect(out).toContain('fn:SigningCeremony');
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith('sign:r1', 'signing_page');
+    expect(mocks.loadOutsideSources).toHaveBeenCalledOnce();
+  });
+
+  it('SECURITY: past the limit, records nothing and works out no outside sources', async () => {
+    mocks.loadSigningSession.mockResolvedValue(openSession());
+    mocks.checkRateLimit.mockResolvedValue({ allowed: false, count: 31, limit: 30, retryAfterSeconds: 12 });
+    const out = serialise(await SignPage({ params: Promise.resolve({ token: 'tok' }) }));
+    expect(out).toContain('rate_limited');
+    expect(out).not.toContain('fn:SigningCeremony');
+    for (const bit of SECRET_BITS) expect(out).not.toContain(bit);
+    expect(mocks.loadOutsideSources).not.toHaveBeenCalled();
+    expect(mocks.recordRecipientOpened).not.toHaveBeenCalled();
+    expect(mocks.findComments).not.toHaveBeenCalled();
+  });
+
+  it('does not count a link that is refused, or one still behind its access code', async () => {
+    mocks.loadSigningSession.mockResolvedValue({ ok: false, reason: 'consumed' });
+    await SignPage({ params: Promise.resolve({ token: 'tok' }) });
+    mocks.loadSigningSession.mockResolvedValue(protectedSession());
+    await SignPage({ params: Promise.resolve({ token: 'tok' }) });
+    expect(mocks.checkRateLimit).not.toHaveBeenCalled();
   });
 });

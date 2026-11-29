@@ -25,9 +25,30 @@ export function referencedFieldIds(fields: ReadonlyArray<{ type: string; meta?: 
 }
 
 /**
+ * The most ids `loadReferencedFields` asks for by name before it reads the
+ * envelope's rules whole instead. Stored formulas can name any number of
+ * ids, most of them fields the envelope does not hold; past this many the
+ * ids are matched against the envelope's own fields rather than sent.
+ */
+export const DIRECT_READ_MAX_IDS = 100;
+
+// The default too: a field of a recipient who signed under the earlier rule
+// reads its source as that signing page held it (fields/visibility.ts).
+const FIELD_RULE_SELECT = { id: true, type: true, recipientId: true, value: true, defaultValue: true, meta: true } as const;
+
+/**
  * The envelope's fields with these ids and, from them, the fields their
- * conditions and formulas name in turn, as stored; never `exclude`. One
- * query per step of the chain, each for fields not read before.
+ * conditions and formulas name in turn, as stored; never `exclude` (nor a
+ * field reached only through one).
+ *
+ * At most three queries, however long the chain or many the ids: the fields
+ * named (one query, when there are at most DIRECT_READ_MAX_IDS of them); if
+ * their rules name further fields, or there are more ids than that, the
+ * envelope's rules alone (each field's id, type, condition and formula, no
+ * values), which the chain is followed through here; then the values of the
+ * fields it reaches. The sender builds the chain, and it could otherwise
+ * cost a query per link on every signing page load. The fields loaded are
+ * the ones a query per link would load, so every rule reads the same.
  */
 export async function loadReferencedFields(
   envelopeId: string,
@@ -36,19 +57,50 @@ export async function loadReferencedFields(
 ): Promise<Map<string, RuleField>> {
   const loaded = new Map<string, RuleField>();
   const asked = new Set<string>();
-  let pending = ids.filter((id) => !exclude.has(id));
-  while (pending.length > 0) {
+  let pending = [...new Set(ids)].filter((id) => !exclude.has(id));
+  if (pending.length === 0) return loaded;
+
+  if (pending.length <= DIRECT_READ_MAX_IDS) {
     for (const id of pending) asked.add(id);
-    const rows = await prisma.field.findMany({
-      where: { envelopeId, id: { in: pending } },
-      // The default too: a field of a recipient who signed under the earlier
-      // rule reads its source as that signing page held it (fields/visibility.ts).
-      select: { id: true, type: true, recipientId: true, value: true, defaultValue: true, meta: true },
-    });
+    const rows = await prisma.field.findMany({ where: { envelopeId, id: { in: pending } }, select: FIELD_RULE_SELECT });
     for (const row of rows) loaded.set(row.id, row);
     pending = [...referencedFieldIds(rows)].filter((id) => !exclude.has(id) && !asked.has(id));
+    if (pending.length === 0) return loaded;
   }
+
+  const rules = await loadFieldRules(envelopeId);
+  const reached: string[] = [];
+  for (const id of pending) asked.add(id);
+  while (pending.length > 0) {
+    const id = pending.pop()!;
+    const field = rules.get(id);
+    // Not a field of this envelope: it reads as empty, and names nothing.
+    if (!field) continue;
+    reached.push(id);
+    for (const ref of referencedFieldIds([field])) {
+      if (exclude.has(ref) || asked.has(ref)) continue;
+      asked.add(ref);
+      pending.push(ref);
+    }
+  }
+  if (reached.length === 0) return loaded;
+  // Only fields this envelope holds, so no more ids than its field cap.
+  const rows = await prisma.field.findMany({ where: { envelopeId, id: { in: reached } }, select: FIELD_RULE_SELECT });
+  for (const row of rows) loaded.set(row.id, row);
   return loaded;
+}
+
+/**
+ * Every field of the envelope with only what `referencedFieldIds` reads of
+ * it: its type, and its meta's `condition` and (for a FORMULA) `formula`.
+ * Not the rest of its meta (a stamp's image), nor its value or default.
+ */
+async function loadFieldRules(envelopeId: string): Promise<Map<string, { type: string; meta: unknown }>> {
+  const rows = await prisma.$queryRaw<Array<{ id: string; type: string; condition: unknown; formula: unknown }>>`
+    SELECT "id", "type"::text AS "type", "meta" -> 'condition' AS "condition",
+           CASE WHEN "type" = 'FORMULA' THEN "meta" -> 'formula' END AS "formula"
+    FROM "field" WHERE "envelopeId" = ${envelopeId}`;
+  return new Map(rows.map((r) => [r.id, { type: r.type, meta: { condition: r.condition, formula: r.formula } }]));
 }
 
 /**
@@ -77,7 +129,9 @@ export async function withLegacySigners(
  * again, so the two agree on what is shown and enforced.
  *
  * Reads only the fields those rules name and, from them, the fields their
- * own rules name in turn: never the envelope's other values. Of what it
+ * own rules name in turn: never the envelope's other values (a long chain
+ * is followed through the envelope's rules alone, `loadReferencedFields`,
+ * so it costs the same few queries as a short one). Of what it
  * reads it hands on only whether each condition is met, and the values the
  * recipient's formulas take from those fields (a formula's result shows
  * them anyway), not the values a condition compared.

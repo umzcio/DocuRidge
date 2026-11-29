@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { fieldRuleProblem, storedFieldRules, type RuleCheckField, type RuleCheckRecipient } from './rules';
+import { MAX_RULE_CHAIN_LINKS, fieldRuleProblem, storedFieldRules, type RuleCheckField, type RuleCheckRecipient } from './rules';
 
 const alice: RuleCheckRecipient = { id: 'a', name: 'Alice', recipientRole: 'SIGNER', signingOrder: 1 };
 const bob: RuleCheckRecipient = { id: 'b', name: 'Bob', recipientRole: 'SIGNER', signingOrder: 2 };
@@ -88,6 +88,56 @@ describe('fieldRuleProblem', () => {
       recipients: [{ ...alice, recipientRole: 'SIGNER', signingOrder: 1, name: 'Alice', meta: null }],
       routingMode: 'SEQUENTIAL',
     }))).toMatch(/holds no value to calculate with/);
+  });
+});
+
+describe('fieldRuleProblem on long chains of references', () => {
+  /** Alice's fields n0 <- n1 <- ... : `links` references from the last to n0, each a condition or a formula in turn. */
+  const chainOf = (links: number): RuleCheckField[] =>
+    Array.from({ length: links + 1 }, (_, i): RuleCheckField => {
+      if (i === 0) return { id: 'n0', type: 'NUMBER', recipientId: 'a' };
+      return i % 2
+        ? { id: `n${i}`, type: 'FORMULA', recipientId: 'a', formulaRefs: [`n${i - 1}`, 'n0', 'missing'] }
+        : { id: `n${i}`, type: 'TEXT', recipientId: 'a', condition: { whenFieldId: `n${i - 1}`, equals: '1' } };
+    });
+
+  it(`accepts a chain of ${MAX_RULE_CHAIN_LINKS} references, and refuses one more, in any order`, () => {
+    expect(check(chainOf(MAX_RULE_CHAIN_LINKS))).toBeNull();
+    expect(check(chainOf(MAX_RULE_CHAIN_LINKS).reverse())).toBeNull();
+    expect(check(chainOf(MAX_RULE_CHAIN_LINKS + 1))).toMatch(/chain of more than 100 references/);
+    expect(check(chainOf(MAX_RULE_CHAIN_LINKS + 1).reverse())).toMatch(/chain of more than 100 references/);
+    // The longest an envelope's field cap allows, as a sender could build it.
+    expect(check(chainOf(1999))).toMatch(/chain of more than 100 references/);
+  });
+
+  it('counts the longest chain, not the number of references', () => {
+    // 1,999 fields all reading one, and a diamond: wide, but two references deep.
+    const wide: RuleCheckField[] = [{ id: 'src', type: 'NUMBER', recipientId: 'a' }];
+    for (let i = 0; i < 1999; i++) wide.push({ id: `w${i}`, type: 'FORMULA', recipientId: 'a', formulaRefs: ['src'] });
+    wide.push({ id: 'total', type: 'FORMULA', recipientId: 'a', formulaRefs: wide.slice(1).map((f) => f.id) });
+    expect(check(wide)).toBeNull();
+    // A chain across recipients counts every link.
+    const across = chainOf(MAX_RULE_CHAIN_LINKS);
+    across.push({ id: 'bob', type: 'TEXT', recipientId: 'b', condition: { whenFieldId: `n${MAX_RULE_CHAIN_LINKS}`, equals: '' } });
+    expect(check(across)).toMatch(/chain of more than 100 references/);
+  });
+
+  it('accepts routing on the last field of the longest chain allowed', () => {
+    expect(check(chainOf(MAX_RULE_CHAIN_LINKS), [alice, { ...bob, condition: { whenFieldId: `n${MAX_RULE_CHAIN_LINKS}`, equals: 'yes' } }]))
+      .toBeNull();
+  });
+
+  it('reads the chain from stored rows, as sendEnvelope checks them', () => {
+    const stored = (links: number) => storedFieldRules({
+      fields: chainOf(links).map((f) => ({
+        id: f.id, type: f.type, recipientId: f.recipientId,
+        meta: f.condition ? { condition: f.condition } : f.formulaRefs ? { formula: f.formulaRefs.map((r) => `{${r}}`).join(' + ') } : null,
+      })),
+      recipients: [{ ...alice, recipientRole: 'SIGNER', signingOrder: 1, name: 'Alice', meta: null }],
+      routingMode: 'SEQUENTIAL',
+    });
+    expect(fieldRuleProblem(stored(MAX_RULE_CHAIN_LINKS))).toBeNull();
+    expect(fieldRuleProblem(stored(MAX_RULE_CHAIN_LINKS + 1))).toMatch(/chain of more than 100 references/);
   });
 });
 

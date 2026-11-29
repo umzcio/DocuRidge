@@ -4,6 +4,8 @@ const mocks = vi.hoisted(() => ({
   findRecipient: vi.fn(),
   // Other recipients' fields, read where a rule names them.
   findFields: vi.fn(),
+  // The envelope's rules, read whole when a chain goes past the fields named (field-sources.ts).
+  findRules: vi.fn(),
   // The signings recorded so far, which say what field rules each was checked under.
   findEvents: vi.fn(),
   transaction: vi.fn(),
@@ -15,6 +17,7 @@ vi.mock('../prisma', () => ({
   prisma: {
     recipient: { findUnique: mocks.findRecipient },
     field: { findMany: mocks.findFields },
+    $queryRaw: mocks.findRules,
     auditEvent: { findMany: mocks.findEvents },
     fieldAttachment: { findMany: async () => [] },
     $transaction: mocks.transaction,
@@ -670,6 +673,10 @@ describe('SECURITY: visibility and formulas read only values the server settles'
       });
       mocks.findFields.mockImplementation(async ({ where }: { where: { id: { in: string[] } } }) =>
         others.filter((f) => where.id.in.includes(f.id)));
+      mocks.findRules.mockImplementation(async () => (others as Array<{ id: string; type: string; meta: unknown }>).map((f) => {
+        const meta = (f.meta ?? {}) as { condition?: unknown; formula?: unknown };
+        return { id: f.id, type: f.type, condition: meta.condition ?? null, formula: f.type === 'FORMULA' ? meta.formula ?? null : null };
+      }));
     };
 
     it("reads an earlier signer's NAME as her name, not a stored string", async () => {
