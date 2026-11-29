@@ -77,12 +77,15 @@ vi.mock('@/lib/audit/envelope', () => {
   return {
     commitWithEnvelopeEvents: async (
       envelopeId: string,
-      fn: (tx: null, rec: (e: Parameters<typeof record>[0]) => Promise<void>) => Promise<unknown>,
+      fn: (tx: null, rec: (e: Parameters<typeof record>[0]) => Promise<boolean>) => Promise<unknown>,
       options?: { collect?: unknown[] },
     ) =>
       fn(null, async (e) => {
-        if (await record(e)) options?.collect?.push({ type: e.type, envelopeId, orgId: 'orgr' });
+        const stored = await record(e);
+        if (stored) options?.collect?.push({ type: e.type, envelopeId, orgId: 'orgr' });
+        return stored;
       }),
+    lockEnvelopeChain: async () => undefined,
     publishEnvelopeEvents: async () => undefined,
     recordEnvelopeEvent: async (e: Parameters<typeof record>[0]) => void (await record(e)),
   };

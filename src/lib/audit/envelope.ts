@@ -424,7 +424,8 @@ export async function commitWithEnvelopeEvents<T>(
   envelopeId: string,
   fn: (
     tx: Prisma.TransactionClient,
-    record: (args: RecordEnvelopeEventArgs) => Promise<void>,
+    /** Append an event; false when the chain's policy left it out (a thinned repeat), true when it was stored. */
+    record: (args: RecordEnvelopeEventArgs) => Promise<boolean>,
     /** Store a prepared event; false (nothing stored) when the chain moved on. */
     recordPrepared: (event: PreparedEnvelopeEvent) => Promise<boolean>,
   ) => Promise<T>,
@@ -450,6 +451,7 @@ export async function commitWithEnvelopeEvents<T>(
               try {
                 const stored = await appendEnvelopeEvent(tx, signer, args, options.ownSealFence);
                 if (stored) appended.push(stored);
+                return !!stored;
               } catch (err) {
                 noteRefusal(err);
                 throw err;
