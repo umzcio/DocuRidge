@@ -12,6 +12,9 @@ const mocks = vi.hoisted(() => ({
   clearFailedAttempts: vi.fn(),
   checkRateLimit: vi.fn(),
   recordUserSecurityEvent: vi.fn(),
+  /** The Argon2 turn is refused as busy (argon.ts). */
+  busy: { current: false },
+  Argon2BusyError: class Argon2BusyError extends Error {},
 }));
 
 vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
@@ -31,7 +34,14 @@ vi.mock('@/lib/auth/tokens', () => ({
   verifyToken: mocks.verifyToken,
   hashToken: async (t: string) => `hash:${t}`,
 }));
-vi.mock('@/lib/auth/argon', () => ({ verifyPassword: mocks.verifyPassword }));
+vi.mock('@/lib/auth/argon', () => ({
+  ARGON2_BUSY_MESSAGE: 'DocuRidge is busy. Try again in a moment.',
+  Argon2BusyError: mocks.Argon2BusyError,
+  withArgon2Turn: async (_caller: unknown, work: (turn: unknown) => Promise<unknown>) => {
+    if (mocks.busy.current) throw new mocks.Argon2BusyError('busy');
+    return work({ verify: mocks.verifyPassword });
+  },
+}));
 vi.mock('@/lib/auth/lockout', () => ({
   reserveLoginAttempt: mocks.reserveLoginAttempt,
   clearFailedAttempts: mocks.clearFailedAttempts,
@@ -58,6 +68,7 @@ function form(token: string, password: string): FormData {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  mocks.busy.current = false;
   mocks.checkRateLimit.mockResolvedValue({ allowed: true, count: 1, limit: 10, retryAfterSeconds: 60 });
   mocks.verifyToken.mockResolvedValue({ userId: 'user-1', purpose: 'email_verification', jti: 'j' });
   mocks.tokenFindUnique.mockResolvedValue({
@@ -150,5 +161,19 @@ describe('confirmEmailAction', () => {
     const result = await confirmEmailAction({ ok: false }, form('verify-token', REGISTRANT_PASSWORD));
     expect(result.error).toMatch(/too many/i);
     expect(mocks.verifyToken).not.toHaveBeenCalled();
+  });
+});
+
+describe('confirmEmailAction when password checks are busy', () => {
+  it('answers busy, spends no lockout attempt and consumes nothing', async () => {
+    mocks.busy.current = true;
+    const result = await confirmEmailAction({ ok: false }, form('verify-token', REGISTRANT_PASSWORD));
+    expect(result).toEqual({ ok: false, error: 'DocuRidge is busy. Try again in a moment.' });
+    expect(mocks.reserveLoginAttempt).not.toHaveBeenCalled();
+    expect(mocks.verifyPassword).not.toHaveBeenCalled();
+    expect(mocks.transaction).not.toHaveBeenCalled();
+    // The same link works once the crowd has gone.
+    mocks.busy.current = false;
+    await expect(confirmEmailAction({ ok: false }, form('verify-token', REGISTRANT_PASSWORD))).rejects.toThrow('REDIRECT:/login?verified=1');
   });
 });

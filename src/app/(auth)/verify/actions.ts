@@ -5,7 +5,7 @@ import { headers } from 'next/headers';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
 import { hashToken, verifyToken } from '@/lib/auth/tokens';
-import { verifyPassword } from '@/lib/auth/argon';
+import { ARGON2_BUSY_MESSAGE, Argon2BusyError, withArgon2Turn } from '@/lib/auth/argon';
 import { reserveLoginAttempt, clearFailedAttempts } from '@/lib/auth/lockout';
 import { captureClientContext } from '@/lib/auth/session';
 import { recordUserSecurityEvent } from '@/lib/audit/user-security';
@@ -64,11 +64,24 @@ export async function confirmEmailAction(
   });
   if (!user || user.deletedAt || !user.passwordHash) return { ok: false, error: INVALID };
 
-  const reservation = await reserveLoginAttempt(user.id);
-  if (!reservation.allowed) {
+  // The verify's turn first, and the lockout attempt only inside it, as at
+  // sign-in: a refusal because the server is busy costs the account nothing.
+  const { passwordHash } = user;
+  let outcome: 'locked' | 'mismatch' | 'ok';
+  try {
+    outcome = await withArgon2Turn({ entry: 'verify_email', client: clientLimitKey(ipAddress) }, async (turn) => {
+      const reservation = await reserveLoginAttempt(user.id);
+      if (!reservation.allowed) return 'locked';
+      return (await turn.verify(passwordHash, password)) ? 'ok' : 'mismatch';
+    });
+  } catch (err) {
+    if (!(err instanceof Argon2BusyError)) throw err;
+    return { ok: false, error: ARGON2_BUSY_MESSAGE };
+  }
+  if (outcome === 'locked') {
     return { ok: false, error: 'Too many attempts. Try again later, or reset your password.' };
   }
-  if (!(await verifyPassword(user.passwordHash, password))) {
+  if (outcome === 'mismatch') {
     log.info({ userId: user.id }, 'verification refused — password mismatch');
     return {
       ok: false,

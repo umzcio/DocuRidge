@@ -21,7 +21,11 @@ vi.mock('@/lib/prisma', () => ({
     $transaction: mocks.transaction,
   },
 }));
-vi.mock('@/lib/auth/argon', () => ({ hashPassword: async () => 'argon2id$hash' }));
+vi.mock('@/lib/auth/argon', () => ({
+  hashPassword: async () => 'argon2id$hash',
+  Argon2BusyError: class Argon2BusyError extends Error {},
+  ARGON2_BUSY_MESSAGE: 'DocuRidge is busy. Try again in a moment.',
+}));
 vi.mock('@/lib/audit/user-security', () => ({ recordUserSecurityEvent: mocks.recordEvent }));
 vi.mock('@/lib/auth/session', () => ({ captureClientContext: () => ({ ipAddress: '203.0.113.5' }) }));
 vi.mock('@/lib/logger', () => ({ childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) }));
