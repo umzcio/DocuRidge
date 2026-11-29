@@ -18,8 +18,11 @@
  *  - a routing condition naming a field of the same recipient or of one who
  *    does not sign before them;
  *  - a chain of references longer than MAX_RULE_CHAIN_LINKS (a field whose
- *    condition or formula reads a field that reads another, and so on; a
- *    routing condition reads its field's chain with one reference more).
+ *    condition or formula reads a field that reads another, and so on).
+ *    Only fields' references are counted: a routing condition is no link of
+ *    a chain, so routing may read the last field of the longest chain
+ *    allowed (resolving it reads that field's chain, which the limit already
+ *    bounds).
  *
  * A reference to a field the envelope does not hold is left alone, as it
  * always was (a template's fields keep their source envelope's references):
