@@ -85,6 +85,7 @@ import {
   EnvelopeChainBusyError,
   EnvelopeSealFencedError,
   MAX_SEAL_FENCE_MS,
+  PROMPT_CHAIN_LOCK_TIMEOUT_MS,
   SEAL_FENCE_WAIT_MS,
   commitWithEnvelopeEvents,
   lowerSealFence,
@@ -232,6 +233,49 @@ describe('an append refused by the seal fence', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('a commit made promptly (its caller holds a read slot)', () => {
+  const download = { envelopeId: 'env1', type: 'envelope.downloaded' } as const;
+
+  it('waits for the chain lock only PROMPT_CHAIN_LOCK_TIMEOUT_MS, and commits as any other when it gets it', async () => {
+    await commitWithEnvelopeEvents('env1', (_tx, record) => record(download), { promptly: true });
+
+    const set = h.sql.find((s) => s.text.includes("set_config('lock_timeout'"))!;
+    expect(set.values).toEqual([`${PROMPT_CHAIN_LOCK_TIMEOUT_MS}ms`]);
+    expect(PROMPT_CHAIN_LOCK_TIMEOUT_MS).toBeLessThan(CHAIN_LOCK_TIMEOUT_MS);
+    expect(h.created).toHaveLength(1);
+  });
+
+  it('gives up with EnvelopeChainBusyError on the first timed-out wait, never rerunning', async () => {
+    h.lockOutcomes = ['timeout', 'ok', 'ok'];
+
+    await expect(commitWithEnvelopeEvents('env1', (_tx, record) => record(download), { promptly: true }))
+      .rejects.toBeInstanceOf(EnvelopeChainBusyError);
+    expect(h.transactions).toBe(1);
+    expect(h.created).toHaveLength(0);
+  });
+
+  it('gives up with EnvelopeSealFencedError at once while a seal fence is up, never waiting it out', async () => {
+    h.fenceUp = [true, false];
+
+    await expect(commitWithEnvelopeEvents('env1', (_tx, record) => record(download), { promptly: true }))
+      .rejects.toBeInstanceOf(EnvelopeSealFencedError);
+    expect(h.transactions).toBe(1);
+    // The one check in the transaction; no poll for the fence to lift.
+    expect(h.sql.filter((s) => s.text.includes('AS "up"')).map((s) => s.inTx)).toEqual([true]);
+    expect(h.created).toHaveLength(0);
+  });
+
+  it('control: without it, the same timed-out wait is rerun and the same fence waited out', async () => {
+    h.lockOutcomes = ['timeout'];
+    await commitWithEnvelopeEvents('env1', (_tx, record) => record(download));
+    expect(h.transactions).toBe(2);
+    h.transactions = 0;
+    h.fenceUp = [true, false];
+    await commitWithEnvelopeEvents('env1', (_tx, record) => record(download));
+    expect(h.transactions).toBe(2);
   });
 });
 

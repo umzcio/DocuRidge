@@ -157,9 +157,11 @@ describe('openStoredPdf', () => {
 
     const discarded = await admitDocumentRead('k', 'org:k');
     const b = await openStoredPdf(fileOf(bytes), discarded);
+    expect(b.released).toBe(false);
     b.discard();
     b.discard();
     expect(discarded.released).toBe(true);
+    expect(b.released).toBe(true);
     expect((await readAll(b.stream)).error).toBeInstanceOf(Error);
   });
 
@@ -206,9 +208,12 @@ describe('openStoredPdf', () => {
     vi.useFakeTimers();
     const slot = await admitDocumentRead('k', 'org:k');
     const body = await openStoredPdf(fileOf(bytes), slot, { sha256: sha256(bytes) });
+    expect(body.released).toBe(false);
     vi.advanceTimersByTime(2 * 60_000);
     vi.useRealTimers();
     expect(slot.released).toBe(true);
+    // What a repeat download asking the chain meanwhile looks at (serve.ts `confirmThinned`).
+    expect(body.released).toBe(true);
     await expect(body.stream.getReader().read()).rejects.toThrow('not read in time');
   });
 

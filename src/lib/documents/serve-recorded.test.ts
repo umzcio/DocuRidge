@@ -18,6 +18,12 @@ const chain = vi.hoisted(() => ({
   lock: Promise.resolve(),
   /** Refuse a first download as the chain does from the signer floor on. */
   full: false,
+  /** What a commit made `promptly` meets: the chain's lock held past its short wait, or a seal fence up. */
+  prompt: null as null | 'busy' | 'fenced',
+  /** Run as a commit is granted the chain (after any wait for it). */
+  granted: null as null | (() => void),
+  /** Each commit's `promptly` option, in order. */
+  promptly: [] as boolean[],
 }));
 
 vi.mock('../audit/envelope', async () => {
@@ -39,13 +45,21 @@ vi.mock('../audit/envelope', async () => {
     chain.events.push(e);
     return true;
   };
+  class EnvelopeChainBusyError extends Error {}
+  class EnvelopeSealFencedError extends Error {}
   return {
+    EnvelopeChainBusyError,
+    EnvelopeSealFencedError,
     commitWithEnvelopeEvents: async (
       envelopeId: string,
       fn: (tx: null, rec: (e: Event) => Promise<boolean>) => Promise<unknown>,
-      options?: { collect?: unknown[] },
+      options?: { collect?: unknown[]; promptly?: boolean },
     ) => {
+      chain.promptly.push(options?.promptly === true);
       const run = chain.lock.then(async () => {
+        if (options?.promptly && chain.prompt === 'busy') throw new EnvelopeChainBusyError('busy');
+        if (options?.promptly && chain.prompt === 'fenced') throw new EnvelopeSealFencedError('fenced');
+        chain.granted?.();
         chain.commits++;
         return fn(null, async (e) => {
           const stored = await record(e);
@@ -74,14 +88,16 @@ type Body = import('./stored-pdf').StoredPdfBody;
 const download = { envelopeId: 'e1', actorUserId: 'u1', data: { itemId: 'i1', variant: 'original' } };
 const types = () => chain.events.map((e) => e.type);
 
-function body(): Body & { discarded: boolean } {
+function body(): Body & { discarded: boolean; released: boolean } {
   const b = {
     size: 3,
     stream: new ReadableStream<Uint8Array>(),
     discarded: false,
+    released: false,
     arm() {},
     discard() {
       b.discarded = true;
+      b.released = true;
     },
   };
   return b;
@@ -97,6 +113,9 @@ beforeEach(() => {
   chain.events.length = 0;
   chain.commits = 0;
   chain.full = false;
+  chain.prompt = null;
+  chain.granted = null;
+  chain.promptly.length = 0;
 });
 afterEach(() => expect(downloadsInFlight()).toBe(0));
 
@@ -149,6 +168,68 @@ describe('a thinned repeat and the download it stands on', () => {
     await serveRecorded(a, async () => ({ ok: false as const, status: 503 as const }));
     await Promise.all([serveRecorded(b, async () => ({ ok: true as const, body: body() })), serveRecorded(c, async () => ({ ok: true as const, body: body() }))]);
     expect(types()).toEqual(['envelope.downloaded', 'envelope.download_not_served', 'envelope.downloaded']);
+  });
+});
+
+describe('a repeat that cannot be confirmed promptly holds its read slot no longer', () => {
+  // The repeat holds a read slot (its body) while it asks the chain, so it
+  // neither waits out a seal fence nor waits long for the chain's lock.
+  it.each([
+    ['the chain\'s lock is held past its short wait', 'busy'],
+    ['a seal fence is up', 'fenced'],
+  ] as const)('refused 503 when %s, its body dropped unsent, and the record it stood on is not relied on', async (_what, outcome) => {
+    const a = await recordDownload(download);
+    const b = await recordDownload(download);
+    const servedA = deferredServe<{ ok: false; status: 503 }>();
+    const pendingA = serveRecorded(a, servedA.serve);
+
+    chain.prompt = outcome;
+    const b1 = body();
+    const served = await serveRecorded(b, async () => ({ ok: true as const, body: b1 }));
+    expect(served).toMatchObject({ ok: false, status: 503 });
+    expect(b1.discarded).toBe(true);
+    expect(chain.promptly.at(-1)).toBe(true);
+
+    // The download it stood on, refused after, is corrected: nobody holds the file.
+    chain.prompt = null;
+    servedA.settle({ ok: false, status: 503 });
+    await pendingA;
+    expect(types()).toEqual(['envelope.downloaded', 'envelope.download_not_served']);
+  });
+
+  it('refused when its read slot was given back while it asked the chain, and the record it stood on is not relied on', async () => {
+    const a = await recordDownload(download);
+    const b = await recordDownload(download);
+    const servedA = deferredServe<{ ok: false; status: 503 }>();
+    const pendingA = serveRecorded(a, servedA.serve);
+
+    const b1 = body();
+    // The slot runs out (read-gate.ts) while the repeat waits for the chain.
+    chain.granted = () => { b1.released = true; };
+    const served = await serveRecorded(b, async () => ({ ok: true as const, body: b1 }));
+    expect(served).toMatchObject({ ok: false, status: 503 });
+
+    chain.granted = null;
+    servedA.settle({ ok: false, status: 503 });
+    await pendingA;
+    expect(types()).toEqual(['envelope.downloaded', 'envelope.download_not_served']);
+  });
+
+  it('a repeat whose slot was already given back asks nothing of the chain', async () => {
+    const a = await recordDownload(download);
+    const b = await recordDownload(download);
+    const servedA = deferredServe<{ ok: false; status: 503 }>();
+    const pendingA = serveRecorded(a, servedA.serve);
+    const commits = chain.commits;
+
+    const b1 = body();
+    b1.released = true;
+    expect(await serveRecorded(b, async () => ({ ok: true as const, body: b1 }))).toMatchObject({ ok: false, status: 503 });
+    expect(chain.commits).toBe(commits);
+
+    servedA.settle({ ok: false, status: 503 });
+    await pendingA;
+    expect(types()).toEqual(['envelope.downloaded', 'envelope.download_not_served']);
   });
 });
 

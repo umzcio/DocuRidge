@@ -166,6 +166,8 @@ export async function appendEnvelopeEvent(
   rawArgs: RecordEnvelopeEventArgs,
   /** The token of a seal fence the caller raised itself: that fence does not refuse this append. */
   ownSealFence?: string,
+  /** The chain lock's wait, when shorter than `CHAIN_LOCK_TIMEOUT_MS` (`commitWithEnvelopeEvents`' `promptly`). */
+  lockTimeoutMs?: number,
 ): Promise<AppendedEnvelopeEvent | null> {
   const storable = storableEventArgs(rawArgs);
   const envelope = await tx.envelope.findUnique({
@@ -182,7 +184,7 @@ export async function appendEnvelopeEvent(
   }
   const orgKey = signer.key;
 
-  await lockChainForAppend(tx, storable.envelopeId, ownSealFence);
+  await lockChainForAppend(tx, storable.envelopeId, ownSealFence, lockTimeoutMs);
   await refuseRepeatedEvent(tx, storable);
 
   const prior = await tx.auditEvent.findFirst({
@@ -429,7 +431,19 @@ export async function commitWithEnvelopeEvents<T>(
     /** Store a prepared event; false (nothing stored) when the chain moved on. */
     recordPrepared: (event: PreparedEnvelopeEvent) => Promise<boolean>,
   ) => Promise<T>,
-  options: { collect?: AppendedEnvelopeEvent[]; timeoutMs?: number; ownSealFence?: string } = {},
+  options: {
+    collect?: AppendedEnvelopeEvent[];
+    timeoutMs?: number;
+    ownSealFence?: string;
+    /**
+     * For a caller holding something that must not wait long (a read slot):
+     * `record` waits for the chain lock at most `PROMPT_CHAIN_LOCK_TIMEOUT_MS`,
+     * once, and a seal fence refuses at once instead of being waited out.
+     * Either throws (`EnvelopeChainBusyError`, `EnvelopeSealFencedError`),
+     * and nothing is committed.
+     */
+    promptly?: boolean;
+  } = {},
 ): Promise<T> {
   const signer = await resolveEnvelopeSigner(envelopeId);
   const fenceDeadline = Date.now() + SEAL_FENCE_WAIT_MS;
@@ -449,7 +463,9 @@ export async function commitWithEnvelopeEvents<T>(
             tx,
             async (args) => {
               try {
-                const stored = await appendEnvelopeEvent(tx, signer, args, options.ownSealFence);
+                const stored = await appendEnvelopeEvent(
+                  tx, signer, args, options.ownSealFence, options.promptly ? PROMPT_CHAIN_LOCK_TIMEOUT_MS : undefined,
+                );
                 if (stored) appended.push(stored);
                 return !!stored;
               } catch (err) {
@@ -482,6 +498,7 @@ export async function commitWithEnvelopeEvents<T>(
       // append can on the chain's: the same refusal, retried the same way,
       // and never a raw database error.
       const err = !(caught instanceof EnvelopeChainBusyError) && isLockTimeout(caught) ? new EnvelopeChainBusyError(envelopeId) : caught;
+      if (options.promptly) throw err;
       if (err instanceof EnvelopeSealFencedError && Date.now() < fenceDeadline) {
         await sealFenceLifted(err.envelopeId, fenceDeadline);
         continue;
@@ -538,6 +555,12 @@ function storableEventArgs(args: RecordEnvelopeEventArgs): RecordEnvelopeEventAr
  * `EnvelopeChainBusyError` rather than pinning its connection.
  */
 export const CHAIN_LOCK_TIMEOUT_MS = 5_000;
+/**
+ * The chain lock's wait for a commit made `promptly`: by a caller that holds
+ * a read slot meanwhile (a thinned repeat download asking the chain again,
+ * documents/serve.ts), which answers busy rather than keep the slot waiting.
+ */
+export const PROMPT_CHAIN_LOCK_TIMEOUT_MS = 1_000;
 /** Reruns of a transaction whose chain lock wait timed out, before giving up. */
 const CHAIN_BUSY_RETRIES = 2;
 
@@ -576,14 +599,18 @@ export class EnvelopeSealFencedError extends Error {
  * Callers that also write the envelope row must lock the row first, as the
  * signing and completion commits do, so lock order stays row → chain.
  *
- * The wait is bounded by `CHAIN_LOCK_TIMEOUT_MS` (`lock_timeout`, for the rest
- * of the transaction: one holding the chain must not wait long on anything
- * else either); past it this throws `EnvelopeChainBusyError` and the
+ * The wait is bounded by `timeoutMs`, `CHAIN_LOCK_TIMEOUT_MS` unless the
+ * caller asks for less (`lock_timeout`, for the rest of the transaction: one
+ * holding the chain must not wait long on anything else either); past it this throws `EnvelopeChainBusyError` and the
  * transaction is aborted.
  */
-export async function lockEnvelopeChain(tx: Prisma.TransactionClient, envelopeId: string): Promise<void> {
+export async function lockEnvelopeChain(
+  tx: Prisma.TransactionClient,
+  envelopeId: string,
+  timeoutMs: number = CHAIN_LOCK_TIMEOUT_MS,
+): Promise<void> {
   const lockKey = await advisoryLockKey(envelopeId);
-  await tx.$executeRaw`SELECT set_config('lock_timeout', ${`${CHAIN_LOCK_TIMEOUT_MS}ms`}, true)`;
+  await tx.$executeRaw`SELECT set_config('lock_timeout', ${`${timeoutMs}ms`}, true)`;
   try {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(${lockKey}::bigint)`;
   } catch (err) {
@@ -612,10 +639,11 @@ async function lockChainForAppend(
   tx: Prisma.TransactionClient,
   envelopeId: string,
   ownSealFence: string | undefined,
+  lockTimeoutMs: number | undefined,
 ): Promise<void> {
   const held = appendLocked.get(tx);
   if (held?.has(envelopeId)) return;
-  await lockEnvelopeChain(tx, envelopeId);
+  await lockEnvelopeChain(tx, envelopeId, lockTimeoutMs);
   // A statement after the lock: it sees every fence committed before the lock
   // was granted.
   if (await sealFenceUp(tx, envelopeId, ownSealFence)) throw new EnvelopeSealFencedError(envelopeId);

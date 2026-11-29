@@ -62,6 +62,11 @@ export interface StoredPdfBody {
   arm(): void;
   /** Drop the body unsent: close the file and give the slot back. Idempotent. */
   discard(): void;
+  /**
+   * Its read slot has been given back (out of time, the request aborted, or
+   * discarded): the body ends with it, so it can no longer be served.
+   */
+  readonly released: boolean;
 }
 
 /** sha256 of exactly `size` bytes of the file, or null when it is shorter or longer than that. */
@@ -187,5 +192,13 @@ export async function openStoredPdf(
     armed = true;
     watch(STORED_PDF_FIRST_READ_MS);
   };
-  return { size, stream, arm, discard: () => end(new Error('The document was not sent')) };
+  return {
+    size,
+    stream,
+    arm,
+    discard: () => end(new Error('The document was not sent')),
+    get released() {
+      return slot.released;
+    },
+  };
 }

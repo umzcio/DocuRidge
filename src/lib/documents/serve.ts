@@ -23,6 +23,8 @@ import { checkRateLimit } from '../ratelimit';
 import { stat } from 'node:fs/promises';
 import { chainRefusalMessage } from '../audit/chain-budget';
 import {
+  EnvelopeChainBusyError,
+  EnvelopeSealFencedError,
   commitWithEnvelopeEvents,
   lockEnvelopeChain,
   publishEnvelopeEvents,
@@ -475,32 +477,67 @@ export async function recordDownloadNotServed(recorded: RecordedDownload, refusa
  * marked relied on, so none of them is corrected later; or the chain now
  * records it in its own right, the record it stood on having been corrected
  * meanwhile. Otherwise the refusal to answer with: the chain cannot record
- * it (as a first download that cannot be recorded is refused).
+ * it (as a first download that cannot be recorded is refused), or it cannot
+ * be confirmed promptly.
+ *
+ * The repeat holds a read slot (its `body`) all the while, so the chain is
+ * asked `promptly`: a seal fence up, or the chain's lock held past its short
+ * wait, refuses it busy (503) at once rather than keep the slot waiting
+ * toward its hard limit (read-gate.ts `DOCUMENT_READ_MAX_MS`). A refused
+ * repeat marks nothing relied on, so the record it stood on is still
+ * corrected if that download is refused too. The same holds when the slot
+ * is given back meanwhile (out of time, the request aborted): the body has
+ * ended and cannot be served, so it relies on no record.
  */
-async function confirmThinned(recorded: RecordedDownload): Promise<DocumentRefusal | null> {
+async function confirmThinned(recorded: RecordedDownload, body: StoredPdfBody): Promise<DocumentRefusal | null> {
   const { watch, download } = recorded;
   if (recorded.appended || !watch) return null;
   const of = watches.get(watch.identity);
   const othersRecorded = !!of && [...of.inFlight].some((e) => e !== watch.entry && e.recorded);
   if (!othersRecorded && (of?.corrected ?? 0) === watch.correctedBefore) return null;
+  const busy: DocumentRefusal = { ok: false, status: 503, retryAfterSeconds: CANONICAL_RETRY_AFTER_SECONDS };
+  if (body.released) return busy;
   const appended: AppendedEnvelopeEvent[] = [];
+  const marked: InFlightDownload[] = [];
+  let ended = false;
   try {
     await commitWithEnvelopeEvents(
       download.envelopeId,
       async (_tx, record) => {
         // The append takes the chain's lock and holds it to the commit.
         if (await record({ ...download, type: 'envelope.downloaded' })) return;
-        for (const e of watches.get(watch.identity)?.inFlight ?? []) if (e !== watch.entry && e.recorded) e.relied = true;
+        // Its slot was given back while it waited: it will not be served.
+        if (body.released) {
+          ended = true;
+          return;
+        }
+        for (const e of watches.get(watch.identity)?.inFlight ?? []) {
+          if (e !== watch.entry && e.recorded && !e.relied) {
+            e.relied = true;
+            marked.push(e);
+          }
+        }
       },
-      { collect: appended },
+      { collect: appended, promptly: true },
     );
   } catch (err) {
+    // Not committed: what this repeat marked is not relied on after all.
+    for (const e of marked) e.relied = false;
+    if (err instanceof EnvelopeChainBusyError || err instanceof EnvelopeSealFencedError) {
+      log.warn({ envelopeId: download.envelopeId }, 'a repeat download could not be confirmed promptly: not served');
+      return busy;
+    }
     const refused = downloadNotRecordedStatus(err);
     if (!refused) throw err;
     log.warn({ envelopeId: download.envelopeId }, 'a repeat download whose earlier record was corrected cannot be recorded: not served');
     return { ok: false, status: refused.status };
   }
   await publishEnvelopeEvents(appended);
+  // Given back after the commit: the body has ended all the same. (A record
+  // marked relied on under the lock stays so: the chain then never says of
+  // that download that it was not served, as for a refusal of the caller's
+  // own load.)
+  if (ended || body.released) return busy;
   return null;
 }
 
@@ -530,7 +567,7 @@ export async function serveRecorded<T extends { ok: true; body: StoredPdfBody } 
     }
     let refused: DocumentRefusal | null;
     try {
-      refused = await confirmThinned(recorded);
+      refused = await confirmThinned(recorded, served.body);
     } catch (err) {
       served.body.discard();
       throw err;
