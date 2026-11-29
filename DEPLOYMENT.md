@@ -657,15 +657,6 @@ existing instance moves to this release. Check each before the deploy.
   together"; before, the seal's 112 MP limit accepted it. Scaling the stamp
   images down fixes it. The check runs when the builder saves, so an envelope
   saved before is not affected until it is saved again.
-- [ ] Conditions and formulas may chain through at most 100 references (a
-  field reading a field that reads another, and so on; `MAX_RULE_CHAIN_LINKS`
-  in `src/lib/fields/rules.ts`). A longer chain is refused at Save and at
-  send (clones, templates, bulk sends and the API too) with "Some conditions
-  or formulas rest on a chain of more than 100 references". An envelope
-  already sent with a longer chain is signed and sealed as before.
-- [ ] The signing page may be loaded 30 times a minute per recipient
-  (`signing_page` in `src/lib/ratelimit.ts`); past that it says the link has
-  been opened too many times and to try again in a minute.
 
 **Changes envelopes already in flight**
 
@@ -864,3 +855,73 @@ guarantee and its limits. What an operator notices:
   missing one as `not_reproducible`.
 - **Upgrading PDFium** is a deliberate commit that bumps the canonical
   version (`vendor/pdfium/README.md`).
+
+## 9. Release notes (2026-11-29)
+
+What users and operators will notice when an instance moves to this release
+from the one of 2026-11-22 (§6.6 lists that release's own hazards, which
+still apply to an instance older than it). Nothing here stops the container
+at start, needs a new setting, or needs nginx changed; there is no database
+migration.
+
+**Limits users will notice**
+
+- [ ] Conditions and formulas may chain through at most 100 references (a
+  field reading a field that reads another, and so on; `MAX_RULE_CHAIN_LINKS`
+  in `src/lib/fields/rules.ts`; a routing condition is not counted as a link).
+  A longer chain is refused at Save and at send (clones, templates, bulk
+  sends and the API too) with "Some conditions or formulas rest on a chain of
+  more than 100 references". An envelope already sent with a longer chain is
+  signed and sealed as before.
+- [ ] The signing page may be loaded 30 times a minute per recipient
+  (`signing_page` in `src/lib/ratelimit.ts`); past that it says the link has
+  been opened too many times and to try again in a minute.
+- [ ] **Busy answers from password hashing.** Sign-in, registration, email
+  verification, password reset and setup share `ARGON2_CONCURRENCY` hashing
+  slots; at most 32 requests now wait for one (16 per form), none longer than
+  5 s, and from 2 slots up one is kept for sign-in. A request that gets no
+  slot is answered "DocuRidge is busy. Try again in a moment." It is never
+  answered as a wrong password and costs the account no lockout attempt.
+  Under ordinary load nobody sees it; a burst of one form (for example a
+  reset link posted over and over) now meets it instead of delaying every
+  sign-in.
+- [ ] **Reset links are claimed once.** Completing a password reset is limited
+  per client (`password_reset_complete`, at `RL_LOGIN_PER_MIN`; past it "Too
+  many reset attempts. Try again later.") and claims the link before the new
+  password is hashed: of several submissions of one link at once, the first
+  sets the password and the rest are told "This reset link is invalid or has
+  expired." A claim whose hash is refused as busy, or whose write fails, is
+  given back, so the link still works for a retry.
+
+**Changes what the sealed file shows**
+
+- [ ] **An optional INITIALS (or SIGNATURE) box left empty now seals empty.**
+  A field draws only the mark its signer adopted for that kind. Before, a
+  signer who adopted a signature and left an optional INITIALS box empty had
+  their signature drawn into it in the sealed PDF, though their signing page
+  showed it empty (and the reverse for initials only). Signings recorded
+  before the two marks were captured apart (whose `recipient.signed` event
+  records neither `hasDrawnInitials` nor `hasTypedInitials`, which every
+  signing has recorded since May 2026) keep the old fallback, so their
+  re-seals draw as before. Files already sealed are unchanged.
+
+**Refusals operators may see**
+
+- [ ] The seal now also holds an envelope's routing mode, each recipient's
+  signing order and each field's default to what the audit chain recorded
+  (SECURITY.md, "The chain commits to what was signed"). Rows changed with no
+  event, for example edited in the database, refuse the seal and the next
+  correction or reassignment (`envelope.seal_failed`, `reason: 'binding'`;
+  "what this envelope stores is not what its audit trail recorded"), exactly
+  as a changed value always has. The application itself never changes them
+  after send, so envelopes left alone seal as before. On an envelope sent
+  before this release only the routing mode is held (its send recorded it);
+  its signing order and defaults are held once a change of recipients
+  records them.
+- [ ] A repeat download (the same user and file again within the chain's
+  window) that overlaps another download of the same file, or follows one
+  the server could not serve, is checked with the audit chain again before
+  it is sent: it is recorded in its own right, refused 409 where a first
+  download would be, or, when the chain cannot answer at once (an envelope
+  being sealed, or its audit chain busy for more than a second), answered
+  503 with `Retry-After` and nothing sent. Retrying succeeds.
