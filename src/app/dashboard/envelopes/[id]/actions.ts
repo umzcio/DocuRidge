@@ -863,7 +863,10 @@ export async function correctEnvelopeAction(
           },
         }, checked, {
           kind: 'add',
-          recipient: { id: created.id, recipientRole: created.recipientRole, name: created.name, email: created.email },
+          recipient: {
+            id: created.id, recipientRole: created.recipientRole, name: created.name, email: created.email,
+            signingOrder: created.signingOrder,
+          },
         }));
         return created;
       });

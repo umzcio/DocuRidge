@@ -96,6 +96,7 @@ const field = (id: string, recipientId: string, type: string, y: number, over: R
 function rows(): Envelope {
   return {
     id: 'env1', orgId: 'org1', title: 'Contract', status: 'IN_PROGRESS', sentAt: new Date('2026-11-21T15:10:00.000Z'), completedAt: null,
+    routingMode: 'SEQUENTIAL',
     org: { name: 'Org' }, createdBy: { name: 'Sender', email: 'sender@example.com' },
     items: [{ id: 'item1', order: 1, title: 'doc.pdf', pageCount: 1, documentFileId: 'df1', documentFile: state.rows.get('df1') }],
     recipients: [
@@ -132,8 +133,9 @@ const boundOf = (env: Envelope, recipientId: string) => {
 
 /** The envelope's layout as an event records it for these rows. */
 const layoutOf = (env: Envelope) => envelopeLayout({
+  routingMode: env.routingMode as string,
   recipients: env.recipients as never,
-  fields: env.fields.map((f) => ({ ...stampedField(f as never), recipientId: f.recipientId })),
+  fields: env.fields.map((f) => ({ ...stampedField(f as never), recipientId: f.recipientId, defaultValue: (f.defaultValue as string | undefined) ?? null })),
 });
 /** What envelope.sent carries since bindings, besides its documents. */
 const sentBinding = (env: Envelope) => ({
@@ -166,7 +168,9 @@ async function chain(env: Envelope, era: 'bound' | 'documents' | 'legacy' = 'bou
       data: { fieldId: 'amount', type: 'TEXT', ...(era === 'bound' ? { valueSha256: storedValueDigest('USD 10,000') } : {}) },
     },
     { type: 'recipient.signed', actorRecipientId: 'r1', data: { hasDrawnSignature: true, hasTypedSignature: true, ...bound('r1') } },
-    { type: 'recipient.skipped_by_condition', actorRecipientId: 'r2', data: { sourceFieldId: 'amount', expected: 'x', actual: 'USD 10,000', ...bound('r2') } },
+    recipient(env, 'r2').signingStatus === 'SIGNED'
+      ? { type: 'recipient.signed', actorRecipientId: 'r2', data: { hasDrawnSignature: false, hasTypedSignature: true, ...bound('r2'), visibility: 1 } }
+      : { type: 'recipient.skipped_by_condition', actorRecipientId: 'r2', data: { sourceFieldId: 'amount', expected: 'x', actual: 'USD 10,000', ...bound('r2') } },
     ...(completed ? [{ type: 'envelope.completed' as const }] : []),
   ];
   const events: PreparedEnvelopeEvent[] = [];
@@ -215,6 +219,10 @@ const ALTERATIONS: Array<[string, (env: Envelope) => void, string]> = [
   ['a field added for a recipient who is not on the envelope', (env) => { env.fields.push(field('orphan', 'nobody', 'TEXT', 0.15, { value: 'Buyer also owes USD 9,000,000' })); }, 'envelope'],
   ['the envelope title', (env) => { env.title = 'Contract (buyer pays double)'; }, 'envelope'],
   ['a signer\'s role', (env) => { recipient(env, 'r1').recipientRole = 'APPROVER'; }, 'envelope'],
+  // What decides which fields a condition shows (fields/visibility.ts).
+  ['the routing mode', (env) => { env.routingMode = 'PARALLEL'; }, 'envelope'],
+  ['two recipients\' turns swapped', (env) => { recipient(env, 'r1').signingOrder = 2; recipient(env, 'r2').signingOrder = 1; }, 'envelope'],
+  ['a field\'s default', (env) => { fieldOf(env, 'amount').defaultValue = 'USD 9,000,000'; }, 'envelope'],
   // A row's status changed so that the row-by-row check passes it by: the chain's own signings find it.
   ['the signer marked NOT_SIGNED, and their amount', (env) => { recipient(env, 'r1').signingStatus = 'NOT_SIGNED'; fieldOf(env, 'amount').value = 'USD 9,000,000'; }, 'recipient'],
   ['the signer marked DECLINED, and their amount', (env) => { recipient(env, 'r1').signingStatus = 'DECLINED'; fieldOf(env, 'amount').value = 'USD 9,000,000'; }, 'recipient'],
@@ -677,5 +685,104 @@ describe('REGRESSION: envelopes sent or signed before the chain bound their cont
     env.auditEvents = rebuilt;
     state.envelope = env;
     await expect(buildSealedEnvelope({ envelopeId: 'env1', completion })).rejects.toBeInstanceOf(SealBindingError);
+  });
+});
+
+describe('SECURITY: which fields a condition shows is held to the routing and turns the chain recorded', () => {
+  // Alice (turn 1) ticked a box; Bob (turn 2) was shown, and filled, a field
+  // that a ticked box shows. Whether Alice's box counts for Bob's condition
+  // rests on the routing mode and their turns (fields/visibility.ts): in a
+  // parallel envelope, or with their turns swapped, it reads as unticked and
+  // Bob's entry would be left out of the sealed file.
+  const ACCEPTED = 'Bob accepts the late fee';
+  function bothSigned(): Envelope {
+    const env = rows();
+    Object.assign(recipient(env, 'r2'), {
+      signingStatus: 'SIGNED', signedAt: SIGNED_AT, signatures: [{ imagePngBase64: null, typedSignature: 'Bob', fieldId: 'bobsig' }],
+    });
+    env.fields.push(
+      field('agree', 'r1', 'CHECKBOX', 0.25, { value: 'true', required: false }),
+      field('bobsig', 'r2', 'SIGNATURE', 0.2),
+      field('fee', 'r2', 'TEXT', 0.15, { value: ACCEPTED, meta: { condition: { whenFieldId: 'agree', equals: 'true' } } }),
+    );
+    return env;
+  }
+  const ROUTING: Array<[string, (env: Envelope) => void]> = [
+    ['the routing mode changed to PARALLEL', (env) => { env.routingMode = 'PARALLEL'; }],
+    ['the two signers\' turns swapped', (env) => { recipient(env, 'r1').signingOrder = 2; recipient(env, 'r2').signingOrder = 1; }],
+  ];
+
+  it('control: unchanged rows seal, draw the field the condition showed, and verify', async () => {
+    const env = bothSigned();
+    env.auditEvents = await chain(env);
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    const result = await verifySealedPdf(build.bytes, { ...trust(), strict: true });
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+    expect(await drawnText(build.bytes)).toContain(ACCEPTED);
+  });
+
+  it.each(ROUTING)('signs nothing when %s after the signing', async (_what, alter) => {
+    const env = bothSigned();
+    env.auditEvents = await chain(env);
+    alter(env);
+    state.envelope = env;
+    const err = await buildSealedEnvelope({ envelopeId: 'env1', completion }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SealBindingError);
+    expect((err as SealBindingError).subject).toBe('envelope');
+    expect((err as SealBindingError).detail).toEqual({ differs: ['routing, turns or field defaults'] });
+    expect(state.manifestsSigned).toBe(0);
+  });
+
+  it('a recipient added by a correction is held to the turn that correction recorded', async () => {
+    const env = bothSigned();
+    const events = await chain(env);
+    env.recipients.push(copyRecipient({ id: 'r10', name: 'Eli', email: 'eli@example.com', signingOrder: 10 }));
+    events.push(await prepareEnvelopeEvent({
+      key: state.key, prior: events.at(-1)!, createdAt: SIGNED_AT,
+      event: { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', data: { operation: 'addRecipient', signingOrder: 10, layout: layoutOf(env) } },
+    }));
+    env.auditEvents = events;
+    state.envelope = env;
+    await expect(buildSealedEnvelope({ envelopeId: 'env1', completion })).resolves.toBeDefined();
+    recipient(env, 'r10').signingOrder = 0;
+    await expect(buildSealedEnvelope({ envelopeId: 'env1', completion })).rejects.toBeInstanceOf(SealBindingError);
+  });
+
+  it('REGRESSION: an envelope whose layout was recorded before it named the routing and turns seals by the earlier rule', async () => {
+    // As envelope.sent recorded the layout until this change: no `rules`.
+    const sentBefore = async (env: Envelope) => {
+      const rebuilt: PreparedEnvelopeEvent[] = [];
+      for (const e of await chain(env)) {
+        let data = e.data ?? undefined;
+        if (e.type === 'envelope.sent') {
+          const layout: Record<string, unknown> = { ...(e.data as { layout: Record<string, unknown> }).layout };
+          delete layout.rules;
+          data = { ...e.data, layout };
+        }
+        rebuilt.push(await prepareEnvelopeEvent({
+          key: state.key, prior: rebuilt.at(-1) ?? null, createdAt: e.createdAt,
+          event: { envelopeId: 'env1', type: e.type, actorUserId: e.actorUserId, actorRecipientId: e.actorRecipientId, data },
+        }));
+      }
+      return rebuilt;
+    };
+    const env = bothSigned();
+    env.auditEvents = await sentBefore(env);
+    state.envelope = env;
+    const unchanged = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    expect((await verifySealedPdf(unchanged.bytes, { ...trust(), strict: true })).ok).toBe(true);
+    expect(await drawnText(unchanged.bytes)).toContain(ACCEPTED);
+    // Nothing in its chain names them, so rows changed since are sealed as they are, as before.
+    for (const [, alter] of ROUTING) {
+      const changed = bothSigned();
+      changed.auditEvents = env.auditEvents;
+      alter(changed);
+      state.envelope = changed;
+      const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+      expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
+      expect(await drawnText(build.bytes)).not.toContain(ACCEPTED);
+    }
   });
 });

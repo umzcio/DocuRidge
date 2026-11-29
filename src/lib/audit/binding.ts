@@ -22,9 +22,10 @@ import { canonicalJson } from './canonical';
  *    since 2026-10-24) and `binding`, which says that every signing and skip
  *    of this envelope carries `bound`. With `binding` it also carries what
  *    no signer's binding covers: `layout` (who the recipients are, where
- *    every field sits, and what the fields of recipients who never sign
- *    hold), `title`, and the sender and organisation names as the audit
- *    page prints them.
+ *    every field sits, what the fields of recipients who never sign hold,
+ *    and, since 2026-11-29, the routing, turns and field defaults that
+ *    decide which fields are shown), `title`, and the sender and
+ *    organisation names as the audit page prints them.
  *  - `envelope.corrected` (a recipient added, replaced or removed) and
  *    `recipient.reassigned`: `layout` again, as it is after the change, so
  *    the latest one in the chain is the one the rows must match. Before the
@@ -188,22 +189,28 @@ export function readSigningBinding(data: unknown): SigningBinding | 'unreadable'
 export const ACTIONABLE_ROLES: readonly string[] = ['SIGNER', 'APPROVER', 'WITNESS', 'IN_PERSON_SIGNER'];
 
 /**
- * What the seal draws that no signing commits to, as three digests:
+ * What the seal draws that no signing commits to, as digests:
  *  - `roster`: every recipient's id, role, name and email;
  *  - `fields`: every field's id, recipient, document, page, place, type,
  *    `meta` and required flag (nothing of a field changes after send but
  *    its value and its attachment);
  *  - `standing`: the value and attachment of every field that belongs to no
  *    signing recipient (a copy recipient's, or one whose recipient is not on
- *    the envelope at all), and any signature row such a recipient has.
+ *    the envelope at all), and any signature row such a recipient has;
+ *  - `rules` (recorded since 2026-11-29): the rest of what decides which
+ *    fields the seal draws (fields/visibility.ts): the envelope's routing
+ *    mode, every recipient's signing order, and every field's default (which
+ *    a signer under the earlier field rule had their conditions read from).
+ *    A layout recorded before it has none, and its rows are not held to one.
  * Recorded at send, and again by every event that changes who the
- * recipients are; a signing changes none of the three.
+ * recipients are; a signing changes none of them.
  */
 export interface EnvelopeLayout {
   v: typeof ENVELOPE_BINDING_VERSION;
   roster: string;
   fields: string;
   standing: string;
+  rules?: string;
 }
 
 /** The roster digest, from rows or from a manifest's `recipients`. */
@@ -215,8 +222,12 @@ export function rosterDigest(recipients: Iterable<{ id: string; role: string; na
 }
 
 export function envelopeLayout(args: {
-  recipients: ReadonlyArray<{ id: string; recipientRole: string; name: string; email: string; signatures?: ReadonlyArray<StampedSignature> }>;
-  fields: ReadonlyArray<StampedField & { recipientId: string }>;
+  routingMode: string;
+  recipients: ReadonlyArray<{
+    id: string; recipientRole: string; name: string; email: string; signingOrder: number;
+    signatures?: ReadonlyArray<StampedSignature>;
+  }>;
+  fields: ReadonlyArray<StampedField & { recipientId: string; defaultValue: string | null }>;
 }): EnvelopeLayout {
   const signing = new Set(args.recipients.filter((r) => ACTIONABLE_ROLES.includes(r.recipientRole)).map((r) => r.id));
   const byId = <T extends { id: string }>(a: T, b: T) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -241,7 +252,26 @@ export function envelopeLayout(args: {
         })))
         .sort(),
     })),
+    rules: sha256Text(canonicalJson({
+      routingMode: args.routingMode,
+      turns: [...args.recipients].sort(byId).map((r) => ({ id: r.id, signingOrder: r.signingOrder })),
+      defaults: fields.map((f) => ({ id: f.id, defaultValue: storedValueDigest(f.defaultValue) })),
+    })),
   };
+}
+
+/**
+ * Which parts of the rows' layout `a` differ from `b`, in fixed words for
+ * the log. `rules` is compared only where `b` has it: a layout recorded
+ * before `rules` existed holds the rows to the other three alone.
+ */
+export function layoutDifferences(a: EnvelopeLayout, b: EnvelopeLayout): string[] {
+  return [
+    ...(a.roster !== b.roster ? ['recipients'] : []),
+    ...(a.fields !== b.fields ? ['field placement'] : []),
+    ...(a.standing !== b.standing ? ['fields of a recipient who does not sign'] : []),
+    ...(b.rules !== undefined && a.rules !== b.rules ? ['routing, turns or field defaults'] : []),
+  ];
 }
 
 /** The `layout` an event's data carries: null for none, `'unreadable'` for one that is not a version-1 layout in full. */
@@ -255,7 +285,13 @@ export function readEnvelopeLayout(data: unknown): EnvelopeLayout | 'unreadable'
   for (const key of ['roster', 'fields', 'standing'] as const) {
     if (typeof l[key] !== 'string' || !SHA256_HEX.test(l[key] as string)) return 'unreadable';
   }
-  return { v: ENVELOPE_BINDING_VERSION, roster: l.roster as string, fields: l.fields as string, standing: l.standing as string };
+  // `rules` is absent from a layout recorded before it existed; one that is
+  // there must be whole, never read as absent.
+  if (l.rules !== undefined && (typeof l.rules !== 'string' || !SHA256_HEX.test(l.rules))) return 'unreadable';
+  return {
+    v: ENVELOPE_BINDING_VERSION, roster: l.roster as string, fields: l.fields as string, standing: l.standing as string,
+    ...(typeof l.rules === 'string' ? { rules: l.rules } : {}),
+  };
 }
 
 /** The digest of an envelope's title, as `envelope.sent` carries it. */
