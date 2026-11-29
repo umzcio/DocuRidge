@@ -4,12 +4,12 @@ import { redirect } from 'next/navigation';
 import { headers } from 'next/headers';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
-import { verifyDummyPassword, verifyPassword } from '@/lib/auth/argon';
+import { ARGON2_BUSY_MESSAGE, Argon2BusyError, withArgon2Turn } from '@/lib/auth/argon';
 import {
   createSession,
   captureClientContext,
 } from '@/lib/auth/session';
-import { reserveLoginAttempt, clearFailedAttempts } from '@/lib/auth/lockout';
+import { reserveLoginAttempt, clearFailedAttempts, type LoginAttemptReservation } from '@/lib/auth/lockout';
 import { recordUserSecurityEvent } from '@/lib/audit/user-security';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { childLogger } from '@/lib/logger';
@@ -67,9 +67,33 @@ export async function loginAction(
     include: { memberships: true },
   });
 
+  // The verify's turn first, and the lockout attempt only inside it: a turn
+  // refused because the server is busy says nothing about the password and
+  // must cost the account nothing (argon.ts). Every outcome takes the same
+  // turn, so a busy answer is no oracle either.
+  type Checked = { ok: true } | { ok: false; locked?: true; reservation?: Extract<LoginAttemptReservation, { allowed: true }> };
+  let checked: Checked;
+  try {
+    checked = await withArgon2Turn({ entry: 'login', client: clientLimitKey(ipAddress) }, async (turn): Promise<Checked> => {
+      if (!user || user.deletedAt || !user.passwordHash) {
+        await turn.verifyDummy(password);
+        return { ok: false };
+      }
+      const reservation = await reserveLoginAttempt(user.id);
+      if (!reservation.allowed) {
+        await turn.verifyDummy(password);
+        return { ok: false, locked: true };
+      }
+      return (await turn.verify(user.passwordHash, password)) ? { ok: true } : { ok: false, reservation };
+    });
+  } catch (err) {
+    if (!(err instanceof Argon2BusyError)) throw err;
+    log.warn({ ipAddress }, 'login refused — password checks busy');
+    return { ok: false, error: ARGON2_BUSY_MESSAGE };
+  }
+
   if (!user || user.deletedAt) {
     log.info({ email, ipAddress }, 'login attempted with unknown email');
-    await verifyDummyPassword(password);
     return { ok: false, error: GENERIC_FAIL };
   }
 
@@ -77,12 +101,10 @@ export async function loginAction(
     // No password set yet — bootstrap admin pre-setup, or a never-completed
     // password reset.
     log.info({ userId: user.id }, 'login blocked — no password set');
-    await verifyDummyPassword(password);
     return { ok: false, error: GENERIC_FAIL };
   }
 
-  const reservation = await reserveLoginAttempt(user.id);
-  if (!reservation.allowed) {
+  if (!checked.ok && checked.locked) {
     log.warn({ userId: user.id }, 'login blocked — account locked');
     await recordUserSecurityEvent({
       userId: user.id,
@@ -91,12 +113,10 @@ export async function loginAction(
       userAgent,
       data: { reason: 'locked' },
     });
-    await verifyDummyPassword(password);
     return { ok: false, error: GENERIC_FAIL };
   }
 
-  const ok = await verifyPassword(user.passwordHash, password);
-  if (!ok) {
+  if (!checked.ok) {
     await recordUserSecurityEvent({
       userId: user.id,
       type: 'login_failed',
@@ -104,7 +124,8 @@ export async function loginAction(
       userAgent,
       data: { reason: 'bad_password' },
     });
-    if (reservation.lockedUntil) {
+    const reservation = checked.reservation;
+    if (reservation?.lockedUntil) {
       await recordUserSecurityEvent({
         userId: user.id,
         type: 'lockout_triggered',

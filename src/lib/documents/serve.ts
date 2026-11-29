@@ -24,8 +24,8 @@ import { stat } from 'node:fs/promises';
 import { chainRefusalMessage } from '../audit/chain-budget';
 import {
   commitWithEnvelopeEvents,
+  lockEnvelopeChain,
   publishEnvelopeEvents,
-  recordEnvelopeEvent,
   type AppendedEnvelopeEvent,
   type RecordEnvelopeEventArgs,
 } from '../audit/envelope';
@@ -279,26 +279,119 @@ export async function storedPdfRefusal(kind: 'sealed' | 'upload', relativePath: 
   return { ok: false, status: 410 };
 }
 
+/**
+ * The downloads of one user and one artifact in flight in this process,
+ * from the moment each is recorded (or thinned) until its route has served
+ * or refused it, and how many of their records were corrected
+ * (`envelope.download_not_served`) meanwhile. A repeat the chain thinned
+ * stands on an earlier download's record, and that record can still be
+ * corrected after the repeat was let through: the earlier request may yet be
+ * refused (busy, gone) while the repeat waits for its own slot. Served then,
+ * the repeat would leave the chain saying "downloaded, then not served" of a
+ * file the user holds. So before a thinned repeat is served it looks here:
+ * while another download of the same user and artifact is in flight with a
+ * record of its own, or one was corrected since the repeat was recorded, it
+ * asks the chain again under the chain's lock (`confirmThinned`). There is
+ * one process, as the read gate assumes too, so this state is the process's.
+ */
+interface InFlightDownload {
+  /** Its own `envelope.downloaded` was appended, so its refusal may append a correction. */
+  recorded: boolean;
+  /** A thinned repeat was served on the strength of its record: its refusal appends no correction. */
+  relied: boolean;
+}
+
+interface DownloadWatch {
+  inFlight: Set<InFlightDownload>;
+  /** Corrections appended for downloads of this user and artifact while any was in flight. */
+  corrected: number;
+}
+
+// Shared through globalThis: Next can hold several instances of this module, and the chain is the process's.
+const WATCHES = Symbol.for('docuridge.documents.downloadWatches');
+const watches = ((globalThis as Record<symbol, unknown>)[WATCHES] ??= new Map()) as Map<string, DownloadWatch>;
+
+/**
+ * The user and artifact a download is thinned under (chain-budget.ts
+ * `downloadKey`, `notServedKey`): the sealed file, a named artifact, or one
+ * item's variant. Null for a download with no user, which the chain never
+ * thins.
+ */
+function downloadIdentity(download: Omit<RecordEnvelopeEventArgs, 'type'>): string | null {
+  if (!download.actorUserId) return null;
+  const data = download.data ?? {};
+  const artifact =
+    typeof data.artifact === 'string'
+      ? ['artifact', data.artifact]
+      : typeof data.itemId === 'string'
+        ? ['item', data.itemId, typeof data.variant === 'string' ? data.variant : null]
+        : ['artifact', 'sealed'];
+  return JSON.stringify([download.envelopeId, download.actorUserId, ...artifact]);
+}
+
 /** A download as it was recorded, and whether the chain took it (a repeat within its window is left out). */
 export interface RecordedDownload {
   download: Omit<RecordEnvelopeEventArgs, 'type'>;
   appended: boolean;
+  /** Where it is counted in flight (none for a download no key thins), and the corrections counted when it was recorded. */
+  watch?: { identity: string; entry: InFlightDownload; correctedBefore: number };
+}
+
+function watchOf(identity: string): DownloadWatch {
+  let watch = watches.get(identity);
+  if (!watch) {
+    watch = { inFlight: new Set(), corrected: 0 };
+    watches.set(identity, watch);
+  }
+  return watch;
+}
+
+/** Count a download out of flight; forget its user and artifact once nothing of theirs is. Idempotent. */
+function leaveWatch(watch: NonNullable<RecordedDownload['watch']>): void {
+  const of = watches.get(watch.identity);
+  if (!of) return;
+  of.inFlight.delete(watch.entry);
+  if (of.inFlight.size === 0) watches.delete(watch.identity);
+}
+
+/** Downloads in flight, by user and artifact (tests and diagnostics). */
+export function downloadsInFlight(): number {
+  let n = 0;
+  for (const watch of watches.values()) n += watch.inFlight.size;
+  return n;
 }
 
 /**
  * Record `envelope.downloaded` before the file is served (so that nothing is
  * served unrecorded), and say whether this request's event was appended.
  * Throws what the chain throws when it cannot record a first download.
+ * Pass what it returns to `serveRecorded`, which counts the download out of
+ * flight once it is served or refused.
  */
 export async function recordDownload(download: Omit<RecordEnvelopeEventArgs, 'type'>): Promise<RecordedDownload> {
+  const identity = downloadIdentity(download);
+  // In flight before the append commits: a repeat thinned against this
+  // record can only be admitted after that, and then finds it here.
+  let watch: RecordedDownload['watch'];
+  if (identity) {
+    const of = watchOf(identity);
+    watch = { identity, entry: { recorded: false, relied: false }, correctedBefore: of.corrected };
+    of.inFlight.add(watch.entry);
+  }
   const appended: AppendedEnvelopeEvent[] = [];
-  await commitWithEnvelopeEvents(
-    download.envelopeId,
-    (_tx, record) => record({ ...download, type: 'envelope.downloaded' }),
-    { collect: appended },
-  );
+  try {
+    await commitWithEnvelopeEvents(
+      download.envelopeId,
+      (_tx, record) => record({ ...download, type: 'envelope.downloaded' }),
+      { collect: appended },
+    );
+  } catch (err) {
+    if (watch) leaveWatch(watch);
+    throw err;
+  }
+  if (watch) watch.entry.recorded = appended.length > 0;
   await publishEnvelopeEvents(appended);
-  return { download, appended: appended.length > 0 };
+  return { download, appended: appended.length > 0, watch };
 }
 
 /**
@@ -321,6 +414,10 @@ export async function recordDownload(download: Omit<RecordEnvelopeEventArgs, 'ty
  *     share until its wait ran out), for the same reason. The download
  *     stands on record uncorrected: the caller asked for it, and the chain
  *     never says of a file the caller may still be served that it was not;
+ *   - nothing is appended once a thinned repeat of the same user and
+ *     artifact has been served on this record (`confirmThinned`, decided
+ *     under the chain's lock, as this is): the user holds the file, and the
+ *     record says so;
  *   - it carries the download's own artifact (the item and variant, or
  *     `artifact: 'sealed'` for the sealed file, whose download carries no
  *     data), so the chain's policy can thin repeats per user and artifact
@@ -338,11 +435,23 @@ export async function recordDownloadNotServed(recorded: RecordedDownload, refusa
     'a download was not served',
   );
   if (!recorded.appended || ownLoad) return;
+  let corrected = false;
   try {
-    await recordEnvelopeEvent({
-      ...download,
-      type: 'envelope.download_not_served',
-      data: { ...(download.data ?? { artifact: 'sealed' }), reason },
+    await commitWithEnvelopeEvents(download.envelopeId, async (tx, record) => {
+      corrected = false;
+      // The lock before the look: a repeat confirmed under it has either
+      // marked this record relied on already, or will see this correction
+      // and record a download of its own.
+      await lockEnvelopeChain(tx, download.envelopeId);
+      if (recorded.watch?.entry.relied) {
+        log.info({ envelopeId: download.envelopeId }, 'a repeat of this download was served on its record: no correction');
+        return;
+      }
+      corrected = await record({
+        ...download,
+        type: 'envelope.download_not_served',
+        data: { ...(download.data ?? { artifact: 'sealed' }), reason },
+      });
     });
   } catch (err) {
     log.error(
@@ -350,26 +459,90 @@ export async function recordDownloadNotServed(recorded: RecordedDownload, refusa
       'could not record that a download was not served',
     );
   }
+  // Counted while this download is still in flight, so a repeat that looks
+  // finds the one or the other.
+  if (corrected && recorded.watch) {
+    const of = watches.get(recorded.watch.identity);
+    if (of) of.corrected++;
+  }
+}
+
+/**
+ * A thinned repeat about to be served: whether its record still stands.
+ * Null to serve it: nothing could have withdrawn the record it stands on;
+ * or the chain, asked again under its lock, still leaves it out, and every
+ * download of the same user and artifact in flight with a record is then
+ * marked relied on, so none of them is corrected later; or the chain now
+ * records it in its own right, the record it stood on having been corrected
+ * meanwhile. Otherwise the refusal to answer with: the chain cannot record
+ * it (as a first download that cannot be recorded is refused).
+ */
+async function confirmThinned(recorded: RecordedDownload): Promise<DocumentRefusal | null> {
+  const { watch, download } = recorded;
+  if (recorded.appended || !watch) return null;
+  const of = watches.get(watch.identity);
+  const othersRecorded = !!of && [...of.inFlight].some((e) => e !== watch.entry && e.recorded);
+  if (!othersRecorded && (of?.corrected ?? 0) === watch.correctedBefore) return null;
+  const appended: AppendedEnvelopeEvent[] = [];
+  try {
+    await commitWithEnvelopeEvents(
+      download.envelopeId,
+      async (_tx, record) => {
+        // The append takes the chain's lock and holds it to the commit.
+        if (await record({ ...download, type: 'envelope.downloaded' })) return;
+        for (const e of watches.get(watch.identity)?.inFlight ?? []) if (e !== watch.entry && e.recorded) e.relied = true;
+      },
+      { collect: appended },
+    );
+  } catch (err) {
+    const refused = downloadNotRecordedStatus(err);
+    if (!refused) throw err;
+    log.warn({ envelopeId: download.envelopeId }, 'a repeat download whose earlier record was corrected cannot be recorded: not served');
+    return { ok: false, status: refused.status };
+  }
+  await publishEnvelopeEvents(appended);
+  return null;
 }
 
 /**
  * Serve a download that has been recorded: `serve`'s answer, with the
  * chain told (`recordDownloadNotServed`) when the server could not serve it
  * after all, whether by a refusal or by a thrown error (which propagates).
+ * A thinned repeat is served only once `confirmThinned` has found the record
+ * it stands on still standing, or recorded it in its own right; otherwise
+ * its body is dropped unsent.
  */
-export async function serveRecorded<T extends { ok: true } | DocumentRefusal>(
+export async function serveRecorded<T extends { ok: true; body: StoredPdfBody } | DocumentRefusal>(
   recorded: RecordedDownload,
   serve: () => Promise<T>,
 ): Promise<T> {
-  let served: T;
   try {
-    served = await serve();
-  } catch (err) {
-    await recordDownloadNotServed(recorded, 'error');
-    throw err;
+    let served: T;
+    try {
+      served = await serve();
+    } catch (err) {
+      await recordDownloadNotServed(recorded, 'error');
+      throw err;
+    }
+    if (!served.ok) {
+      await recordDownloadNotServed(recorded, served);
+      return served;
+    }
+    let refused: DocumentRefusal | null;
+    try {
+      refused = await confirmThinned(recorded);
+    } catch (err) {
+      served.body.discard();
+      throw err;
+    }
+    if (refused) {
+      served.body.discard();
+      return refused as T;
+    }
+    return served;
+  } finally {
+    if (recorded.watch) leaveWatch(recorded.watch);
   }
-  if (!served.ok) await recordDownloadNotServed(recorded, served);
-  return served;
 }
 
 /** The reason to record for a refusal that came after the download was recorded. */

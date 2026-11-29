@@ -33,15 +33,32 @@ const slowAudit = vi.hoisted(() => ({ run: null as null | (() => Promise<void>) 
 /**
  * The chain, as far as these routes use it. `thin`: leave a repeat out, as the
  * chain's policy does within its window (the same type, user and artifact).
+ * `corrections`: as the policy's `correctedBy` does, record (not thin) a
+ * download once the user's last recorded download of the artifact is
+ * followed by an `envelope.download_not_served` of it. Commits run one at a
+ * time, as the chain's lock has them.
  */
-const chain = vi.hoisted(() => ({ thin: false, seen: new Set<string>() }));
+const chain = vi.hoisted(() => ({ thin: false, corrections: false, seen: new Set<string>(), lock: Promise.resolve() }));
 vi.mock('@/lib/audit/envelope', () => {
-  const record = async (e: { type: string; actorUserId?: string; data?: Record<string, unknown> }) => {
+  type Event = { type: string; actorUserId?: string; data?: Record<string, unknown> };
+  // The sealed file's download carries no data; its correction names it `artifact: 'sealed'`.
+  const artifactOf = (e: Event) => {
+    const { reason: _reason, ...artifact } = e.data ?? {};
+    return JSON.stringify(Object.keys(artifact).length ? artifact : { artifact: 'sealed' });
+  };
+  const withdrawn = (e: Event) => {
+    const events = state.audit as Event[];
+    const same = (o: Event) => o.actorUserId === e.actorUserId && artifactOf(o) === artifactOf(e);
+    const last = events.findLastIndex((o) => o.type === 'envelope.downloaded' && same(o));
+    return last >= 0 && events.slice(last + 1).some((o) => o.type === 'envelope.download_not_served' && same(o));
+  };
+  const record = async (e: Event) => {
     if (slowAudit.run) await slowAudit.run();
     if (state.auditError) throw state.auditError;
     const { reason: _reason, ...artifact } = e.data ?? {};
     const key = `${e.type}|${e.actorUserId}|${JSON.stringify(artifact)}`;
-    if (chain.thin && chain.seen.has(key)) return false;
+    const first = chain.corrections && e.type === 'envelope.downloaded' && withdrawn(e);
+    if (chain.thin && chain.seen.has(key) && !first) return false;
     chain.seen.add(key);
     state.audit.push(e);
     return true;
@@ -49,12 +66,23 @@ vi.mock('@/lib/audit/envelope', () => {
   return {
     commitWithEnvelopeEvents: async (
       envelopeId: string,
-      fn: (tx: null, rec: (e: Parameters<typeof record>[0]) => Promise<void>) => Promise<unknown>,
+      fn: (tx: null, rec: (e: Parameters<typeof record>[0]) => Promise<boolean>) => Promise<unknown>,
       options?: { collect?: unknown[] },
-    ) =>
-      fn(null, async (e) => {
-        if (await record(e)) options?.collect?.push({ type: e.type, envelopeId, orgId: 'orgr' });
-      }),
+    ) => {
+      const held = chain.lock.then(() =>
+        fn(null, async (e) => {
+          const stored = await record(e);
+          if (stored) options?.collect?.push({ type: e.type, envelopeId, orgId: 'orgr' });
+          return stored;
+        }),
+      );
+      chain.lock = held.then(
+        () => undefined,
+        () => undefined,
+      );
+      return held;
+    },
+    lockEnvelopeChain: async () => undefined,
     publishEnvelopeEvents: async () => undefined,
     recordEnvelopeEvent: async (e: Parameters<typeof record>[0]) => void (await record(e)),
   };
@@ -63,6 +91,7 @@ vi.mock('@/lib/logger', () => ({ childLogger: () => ({ info: vi.fn(), warn: vi.f
 
 const { GET, HEAD } = await import('./route');
 const { documentReadsInFlight } = await import('@/lib/documents/read-gate');
+const { downloadsInFlight } = await import('@/lib/documents/serve');
 const { EnvelopeChainFullError } = await import('@/lib/audit/chain-budget');
 
 const sealed = randomBytes(200_000);
@@ -72,6 +101,7 @@ const request = (method = 'GET') => new NextRequest('http://localhost/dashboard/
 
 beforeEach(() => {
   chain.thin = false;
+  chain.corrections = false;
   chain.seen.clear();
   state.env = { id: 'e1', orgId: 'orgr', createdById: 'u1', title: 'Lease 2026', sealed: { documentFile: { storagePath: 'e1.pdf' } } };
   state.audit.length = 0;
@@ -79,7 +109,10 @@ beforeEach(() => {
   state.refuse = '';
   state.auditError = null;
 });
-afterEach(() => expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 }));
+afterEach(() => {
+  expect(documentReadsInFlight()).toEqual({ active: 0, waiting: 0 });
+  expect(downloadsInFlight()).toBe(0);
+});
 afterAll(() => rmSync(sealedDir, { recursive: true, force: true }));
 
 describe('GET /dashboard/envelopes/[id]/sealed', () => {
@@ -194,6 +227,53 @@ describe('GET /dashboard/envelopes/[id]/sealed', () => {
       delete process.env.DOCUMENT_READ_CONCURRENCY;
       delete process.env.DOCUMENT_READ_QUEUE_MS;
     }
+  });
+
+  it('a repeat let through as a repeat is not served unrecorded after the download it stood on is marked not served', async () => {
+    chain.thin = true;
+    chain.corrections = true;
+    process.env.DOCUMENT_READ_CONCURRENCY = '1';
+    process.env.DOCUMENT_READ_QUEUE_MS = '400';
+    const { admitDocumentRead } = await import('@/lib/documents/read-gate');
+    // Another organisation's read holds the only slot, so the refusal below is not the user's own load.
+    const held = await admitDocumentRead('user:other', 'org:other');
+    try {
+      const first = GET(request(), params);
+      await new Promise((r) => setTimeout(r, 150));
+      // The second download starts while the first waits: thinned, as a repeat of the first's record.
+      const second = GET(request(), params);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(state.audit.map((e) => (e as { type: string }).type)).toEqual(['envelope.downloaded']);
+      // The first's wait runs out (the gate busy with others: not ownLoad) and it is marked not served...
+      expect((await first).status).toBe(503);
+      expect(state.audit.map((e) => (e as { type: string }).type)).toEqual(['envelope.downloaded', 'envelope.download_not_served']);
+      // ...before the second has its slot, which it gets now.
+      held.release();
+      const res = await second;
+      expect(res.status).toBe(200);
+      expect(Buffer.from(await res.arrayBuffer()).equals(sealed)).toBe(true);
+      // Delivered, and on a record of its own: the chain does not end "not served".
+      expect(state.audit.map((e) => [(e as { type: string }).type, (e as { data?: unknown }).data])).toEqual([
+        ['envelope.downloaded', undefined],
+        ['envelope.download_not_served', { artifact: 'sealed', reason: 'busy' }],
+        ['envelope.downloaded', undefined],
+      ]);
+    } finally {
+      held.release();
+      delete process.env.DOCUMENT_READ_CONCURRENCY;
+      delete process.env.DOCUMENT_READ_QUEUE_MS;
+    }
+  });
+
+  it('a repeat within the window is still served on the earlier record, recording nothing more', async () => {
+    chain.thin = true;
+    chain.corrections = true;
+    for (let i = 0; i < 3; i++) {
+      const res = await GET(request(), params);
+      expect(res.status).toBe(200);
+      expect((await res.arrayBuffer()).byteLength).toBe(sealed.byteLength);
+    }
+    expect(state.audit.map((e) => (e as { type: string }).type)).toEqual(['envelope.downloaded']);
   });
 
   it('a download the client drops appends nothing but the download', async () => {

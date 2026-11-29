@@ -4,10 +4,10 @@ import { headers } from 'next/headers';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
 import { getEnv } from '@/lib/env';
-import { hashPassword } from '@/lib/auth/argon';
+import { ARGON2_BUSY_MESSAGE, Argon2BusyError, hashPassword } from '@/lib/auth/argon';
 import { recordUserSecurityEvent } from '@/lib/audit/user-security';
 import { childLogger } from '@/lib/logger';
-import { sha256Hex, timingSafeEqual } from '@/lib/util';
+import { clientLimitKey, sha256Hex, timingSafeEqual } from '@/lib/util';
 import { passwordSchema } from '@/lib/auth/passwords';
 import { captureClientContext } from '@/lib/auth/session';
 
@@ -84,7 +84,13 @@ export async function setupAction(
     return { ok: false, error: 'Pending admin user not found.' };
   }
 
-  const passwordHash = await hashPassword(parsed.data.password);
+  let passwordHash: string;
+  try {
+    passwordHash = await hashPassword(parsed.data.password, { entry: 'setup', client: clientLimitKey(ipAddress) });
+  } catch (err) {
+    if (!(err instanceof Argon2BusyError)) throw err;
+    return { ok: false, error: ARGON2_BUSY_MESSAGE };
+  }
   await prisma.$transaction([
     prisma.user.update({
       where: { id: admin.id },

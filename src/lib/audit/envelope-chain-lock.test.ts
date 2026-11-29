@@ -127,7 +127,7 @@ describe('the audit-chain lock wait', () => {
 
   it('reruns a transaction whose lock wait timed out, and commits once', async () => {
     h.lockOutcomes = ['timeout'];
-    const fn = vi.fn(async (_tx: unknown, record: (a: { envelopeId: string; type: 'envelope.downloaded' }) => Promise<void>) => {
+    const fn = vi.fn(async (_tx: unknown, record: (a: { envelopeId: string; type: 'envelope.downloaded' }) => Promise<unknown>) => {
       await record({ envelopeId: 'env1', type: 'envelope.downloaded' });
     });
 

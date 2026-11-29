@@ -3,7 +3,7 @@
 import { headers } from 'next/headers';
 import { after } from 'next/server';
 import { z } from 'zod';
-import { hashPassword } from '@/lib/auth/argon';
+import { ARGON2_BUSY_MESSAGE, Argon2BusyError, hashPassword } from '@/lib/auth/argon';
 import { completeRegistration } from '@/lib/auth/registration';
 import { childLogger } from '@/lib/logger';
 import { captureClientContext } from '@/lib/auth/session';
@@ -51,7 +51,13 @@ export async function registerAction(
 
   // Hash for every request, used or not, so new and existing addresses cost
   // the same before the response goes out.
-  const passwordHash = await hashPassword(password);
+  let passwordHash: string;
+  try {
+    passwordHash = await hashPassword(password, { entry: 'register', client: clientLimitKey(ipAddress) });
+  } catch (err) {
+    if (!(err instanceof Argon2BusyError)) throw err;
+    return { ok: false, error: ARGON2_BUSY_MESSAGE };
+  }
   after(async () => {
     try {
       await completeRegistration({ name, email, passwordHash, orgName, ipAddress, userAgent });

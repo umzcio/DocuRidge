@@ -186,7 +186,8 @@ const Schema = z.object({
   CLIENT_IPV6_PREFIX: z.coerce.number().int().min(32).max(64).default(64),
   /**
    * Password hashes and verifies (Argon2id, 64 MiB each) running at once in
-   * the process; more wait their turn. Read directly by `src/lib/auth/argon.ts`.
+   * the process; more wait their turn, within the bounds `src/lib/auth/argon.ts`
+   * sets (which reads this directly).
    */
   ARGON2_CONCURRENCY: z.coerce.number().int().positive().default(2),
   RL_SIGNING_TOKEN_PER_MIN: z.coerce.number().int().positive().default(30),

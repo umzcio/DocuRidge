@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   completeRegistration: vi.fn(),
   checkRateLimit: vi.fn(),
   ip: { current: '203.0.113.1' },
+  Argon2BusyError: class Argon2BusyError extends Error {},
 }));
 
 vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
@@ -14,7 +15,11 @@ vi.mock('next/server', () => ({
     mocks.deferred.push(task);
   },
 }));
-vi.mock('@/lib/auth/argon', () => ({ hashPassword: mocks.hashPassword }));
+vi.mock('@/lib/auth/argon', () => ({
+  hashPassword: mocks.hashPassword,
+  Argon2BusyError: mocks.Argon2BusyError,
+  ARGON2_BUSY_MESSAGE: 'DocuRidge is busy. Try again in a moment.',
+}));
 vi.mock('@/lib/auth/registration', () => ({ completeRegistration: mocks.completeRegistration }));
 vi.mock('@/lib/auth/session', () => ({
   captureClientContext: () => ({ ipAddress: mocks.ip.current, userAgent: 'vitest' }),
@@ -112,5 +117,17 @@ describe('registerAction per-client limit', () => {
     expect((await registerAction({ ok: false }, form('other@example.com'))).ok).toBe(true);
     mocks.ip.current = '198.51.100.20';
     expect((await registerAction({ ok: false }, form('other2@example.com'))).ok).toBe(true);
+  });
+});
+
+describe('registerAction when password checks are busy', () => {
+  it('answers busy for a new and an existing address alike, and creates nothing', async () => {
+    mocks.hashPassword.mockRejectedValue(new mocks.Argon2BusyError('busy'));
+    const fresh = await registerAction({ ok: false }, form('new@example.com'));
+    const taken = await registerAction({ ok: false }, form('taken@example.com'));
+    expect(fresh).toEqual({ ok: false, error: 'DocuRidge is busy. Try again in a moment.' });
+    expect(taken).toEqual(fresh);
+    expect(mocks.deferred).toHaveLength(0);
+    expect(mocks.hashPassword).toHaveBeenCalledWith('Correct-Horse-Battery-9', { entry: 'register', client: 'ip:203.0.113.1' });
   });
 });

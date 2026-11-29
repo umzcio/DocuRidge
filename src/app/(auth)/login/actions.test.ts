@@ -13,6 +13,10 @@ const mocks = vi.hoisted(() => ({
   checkRateLimit: vi.fn(),
   recordUserSecurityEvent: vi.fn(),
   ip: { current: '203.0.113.1' },
+  /** The Argon2 turn is refused as busy (argon.ts). */
+  busy: { current: false },
+  turns: [] as unknown[],
+  Argon2BusyError: class Argon2BusyError extends Error {},
 }));
 
 vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
@@ -25,8 +29,13 @@ vi.mock('@/lib/prisma', () => ({
   prisma: { user: { findUnique: mocks.findUnique, update: mocks.userUpdate } },
 }));
 vi.mock('@/lib/auth/argon', () => ({
-  verifyPassword: mocks.verifyPassword,
-  verifyDummyPassword: mocks.verifyDummyPassword,
+  ARGON2_BUSY_MESSAGE: 'DocuRidge is busy. Try again in a moment.',
+  Argon2BusyError: mocks.Argon2BusyError,
+  withArgon2Turn: async (caller: unknown, work: (turn: unknown) => Promise<unknown>) => {
+    mocks.turns.push(caller);
+    if (mocks.busy.current) throw new mocks.Argon2BusyError('busy');
+    return work({ verify: mocks.verifyPassword, verifyDummy: mocks.verifyDummyPassword });
+  },
 }));
 vi.mock('@/lib/auth/lockout', () => ({
   reserveLoginAttempt: mocks.reserveLoginAttempt,
@@ -90,6 +99,8 @@ function perKeyBuckets(limits: Record<string, number>) {
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.ip.current = '203.0.113.1';
+  mocks.busy.current = false;
+  mocks.turns.length = 0;
   mocks.findUnique.mockResolvedValue(victim);
   mocks.checkRateLimit.mockResolvedValue({ allowed: true, count: 1, limit: 10, retryAfterSeconds: 60 });
   mocks.verifyPassword.mockImplementation(async (_hash: string, plain: string) => {
@@ -275,5 +286,35 @@ describe('loginAction per-client limit', () => {
     // Another /64 is another client.
     mocks.ip.current = '2001:db8:5:7::1';
     expect((await loginAction({ ok: false }, form('account1@example.com', 'guess-guess-guess'))).error).not.toMatch(/too many/i);
+  });
+});
+
+describe('loginAction when password checks are busy', () => {
+  it('answers busy, not as a wrong password, and spends no lockout attempt and records no failure', async () => {
+    mocks.busy.current = true;
+    const results = [];
+    for (let i = 0; i < MAX_ATTEMPTS * 3; i++) results.push(await loginAction({ ok: false }, form(victim.email, CORRECT)));
+    for (const r of results) expect(r).toEqual({ ok: false, error: 'DocuRidge is busy. Try again in a moment.' });
+    expect(mocks.reserveLoginAttempt).not.toHaveBeenCalled();
+    expect(mocks.verifyPassword).not.toHaveBeenCalled();
+    expect(mocks.recordUserSecurityEvent).not.toHaveBeenCalled();
+    // Once the crowd has gone, the owner signs in at once: nothing was counted against the account.
+    mocks.busy.current = false;
+    await expect(loginAction({ ok: false }, form(victim.email, CORRECT))).rejects.toThrow('REDIRECT:/dashboard');
+    expect(mocks.reserveLoginAttempt).toHaveBeenCalledOnce();
+  });
+
+  it('answers an unknown address the same busy way, so a busy answer says nothing about the account', async () => {
+    mocks.busy.current = true;
+    const known = await loginAction({ ok: false }, form(victim.email, 'wrong-guess-123'));
+    mocks.findUnique.mockResolvedValue(null);
+    const unknown = await loginAction({ ok: false }, form('nobody@example.com', 'wrong-guess-123'));
+    expect(unknown).toEqual(known);
+  });
+
+  it('asks for its turn as the sign-in form, counted under the client address block', async () => {
+    mocks.ip.current = '2001:db8:5:6::1';
+    await loginAction({ ok: false }, form(victim.email, 'wrong-guess-123'));
+    expect(mocks.turns).toEqual([{ entry: 'login', client: 'ip:2001:db8:5:6::/64' }]);
   });
 });

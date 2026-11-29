@@ -12,6 +12,8 @@ export type Action =
   | 'login_account'
   | 'register'
   | 'password_reset'
+  /** Completing a reset (setting the new password: an Argon2 hash each), per client. */
+  | 'password_reset_complete'
   | 'signing_token'
   | 'bulk_send_create'
   | 'ai_field_suggestions'
@@ -61,6 +63,8 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   login_account: () => getEnv().RL_LOGIN_ACCOUNT_PER_MIN,
   register: () => getEnv().RL_REGISTER_PER_MIN,
   password_reset: () => getEnv().RL_PASSWORD_RESET_PER_MIN,
+  // The sign-in limit: like a sign-in, one hash each, and room for someone who mistypes the new password.
+  password_reset_complete: () => getEnv().RL_LOGIN_PER_MIN,
   signing_token: () => getEnv().RL_SIGNING_TOKEN_PER_MIN,
   bulk_send_create: () => 5,
   ai_field_suggestions: () => 20,
