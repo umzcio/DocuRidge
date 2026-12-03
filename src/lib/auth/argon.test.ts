@@ -10,7 +10,6 @@ import {
   hashPassword,
   verifyDummyPassword,
   verifyPassword,
-  withArgon2Turn,
   type Argon2Caller,
 } from './argon';
 
@@ -190,36 +189,33 @@ describe('a sign-in during a flood of another form', () => {
   });
 });
 
-describe('withArgon2Turn', () => {
-  it('runs nothing of its work when refused as busy, so a lockout attempt reserved inside it is never spent', async () => {
+describe('what a turn holds', () => {
+  it('holds a slot for the verify alone: it is taken when the computation starts and free when it ends', async () => {
+    const work = controlledArgon2();
+    try {
+      const verify = verifyPassword('hash', 'inside', caller('login', 1));
+      await settle();
+      expect(argon2InFlight()).toEqual({ running: 1, waiting: 0 });
+      await work.finishAll();
+      await expect(verify).resolves.toBe(true);
+      expect(argon2InFlight()).toEqual({ running: 0, waiting: 0 });
+    } finally {
+      work.restore();
+    }
+  });
+
+  it('runs nothing when refused as busy', async () => {
     const work = controlledArgon2();
     try {
       const flood = Array.from({ length: 2 + ARGON2_MAX_WAITING_PER_ENTRY }, (_, i) =>
         hashPassword(`s${i}`, caller('login', i)).catch((e: unknown) => e),
       );
       await settle();
-      const reserved = vi.fn();
-      const refused = withArgon2Turn(caller('login', 999), async (turn) => {
-        reserved();
-        return turn.verify('hash', 'x');
-      }).catch((e: unknown) => e);
+      const refused = verifyPassword('hash', 'refused', caller('login', 999)).catch((e: unknown) => e);
       expect(await refused).toBeInstanceOf(Argon2BusyError);
-      expect(reserved).not.toHaveBeenCalled();
+      expect(work.started).not.toContain('refused');
       await work.finishAll();
       await Promise.all(flood);
-    } finally {
-      work.restore();
-    }
-  });
-
-  it('runs its verify inside the turn it holds, without queueing again', async () => {
-    const work = controlledArgon2();
-    try {
-      const turn = withArgon2Turn(caller('login', 1), (t) => t.verify('hash', 'inside'));
-      await settle();
-      expect(argon2InFlight()).toEqual({ running: 1, waiting: 0 });
-      await work.finishAll();
-      await expect(turn).resolves.toBe(true);
     } finally {
       work.restore();
     }

@@ -9,12 +9,15 @@ const mocks = vi.hoisted(() => ({
   verifyToken: vi.fn(),
   verifyPassword: vi.fn(),
   reserveLoginAttempt: vi.fn(),
+  giveBackLoginAttempt: vi.fn(),
   clearFailedAttempts: vi.fn(),
   checkRateLimit: vi.fn(),
   recordUserSecurityEvent: vi.fn(),
   /** The Argon2 turn is refused as busy (argon.ts). */
   busy: { current: false },
   Argon2BusyError: class Argon2BusyError extends Error {},
+  LoginAttemptBusyError: class LoginAttemptBusyError extends Error {},
+  turns: [] as unknown[],
 }));
 
 vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
@@ -37,14 +40,17 @@ vi.mock('@/lib/auth/tokens', () => ({
 vi.mock('@/lib/auth/argon', () => ({
   ARGON2_BUSY_MESSAGE: 'DocuRidge is busy. Try again in a moment.',
   Argon2BusyError: mocks.Argon2BusyError,
-  withArgon2Turn: async (_caller: unknown, work: (turn: unknown) => Promise<unknown>) => {
+  verifyPassword: async (hash: string, plain: string, caller: unknown) => {
+    mocks.turns.push(caller);
     if (mocks.busy.current) throw new mocks.Argon2BusyError('busy');
-    return work({ verify: mocks.verifyPassword });
+    return mocks.verifyPassword(hash, plain);
   },
 }));
 vi.mock('@/lib/auth/lockout', () => ({
   reserveLoginAttempt: mocks.reserveLoginAttempt,
+  giveBackLoginAttempt: mocks.giveBackLoginAttempt,
   clearFailedAttempts: mocks.clearFailedAttempts,
+  LoginAttemptBusyError: mocks.LoginAttemptBusyError,
 }));
 vi.mock('@/lib/auth/session', () => ({
   captureClientContext: () => ({ ipAddress: '203.0.113.1', userAgent: 'vitest' }),
@@ -69,6 +75,7 @@ function form(token: string, password: string): FormData {
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.busy.current = false;
+  mocks.turns.length = 0;
   mocks.checkRateLimit.mockResolvedValue({ allowed: true, count: 1, limit: 10, retryAfterSeconds: 60 });
   mocks.verifyToken.mockResolvedValue({ userId: 'user-1', purpose: 'email_verification', jti: 'j' });
   mocks.tokenFindUnique.mockResolvedValue({
@@ -77,7 +84,7 @@ beforeEach(() => {
     expiresAt: new Date(Date.now() + 60_000),
   });
   mocks.userFindUnique.mockResolvedValue({ id: 'user-1', passwordHash: 'registrant-hash', deletedAt: null });
-  mocks.reserveLoginAttempt.mockResolvedValue({ allowed: true, attempts: 1, lockedUntil: null });
+  mocks.reserveLoginAttempt.mockResolvedValue({ allowed: true, attempts: 1, lockedUntil: null, series: 'series-1' });
   mocks.verifyPassword.mockImplementation(async (_h: string, plain: string) => plain === REGISTRANT_PASSWORD);
   mocks.tokenUpdateMany.mockImplementation((args: unknown) => ({ op: 'tokens', args }));
   mocks.userUpdate.mockImplementation((args: unknown) => ({ op: 'user', args }));
@@ -165,15 +172,36 @@ describe('confirmEmailAction', () => {
 });
 
 describe('confirmEmailAction when password checks are busy', () => {
-  it('answers busy, spends no lockout attempt and consumes nothing', async () => {
+  it('answers busy, gives back the attempt it reserved and consumes nothing', async () => {
     mocks.busy.current = true;
     const result = await confirmEmailAction({ ok: false }, form('verify-token', REGISTRANT_PASSWORD));
     expect(result).toEqual({ ok: false, error: 'DocuRidge is busy. Try again in a moment.' });
-    expect(mocks.reserveLoginAttempt).not.toHaveBeenCalled();
     expect(mocks.verifyPassword).not.toHaveBeenCalled();
+    expect(mocks.giveBackLoginAttempt).toHaveBeenCalledOnce();
+    expect(mocks.giveBackLoginAttempt).toHaveBeenCalledWith('user-1', expect.objectContaining({ allowed: true, series: 'series-1' }));
     expect(mocks.transaction).not.toHaveBeenCalled();
     // The same link works once the crowd has gone.
     mocks.busy.current = false;
     await expect(confirmEmailAction({ ok: false }, form('verify-token', REGISTRANT_PASSWORD))).rejects.toThrow('REDIRECT:/login?verified=1');
+  });
+
+  it('answers busy at no cost when the account row cannot be had promptly, and takes no turn', async () => {
+    mocks.reserveLoginAttempt.mockRejectedValue(new mocks.LoginAttemptBusyError('row busy'));
+    const result = await confirmEmailAction({ ok: false }, form('verify-token', REGISTRANT_PASSWORD));
+    expect(result).toEqual({ ok: false, error: 'DocuRidge is busy. Try again in a moment.' });
+    expect(mocks.turns).toHaveLength(0);
+    expect(mocks.giveBackLoginAttempt).not.toHaveBeenCalled();
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it('reserves its attempt before it asks for its turn, as the email-verification form', async () => {
+    const order: string[] = [];
+    mocks.reserveLoginAttempt.mockImplementation(async () => {
+      order.push(`reserve (turns taken: ${mocks.turns.length})`);
+      return { allowed: true, attempts: 1, lockedUntil: null, series: 'series-1' };
+    });
+    await confirmEmailAction({ ok: false }, form('verify-token', 'Mailbox-Owner-Guess-2'));
+    expect(order).toEqual(['reserve (turns taken: 0)']);
+    expect(mocks.turns).toEqual([{ entry: 'verify_email', client: 'ip:203.0.113.1' }]);
   });
 });

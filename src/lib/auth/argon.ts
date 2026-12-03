@@ -47,12 +47,25 @@ export const DEFAULT_ARGON2_CONCURRENCY = 2;
  *     of other forms' work;
  *   - among the rest, room goes to the form that has used the least lately,
  *     and within a form to the client address (block) that has.
+ * A turn is held for one hash or verify and nothing else: never across a
+ * database write, a lock wait or anything else whose length depends on
+ * someone else. Until 2026-12 sign-in and email verification reserved their
+ * lockout attempt inside the turn, and that write waits on the account row:
+ * two sign-ins for an account whose row was kept locked held both slots for
+ * as long as the lock, and every other form was answered busy. So the bound
+ * above (a sign-in waits for one hash or verify to finish) is one Argon2
+ * computation, about 150 ms, whatever the database is doing; the only
+ * longer holdings are the first dummy verifies in a process, which also wait
+ * for the dummy hash to be made (once).
+ *
  * A refusal is a busy answer ("try again in a moment"), never a wrong
- * password: the forms that count lockout attempts take their turn before
- * they reserve one (`withArgon2Turn`), so a refused sign-in costs the
- * account nothing. What a flood of the sign-in form itself from many
- * addresses can do is make sign-ins wait up to ARGON2_QUEUE_MS or be
- * answered busy: nothing here tells one person from many.
+ * password. The forms that count lockout attempts reserve one before they
+ * ask for a turn (lockout.ts, where a wait for the row ends after a second
+ * and is answered busy too) and give it back when the turn is refused, so a
+ * refused sign-in costs the account nothing. What a flood of the sign-in
+ * form itself from many addresses can do is make sign-ins wait up to
+ * ARGON2_QUEUE_MS or be answered busy: nothing here tells one person from
+ * many.
  */
 export const ARGON2_QUEUE_MS = 5_000;
 export const ARGON2_MAX_WAITING = 32;
@@ -128,6 +141,7 @@ export function forgetArgon2Use(): void {
   gate.forgetUse();
 }
 
+/** Hold a turn for `work`, which must be one Argon2 computation and nothing that can wait on anyone else. */
 async function withSlot<T>(caller: Argon2Caller, work: () => Promise<T>): Promise<T> {
   const held = await acquire(caller);
   try {
@@ -162,7 +176,7 @@ export async function verifyPassword(hash: string, plain: string, caller: Argon2
 
 let dummyHash: Promise<string> | null = null;
 
-/** A hash of a random password with the stored hashes' cost, made once per process (inside a turn already held). */
+/** A hash of a random password with the stored hashes' cost, made once per process (inside the first dummy verify's turn). */
 function dummy(): Promise<string> {
   dummyHash ??= argon2.hash(randomBytes(32).toString('base64'), OPTIONS).catch((err) => {
     dummyHash = null;
@@ -184,22 +198,4 @@ async function verifyDummyNow(plain: string): Promise<false> {
  */
 export async function verifyDummyPassword(plain: string, caller: Argon2Caller = UNNAMED): Promise<false> {
   return withSlot(caller, () => verifyDummyNow(plain));
-}
-
-/** Verifies run inside a turn already held: they never wait. */
-export interface Argon2Turn {
-  verify(hash: string, plain: string): Promise<boolean>;
-  verifyDummy(plain: string): Promise<false>;
-}
-
-/**
- * Take a turn first, then do the rest inside it: for a form that reserves a
- * lockout attempt before it verifies (sign-in, email verification). The
- * reservation is made only once the verify is certain to run, so a refusal
- * for congestion (Argon2BusyError, thrown before `work` starts) never counts
- * against the account. `work` should run one verify and nothing slow
- * besides; the slot is held until it returns.
- */
-export async function withArgon2Turn<T>(caller: Argon2Caller, work: (turn: Argon2Turn) => Promise<T>): Promise<T> {
-  return withSlot(caller, () => work({ verify: verifyNow, verifyDummy: verifyDummyNow }));
 }
