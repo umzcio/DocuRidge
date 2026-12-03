@@ -163,12 +163,20 @@ export async function loginAction(
     return { ok: false, error: 'Account is not associated with an organisation.' };
   }
 
-  await createSession({
+  // Only under the password just verified: a reset that replaced it while
+  // this sign-in waited for its turn or ran its verify leaves nothing to
+  // sign in to (session.ts).
+  const sessionId = await createSession({
     userId: user.id,
     orgId: membership.orgId,
     ipAddress,
     userAgent,
+    verifiedPasswordHash: user.passwordHash,
   });
+  if (!sessionId) {
+    log.info({ userId: user.id }, 'login refused — the password changed while it was checked');
+    return { ok: false, error: GENERIC_FAIL };
+  }
   await prisma.user.update({
     where: { id: user.id },
     data: { lastSignedInAt: new Date() },

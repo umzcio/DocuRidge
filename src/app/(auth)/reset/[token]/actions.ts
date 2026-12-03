@@ -5,7 +5,6 @@ import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
 import { hashToken, verifyToken } from '@/lib/auth/tokens';
 import { ARGON2_BUSY_MESSAGE, Argon2BusyError, hashPassword } from '@/lib/auth/argon';
-import { clearFailedAttempts } from '@/lib/auth/lockout';
 import { revokeAllSessionsForUser, captureClientContext } from '@/lib/auth/session';
 import { recordUserSecurityEvent } from '@/lib/audit/user-security';
 import { childLogger } from '@/lib/logger';
@@ -95,12 +94,17 @@ export async function completeResetAction(
   }
   const now = new Date();
   // Using the reset link proves control of the mailbox, so it also verifies
-  // the address and kills any verification link issued before it.
+  // the address and kills any verification link issued before it. The
+  // lockout count is cleared and every session revoked in the same
+  // transaction as the password: until 2026-12 both ran after it, so a
+  // failure between them left the password changed, the link spent and every
+  // session standing. Sessions are also tied to the password they were made
+  // under (session.ts), which ends one a sign-in creates after this commits.
   try {
     await prisma.$transaction([
       prisma.user.update({
         where: { id: verified.userId },
-        data: { passwordHash, mustResetPassword: false },
+        data: { passwordHash, mustResetPassword: false, failedAttempts: 0, lockedUntil: null, firstFailedAttemptAt: null },
       }),
       prisma.user.updateMany({
         where: { id: verified.userId, emailVerifiedAt: null },
@@ -110,13 +114,12 @@ export async function completeResetAction(
         where: { userId: verified.userId, consumedAt: null },
         data: { consumedAt: now },
       }),
+      revokeAllSessionsForUser(verified.userId, now),
     ]);
   } catch (err) {
     await releaseClaim(tokenHash, claimedAt);
     throw err;
   }
-  await clearFailedAttempts(verified.userId);
-  await revokeAllSessionsForUser(verified.userId);
   await recordUserSecurityEvent({
     userId: verified.userId,
     type: 'password_reset_completed',

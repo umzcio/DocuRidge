@@ -363,3 +363,19 @@ describe('loginAction when password checks are busy', () => {
     expect(mocks.turns).toEqual([{ entry: 'login', client: 'ip:2001:db8:5:6::/64' }]);
   });
 });
+
+describe('loginAction and the session it creates', () => {
+  it('creates the session only under the password hash it verified', async () => {
+    await expect(loginAction({ ok: false }, form(victim.email, CORRECT))).rejects.toThrow('REDIRECT:/dashboard');
+    expect(mocks.createSession).toHaveBeenCalledWith(expect.objectContaining({ userId: victim.id, verifiedPasswordHash: victim.passwordHash }));
+  });
+
+  it('answers as a wrong password, with no session, when the password changed while it was checked', async () => {
+    mocks.createSession.mockResolvedValue(null);
+    const result = await loginAction({ ok: false }, form(victim.email, CORRECT));
+    expect(result).toEqual({ ok: false, error: 'Email or password is incorrect.' });
+    const types = mocks.recordUserSecurityEvent.mock.calls.map(([e]) => (e as { type: string }).type);
+    expect(types).not.toContain('login_succeeded');
+    expect(mocks.userUpdate).not.toHaveBeenCalled();
+  });
+});

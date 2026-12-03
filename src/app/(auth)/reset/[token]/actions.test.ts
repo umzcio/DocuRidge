@@ -8,7 +8,6 @@ const mocks = vi.hoisted(() => ({
   transaction: vi.fn(),
   verifyToken: vi.fn(),
   hashPassword: vi.fn(),
-  clearFailedAttempts: vi.fn(),
   revokeAllSessionsForUser: vi.fn(),
   recordUserSecurityEvent: vi.fn(),
   checkRateLimit: vi.fn(),
@@ -36,7 +35,6 @@ vi.mock('@/lib/auth/argon', () => ({
   ARGON2_BUSY_MESSAGE: 'DocuRidge is busy. Try again in a moment.',
 }));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: mocks.checkRateLimit }));
-vi.mock('@/lib/auth/lockout', () => ({ clearFailedAttempts: mocks.clearFailedAttempts }));
 vi.mock('@/lib/auth/session', () => ({
   revokeAllSessionsForUser: mocks.revokeAllSessionsForUser,
   captureClientContext: () => ({ ipAddress: '203.0.113.1', userAgent: 'vitest' }),
@@ -79,26 +77,39 @@ beforeEach(() => {
   for (const m of [mocks.userUpdate, mocks.userUpdateMany, mocks.verificationUpdateMany]) {
     m.mockImplementation((args: unknown) => ({ op: m, args }));
   }
+  mocks.revokeAllSessionsForUser.mockImplementation((...args: unknown[]) => ({ op: mocks.revokeAllSessionsForUser, args }));
   mocks.transaction.mockResolvedValue([]);
 });
 
 describe('completeResetAction on an unverified account', () => {
-  it('sets the password, marks the address verified and consumes outstanding verification links in one transaction', async () => {
+  it('sets the password, clears the lockout count, marks the address verified, consumes outstanding verification links and revokes every session in one transaction', async () => {
     const result = await completeResetAction({ ok: false }, form('reset-token'));
     expect(result.ok).toBe(true);
 
     expect(mocks.transaction).toHaveBeenCalledOnce();
     const ops = mocks.transaction.mock.calls[0]![0] as Array<{ op: unknown; args: unknown }>;
     expect(ops.map((o) => o.args)).toEqual([
-      { where: { id: 'user-1' }, data: { passwordHash: 'owner-hash', mustResetPassword: false } },
+      {
+        where: { id: 'user-1' },
+        data: { passwordHash: 'owner-hash', mustResetPassword: false, failedAttempts: 0, lockedUntil: null, firstFailedAttemptAt: null },
+      },
       { where: { id: 'user-1', emailVerifiedAt: null }, data: { emailVerifiedAt: expect.any(Date) } },
       { where: { userId: 'user-1', consumedAt: null }, data: { consumedAt: expect.any(Date) } },
+      ['user-1', expect.any(Date)],
     ]);
     expect(ops[1]!.op).toBe(mocks.userUpdateMany);
     expect(ops[2]!.op).toBe(mocks.verificationUpdateMany);
+    expect(ops[3]!.op).toBe(mocks.revokeAllSessionsForUser);
     // The link was claimed before the hash, and stays used.
     expect(mocks.row.consumedAt).toBeInstanceOf(Date);
-    expect(mocks.revokeAllSessionsForUser).toHaveBeenCalledWith('user-1');
+  });
+
+  it('revokes no session apart from the password write: a failed transaction changes neither', async () => {
+    mocks.transaction.mockRejectedValueOnce(new Error('database went away'));
+    await expect(completeResetAction({ ok: false }, form('reset-token'))).rejects.toThrow('database went away');
+    // Revocation is an operation of that transaction, not a statement run after it.
+    expect(mocks.revokeAllSessionsForUser).toHaveBeenCalledOnce();
+    expect(mocks.transaction.mock.calls[0]![0]).toContainEqual({ op: mocks.revokeAllSessionsForUser, args: ['user-1', expect.any(Date)] });
   });
 
   it('changes nothing for a consumed reset link', async () => {

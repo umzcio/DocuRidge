@@ -55,7 +55,7 @@ Authenticated user sessions vs. unauthenticated signing-token sessions are *diff
 **Session hijacking**
 - httpOnly + Secure (via `X-Forwarded-Proto`) + SameSite=Lax cookies
 - Path scoped to `/DocuRidge` so cookies don't leak to other apps on the same domain
-- Server-side session store (DB-backed); sessions invalidatable on password change, lockout, or admin action
+- Server-side session store (DB-backed); sessions invalidatable on password change, lockout, or admin action. A session is tied to the password it was created under (`credentialTag`, the SHA-256 of the stored hash; `src/lib/auth/session.ts`) and is not accepted once the account's password is another, whatever revoked or did not revoke it. A sign-in creates its session only if, as the row is written, the account is not deleted, is verified and still has the password hash the sign-in verified, so a sign-in that checked the old password while a reset completed gets no session; the reset revokes every session in the same transaction as the password write (until 2026-12 the revocation ran after it, and a sign-in in flight could create a session that outlived the reset by up to `SESSION_TTL_HOURS`). Sessions that existed when the column was added were tied to their account's password as it then was (migration `20261202000000_session_credential_tag`): nobody was signed out by it, and each ends with the account's next password change; a row with no tag is not accepted
 - Session ID is a CSPRNG random, indistinguishable from random tokens; not a JWT
 
 **CSRF**
