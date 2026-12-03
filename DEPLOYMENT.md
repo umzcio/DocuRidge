@@ -925,3 +925,68 @@ migration.
   download would be, or, when the chain cannot answer at once (an envelope
   being sealed, or its audit chain busy for more than a second), answered
   503 with `Retry-After` and nothing sent. Retrying succeeds.
+
+## 10. Release notes (2026-12-02)
+
+What users and operators will notice when an instance moves to this release
+from the one of 2026-11-29 (§9). Nothing here needs a new setting or an
+nginx change. There is one database migration, applied by the entrypoint as
+usual: `20261202000000_session_credential_tag` adds a nullable column to
+`session` and fills it for every existing session from its account's current
+password. It rewrites no table and signs nobody out.
+
+**Sign-in and sessions**
+
+- [ ] **A password change ends every session made under the old password.**
+  Each session now records which password it was made under (`credentialTag`)
+  and is refused once the account's password changes, whatever the order of
+  events; a sign-in that was still being checked when the password was reset
+  ends without a session. A completed reset revokes sessions in the same
+  write as the new password. SSO sessions end on a password change too.
+- [ ] **Busy answers from a held account row.** Sign-in and email
+  verification reserve their lockout attempt before they wait for a hashing
+  slot, and stop waiting for the account's row after 1 s
+  (`LOGIN_ATTEMPT_LOCK_TIMEOUT_MS`). Past that they are answered "DocuRidge
+  is busy. Try again in a moment." at no cost in attempts. A busy answer for
+  a hashing slot gives the reserved attempt back.
+- [ ] Saving a signer's adopted marks as their default signature happens
+  after the signing commits and is best effort: if it fails, the signing
+  stands and the default is not updated.
+
+**Formulas**
+
+- [ ] A formula that cannot be read as written (for example `SUM(...)`, `%`,
+  `^`, an unclosed or empty `{}`) is refused at Save and at send, and by
+  clone, save as template and every use of a template (public forms, bulk
+  send, the API): "A formula cannot be read as written (…). Correct the
+  formula, or clear it." A template already holding one can't be used until
+  it is fixed.
+- [ ] A formula is still typed in at most 2,000 characters, and is now
+  also held to 18,000 characters as stored (each reference to a field is
+  stored as its 25-character id) and an envelope's formulas to 100,000
+  characters in all; Save checks the formulas as they will be stored. A
+  formula nested more than 100 deep works out to nothing. An envelope sent
+  before this release whose formulas hold more than 100,000 characters has
+  none of them read, at every step alike (each works out to nothing).
+
+**Corrections and the seal**
+
+- [ ] **Some corrections are refused after a signing.** Replacing,
+  reassigning or removing a recipient is refused, with nothing changed, when
+  it would change which fields a recipient who has already signed (or been
+  skipped) was shown, or what one of their formulas worked out to: for
+  example removing a copy recipient whose dropdown decides whether a signer's
+  box appears, or renaming one whose name a signer's condition reads. The
+  message says to void the envelope and send a corrected copy. Corrections
+  that change nothing a settled recipient saw (a mistyped address, say) go
+  through as before.
+- [ ] A signer whose conditions read another recipient's fields may be told
+  the sender changed another recipient while they were signing, and to sign
+  again.
+- [ ] Each signing now records which of its fields it showed, and each send
+  or correction records every recipient's routing condition. The seal refuses
+  (`envelope.seal_failed`, `reason: 'binding'`, `differs: ['fields shown']`
+  or `['routing conditions']`) where the rows no longer give those; a routing
+  skip whose condition differs from the recorded one is not taken and the
+  envelope stays in progress. Signings and sends recorded before this release
+  are drawn and routed as before.
