@@ -88,7 +88,11 @@ export async function GET(req: NextRequest) {
     });
 
     const { ipAddress, userAgent } = captureClientContext(req.headers);
-    await createSession({ userId, orgId: org.id, ipAddress, userAgent });
+    // Null when the account was deleted meanwhile (createSession checks as it writes).
+    if (!(await createSession({ userId, orgId: org.id, ipAddress, userAgent }))) {
+      log.warn({ orgId: org.id }, 'SSO callback refused — account no longer active');
+      return fail();
+    }
     await prisma.user.update({
       where: { id: userId },
       data: { lastSignedInAt: new Date() },

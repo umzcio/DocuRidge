@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   verifyPassword: vi.fn(),
   verifyDummyPassword: vi.fn(),
   reserveLoginAttempt: vi.fn(),
+  giveBackLoginAttempt: vi.fn(),
   clearFailedAttempts: vi.fn(),
   createSession: vi.fn(),
   checkRateLimit: vi.fn(),
@@ -17,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   busy: { current: false },
   turns: [] as unknown[],
   Argon2BusyError: class Argon2BusyError extends Error {},
+  LoginAttemptBusyError: class LoginAttemptBusyError extends Error {},
 }));
 
 vi.mock('next/headers', () => ({ headers: async () => new Headers() }));
@@ -31,15 +33,23 @@ vi.mock('@/lib/prisma', () => ({
 vi.mock('@/lib/auth/argon', () => ({
   ARGON2_BUSY_MESSAGE: 'DocuRidge is busy. Try again in a moment.',
   Argon2BusyError: mocks.Argon2BusyError,
-  withArgon2Turn: async (caller: unknown, work: (turn: unknown) => Promise<unknown>) => {
+  // Each verify takes its own turn, refused as busy when `busy` is set.
+  verifyPassword: async (hash: string, plain: string, caller: unknown) => {
     mocks.turns.push(caller);
     if (mocks.busy.current) throw new mocks.Argon2BusyError('busy');
-    return work({ verify: mocks.verifyPassword, verifyDummy: mocks.verifyDummyPassword });
+    return mocks.verifyPassword(hash, plain);
+  },
+  verifyDummyPassword: async (plain: string, caller: unknown) => {
+    mocks.turns.push(caller);
+    if (mocks.busy.current) throw new mocks.Argon2BusyError('busy');
+    return mocks.verifyDummyPassword(plain);
   },
 }));
 vi.mock('@/lib/auth/lockout', () => ({
   reserveLoginAttempt: mocks.reserveLoginAttempt,
+  giveBackLoginAttempt: mocks.giveBackLoginAttempt,
   clearFailedAttempts: mocks.clearFailedAttempts,
+  LoginAttemptBusyError: mocks.LoginAttemptBusyError,
 }));
 vi.mock('@/lib/auth/session', () => ({
   createSession: mocks.createSession,
@@ -80,7 +90,7 @@ function atomicReservations() {
     if (locked) return { allowed: false as const };
     attempts += 1;
     if (attempts >= MAX_ATTEMPTS) locked = true;
-    return { allowed: true as const, attempts, lockedUntil: locked ? new Date() : null };
+    return { allowed: true as const, attempts, lockedUntil: locked ? new Date() : null, series: 'series-1' };
   };
 }
 
@@ -109,6 +119,7 @@ beforeEach(() => {
   });
   mocks.verifyDummyPassword.mockResolvedValue(false);
   mocks.reserveLoginAttempt.mockImplementation(atomicReservations());
+  mocks.createSession.mockResolvedValue('session-1');
 });
 
 describe('loginAction lockout reservation', () => {
@@ -116,7 +127,7 @@ describe('loginAction lockout reservation', () => {
     const order: string[] = [];
     mocks.reserveLoginAttempt.mockImplementation(async () => {
       order.push('reserve');
-      return { allowed: true, attempts: 1, lockedUntil: null };
+      return { allowed: true, attempts: 1, lockedUntil: null, series: 'series-1' };
     });
     mocks.verifyPassword.mockImplementation(async () => {
       order.push('verify');
@@ -189,7 +200,7 @@ describe('loginAction lockout reservation', () => {
 describe('loginAction per-account rate limit', () => {
   it('limits on the normalized email, independent of the source address', async () => {
     mocks.checkRateLimit.mockImplementation(perKeyBuckets({ login: 10, login_account: 3 }));
-    mocks.reserveLoginAttempt.mockResolvedValue({ allowed: true, attempts: 1, lockedUntil: null });
+    mocks.reserveLoginAttempt.mockResolvedValue({ allowed: true, attempts: 1, lockedUntil: null, series: 'series-1' });
 
     for (let i = 0; i < 6; i++) {
       mocks.ip.current = `198.51.100.${i + 1}`;
@@ -290,18 +301,52 @@ describe('loginAction per-client limit', () => {
 });
 
 describe('loginAction when password checks are busy', () => {
-  it('answers busy, not as a wrong password, and spends no lockout attempt and records no failure', async () => {
+  it('answers busy, not as a wrong password, gives back every attempt it reserved and records no failure', async () => {
+    // Reservations and give-backs against one counter, as the conditional UPDATEs keep it.
+    let attempts = 0;
+    mocks.reserveLoginAttempt.mockImplementation(async () => {
+      if (attempts >= MAX_ATTEMPTS) return { allowed: false };
+      attempts += 1;
+      return { allowed: true, attempts, lockedUntil: null, series: 'series-1' };
+    });
+    mocks.giveBackLoginAttempt.mockImplementation(async () => void (attempts -= 1));
     mocks.busy.current = true;
     const results = [];
     for (let i = 0; i < MAX_ATTEMPTS * 3; i++) results.push(await loginAction({ ok: false }, form(victim.email, CORRECT)));
     for (const r of results) expect(r).toEqual({ ok: false, error: 'DocuRidge is busy. Try again in a moment.' });
-    expect(mocks.reserveLoginAttempt).not.toHaveBeenCalled();
     expect(mocks.verifyPassword).not.toHaveBeenCalled();
     expect(mocks.recordUserSecurityEvent).not.toHaveBeenCalled();
+    // Each reservation was given back, so none of them counts.
+    expect(mocks.giveBackLoginAttempt.mock.calls.length).toBe(mocks.reserveLoginAttempt.mock.calls.length);
+    for (const [userId, reservation] of mocks.giveBackLoginAttempt.mock.calls) {
+      expect(userId).toBe(victim.id);
+      expect(reservation).toMatchObject({ allowed: true });
+    }
+    expect(attempts).toBe(0);
     // Once the crowd has gone, the owner signs in at once: nothing was counted against the account.
     mocks.busy.current = false;
     await expect(loginAction({ ok: false }, form(victim.email, CORRECT))).rejects.toThrow('REDIRECT:/dashboard');
-    expect(mocks.reserveLoginAttempt).toHaveBeenCalledOnce();
+  });
+
+  it('reserves its attempt before it asks for its turn, so the turn holds the verify alone', async () => {
+    const order: string[] = [];
+    mocks.reserveLoginAttempt.mockImplementation(async () => {
+      order.push(`reserve (turns taken: ${mocks.turns.length})`);
+      return { allowed: true, attempts: 1, lockedUntil: null, series: 'series-1' };
+    });
+    await loginAction({ ok: false }, form(victim.email, 'wrong-guess-123'));
+    expect(order).toEqual(['reserve (turns taken: 0)']);
+    expect(mocks.turns).toHaveLength(1);
+  });
+
+  it('answers busy at no cost when the account row cannot be had promptly, and takes no turn', async () => {
+    mocks.reserveLoginAttempt.mockRejectedValue(new mocks.LoginAttemptBusyError('row busy'));
+    const result = await loginAction({ ok: false }, form(victim.email, CORRECT));
+    expect(result).toEqual({ ok: false, error: 'DocuRidge is busy. Try again in a moment.' });
+    expect(mocks.turns).toHaveLength(0);
+    expect(mocks.giveBackLoginAttempt).not.toHaveBeenCalled();
+    expect(mocks.recordUserSecurityEvent).not.toHaveBeenCalled();
+    expect(mocks.createSession).not.toHaveBeenCalled();
   });
 
   it('answers an unknown address the same busy way, so a busy answer says nothing about the account', async () => {
@@ -316,5 +361,21 @@ describe('loginAction when password checks are busy', () => {
     mocks.ip.current = '2001:db8:5:6::1';
     await loginAction({ ok: false }, form(victim.email, 'wrong-guess-123'));
     expect(mocks.turns).toEqual([{ entry: 'login', client: 'ip:2001:db8:5:6::/64' }]);
+  });
+});
+
+describe('loginAction and the session it creates', () => {
+  it('creates the session only under the password hash it verified', async () => {
+    await expect(loginAction({ ok: false }, form(victim.email, CORRECT))).rejects.toThrow('REDIRECT:/dashboard');
+    expect(mocks.createSession).toHaveBeenCalledWith(expect.objectContaining({ userId: victim.id, verifiedPasswordHash: victim.passwordHash }));
+  });
+
+  it('answers as a wrong password, with no session, when the password changed while it was checked', async () => {
+    mocks.createSession.mockResolvedValue(null);
+    const result = await loginAction({ ok: false }, form(victim.email, CORRECT));
+    expect(result).toEqual({ ok: false, error: 'Email or password is incorrect.' });
+    const types = mocks.recordUserSecurityEvent.mock.calls.map(([e]) => (e as { type: string }).type);
+    expect(types).not.toContain('login_succeeded');
+    expect(mocks.userUpdate).not.toHaveBeenCalled();
   });
 });

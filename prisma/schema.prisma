@@ -287,6 +287,13 @@ model Session {
   lastSeenAt  DateTime  @default(now())
   expiresAt   DateTime
   revokedAt   DateTime?
+  /// SHA-256 (hex) of the account's `passwordHash` when the session was
+  /// created (of '' for an account with none). A session whose tag no longer
+  /// matches the account's password is not accepted, so a password change
+  /// ends every session made under the old one, however the change and a
+  /// sign-in interleave. Null only on a row an older release wrote: not
+  /// accepted.
+  credentialTag String?
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 

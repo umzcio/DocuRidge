@@ -4,12 +4,18 @@ import { redirect } from 'next/navigation';
 import { headers } from 'next/headers';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
-import { ARGON2_BUSY_MESSAGE, Argon2BusyError, withArgon2Turn } from '@/lib/auth/argon';
+import { ARGON2_BUSY_MESSAGE, Argon2BusyError, verifyDummyPassword, verifyPassword } from '@/lib/auth/argon';
 import {
   createSession,
   captureClientContext,
 } from '@/lib/auth/session';
-import { reserveLoginAttempt, clearFailedAttempts, type LoginAttemptReservation } from '@/lib/auth/lockout';
+import {
+  reserveLoginAttempt,
+  giveBackLoginAttempt,
+  clearFailedAttempts,
+  LoginAttemptBusyError,
+  type LoginAttemptReservation,
+} from '@/lib/auth/lockout';
 import { recordUserSecurityEvent } from '@/lib/audit/user-security';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { childLogger } from '@/lib/logger';
@@ -67,27 +73,28 @@ export async function loginAction(
     include: { memberships: true },
   });
 
-  // The verify's turn first, and the lockout attempt only inside it: a turn
-  // refused because the server is busy says nothing about the password and
-  // must cost the account nothing (argon.ts). Every outcome takes the same
-  // turn, so a busy answer is no oracle either.
+  // The lockout attempt first, then the verify's turn, and the turn holds
+  // nothing but the verify (argon.ts): the reservation writes the account
+  // row, and a sign-in waiting on that row must not keep an Argon2 slot from
+  // everyone else. A reservation that cannot get the row promptly, or whose
+  // turn is refused because the server is busy, says nothing about the
+  // password and costs the account nothing: the first writes nothing, the
+  // second is given back. Unknown and known accounts get the same busy answer.
+  const caller = { entry: 'login' as const, client: clientLimitKey(ipAddress) };
   type Checked = { ok: true } | { ok: false; locked?: true; reservation?: Extract<LoginAttemptReservation, { allowed: true }> };
   let checked: Checked;
+  let reservation: LoginAttemptReservation | null = null;
   try {
-    checked = await withArgon2Turn({ entry: 'login', client: clientLimitKey(ipAddress) }, async (turn): Promise<Checked> => {
-      if (!user || user.deletedAt || !user.passwordHash) {
-        await turn.verifyDummy(password);
-        return { ok: false };
-      }
-      const reservation = await reserveLoginAttempt(user.id);
-      if (!reservation.allowed) {
-        await turn.verifyDummy(password);
-        return { ok: false, locked: true };
-      }
-      return (await turn.verify(user.passwordHash, password)) ? { ok: true } : { ok: false, reservation };
-    });
+    if (user && !user.deletedAt && user.passwordHash) reservation = await reserveLoginAttempt(user.id);
+    if (!user || user.deletedAt || !user.passwordHash || !reservation?.allowed) {
+      await verifyDummyPassword(password, caller);
+      checked = reservation ? { ok: false, locked: true } : { ok: false };
+    } else {
+      checked = (await verifyPassword(user.passwordHash, password, caller)) ? { ok: true } : { ok: false, reservation };
+    }
   } catch (err) {
-    if (!(err instanceof Argon2BusyError)) throw err;
+    if (user && reservation?.allowed) await giveBackLoginAttempt(user.id, reservation);
+    if (!(err instanceof Argon2BusyError) && !(err instanceof LoginAttemptBusyError)) throw err;
     log.warn({ ipAddress }, 'login refused — password checks busy');
     return { ok: false, error: ARGON2_BUSY_MESSAGE };
   }
@@ -156,12 +163,20 @@ export async function loginAction(
     return { ok: false, error: 'Account is not associated with an organisation.' };
   }
 
-  await createSession({
+  // Only under the password just verified: a reset that replaced it while
+  // this sign-in waited for its turn or ran its verify leaves nothing to
+  // sign in to (session.ts).
+  const sessionId = await createSession({
     userId: user.id,
     orgId: membership.orgId,
     ipAddress,
     userAgent,
+    verifiedPasswordHash: user.passwordHash,
   });
+  if (!sessionId) {
+    log.info({ userId: user.id }, 'login refused — the password changed while it was checked');
+    return { ok: false, error: GENERIC_FAIL };
+  }
   await prisma.user.update({
     where: { id: user.id },
     data: { lastSignedInAt: new Date() },

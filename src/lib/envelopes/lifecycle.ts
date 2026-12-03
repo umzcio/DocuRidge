@@ -1710,32 +1710,6 @@ export async function completeRecipientSigning(args: {
       });
     }
 
-    // When the recipient signs while logged in as themselves, save the
-    // adopted signature/initials as their default so future ceremonies
-    // pre-fill. A signing token alone never writes to an account: it only
-    // proves someone holds the link. No consent checkbox: storing your own
-    // adoption is implicit. Settings → Signatures exposes a Clear button.
-    const matchingUser = args.sessionUserId
-      ? await tx.user.findUnique({
-          where: { email: recipient.email.toLowerCase() },
-          select: { id: true },
-        })
-      : null;
-    if (matchingUser && matchingUser.id === args.sessionUserId) {
-      const userPatch: Record<string, string | null> = {};
-      if (hasSignature) {
-        userPatch.defaultSignaturePngBase64 = args.signatureImagePngBase64 ?? null;
-        userPatch.defaultTypedSignature = args.typedSignature ?? null;
-      }
-      if (hasInitials) {
-        userPatch.defaultInitialsPngBase64 = args.initialsImagePngBase64 ?? null;
-        userPatch.defaultTypedInitials = args.typedInitials ?? null;
-      }
-      if (Object.keys(userPatch).length > 0) {
-        await tx.user.update({ where: { id: matchingUser.id }, data: userPatch });
-      }
-    }
-
     // What the seal will stamp for this recipient, as this transaction
     // stored it: the events below commit to it, so a row changed afterwards
     // no longer matches the chain and the seal refuses (audit/seal-binding.ts).
@@ -1778,9 +1752,57 @@ export async function completeRecipientSigning(args: {
     return storedAttachments.filter((a) => notTheirs.has(a.fieldId)).map((a) => a.storagePath);
   });
   for (const path of new Set(releasedAttachments)) await releaseSupersededAttachment(path);
+  await saveAdoptedMarksAsDefaults(args, recipient.email, hasSignature, hasInitials);
 
   // Advance or complete.
   return advanceOrComplete(recipient.envelopeId, args.ipAddress, args.userAgent);
+}
+
+/**
+ * When the recipient signs while logged in as themselves, save the adopted
+ * signature/initials as their default so future ceremonies pre-fill. A
+ * signing token alone never writes to an account: it only proves someone
+ * holds the link. No consent checkbox: storing your own adoption is
+ * implicit. Settings → Signatures exposes a Clear button.
+ *
+ * After the signing has committed, as one statement of its own: until
+ * 2026-12 it was written inside the signing transaction, ahead of the
+ * per-field audit appends, so the signer's account row stayed locked for the
+ * rest of a transaction allowed 15 s, and every sign-in for that account
+ * waited on the row (lockout.ts). Best-effort: the signature stands whether
+ * or not its copy as a default is saved.
+ */
+async function saveAdoptedMarksAsDefaults(
+  args: {
+    sessionUserId?: string | null;
+    signatureImagePngBase64?: string;
+    typedSignature?: string;
+    initialsImagePngBase64?: string;
+    typedInitials?: string;
+  },
+  recipientEmail: string,
+  hasSignature: boolean,
+  hasInitials: boolean,
+): Promise<void> {
+  if (!args.sessionUserId || (!hasSignature && !hasInitials)) return;
+  const userPatch: Record<string, string | null> = {};
+  if (hasSignature) {
+    userPatch.defaultSignaturePngBase64 = args.signatureImagePngBase64 ?? null;
+    userPatch.defaultTypedSignature = args.typedSignature ?? null;
+  }
+  if (hasInitials) {
+    userPatch.defaultInitialsPngBase64 = args.initialsImagePngBase64 ?? null;
+    userPatch.defaultTypedInitials = args.typedInitials ?? null;
+  }
+  try {
+    // Only the account the session is for, and only when it is the recipient's.
+    await prisma.user.updateMany({
+      where: { id: args.sessionUserId, email: recipientEmail.toLowerCase() },
+      data: userPatch,
+    });
+  } catch (err) {
+    log.warn({ err: err instanceof Error ? err.name : 'unknown' }, 'could not save adopted marks as account defaults');
+  }
 }
 
 async function advanceOrComplete(

@@ -5,8 +5,14 @@ import { headers } from 'next/headers';
 import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
 import { hashToken, verifyToken } from '@/lib/auth/tokens';
-import { ARGON2_BUSY_MESSAGE, Argon2BusyError, withArgon2Turn } from '@/lib/auth/argon';
-import { reserveLoginAttempt, clearFailedAttempts } from '@/lib/auth/lockout';
+import { ARGON2_BUSY_MESSAGE, Argon2BusyError, verifyPassword } from '@/lib/auth/argon';
+import {
+  reserveLoginAttempt,
+  giveBackLoginAttempt,
+  clearFailedAttempts,
+  LoginAttemptBusyError,
+  type LoginAttemptReservation,
+} from '@/lib/auth/lockout';
 import { captureClientContext } from '@/lib/auth/session';
 import { recordUserSecurityEvent } from '@/lib/audit/user-security';
 import { checkRateLimit } from '@/lib/ratelimit';
@@ -64,18 +70,23 @@ export async function confirmEmailAction(
   });
   if (!user || user.deletedAt || !user.passwordHash) return { ok: false, error: INVALID };
 
-  // The verify's turn first, and the lockout attempt only inside it, as at
-  // sign-in: a refusal because the server is busy costs the account nothing.
+  // The lockout attempt first and the verify's turn after it, as at sign-in:
+  // the turn holds nothing but the verify, and a refusal because the row or
+  // the server is busy costs the account nothing (the attempt is not written,
+  // or is given back).
   const { passwordHash } = user;
   let outcome: 'locked' | 'mismatch' | 'ok';
+  let reservation: LoginAttemptReservation | null = null;
   try {
-    outcome = await withArgon2Turn({ entry: 'verify_email', client: clientLimitKey(ipAddress) }, async (turn) => {
-      const reservation = await reserveLoginAttempt(user.id);
-      if (!reservation.allowed) return 'locked';
-      return (await turn.verify(passwordHash, password)) ? 'ok' : 'mismatch';
-    });
+    reservation = await reserveLoginAttempt(user.id);
+    if (!reservation.allowed) outcome = 'locked';
+    else {
+      const caller = { entry: 'verify_email' as const, client: clientLimitKey(ipAddress) };
+      outcome = (await verifyPassword(passwordHash, password, caller)) ? 'ok' : 'mismatch';
+    }
   } catch (err) {
-    if (!(err instanceof Argon2BusyError)) throw err;
+    if (reservation?.allowed) await giveBackLoginAttempt(user.id, reservation);
+    if (!(err instanceof Argon2BusyError) && !(err instanceof LoginAttemptBusyError)) throw err;
     return { ok: false, error: ARGON2_BUSY_MESSAGE };
   }
   if (outcome === 'locked') {
