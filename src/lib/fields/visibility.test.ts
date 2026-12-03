@@ -10,6 +10,7 @@ import {
   type RuleField,
 } from './visibility';
 import { MAX_FORMULA_LENGTH } from '../formula/eval';
+import { lengthGrowth } from '../formula/__fixtures__/growth';
 
 const me = { id: 'r', name: 'Pat', email: 'pat@example.com', recipientRole: 'SIGNER', signingOrder: 1 };
 const f = (id: string, type: string, o: Partial<RuleField> = {}): RuleField => ({ id, type, recipientId: 'r', value: null, ...o });
@@ -154,6 +155,17 @@ describe('formulas the evaluator cannot read, stored before they were refused', 
     ]);
     expect([states.valueOf('long'), states.valueOf('deep'), states.valueOf('fine')]).toEqual(['', '', '4']);
   });
+
+  it('works out a total over 80 fields as the builder stores it, past the 2,000 characters it was typed in', () => {
+    const ids = Array.from({ length: 80 }, (_, i) => `c${String(i).padStart(24, '0')}`);
+    const formula = ids.map((id) => `{${id}}`).join('+');
+    expect(formula.length).toBeGreaterThan(2000);
+    const states = resolve([
+      ...ids.map((id) => f(id, 'NUMBER', { value: '1.5' })),
+      f('total', 'FORMULA', { meta: { formula } }),
+    ]);
+    expect(states.valueOf('total')).toBe('120');
+  });
 });
 
 describe('MAX_ENVELOPE_FORMULA_CHARS', () => {
@@ -193,23 +205,10 @@ describe('MAX_ENVELOPE_FORMULA_CHARS', () => {
 });
 
 describe('SECURITY: reading the references of the most formula text an envelope may hold is linear and quick', () => {
-  const timed = (fn: () => unknown) => {
-    const t0 = performance.now();
-    fn();
-    return performance.now() - t0;
-  };
-  const median = (xs: number[]) => xs.sort((a, b) => a - b)[xs.length >> 1]!;
-
-  it('a run of opening braces: doubling it about doubles the time, as it did not before', () => {
-    const read = (n: number) => () => { for (let i = 0; i < 2000; i++) formulaRefs('{'.repeat(n)); };
-    const halves: number[] = [];
-    const fulls: number[] = [];
-    for (let r = 0; r < 9; r++) {
-      halves.push(timed(read(MAX_FORMULA_LENGTH / 2)));
-      fulls.push(timed(read(MAX_FORMULA_LENGTH)));
-    }
-    // Linear: 2; the backtracking match it replaced: 4.
-    expect(median(fulls) / median(halves)).toBeLessThan(3);
+  it('a run of opening braces: four times the length takes about four times as long, as it did not before', () => {
+    // Linear: 4; the backtracking match it replaced: 16.
+    const growth = lengthGrowth((n) => '{'.repeat(n), formulaRefs, { short: MAX_FORMULA_LENGTH / 4, long: MAX_FORMULA_LENGTH });
+    expect(growth).toBeLessThan(8);
   });
 });
 

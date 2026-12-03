@@ -174,7 +174,7 @@ describe('SECURITY: fieldRuleProblem refuses formulas the evaluator cannot read'
   });
 
   it(`refuses one longer than ${MAX_FORMULA_LENGTH} characters`, () => {
-    expect(check([formula('1'.repeat(MAX_FORMULA_LENGTH + 1))])).toBe(`A formula can be at most ${MAX_FORMULA_LENGTH} characters.`);
+    expect(check([formula('1'.repeat(MAX_FORMULA_LENGTH + 1))])).toBe(`A formula can be at most ${MAX_FORMULA_LENGTH.toLocaleString('en-US')} characters.`);
   });
 
   it('accepts the formulas people write, and a field with none yet', () => {

@@ -27,14 +27,31 @@ export type FormulaResult =
 interface Token { kind: 'num' | 'ref' | 'op' | 'lparen' | 'rparen'; value: string; pos: number; end: number }
 
 /**
- * The longest formula a field may hold, in UTF-16 code units: the builder's
- * limit since formulas began, so no formula stored by any path is longer.
- * A longer one is refused when saved or sent and, wherever one is read
- * (`evaluateFormula`, `formulaReferences`), is treated as one the evaluator
- * refuses: it names nothing and works out to nothing. What reading a
- * field's formula costs is then bounded by this, whatever was stored.
+ * The longest formula a sender may type, in UTF-16 code units: the
+ * builder's limit on its input since formulas began.
  */
-export const MAX_FORMULA_LENGTH = 2000;
+export const MAX_TYPED_FORMULA_LENGTH = 2000;
+
+/**
+ * The length of a stored field id (a cuid). The builder stores a formula
+ * with each reference to one of the envelope's fields, typed by its data
+ * label or its builder id, rewritten to this many characters.
+ */
+export const STORED_FIELD_ID_LENGTH = 25;
+
+/**
+ * The longest formula a field may hold as stored, in UTF-16 code units
+ * (18,000): what the longest typed formula can become once its references
+ * are rewritten to stored ids, the shortest reference (`{a}`, 3
+ * characters) growing to STORED_FIELD_ID_LENGTH + 2. So no formula the
+ * builder ever stored is longer. A longer one is refused when saved or sent
+ * and, wherever one is read (`evaluateFormula`, `formulaReferences`), is
+ * treated as one the evaluator refuses: it names nothing and works out to
+ * nothing. What reading one field's formula costs is bounded by this,
+ * whatever was stored, and an envelope's formulas in all by
+ * MAX_ENVELOPE_FORMULA_CHARS (fields/visibility.ts).
+ */
+export const MAX_FORMULA_LENGTH = (MAX_TYPED_FORMULA_LENGTH / 3) * (STORED_FIELD_ID_LENGTH + 2);
 
 /**
  * One pass over `src`, each character looked at a bounded number of times:
@@ -172,7 +189,7 @@ class Parser {
  */
 function readFormula(formula: string): { tokens: Token[]; offset: number } | FormulaError {
   if (formula.length > MAX_FORMULA_LENGTH) {
-    return { kind: 'parse', message: `A formula can be at most ${MAX_FORMULA_LENGTH} characters.` };
+    return { kind: 'parse', message: `A formula can be at most ${MAX_FORMULA_LENGTH.toLocaleString('en-US')} characters.` };
   }
   const trimmed = formula.trim();
   const tokens = tokenize(trimmed);

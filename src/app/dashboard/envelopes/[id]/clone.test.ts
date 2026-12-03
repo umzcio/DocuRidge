@@ -127,6 +127,29 @@ describe('cloneEnvelopeAction', () => {
     });
   });
 
+  it('copies a total over 80 fields as the builder stored it, past the 2,000 characters it was typed in', async () => {
+    const ids = Array.from({ length: 80 }, (_, i) => `c${String(i).padStart(24, '0')}`);
+    const formula = ids.map((id) => `{${id}}`).join('+');
+    expect(formula.length).toBeGreaterThan(2000);
+    mocks.findFirst.mockResolvedValue({
+      ...source,
+      fields: [
+        ...source.fields,
+        ...ids.map((id) => ({ ...source.fields[0]!, id, type: 'NUMBER', required: false })),
+        { ...source.fields[0]!, id: 'total', type: 'FORMULA', required: false, meta: { formula } },
+      ],
+    });
+    let n = 0;
+    mocks.addField.mockImplementation(async () => ({ id: `d${String(++n).padStart(24, '0')}` }));
+    await expect(clone()).rejects.toThrow('REDIRECT:/dashboard/envelopes/env_2');
+    const { prisma } = await import('@/lib/prisma');
+    // The signature is copied first, so the 80 sources are 2..81 and the total 82.
+    expect(prisma.field.update).toHaveBeenCalledWith({
+      where: { id: `d${String(82).padStart(24, '0')}` },
+      data: { meta: { formula: ids.map((_, i) => `{d${String(i + 2).padStart(24, '0')}}`).join('+') } },
+    });
+  });
+
   it('returns a missing envelope as state', async () => {
     mocks.findFirst.mockResolvedValue(null);
     await expect(clone()).resolves.toEqual({ error: 'Envelope not found.' });
