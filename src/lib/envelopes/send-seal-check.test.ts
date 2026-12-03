@@ -422,6 +422,17 @@ describe('SECURITY: send refuses conditions and formulas the server could not en
     },
   );
 
+  it('sends a total over 80 fields as the builder stored it, past the 2,000 characters it was typed in', async () => {
+    const ids = Array.from({ length: 80 }, (_, i) => `c${String(i).padStart(24, '0')}`);
+    const formula = ids.map((id) => `{${id}}`).join('+');
+    expect(formula.length).toBeGreaterThan(2000);
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], {
+      fields: [signature, ...ids.map((id) => at(id, 'NUMBER', 'r1')), at('total', 'FORMULA', 'r1', { formula })],
+    });
+    mocks.commit.mockRejectedValueOnce(new Error('stop at the commit'));
+    await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toThrow('stop at the commit');
+  });
+
   it('refuses a draft whose formulas hold more text in all than an envelope may, and sends nothing', async () => {
     const formulas = Array.from({ length: 51 }, (_, i) => at(`t${i}`, 'FORMULA', 'r1', { formula: '1+'.repeat(999) + '1 ' }));
     mocks.envelope = envelopeWith(['org1/ok.pdf'], { fields: [signature, ...formulas] });

@@ -47,6 +47,7 @@ vi.mock('@/lib/fields/pattern-server', async (importOriginal) => {
 
 import { createAndSendEnvelopeAction, previewDocumentAction } from './actions';
 import { MAX_RULE_CHAIN_LINKS } from '@/lib/fields/rules';
+import { MAX_FORMULA_LENGTH, MAX_TYPED_FORMULA_LENGTH, formulaReferences } from '@/lib/formula/eval';
 import { OUT_OF_TIME_MESSAGE, UploadValidationError } from '@/lib/storage';
 import { reserveResidentBytes, residentBytesHeld } from '@/lib/resident-bytes';
 import type { RequestDeadline } from '@/lib/request-deadline';
@@ -210,6 +211,33 @@ describe('create-and-send validation before persistence', () => {
       const formulas = mocks.fieldUpdate.mock.calls.map((c) => (c[0] as { data: { meta: { formula?: string } } }).data.meta.formula);
       // Every stored field is `field-db` here (addField's mock); an unknown name is kept.
       expect(formulas).toEqual([' ( {field-db} + {field-db}) * 2 + {gone}']);
+    });
+
+    it('saves a total over 80 fields named by data label, which grows past the typing limit once stored', async () => {
+      let n = 0;
+      // Stored ids are cuids, 25 characters.
+      mocks.addField.mockImplementation(async () => ({ id: `c${String(++n).padStart(24, '0')}` }));
+      const qs = Array.from({ length: 80 }, (_, i) => at({ id: `q${i + 1}`, type: 'NUMBER', y: 0.006 * i, h: 0.005, dataLabel: `q${i + 1}` }));
+      const typed = qs.map((_, i) => `{q${i + 1}}`).join('+');
+      expect(typed.length).toBeLessThan(MAX_TYPED_FORMULA_LENGTH);
+      await expect(createAndSendEnvelopeAction({ ok: false }, submission({
+        fields: [field, ...qs, at({ id: 'total', type: 'FORMULA', y: 0.6, formula: typed })],
+      }))).rejects.toThrow('REDIRECT:/dashboard/envelopes/envelope');
+      const stored = mocks.fieldUpdate.mock.calls.map((c) => (c[0] as { data: { meta: { formula?: string } } }).data.meta.formula)[0]!;
+      expect(stored.length).toBeGreaterThan(MAX_TYPED_FORMULA_LENGTH);
+      expect(stored.length).toBeLessThanOrEqual(MAX_FORMULA_LENGTH);
+      // The signature is field 1, so q1..q80 are 2..81.
+      expect(formulaReferences(stored)).toEqual(qs.map((_, i) => `c${String(i + 2).padStart(24, '0')}`));
+    });
+
+    it('refuses formulas that fit the envelope\'s limit as typed but not as stored, before creating a draft', async () => {
+      const num = at({ id: 'num', type: 'NUMBER', y: 0.1, dataLabel: 'a' });
+      // 40 formulas of 500 references each: 80,000 characters typed, 560,000 stored.
+      const typed = Array.from({ length: 500 }, () => '{a}').join('+');
+      const formulas = Array.from({ length: 40 }, (_, i) => at({ id: `t${i}`, type: 'FORMULA', y: 0.2 + 0.01 * i, h: 0.005, formula: typed }));
+      const result = await createAndSendEnvelopeAction({ ok: false }, submission({ intent: 'save', fields: [field, num, ...formulas] }));
+      expect(result.error).toMatch(/at most 100,000 characters in all/);
+      expect(mocks.createDraft).not.toHaveBeenCalled();
     });
 
     it('refuses a chain of conditions longer than the limit before creating a draft, on save too', async () => {

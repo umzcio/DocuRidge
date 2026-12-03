@@ -4,7 +4,6 @@ import { lockEnvelopeChain } from '../audit/envelope';
 import {
   MAX_ENVELOPE_FORMULA_CHARS,
   conditionMet,
-  envelopeFormulasRead,
   fieldCondition,
   legacySignerIds,
   fieldFormula,
@@ -114,9 +113,8 @@ export async function loadReferencedFields(
     if (pending.length === 0) return loaded;
   }
 
-  const rules = await loadFieldRules(envelopeId, db);
-  // Every formula of the envelope is here, so this is `storedFormulasRead`'s answer.
-  read ??= envelopeFormulasRead(rules.values());
+  const { rules, formulasRead: rulesRead } = await loadFieldRules(envelopeId, db);
+  read ??= rulesRead;
   const reached: string[] = [];
   for (const id of pending) asked.add(id);
   while (pending.length > 0) {
@@ -142,16 +140,28 @@ export async function loadReferencedFields(
  * Every field of the envelope with only what `referencedFieldIds` reads of
  * it: its type, and its meta's `condition` and (for a FORMULA) `formula`.
  * Not the rest of its meta (a stamp's image), nor its value or default.
+ * With them, whether the envelope's formulas are read (`storedFormulasRead`,
+ * worked out in the same query): when they are not, no formula text is
+ * fetched at all.
  */
 async function loadFieldRules(
   envelopeId: string,
   db: Pick<Prisma.TransactionClient, '$queryRaw'> = prisma,
-): Promise<Map<string, { type: string; meta: unknown }>> {
-  const rows = await db.$queryRaw<Array<{ id: string; type: string; condition: unknown; formula: unknown }>>`
-    SELECT "id", "type"::text AS "type", "meta" -> 'condition' AS "condition",
-           CASE WHEN "type" = 'FORMULA' THEN "meta" -> 'formula' END AS "formula"
-    FROM "field" WHERE "envelopeId" = ${envelopeId}`;
-  return new Map(rows.map((r) => [r.id, { type: r.type, meta: { condition: r.condition, formula: r.formula } }]));
+): Promise<{ rules: Map<string, { type: string; meta: unknown }>; formulasRead: boolean }> {
+  const rows = await db.$queryRaw<Array<{ id: string; type: string; condition: unknown; formula: unknown; formulasRead: boolean }>>`
+    WITH "total" AS (
+      SELECT COALESCE(SUM(char_length("meta" ->> 'formula')), 0) AS "chars"
+      FROM "field"
+      WHERE "envelopeId" = ${envelopeId} AND "type" = 'FORMULA' AND jsonb_typeof("meta" -> 'formula') = 'string'
+    )
+    SELECT f."id", f."type"::text AS "type", f."meta" -> 'condition' AS "condition",
+           CASE WHEN f."type" = 'FORMULA' AND t."chars" <= ${MAX_ENVELOPE_FORMULA_CHARS} THEN f."meta" -> 'formula' END AS "formula",
+           t."chars" <= ${MAX_ENVELOPE_FORMULA_CHARS} AS "formulasRead"
+    FROM "field" f CROSS JOIN "total" t WHERE f."envelopeId" = ${envelopeId}`;
+  return {
+    rules: new Map(rows.map((r) => [r.id, { type: r.type, meta: { condition: r.condition, formula: r.formula } }])),
+    formulasRead: rows[0]?.formulasRead !== false,
+  };
 }
 
 /**
@@ -203,11 +213,14 @@ export async function loadOutsideSources(args: {
   recipients: ReadonlyArray<RuleRecipient & { signingStatus?: string }>;
   routingMode: string;
   db?: FieldSourceDb;
+  /** `storedFormulasRead`'s answer, when the caller asked it already. */
+  formulasRead?: boolean;
 }): Promise<OutsideSources> {
   const db = args.db ?? prisma;
   // Asked before any of the recipient's own formulas is read; with none,
   // `loadReferencedFields` asks if it loads one.
-  const formulasRead = args.ownFields.some((f) => fieldFormula(f)) ? await storedFormulasRead(args.envelopeId, db) : undefined;
+  const formulasRead = args.formulasRead
+    ?? (args.ownFields.some((f) => fieldFormula(f)) ? await storedFormulasRead(args.envelopeId, db) : undefined);
   const unread: OutsideSources = formulasRead === false ? { formulasUnread: true } : {};
   const ownFields = formulasRead === false ? args.ownFields.map(withoutFormula) : args.ownFields;
   const ownIds = new Set(ownFields.map((f) => f.id));
@@ -263,8 +276,12 @@ export async function fieldStatesFromStoredSources(
   tx: Prisma.TransactionClient,
   args: { envelopeId: string; recipientId: string; ownFields: readonly RuleField[] },
 ): Promise<FieldStates | null> {
-  const ownIds = new Set(args.ownFields.map((f) => f.id));
-  if (![...referencedFieldIds(args.ownFields)].some((id) => !ownIds.has(id))) return null;
+  // Whether the envelope's formulas are read, asked before any of their own
+  // is (and so before the lock is taken), as `loadOutsideSources` asks it.
+  const formulasRead = args.ownFields.some((f) => fieldFormula(f)) ? await storedFormulasRead(args.envelopeId, tx) : undefined;
+  const ownFields = formulasRead === false ? args.ownFields.map(withoutFormula) : args.ownFields;
+  const ownIds = new Set(ownFields.map((f) => f.id));
+  if (![...referencedFieldIds(ownFields)].some((id) => !ownIds.has(id))) return null;
   await lockEnvelopeChain(tx, args.envelopeId);
   const db: FieldSourceDb = tx;
   const envelope = await db.envelope.findUnique({ where: { id: args.envelopeId }, select: { routingMode: true } });
@@ -280,7 +297,7 @@ export async function fieldStatesFromStoredSources(
     id: self.id, name: self.name, email: self.email, recipientRole: self.recipientRole, signingOrder: self.signingOrder,
   };
   const outside = await loadOutsideSources({
-    envelopeId: args.envelopeId, recipient, ownFields: args.ownFields, recipients, routingMode, db,
+    envelopeId: args.envelopeId, recipient, ownFields: args.ownFields, recipients, routingMode, db, formulasRead,
   });
   return resolveFieldStates({ fields: args.ownFields, recipients: [recipient], routingMode, outside });
 }

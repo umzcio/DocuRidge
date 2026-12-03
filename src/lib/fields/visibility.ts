@@ -418,6 +418,27 @@ export function resolveFieldStates(args: {
   };
 }
 
+/**
+ * `resolveFieldStates` over `fields`, every field of an envelope, which is
+ * all it takes to tell whether its formulas are read
+ * (`envelopeFormulasRead`): the seal's reading. The render
+ * (pdf/seal-render.ts `shownFields`) and the seal's check of what each
+ * signing showed (audit/seal-binding.ts) both take it from here, over the
+ * same fields, so the two cannot differ on an envelope over
+ * MAX_ENVELOPE_FORMULA_CHARS, and both agree with what its signing pages
+ * and routing read (envelopes/field-sources.ts).
+ */
+export function resolveEnvelopeFieldStates(args: {
+  fields: readonly RuleField[];
+  recipients: readonly RuleRecipient[];
+  routingMode: string;
+}): FieldStates {
+  return resolveFieldStates({
+    ...args,
+    ...(envelopeFormulasRead(args.fields) ? {} : { outside: { formulasUnread: true } }),
+  });
+}
+
 /** `record[key]` if the record holds it itself (a ref may be spelled `constructor`). */
 function ownEntry<T>(record: Readonly<Record<string, T>> | undefined, key: string): T | undefined {
   return record && Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;

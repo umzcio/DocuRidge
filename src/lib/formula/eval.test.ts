@@ -8,6 +8,7 @@ import {
   formulaSyntaxError,
   renameFormulaReferences,
 } from './eval';
+import { lengthGrowth } from './__fixtures__/growth';
 
 describe('evaluateFormula', () => {
   it('adds two numeric refs', () => {
@@ -198,7 +199,7 @@ describe('formulaReferences: exactly what the evaluator reads', () => {
     expect(evaluateFormula(at, { a: '1' })).toEqual({ ok: true, value: MAX_FORMULA_LENGTH / 2 - 1 });
     const over = at + ' '.repeat(MAX_FORMULA_LENGTH - at.length + 1);
     expect(over.length).toBe(MAX_FORMULA_LENGTH + 1);
-    expect(formulaSyntaxError(over)?.message).toBe(`A formula can be at most ${MAX_FORMULA_LENGTH} characters.`);
+    expect(formulaSyntaxError(over)?.message).toBe(`A formula can be at most ${MAX_FORMULA_LENGTH.toLocaleString('en-US')} characters.`);
     expect(formulaReferences(over)).toEqual([]);
     expect(lookups(over)).toEqual({ keys: [], ok: false });
     expect(renameFormulaReferences(over, (r) => r)).toBeNull();
@@ -219,34 +220,13 @@ describe('formulaReferences: exactly what the evaluator reads', () => {
 });
 
 describe('SECURITY: reading a formula takes time linear in its length', () => {
-  /** One timing of `reps` calls, in ms. */
-  function timed(fn: () => unknown, reps: number): number {
-    const t0 = performance.now();
-    for (let i = 0; i < reps; i++) fn();
-    return performance.now() - t0;
-  }
-
-  const median = (xs: number[]) => xs.sort((a, b) => a - b)[xs.length >> 1]!;
-
   /**
-   * How much longer reading `make(n)` takes than `make(n / 2)`, for n =
-   * MAX_FORMULA_LENGTH, with `read`: medians of timings taken in turn, so a
-   * busy machine slows both alike.
+   * How much longer reading `make(n)` takes than `make(n / 4)`, for n =
+   * MAX_FORMULA_LENGTH: 4 for linear work, 16 for quadratic. The bound
+   * between them, 8, leaves a factor of two of room either way.
    */
-  function growth(make: (n: number) => string, read: (formula: string) => unknown): number {
-    const half = make(MAX_FORMULA_LENGTH / 2);
-    const full = make(MAX_FORMULA_LENGTH);
-    // Enough calls that the shorter text takes some milliseconds.
-    let reps = 1;
-    while (timed(() => read(half), reps) < 4 && reps < 1 << 22) reps *= 2;
-    const halves: number[] = [];
-    const fulls: number[] = [];
-    for (let r = 0; r < 9; r++) {
-      halves.push(timed(() => read(half), reps));
-      fulls.push(timed(() => read(full), reps));
-    }
-    return median(fulls) / median(halves);
-  }
+  const growth = (make: (n: number) => string, read: (formula: string) => unknown) =>
+    lengthGrowth(make, read, { short: MAX_FORMULA_LENGTH / 4, long: MAX_FORMULA_LENGTH });
 
   const shapes: Array<[string, (n: number) => string]> = [
     ['opening braces only', (n) => '{'.repeat(n)],
@@ -257,15 +237,17 @@ describe('SECURITY: reading a formula takes time linear in its length', () => {
     ['many numbers', (n) => '1+'.repeat(n / 2 - 1) + '1 '],
   ];
 
-  it.each(shapes)('%s, at the longest a formula may be: doubling the length about doubles the time', (_name, make) => {
+  it.each(shapes)('%s, at the longest a formula may be: four times the length takes about four times as long', (_name, make) => {
     expect(make(MAX_FORMULA_LENGTH).length).toBe(MAX_FORMULA_LENGTH);
+    expect(make(MAX_FORMULA_LENGTH / 4).length).toBe(MAX_FORMULA_LENGTH / 4);
     for (const read of [formulaReferences, formulaSyntaxError, (f: string) => renameFormulaReferences(f, (r) => r)]) {
-      // Linear: 2; quadratic: 4.
-      expect(growth(make, read)).toBeLessThan(3);
+      // Linear: 4; quadratic: 16.
+      expect(growth(make, read)).toBeLessThan(8);
     }
   });
 
-  it('would have caught the old reading, which took four times as long', () => {
-    expect(growth((n) => '{'.repeat(n), legacyRefs)).toBeGreaterThan(3);
+  it('would have caught the old reading, which took sixteen times as long', () => {
+    // Shorter texts, as the old reading takes about 2 ms over 2,000 braces.
+    expect(lengthGrowth((n) => '{'.repeat(n), legacyRefs, { short: 500, long: 2000 })).toBeGreaterThan(8);
   });
 });

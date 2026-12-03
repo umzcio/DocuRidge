@@ -108,7 +108,7 @@ export function formulasProblem(fields: ReadonlyArray<{ type: string; meta?: unk
   for (const f of fields) {
     const formula = fieldFormula(f);
     if (!formula) continue;
-    if (formula.length > MAX_FORMULA_LENGTH) return `A formula can be at most ${MAX_FORMULA_LENGTH} characters.`;
+    if (formula.length > MAX_FORMULA_LENGTH) return `A formula can be at most ${MAX_FORMULA_LENGTH.toLocaleString('en-US')} characters.`;
     const error = formulaSyntaxError(formula);
     if (error) return `A formula cannot be read as written (${error.message}). Correct the formula, or clear it.`;
   }

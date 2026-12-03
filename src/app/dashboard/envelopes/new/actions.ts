@@ -45,7 +45,7 @@ import {
 import { requestDeadline, type RequestDeadline } from '@/lib/request-deadline';
 import { fieldRuleProblem } from '@/lib/fields/rules';
 import { formulaRefs } from '@/lib/fields/visibility';
-import { renameFormulaReferences } from '@/lib/formula/eval';
+import { MAX_TYPED_FORMULA_LENGTH, STORED_FIELD_ID_LENGTH, renameFormulaReferences } from '@/lib/formula/eval';
 import { EnvelopeNotSealableError, assertEnvelopeCostsSealable } from '@/lib/pdf/envelope-seal-check';
 import type { PdfSealCost } from '@/lib/pdf/seal-limits';
 
@@ -92,7 +92,8 @@ const FieldItemSchema = z.object({
   max:             z.coerce.number().optional(),
   dataLabel:       z.string().max(120).optional(),
   options:         z.array(z.string().min(1).max(120)).max(50).optional(),
-  formula:         z.string().max(2000).optional(),
+  // As typed; stored with its references rewritten, which can lengthen it (MAX_FORMULA_LENGTH).
+  formula:         z.string().max(MAX_TYPED_FORMULA_LENGTH).optional(),
   noteText:        z.string().max(2000).optional(),
   // Only the string's length is checked here. What the image is, and what it
   // costs to decode, is checked for all the fields' images together, after
@@ -427,13 +428,20 @@ async function createAndSend(
   const fieldClientIds = new Set(parsedFields.map((f) => f.id));
   const clientIdByLabel = new Map<string, string>();
   for (const f of parsedFields) if (f.dataLabel) clientIdByLabel.set(f.dataLabel.trim(), f.id);
+  // A formula is checked as it will be stored, not as typed: each reference
+  // to one of these fields rewritten to a stored id (as `rewriteFormulaRefs`
+  // below does), which can make it longer, up to MAX_FORMULA_LENGTH, and an
+  // envelope's formulas longer in all.
+  const storedIdLike = 'x'.repeat(STORED_FIELD_ID_LENGTH);
+  const asStored = (formula: string) => renameFormulaReferences(formula, (key) =>
+    fieldClientIds.has(key) || clientIdByLabel.has(key) ? storedIdLike : key) ?? formula;
   const ruleProblem = fieldRuleProblem({
     fields: parsedFields.map((f) => ({
       id: f.id,
       type: f.type,
       recipientId: f.recipientClientId,
       condition: f.condition,
-      formula: f.formula,
+      formula: f.formula === undefined ? undefined : asStored(f.formula),
       formulaRefs: f.type === 'FORMULA' && f.formula
         ? formulaRefs(f.formula).flatMap((ref) => {
             const id = fieldClientIds.has(ref) ? ref : clientIdByLabel.get(ref);

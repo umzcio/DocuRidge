@@ -12,7 +12,7 @@ import {
   type SigningBinding,
   type StampedSignature,
 } from './binding';
-import { legacySignerIds, resolveFieldStates, type FieldStates } from '../fields/visibility';
+import { legacySignerIds, resolveEnvelopeFieldStates, type FieldStates } from '../fields/visibility';
 
 /**
  * The seal's reconciliation of the rows it is about to stamp with the audit
@@ -227,7 +227,9 @@ function sealFieldStates(env: BindingSource): FieldStates {
   const legacy = legacySignerIds(env.recipients, env.auditEvents);
   // The render is handed the fields of the envelope's items only (pdf/seal.ts).
   const items = new Set(env.items.map((i) => i.id));
-  return resolveFieldStates({
+  // The render's reading (`resolveEnvelopeFieldStates`), over the fields it
+  // is handed: with them, whether the envelope's formulas are read at all.
+  return resolveEnvelopeFieldStates({
     fields: env.fields.filter((f) => items.has(f.envelopeItemId)).map((f) => ({
       id: f.id, type: f.type, recipientId: f.recipientId, meta: f.meta, value: f.value, defaultValue: f.defaultValue,
     })),

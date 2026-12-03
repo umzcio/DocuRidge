@@ -19,7 +19,8 @@ vi.mock('../prisma', () => ({
     field: { findMany: mocks.findFields },
     // `storedFormulasRead` (field-sources.ts): these envelopes' formulas are short.
     $queryRaw: (sql: TemplateStringsArray, ...values: unknown[]) =>
-      sql.join('?').includes('char_length') ? Promise.resolve([{ read: true }]) : mocks.findRules(sql, ...values),
+      sql.join('?').includes('AS "condition"') || !sql.join('?').includes('char_length')
+        ? mocks.findRules(sql, ...values) : Promise.resolve([{ read: true }]),
     auditEvent: { findMany: mocks.findEvents },
     fieldAttachment: { findMany: async () => [] },
     $transaction: mocks.transaction,
@@ -346,7 +347,10 @@ function persistInto(stored: Record<string, string>, onSignedAt?: (at: Date) => 
         // Other recipients' fields, read again in the transaction where the signer's rules name them.
         findMany: async (args: { where: { id?: unknown } }) => (args.where.id ? mocks.findFields(args) : []),
       },
-      $queryRaw: mocks.findRules,
+      // `storedFormulasRead`, asked in the transaction too: as outside it.
+      $queryRaw: (sql: TemplateStringsArray, ...values: unknown[]) =>
+        sql.join('?').includes('AS "condition"') || !sql.join('?').includes('char_length')
+          ? mocks.findRules(sql, ...values) : Promise.resolve([{ read: true }]),
       auditEvent: { findMany: mocks.findEvents },
       signature: { create: vi.fn(), findMany: async () => [] },
       recipient: {

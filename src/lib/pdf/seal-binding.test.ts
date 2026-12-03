@@ -855,4 +855,44 @@ describe('SECURITY: which fields a condition shows is held to the routing and tu
     expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
     expect(await drawnText(build.bytes)).not.toContain(ACCEPTED);
   });
+
+  // An envelope sent before formula text was limited, holding more than
+  // MAX_ENVELOPE_FORMULA_CHARS: none of its formulas is read at any step
+  // (fields/visibility.ts). Alice's `total` would work out to 4; read as
+  // nothing, it showed Bob `fee`, whose condition is on it being blank.
+  function overFormulaBudget(pads: number): Envelope {
+    const env = rows();
+    Object.assign(recipient(env, 'r2'), {
+      signingStatus: 'SIGNED', signedAt: SIGNED_AT, signatures: [{ imagePngBase64: null, typedSignature: 'Bob', fieldId: 'bobsig' }],
+    });
+    env.fields.push(
+      field('qty', 'r1', 'NUMBER', 0.3, { value: '2', required: false }),
+      field('total', 'r1', 'FORMULA', 0.35, { required: false, meta: { formula: '{qty} * 2' } }),
+      ...Array.from({ length: pads }, (_, i) => field(`pad${i}`, 'r1', 'FORMULA', 0.4, { required: false, meta: { formula: '{'.repeat(2000) } })),
+      field('bobsig', 'r2', 'SIGNATURE', 0.2),
+      field('fee', 'r2', 'TEXT', 0.15, { value: ACCEPTED, meta: { condition: { whenFieldId: 'total', equals: '' } } }),
+    );
+    return env;
+  }
+
+  it('SECURITY: an envelope over the formula limit, whose signing showed a field on a formula read as nothing, seals that field and verifies', async () => {
+    const env = overFormulaBudget(50);
+    env.auditEvents = await withShown(await chain(env), env);
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    const result = await verifySealedPdf(build.bytes, { ...trust(), strict: true });
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+    expect(await drawnText(build.bytes)).toContain(ACCEPTED);
+  });
+
+  it('control: within the limit the formula is read (4), so a signing that recorded `fee` as shown is refused, as any such difference is', async () => {
+    const env = overFormulaBudget(49);
+    env.auditEvents = await withShown(await chain(env), env);
+    state.envelope = env;
+    const err = await buildSealedEnvelope({ envelopeId: 'env1', completion }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SealBindingError);
+    expect((err as SealBindingError).detail).toEqual({ recipientId: 'r2', event: 'recipient.signed', differs: ['fields shown'] });
+    expect(state.manifestsSigned).toBe(0);
+  });
 });
