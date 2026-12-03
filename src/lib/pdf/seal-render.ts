@@ -45,7 +45,7 @@ import {
 } from './seal-limits';
 import { readFlattenedCopy } from '../flatten/writer';
 import { drawnWidth, fitText, splitLines, winAnsiSafe } from './winansi';
-import { envelopeFormulasRead, resolveFieldStates } from '../fields/visibility';
+import { resolveEnvelopeFieldStates } from '../fields/visibility';
 
 /** A field to stamp, as the parent read it, with Prisma `Decimal` coordinates turned into numbers. */
 export interface SealRenderField {
@@ -551,7 +551,9 @@ function shownFields(input: SealRenderInput): Set<SealRenderField> {
   const all = input.items.flatMap((item) => item.fields);
   // A field with no id is named by no condition; it still has its own.
   const ids = all.map((field, i) => field.id ?? `\u0000${i}`);
-  const states = resolveFieldStates({
+  // These are all the envelope's fields, so this is the answer the signing
+  // pages and routing had from the stored rows, formulas read or not.
+  const states = resolveEnvelopeFieldStates({
     fields: all.map((field, i) => ({
       id: ids[i]!, type: field.type, recipientId: field.recipientId, meta: field.meta, value: field.value,
       defaultValue: field.defaultValue,
@@ -561,9 +563,6 @@ function shownFields(input: SealRenderInput): Set<SealRenderField> {
       legacy: r.legacyVisibility === true,
     })),
     routingMode: input.routingMode ?? 'SEQUENTIAL',
-    // These are all the envelope's fields, so this is the answer the
-    // signing pages and routing had from the stored rows.
-    ...(envelopeFormulasRead(all) ? {} : { outside: { formulasUnread: true } }),
   });
   return new Set(all.filter((_, i) => states.isVisible(ids[i]!)));
 }
