@@ -37,6 +37,8 @@ import { readPdfFromStorage, UploadValidationError } from '@/lib/storage';
 import { prisma } from '@/lib/prisma';
 import { revalidatePath } from 'next/cache';
 import { childLogger } from '@/lib/logger';
+import { formulasProblem } from '@/lib/fields/rules';
+import { renameFormulaReferences } from '@/lib/formula/eval';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { chainRefusalMessage } from '@/lib/audit/chain-budget';
 import { claimForwardMails, forwardOutcome, queueForwardMails, retryableForward, settleForwardMail } from '@/lib/share/forward-retry';
@@ -221,6 +223,11 @@ async function cloneEnvelope(
     },
   });
   if (!source) return { error: 'Envelope not found.' };
+  // The copy's formulas are the source's, their references renamed: one an
+  // earlier version stored that the evaluator cannot read is refused here,
+  // before anything is created, as the builder refuses it (fields/rules.ts).
+  const formulaProblem = formulasProblem(source.fields);
+  if (formulaProblem) return { error: `This envelope cannot be copied. ${formulaProblem}` };
 
   // 1. New draft
   const draft = await createDraft(ctx, {
@@ -312,11 +319,10 @@ async function cloneEnvelope(
         delete next.condition;
       }
     }
-    if (meta.formula) {
-      next.formula = meta.formula.replace(/\{([^}]+)\}/g, (_m, raw: string) => {
-        const remapped = fieldMap.get(raw.trim());
-        return `{${remapped ?? raw.trim()}}`;
-      });
+    if (typeof meta.formula === 'string' && meta.formula) {
+      // The evaluator's own references (`renameFormulaReferences`); every
+      // formula was found readable above.
+      next.formula = renameFormulaReferences(meta.formula, (ref) => fieldMap.get(ref) ?? ref) ?? meta.formula;
     }
     await prisma.field.update({
       where: { id: newId },

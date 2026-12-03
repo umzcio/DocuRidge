@@ -62,7 +62,7 @@ vi.mock('../env', () => ({ getEnv: () => ({ PUBLIC_URL: 'https://docs.example.ed
 
 import { sendEnvelope } from './lifecycle';
 import { titleDigest } from '../audit/binding';
-import { instantiateTemplate } from '../templates/service';
+import { instantiateTemplate, saveEnvelopeAsTemplate } from '../templates/service';
 import { FieldCapError } from './field-caps';
 import { FieldRuleError, MAX_RULE_CHAIN_LINKS } from '../fields/rules';
 import { EnvelopeNotSealableError } from '../pdf/envelope-seal-check';
@@ -408,5 +408,42 @@ describe('SECURITY: send refuses conditions and formulas the server could not en
     });
     await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toThrow(/does not sign before/);
     expect(mocks.commit).not.toHaveBeenCalled();
+  });
+
+  const signature = { id: 'f1', recipientId: 'r1', required: true, envelopeItemId: 'item0', type: 'SIGNATURE', page: 1 };
+
+  it.each(['{'.repeat(2000), '{n} $ 2', '{} + 1'])(
+    'refuses a draft (a clone, a template instance) holding a formula the evaluator cannot read (%j), and sends nothing',
+    async (formula) => {
+      mocks.envelope = envelopeWith(['org1/ok.pdf'], { fields: [signature, at('n', 'NUMBER', 'r1'), at('t', 'FORMULA', 'r1', { formula })] });
+      await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toThrow(/^A formula cannot be read as written \(/);
+      expect(mocks.commit).not.toHaveBeenCalled();
+      expect(mocks.updateMany).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses a draft whose formulas hold more text in all than an envelope may, and sends nothing', async () => {
+    const formulas = Array.from({ length: 51 }, (_, i) => at(`t${i}`, 'FORMULA', 'r1', { formula: '1+'.repeat(999) + '1 ' }));
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], { fields: [signature, ...formulas] });
+    await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toThrow(/at most 100,000 characters in all/);
+    expect(mocks.commit).not.toHaveBeenCalled();
+  });
+
+  it('refuses to use a template holding a formula the evaluator cannot read, before creating anything', async () => {
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], {
+      type: 'TEMPLATE',
+      recipients: [{ id: 'r1', email: 'role-1@template.invalid', name: 'Signer', roleLabel: 'Signer', recipientRole: 'SIGNER', signingOrder: 1 }],
+      fields: [signature, at('t', 'FORMULA', 'r1', { formula: '{a} + {' })],
+    });
+    await expect(instantiateTemplate({ ctx, templateId: 'env1', roleMappings: { r1: { name: 'Ada', email: 'ada@example.com' } } }))
+      .rejects.toThrow(/^A formula cannot be read as written \(Unclosed \{/);
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it('refuses to save as a template an envelope holding a formula the evaluator cannot read', async () => {
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], { fields: [signature, at('t', 'FORMULA', 'r1', { formula: '{a} % 2' })] });
+    await expect(saveEnvelopeAsTemplate({ ctx, sourceEnvelopeId: 'env1', title: 'T' }))
+      .rejects.toThrow(/^A formula cannot be read as written \(Unexpected character "%"\)/);
+    expect(mocks.transaction).not.toHaveBeenCalled();
   });
 });

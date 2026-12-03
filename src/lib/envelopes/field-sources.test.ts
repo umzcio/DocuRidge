@@ -15,7 +15,7 @@ interface Row {
 
 const db = vi.hoisted(() => ({
   rows: [] as Row[],
-  queries: [] as Array<{ kind: 'byId'; ids: string[] } | { kind: 'rules' }>,
+  queries: [] as Array<{ kind: 'byId'; ids: string[] } | { kind: 'rules' } | { kind: 'formulasRead' }>,
 }));
 
 vi.mock('../prisma', () => ({
@@ -29,9 +29,24 @@ vi.mock('../prisma', () => ({
           .map(({ id, type, recipientId, value, defaultValue, meta }) => ({ id, type, recipientId, value, defaultValue, meta }));
       },
     },
-    // field-sources.ts's one raw query: every field's id, type, and its meta's
-    // condition and (for a FORMULA) formula, as Postgres's `->` gives them.
-    $queryRaw: async (_sql: TemplateStringsArray, envelopeId: string) => {
+    // field-sources.ts's raw queries. `storedFormulasRead`: whether the
+    // envelope's FORMULA fields' string formulas hold at most the limit in
+    // code points (`char_length`).
+    $queryRaw: async (sql: TemplateStringsArray, ...values: unknown[]) => {
+      if (sql.join('?').includes('char_length')) {
+        db.queries.push({ kind: 'formulasRead' });
+        const [max, envelopeId] = values as [number, string];
+        let chars = 0;
+        for (const r of db.rows) {
+          const formula = r.envelopeId === envelopeId && r.type === 'FORMULA' && r.meta && typeof r.meta === 'object' && !Array.isArray(r.meta)
+            ? (r.meta as Record<string, unknown>).formula : undefined;
+          if (typeof formula === 'string') chars += [...formula].length;
+        }
+        return [{ read: chars <= max }];
+      }
+      // `loadFieldRules`: every field's id, type, and its meta's condition and
+      // (for a FORMULA) formula, as Postgres's `->` gives them.
+      const envelopeId = values[0] as string;
       db.queries.push({ kind: 'rules' });
       const key = (meta: unknown, k: string) =>
         meta && typeof meta === 'object' && !Array.isArray(meta) && k in meta ? (meta as Record<string, unknown>)[k] : null;
@@ -45,7 +60,9 @@ vi.mock('../prisma', () => ({
 }));
 
 import { DIRECT_READ_MAX_IDS, loadOutsideSources, loadReferencedFields, referencedFieldIds } from './field-sources';
+import { resolveFieldStates } from '../fields/visibility';
 import type { RuleField } from '../fields/visibility';
+import { MAX_FORMULA_LENGTH } from '../formula/eval';
 
 const row = (id: string, over: Partial<Row> = {}): Row => ({
   id, envelopeId: 'env1', type: 'TEXT', recipientId: 'r1', value: null, defaultValue: null, meta: null, ...over,
@@ -116,15 +133,19 @@ describe('loadOutsideSources on a chain the sender built', () => {
 
   it('sends no more ids than the envelope holds however many unknown ones a formula names', async () => {
     db.rows = [row('a1', { type: 'NUMBER', value: '4' }), row('a2', { type: 'NUMBER', value: '5' })];
-    const refs = Array.from({ length: 5000 }, (_, i) => `{missing-${i}}`).join(' + ');
+    // As many as fit in the longest formula (MAX_FORMULA_LENGTH): far more than DIRECT_READ_MAX_IDS.
+    const refs = Array.from({ length: 290 }, (_, i) => `{m${i}}`).join('+');
     const formula = { id: 'b-total', type: 'FORMULA', recipientId: 'r2', meta: { formula: `{a1} + {a2} + ${refs}` } };
+    expect(formula.meta.formula.length).toBeLessThanOrEqual(MAX_FORMULA_LENGTH);
     const sources = await loadOutsideSources({
       envelopeId: 'env1', recipient: recipients[1]!, ownFields: [formula], recipients, routingMode: 'SEQUENTIAL',
     });
     expect(sources.values?.a1).toBe('4');
     expect(sources.values?.a2).toBe('5');
-    expect(sources.values?.['missing-17']).toBe('');
-    expect(db.queries.length).toBeLessThanOrEqual(3);
+    expect(sources.values?.m17).toBe('');
+    // And whether the envelope's formulas are read, asked first.
+    expect(db.queries[0]).toEqual({ kind: 'formulasRead' });
+    expect(db.queries.length).toBeLessThanOrEqual(4);
     for (const q of db.queries) if (q.kind === 'byId') expect(q.ids.length).toBeLessThanOrEqual(DIRECT_READ_MAX_IDS);
   });
 
@@ -135,7 +156,57 @@ describe('loadOutsideSources on a chain the sender built', () => {
       ownFields: [{ id: 'b-total', type: 'FORMULA', recipientId: 'r2', meta: { formula: '{a1} * 2' } }],
       recipients, routingMode: 'SEQUENTIAL',
     });
-    expect(db.queries).toEqual([{ kind: 'byId', ids: ['a1'] }]);
+    expect(db.queries).toEqual([{ kind: 'formulasRead' }, { kind: 'byId', ids: ['a1'] }]);
+  });
+});
+
+describe('an envelope sent with more formula text than MAX_ENVELOPE_FORMULA_CHARS, before that was refused', () => {
+  // Alice's 60 formulas of 2,000 characters: 120,000 in all. `a-total` works out to 8 when read.
+  const heavy = (): Row[] => [
+    row('a-num', { type: 'NUMBER', value: '4' }),
+    row('a-total', { type: 'FORMULA', meta: { formula: '{a-num} * 2' } }),
+    ...Array.from({ length: 60 }, (_, i) => row(`a-pad${i}`, { type: 'FORMULA', meta: { formula: '{'.repeat(MAX_FORMULA_LENGTH) } })),
+  ];
+  const bobsTotal = { id: 'b-total', type: 'FORMULA', recipientId: 'r2', meta: { formula: '{a-total} + {a-num}' } };
+  const bobsIf8 = { id: 'b-if8', type: 'TEXT', recipientId: 'r2', meta: { condition: { whenFieldId: 'a-total', equals: '8' } } };
+
+  it('reads none of its formulas, and says so, before reading any of them', async () => {
+    db.rows = heavy();
+    const sources = await loadOutsideSources({
+      envelopeId: 'env1', recipient: recipients[1]!, ownFields: [bobsTotal, bobsIf8], recipients, routingMode: 'SEQUENTIAL',
+    });
+    expect(db.queries[0]).toEqual({ kind: 'formulasRead' });
+    // Bob's formula names nothing; Alice's works out to nothing, so the condition on it is unmet.
+    expect(sources).toEqual({ met: { 'b-if8': false }, values: {}, formulasUnread: true });
+    expect(resolveFieldStates({ fields: [bobsTotal, bobsIf8], recipients, routingMode: 'SEQUENTIAL', outside: sources }).valueOf('b-total')).toBe('');
+  });
+
+  it('reads a formula of another recipient as nothing where only a condition names it', async () => {
+    db.rows = heavy();
+    const sources = await loadOutsideSources({
+      envelopeId: 'env1', recipient: recipients[1]!, ownFields: [bobsIf8], recipients, routingMode: 'SEQUENTIAL',
+    });
+    expect(sources.met).toEqual({ 'b-if8': false });
+    const loaded = await loadReferencedFields('env1', ['a-total']);
+    expect(loaded.get('a-total')!.meta).toEqual({});
+  });
+
+  it('reads them all as before once the envelope is within the limit', async () => {
+    db.rows = heavy().slice(0, 2 + 45);
+    const sources = await loadOutsideSources({
+      envelopeId: 'env1', recipient: recipients[1]!, ownFields: [bobsTotal, bobsIf8], recipients, routingMode: 'SEQUENTIAL',
+    });
+    expect(sources).toEqual({ met: { 'b-if8': true }, values: { 'a-total': '8', 'a-num': '4' } });
+  });
+
+  it('follows a chain through conditions alone, reading the formulas of no field on it', async () => {
+    db.rows = [...heavy(), ...Array.from({ length: 150 }, (_, i) => row(`c${i}`, { type: 'FORMULA', meta: { formula: `{c${i + 1}}`, condition: { whenFieldId: 'a-num', equals: '4' } } }))];
+    const many = [...Array.from({ length: DIRECT_READ_MAX_IDS }, (_, i) => `ghost-${i}`), 'c0'];
+    const loaded = await loadReferencedFields('env1', many);
+    // Without the formulas, c0 names only a-num.
+    expect([...loaded.keys()].sort()).toEqual(['a-num', 'c0']);
+    // The envelope's rules were read whole, so they answered whether its formulas are read.
+    expect(db.queries.map((q) => q.kind)).toEqual(['rules', 'byId']);
   });
 });
 
@@ -176,7 +247,9 @@ describe('loadReferencedFields', () => {
       const actual = await loadReferencedFields('env1', start, exclude);
       expect([...actual.keys()].sort(), `seed ${seed}`).toEqual([...expected.keys()].sort());
       for (const [id, f] of actual) expect(f, `seed ${seed}`).toEqual(expected.get(id));
-      expect(db.queries.length, `seed ${seed}`).toBeLessThanOrEqual(3);
+      // And whether the envelope's formulas are read, once a formula is loaded by name.
+      expect(db.queries.filter((q) => q.kind !== 'formulasRead').length, `seed ${seed}`).toBeLessThanOrEqual(3);
+      expect(db.queries.filter((q) => q.kind === 'formulasRead').length, `seed ${seed}`).toBeLessThanOrEqual(1);
     }
   });
 

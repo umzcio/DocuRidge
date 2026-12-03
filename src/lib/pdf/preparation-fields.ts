@@ -1,3 +1,5 @@
+import { formulaReferences } from '../formula/eval';
+
 type Dependency = { condition?: { whenFieldId: string } };
 type Field = Dependency & { id: string; dataLabel?: string; formula?: string };
 
@@ -8,7 +10,7 @@ export function assertSafePageDeletion(before: Field[], after: Field[], recipien
   const removedIds = new Set(removed.map(f => f.id));
   const removedTokens = new Set(removed.flatMap(f => [f.id, ...(f.dataLabel?.trim() ? [f.dataLabel.trim()] : [])]));
   if (after.some(f => (f.condition && removedIds.has(f.condition.whenFieldId)) ||
-      [...(f.formula ?? '').matchAll(/\{([^}]+)\}/g)].some(match => removedTokens.has(match[1]!.trim()))) ||
+      formulaReferences(f.formula ?? '').some(ref => removedTokens.has(ref))) ||
       recipients.some(r => r.condition && removedIds.has(r.condition.whenFieldId))) {
     throw new Error('A field on a deleted page is used by a formula or condition. Update those dependencies before deleting this page.');
   }

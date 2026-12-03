@@ -6,6 +6,12 @@
  * made (builder, clone, template, public form, bulk send, API).
  *
  * Refused:
+ *  - a formula the evaluator cannot read (formula/eval.ts
+ *    `formulaSyntaxError`: longer than MAX_FORMULA_LENGTH, an unclosed or
+ *    empty `{}`, a character it does not know), which would never work out
+ *    to a value, and formulas holding more than MAX_ENVELOPE_FORMULA_CHARS
+ *    of text in all (`formulasProblem`; template instantiation and clones
+ *    check these alone, before they copy anything);
  *  - a condition or formula reference naming a field of a type that holds
  *    no value to compare (VALUELESS_FIELD_TYPES);
  *  - a field's condition or formula naming another recipient's field that is
@@ -36,9 +42,12 @@
  * the same few queries (envelopes/field-sources.ts), so the limit keeps new
  * envelopes to what a person builds by hand and is not what bounds that work.
  */
+import { MAX_FORMULA_LENGTH, formulaSyntaxError } from '../formula/eval';
 import {
   CHECKBOX_CONDITION_VALUES,
+  MAX_ENVELOPE_FORMULA_CHARS,
   VALUELESS_FIELD_TYPES,
+  envelopeFormulasRead,
   fieldCondition,
   fieldFormula,
   formulaRefs,
@@ -54,6 +63,8 @@ export interface RuleCheckField {
   type: string;
   recipientId: string;
   condition?: FieldCondition;
+  /** A FORMULA field's formula, as written (`formulasProblem`). */
+  formula?: string;
   /** A FORMULA field's references, as field ids of this same set (unknown ones are ignored). */
   formulaRefs?: readonly string[];
 }
@@ -84,12 +95,40 @@ const label = (type: string) => type.toLowerCase().replace(/_/g, ' ');
  */
 export const MAX_RULE_CHAIN_LINKS = 100;
 
+/**
+ * What is wrong with these fields' formulas as text (module comment), as a
+ * message for the sender; null if nothing. `fields` are all of an
+ * envelope's, as stored (a FORMULA's formula in its meta, `fieldFormula`).
+ * Reads no more of their text than the limits it checks allow.
+ */
+export function formulasProblem(fields: ReadonlyArray<{ type: string; meta?: unknown }>): string | null {
+  if (!envelopeFormulasRead(fields)) {
+    return `The formulas of one envelope can hold at most ${MAX_ENVELOPE_FORMULA_CHARS.toLocaleString('en-US')} characters in all. Shorten or remove some of them.`;
+  }
+  for (const f of fields) {
+    const formula = fieldFormula(f);
+    if (!formula) continue;
+    if (formula.length > MAX_FORMULA_LENGTH) return `A formula can be at most ${MAX_FORMULA_LENGTH} characters.`;
+    const error = formulaSyntaxError(formula);
+    if (error) return `A formula cannot be read as written (${error.message}). Correct the formula, or clear it.`;
+  }
+  return null;
+}
+
+/** Throws FieldRuleError if these fields' formulas are refused as text (`formulasProblem`). */
+export function assertFormulasReadable(fields: ReadonlyArray<{ type: string; meta?: unknown }>): void {
+  const problem = formulasProblem(fields);
+  if (problem) throw new FieldRuleError(problem);
+}
+
 /** The first rule of these fields and recipients that cannot be enforced, as a message for the sender; null if none. */
 export function fieldRuleProblem(args: {
   fields: readonly RuleCheckField[];
   recipients: readonly RuleCheckRecipient[];
   routingMode: string;
 }): string | null {
+  const formulaProblem = formulasProblem(args.fields.map((f) => ({ type: f.type, meta: { formula: f.formula } })));
+  if (formulaProblem) return formulaProblem;
   const byId = new Map(args.fields.map((f) => [f.id, f]));
   const recipientById = new Map(args.recipients.map((r) => [r.id, r]));
   const counts = (source: RuleCheckField, dependent: RuleCheckField) =>
@@ -171,13 +210,15 @@ export function storedFieldRules(args: {
   recipients: ReadonlyArray<{ id: string; name: string; recipientRole: string; signingOrder: number; meta: unknown }>;
   routingMode: string;
 }): Parameters<typeof fieldRuleProblem>[0] {
+  // Over the limit, no formula is read: `fieldRuleProblem` refuses them first.
+  const formulasRead = envelopeFormulasRead(args.fields);
   return {
     fields: args.fields.map((f) => {
       const formula = fieldFormula(f);
       return {
         id: f.id, type: f.type, recipientId: f.recipientId,
         condition: fieldCondition(f.meta),
-        ...(formula ? { formulaRefs: formulaRefs(formula) } : {}),
+        ...(formula ? { formula, ...(formulasRead ? { formulaRefs: formulaRefs(formula) } : {}) } : {}),
       };
     }),
     recipients: args.recipients.map((r) => ({

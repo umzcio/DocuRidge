@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_RULE_CHAIN_LINKS, fieldRuleProblem, storedFieldRules, type RuleCheckField, type RuleCheckRecipient } from './rules';
+import { MAX_RULE_CHAIN_LINKS, fieldRuleProblem, formulasProblem, storedFieldRules, type RuleCheckField, type RuleCheckRecipient } from './rules';
+import { MAX_ENVELOPE_FORMULA_CHARS } from './visibility';
+import { MAX_FORMULA_LENGTH } from '../formula/eval';
 
 const alice: RuleCheckRecipient = { id: 'a', name: 'Alice', recipientRole: 'SIGNER', signingOrder: 1 };
 const bob: RuleCheckRecipient = { id: 'b', name: 'Bob', recipientRole: 'SIGNER', signingOrder: 2 };
@@ -152,5 +154,60 @@ describe('fieldRuleProblem on checkbox conditions', () => {
   it.each(['yes', 'TRUE', 'checked', 'on'])('refuses %j, which no box could meet', (equals) => {
     expect(check([box, dependent('cb', 'a', equals)])).toMatch(/must be "Checked" or "Unchecked"/);
     expect(check([box], [alice, { ...bob, condition: { whenFieldId: 'cb', equals } }])).toMatch(/must be "Checked" or "Unchecked"/);
+  });
+});
+
+describe('SECURITY: fieldRuleProblem refuses formulas the evaluator cannot read', () => {
+  const formula = (text: string, id = 'f'): RuleCheckField => ({ id, type: 'FORMULA', recipientId: 'a', formula: text, formulaRefs: [] });
+
+  it.each([
+    ['{'.repeat(MAX_FORMULA_LENGTH), /Unclosed \{/],
+    ['{a} + {', /Unclosed \{/],
+    ['{} + 1', /Empty \{\} reference/],
+    ['{ } + 1', /Empty \{\} reference/],
+    ['SUM({a})', /Unexpected character "S"/],
+    ['{a} + 1', /Unexpected character/],
+  ])('refuses %j', (text, reason) => {
+    const problem = check([formula(text)]);
+    expect(problem).toMatch(/^A formula cannot be read as written \(/);
+    expect(problem).toMatch(reason);
+  });
+
+  it(`refuses one longer than ${MAX_FORMULA_LENGTH} characters`, () => {
+    expect(check([formula('1'.repeat(MAX_FORMULA_LENGTH + 1))])).toBe(`A formula can be at most ${MAX_FORMULA_LENGTH} characters.`);
+  });
+
+  it('accepts the formulas people write, and a field with none yet', () => {
+    for (const text of ['{a} + {b}', '({qty} * {price}) * 1.07', '-{discount}', '  {a}  ', '1'.repeat(MAX_FORMULA_LENGTH)]) {
+      expect(check([formula(text)]), text).toBeNull();
+    }
+    expect(check([{ id: 'f', type: 'FORMULA', recipientId: 'a' }])).toBeNull();
+    // Not a formula field, so never read.
+    expect(check([{ id: 't', type: 'TEXT', recipientId: 'a', formula: '{' }])).toBeNull();
+  });
+
+  it(`refuses formulas holding more than ${MAX_ENVELOPE_FORMULA_CHARS} characters in all, and accepts that many`, () => {
+    const piece = '1+'.repeat(999) + '1';
+    const fields = Array.from({ length: MAX_ENVELOPE_FORMULA_CHARS / 2000 }, (_, i) => formula(`${piece} `, `f${i}`));
+    expect(check(fields)).toBeNull();
+    expect(check([...fields, formula('1', 'one-more')])).toMatch(/at most 100,000 characters in all/);
+  });
+
+  it('checks stored rows the same way, as sendEnvelope does, without reading the formulas of an envelope over the limit', () => {
+    const recipients = [{ ...alice, name: 'Alice', meta: null, recipientRole: 'SIGNER', signingOrder: 1 }];
+    const stored = (texts: string[]) => storedFieldRules({
+      fields: texts.map((text, i) => ({ id: `f${i}`, type: 'FORMULA', recipientId: 'a', meta: { formula: text } })),
+      recipients, routingMode: 'SEQUENTIAL',
+    });
+    expect(fieldRuleProblem(stored(['{a} $ {b}']))).toMatch(/Unexpected character "\$"/);
+    expect(fieldRuleProblem(stored(['{f1} + 1', '2']))).toBeNull();
+    const over = stored(Array.from({ length: 2000 }, () => '{'.repeat(MAX_FORMULA_LENGTH)));
+    expect(over.fields.every((f) => f.formulaRefs === undefined)).toBe(true);
+    expect(fieldRuleProblem(over)).toMatch(/at most 100,000 characters in all/);
+  });
+
+  it('formulasProblem is what template use, saving as a template and cloning check', () => {
+    expect(formulasProblem([{ type: 'FORMULA', meta: { formula: '{a' } }])).toMatch(/Unclosed \{/);
+    expect(formulasProblem([{ type: 'FORMULA', meta: { formula: '{a}' } }, { type: 'TEXT', meta: null }])).toBeNull();
   });
 });

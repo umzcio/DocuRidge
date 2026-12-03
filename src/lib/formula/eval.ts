@@ -23,8 +23,26 @@ export type FormulaResult =
   | { ok: true; value: number }
   | { ok: false; error: FormulaError };
 
-interface Token { kind: 'num' | 'ref' | 'op' | 'lparen' | 'rparen'; value: string; pos: number }
+/** `pos` and `end`: where the token's text starts and ends (exclusive) in the source, a ref's braces included. */
+interface Token { kind: 'num' | 'ref' | 'op' | 'lparen' | 'rparen'; value: string; pos: number; end: number }
 
+/**
+ * The longest formula a field may hold, in UTF-16 code units: the builder's
+ * limit since formulas began, so no formula stored by any path is longer.
+ * A longer one is refused when saved or sent and, wherever one is read
+ * (`evaluateFormula`, `formulaReferences`), is treated as one the evaluator
+ * refuses: it names nothing and works out to nothing. What reading a
+ * field's formula costs is then bounded by this, whatever was stored.
+ */
+export const MAX_FORMULA_LENGTH = 2000;
+
+/**
+ * One pass over `src`, each character looked at a bounded number of times:
+ * a ref's closing brace is found with one forward `indexOf` from its opening
+ * brace and the scan resumes after it, so no text is read twice. (A
+ * backtracking match per `{`, as the reference readers once used, reads a
+ * run of unclosed braces quadratically.)
+ */
 function tokenize(src: string): Token[] | FormulaError {
   const tokens: Token[] = [];
   let i = 0;
@@ -32,18 +50,18 @@ function tokenize(src: string): Token[] | FormulaError {
     const c = src[i]!;
     if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { i++; continue; }
     if (c === '+' || c === '-' || c === '*' || c === '/') {
-      tokens.push({ kind: 'op', value: c, pos: i });
+      tokens.push({ kind: 'op', value: c, pos: i, end: i + 1 });
       i++;
       continue;
     }
-    if (c === '(') { tokens.push({ kind: 'lparen', value: c, pos: i }); i++; continue; }
-    if (c === ')') { tokens.push({ kind: 'rparen', value: c, pos: i }); i++; continue; }
+    if (c === '(') { tokens.push({ kind: 'lparen', value: c, pos: i, end: i + 1 }); i++; continue; }
+    if (c === ')') { tokens.push({ kind: 'rparen', value: c, pos: i, end: i + 1 }); i++; continue; }
     if (c === '{') {
       const close = src.indexOf('}', i + 1);
       if (close < 0) return { kind: 'parse', message: 'Unclosed { …', at: i };
       const ref = src.slice(i + 1, close).trim();
       if (!ref) return { kind: 'parse', message: 'Empty {} reference', at: i };
-      tokens.push({ kind: 'ref', value: ref, pos: i });
+      tokens.push({ kind: 'ref', value: ref, pos: i, end: close + 1 });
       i = close + 1;
       continue;
     }
@@ -52,7 +70,7 @@ function tokenize(src: string): Token[] | FormulaError {
       while (j < src.length && (
         (src[j]! >= '0' && src[j]! <= '9') || src[j] === '.'
       )) j++;
-      tokens.push({ kind: 'num', value: src.slice(i, j), pos: i });
+      tokens.push({ kind: 'num', value: src.slice(i, j), pos: i, end: j });
       i = j;
       continue;
     }
@@ -61,9 +79,23 @@ function tokenize(src: string): Token[] | FormulaError {
   return tokens;
 }
 
+/**
+ * The deepest a formula may nest: parentheses and unary minuses, each of
+ * which the parser below goes one call deeper for. Far past what anyone
+ * writes by hand; it keeps a formula of MAX_FORMULA_LENGTH characters made
+ * of nothing but `(` from costing a call per character, and an error thrown
+ * from the bottom of that stack.
+ */
+export const MAX_FORMULA_NESTING = 100;
+
 class Parser {
   private i = 0;
+  private depth = 0;
   constructor(private tokens: Token[], private values: Record<string, string>) {}
+
+  private deeper(): void {
+    if (++this.depth > MAX_FORMULA_NESTING) throw new Error('Formula is nested too deeply');
+  }
 
   parseExpr(): number { return this.parseAddSub(); }
 
@@ -99,7 +131,10 @@ class Parser {
     const t = this.peek();
     if (t && t.kind === 'op' && t.value === '-') {
       this.consume();
-      return -this.parseUnary();
+      this.deeper();
+      const v = -this.parseUnary();
+      this.depth--;
+      return v;
     }
     return this.parseAtom();
   }
@@ -115,7 +150,9 @@ class Parser {
       return Number.isFinite(n) ? n : NaN;
     }
     if (t.kind === 'lparen') {
+      this.deeper();
       const v = this.parseExpr();
+      this.depth--;
       const close = this.consume();
       if (!close || close.kind !== 'rparen') throw new Error('Expected )');
       return v;
@@ -124,6 +161,73 @@ class Parser {
   }
 
   finished(): boolean { return this.i >= this.tokens.length; }
+}
+
+/**
+ * `formula`'s tokens as `evaluateFormula` reads them: the text trimmed, then
+ * tokenized, with `pos` and `end` counted from `offset`, where the trimmed
+ * text starts in `formula`. Or why it refuses to read it: it is longer than
+ * MAX_FORMULA_LENGTH, or the tokenizer refuses it. Linear in the formula's
+ * length, and never more than MAX_FORMULA_LENGTH of it is looked at.
+ */
+function readFormula(formula: string): { tokens: Token[]; offset: number } | FormulaError {
+  if (formula.length > MAX_FORMULA_LENGTH) {
+    return { kind: 'parse', message: `A formula can be at most ${MAX_FORMULA_LENGTH} characters.` };
+  }
+  const trimmed = formula.trim();
+  const tokens = tokenize(trimmed);
+  if (!Array.isArray(tokens)) return tokens;
+  return { tokens, offset: formula.length - formula.trimStart().length };
+}
+
+/**
+ * Why `evaluateFormula` refuses to read `formula` at all (too long, or text
+ * its tokenizer refuses: an unclosed or empty `{}`, a character it does not
+ * know), or null if it reads it. Such a formula never works out to a value
+ * and names no field (`formulaReferences`), so it is refused when an
+ * envelope is saved or sent (fields/rules.ts). An empty one is not refused
+ * here: it names nothing, and a field may hold no formula yet.
+ */
+export function formulaSyntaxError(formula: string): FormulaError | null {
+  const read = readFormula(formula);
+  return 'tokens' in read ? null : read;
+}
+
+/**
+ * The references `evaluateFormula` reads `formula`'s values by: its
+ * tokenizer's refs, in order (repeats kept), each trimmed as it trims them.
+ * None for a formula it refuses to read (`formulaSyntaxError`), which reads
+ * no value. Every reader of a formula's references (visibility, the field
+ * rules checked at save and send, the fields loaded for a signing page)
+ * takes them from here, so they name exactly what the evaluator reads.
+ */
+export function formulaReferences(formula: string): string[] {
+  const read = readFormula(formula);
+  if (!('tokens' in read)) return [];
+  const refs: string[] = [];
+  for (const t of read.tokens) if (t.kind === 'ref') refs.push(t.value);
+  return refs;
+}
+
+/**
+ * `formula` with each reference `{ref}` replaced by `{rename(ref)}` (`ref`
+ * trimmed, as `formulaReferences` gives it) and the rest of its text as it
+ * was; null if the evaluator refuses to read it (`formulaSyntaxError`).
+ * `rename` must return a non-empty name without `}`, so the result reads
+ * the same way with the new names.
+ */
+export function renameFormulaReferences(formula: string, rename: (ref: string) => string): string | null {
+  const read = readFormula(formula);
+  if (!('tokens' in read)) return null;
+  const parts: string[] = [];
+  let at = 0;
+  for (const t of read.tokens) {
+    if (t.kind !== 'ref') continue;
+    parts.push(formula.slice(at, read.offset + t.pos), `{${rename(t.value)}}`);
+    at = read.offset + t.end;
+  }
+  parts.push(formula.slice(at));
+  return parts.join('');
 }
 
 /**
@@ -136,10 +240,11 @@ export function evaluateFormula(
   formula: string,
   values: Record<string, string>,
 ): FormulaResult {
-  const trimmed = formula.trim();
-  if (!trimmed) return { ok: false, error: { kind: 'parse', message: 'Empty formula' } };
-  const toks = tokenize(trimmed);
-  if (!Array.isArray(toks)) return { ok: false, error: toks };
+  const read = readFormula(formula);
+  if (!('tokens' in read)) return { ok: false, error: read };
+  const toks = read.tokens;
+  // Trimmed, only an empty text has no tokens.
+  if (toks.length === 0) return { ok: false, error: { kind: 'parse', message: 'Empty formula' } };
   const parser = new Parser(toks, values);
   try {
     const result = parser.parseExpr();

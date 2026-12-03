@@ -45,7 +45,7 @@ import {
 } from './seal-limits';
 import { readFlattenedCopy } from '../flatten/writer';
 import { drawnWidth, fitText, splitLines, winAnsiSafe } from './winansi';
-import { resolveFieldStates } from '../fields/visibility';
+import { envelopeFormulasRead, resolveFieldStates } from '../fields/visibility';
 
 /** A field to stamp, as the parent read it, with Prisma `Decimal` coordinates turned into numbers. */
 export interface SealRenderField {
@@ -558,6 +558,9 @@ function shownFields(input: SealRenderInput): Set<SealRenderField> {
       legacy: r.legacyVisibility === true,
     })),
     routingMode: input.routingMode ?? 'SEQUENTIAL',
+    // These are all the envelope's fields, so this is the answer the
+    // signing pages and routing had from the stored rows.
+    ...(envelopeFormulasRead(all) ? {} : { outside: { formulasUnread: true } }),
   });
   return new Set(all.filter((_, i) => states.isVisible(ids[i]!)));
 }

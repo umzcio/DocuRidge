@@ -191,6 +191,27 @@ describe('create-and-send validation before persistence', () => {
       expect(mocks.createDraft).not.toHaveBeenCalled();
     });
 
+    it.each(['{'.repeat(2000), '{ amount } * {', '{} + 1', '{amount} % 2'])(
+      'refuses a formula the evaluator cannot read (%j) before creating a draft, on save too',
+      async (formula) => {
+        const result = await createAndSendEnvelopeAction({ ok: false }, submission({
+          intent: 'save',
+          fields: [field, at({ id: 'num', type: 'NUMBER', y: 0.4, dataLabel: 'amount' }), at({ id: 'tot', type: 'FORMULA', y: 0.6, formula })],
+        }));
+        expect(result.error).toMatch(/^A formula cannot be read as written \(/);
+        expect(mocks.createDraft).not.toHaveBeenCalled();
+      },
+    );
+
+    it('stores a formula naming a field by its data label with the field\'s stored id, the rest of its text as written', async () => {
+      await expect(createAndSendEnvelopeAction({ ok: false }, submission({
+        fields: [field, at({ id: 'num', type: 'NUMBER', y: 0.4, dataLabel: 'amount' }), at({ id: 'tot', type: 'FORMULA', y: 0.6, formula: ' ( { amount } + {num}) * 2 + {gone}' })],
+      }))).rejects.toThrow('REDIRECT:/dashboard/envelopes/envelope');
+      const formulas = mocks.fieldUpdate.mock.calls.map((c) => (c[0] as { data: { meta: { formula?: string } } }).data.meta.formula);
+      // Every stored field is `field-db` here (addField's mock); an unknown name is kept.
+      expect(formulas).toEqual([' ( {field-db} + {field-db}) * 2 + {gone}']);
+    });
+
     it('refuses a chain of conditions longer than the limit before creating a draft, on save too', async () => {
       const chain = Array.from({ length: MAX_RULE_CHAIN_LINKS + 2 }, (_, i) => at({
         id: `c${i}`, type: 'CHECKBOX', y: 0.005 * i, h: 0.005,

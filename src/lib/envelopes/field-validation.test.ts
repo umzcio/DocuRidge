@@ -17,7 +17,9 @@ vi.mock('../prisma', () => ({
   prisma: {
     recipient: { findUnique: mocks.findRecipient },
     field: { findMany: mocks.findFields },
-    $queryRaw: mocks.findRules,
+    // `storedFormulasRead` (field-sources.ts): these envelopes' formulas are short.
+    $queryRaw: (sql: TemplateStringsArray, ...values: unknown[]) =>
+      sql.join('?').includes('char_length') ? Promise.resolve([{ read: true }]) : mocks.findRules(sql, ...values),
     auditEvent: { findMany: mocks.findEvents },
     fieldAttachment: { findMany: async () => [] },
     $transaction: mocks.transaction,

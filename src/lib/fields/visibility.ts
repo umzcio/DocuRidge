@@ -27,6 +27,12 @@
  *    conditions naming each other) gives an empty value and, if it has a
  *    condition, is hidden: a fixed answer rather than one that depends on
  *    the order fields are looked at.
+ *  - A formula names exactly the fields the evaluator reads it by
+ *    (`formulaRefs`); one it cannot read names none and works out to
+ *    nothing. An envelope holding more formula text than
+ *    MAX_ENVELOPE_FORMULA_CHARS has none of its formulas read
+ *    (`OutsideSources.formulasUnread`), so what they cost every step is
+ *    bounded whatever was stored.
  *  - A CHECKBOX is checked ('true') or not (empty or missing). A condition
  *    on one is met by "Checked" (`equals: 'true'`) when it is checked and by
  *    "Unchecked" (`'false'`, or the empty string older builders stored) when
@@ -60,7 +66,7 @@
  * Pure and dependency-light (the formula evaluator only): the signing page
  * imports it.
  */
-import { evaluateFormula, formatFormulaValue } from '../formula/eval';
+import { evaluateFormula, formatFormulaValue, formulaReferences } from '../formula/eval';
 
 /**
  * Field types whose value is not one a signer gives and a rule could
@@ -144,14 +150,16 @@ export function fieldFormula(field: { type: string; meta?: unknown }): string | 
   return typeof f === 'string' && f ? f : undefined;
 }
 
-/** The field ids a formula names, as the evaluator reads them (`{ref}`, trimmed). */
+/**
+ * The field ids a formula names: exactly the references the evaluator reads
+ * it by (`formulaReferences`, from its own tokenizer, so the same trimming
+ * and the same unclosed or empty `{}`), and none for a formula it refuses to
+ * read. Such a formula works out to nothing whatever it names, so it reads
+ * no field and is in no chain or loop. Linear in the formula's length, and
+ * a formula longer than MAX_FORMULA_LENGTH is not read at all.
+ */
 export function formulaRefs(formula: string): string[] {
-  const refs: string[] = [];
-  for (const m of formula.matchAll(/\{([^}]*)\}/g)) {
-    const ref = m[1]!.trim();
-    if (ref) refs.push(ref);
-  }
-  return refs;
+  return formulaReferences(formula);
 }
 
 /** Whether a source's value meets a condition's `equals` (a CHECKBOX as the module comment says). */
@@ -196,16 +204,74 @@ export function sourceCounts(
 }
 
 /**
+ * The most formula text one envelope's FORMULA fields may hold in all, in
+ * Unicode code points (as Postgres's `char_length` counts them). Reading an
+ * envelope's formulas (their references, and working them out) is linear in
+ * their text, and a signing page, a submission, routing and the seal each
+ * read them; this keeps that work small whatever a sender stored. A
+ * hand-built form holds a small fraction of it: a formula per row of a long
+ * table, each a few references long, is some tens of characters a row.
+ *
+ * Refused when an envelope is saved or sent (fields/rules.ts). An envelope
+ * sent before that with more (`envelopeFormulasRead` false) has none of its
+ * formulas read, at every step alike: each FORMULA field works out to
+ * nothing and names no field.
+ */
+export const MAX_ENVELOPE_FORMULA_CHARS = 100_000;
+
+/** `text`'s length in code points: its UTF-16 length less one per surrogate pair. */
+function codePoints(text: string): number {
+  let pairs = 0;
+  for (let i = 0; i < text.length - 1; i++) {
+    const c = text.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const d = text.charCodeAt(i + 1);
+      if (d >= 0xdc00 && d <= 0xdfff) { pairs++; i++; }
+    }
+  }
+  return text.length - pairs;
+}
+
+/**
+ * Whether an envelope's formulas are read: whether these, all of its
+ * fields, hold no more than MAX_ENVELOPE_FORMULA_CHARS of formula text
+ * (`fieldFormula`, counted in code points). Stops counting once past it, so
+ * it reads little more than that much text whatever was stored. The server
+ * asks Postgres the same of the stored rows (envelopes/field-sources.ts).
+ */
+export function envelopeFormulasRead(fields: Iterable<{ type: string; meta?: unknown }>): boolean {
+  let units = 0;
+  const formulas: string[] = [];
+  for (const f of fields) {
+    const formula = fieldFormula(f);
+    if (!formula) continue;
+    units += formula.length;
+    formulas.push(formula);
+  }
+  // A code point is one or two UTF-16 units, so within the limit in units is within it.
+  if (units <= MAX_ENVELOPE_FORMULA_CHARS) return true;
+  let chars = 0;
+  for (const formula of formulas) {
+    chars += codePoints(formula);
+    if (chars > MAX_ENVELOPE_FORMULA_CHARS) return false;
+  }
+  return true;
+}
+
+/**
  * What the rules of one recipient's fields read from fields not among those
  * handed to `resolveFieldStates` (other recipients' fields, which the
  * signing page does not hold), worked out by the server from what it
  * stores: `met`, keyed by dependent field id, whether a condition naming
  * such a field is met; `values`, keyed by source field id, the value a
- * formula reads from it.
+ * formula reads from it; `formulasUnread`, that the envelope's formulas are
+ * not read at all (MAX_ENVELOPE_FORMULA_CHARS), which the server alone can
+ * tell, since only it holds every field.
  */
 export interface OutsideSources {
   met?: Readonly<Record<string, boolean>>;
   values?: Readonly<Record<string, string>>;
+  formulasUnread?: boolean;
 }
 
 export interface FieldStates {
@@ -218,6 +284,8 @@ export interface FieldStates {
 /**
  * Resolve visibility and rule values for `fields` (module comment). Every
  * field's result is fixed by the rows alone, whatever order they come in.
+ * With `outside.formulasUnread`, no formula is read: each FORMULA works out
+ * to nothing and names no field.
  */
 export function resolveFieldStates(args: {
   fields: readonly RuleField[];
@@ -226,6 +294,7 @@ export function resolveFieldStates(args: {
   outside?: OutsideSources;
 }): FieldStates {
   const { routingMode, outside } = args;
+  const formulaOf = (f: RuleField) => (outside?.formulasUnread ? undefined : fieldFormula(f));
   const byId = new Map<string, RuleField>();
   for (const f of args.fields) byId.set(f.id, f);
   const recipientById = new Map<string, RuleRecipient>();
@@ -262,7 +331,7 @@ export function resolveFieldStates(args: {
       const src = byId.get(cond.whenFieldId);
       if (src && counts(src, f)) out.push(src.id);
     }
-    const formula = fieldFormula(f);
+    const formula = formulaOf(f);
     if (formula) {
       for (const ref of formulaRefs(formula)) {
         const src = byId.get(ref);
@@ -311,7 +380,7 @@ export function resolveFieldStates(args: {
       if (f.type === 'NAME') result = recipientById.get(f.recipientId)?.name ?? '';
       else if (f.type === 'EMAIL') result = recipientById.get(f.recipientId)?.email ?? '';
       else if (f.type === 'FORMULA') {
-        const formula = fieldFormula(f);
+        const formula = formulaOf(f);
         if (formula && !looped.has(f.id)) {
           const refs: Record<string, string> = Object.create(null);
           for (const ref of formulaRefs(formula)) refs[ref] = sourceValue(ref, f).value;

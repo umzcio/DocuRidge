@@ -21,6 +21,11 @@ vi.mock('../prisma', () => ({
     envelope: { findUnique: db.envelopeFindUnique },
     recipient: { findUnique: db.recipientFindUnique, findMany: db.recipientFindMany },
     field: { findMany: db.fieldFindMany },
+    // `storedFormulasRead` (field-sources.ts): these envelopes' formulas are short.
+    $queryRaw: async (sql: TemplateStringsArray) => {
+      if (sql.join('?').includes('char_length')) return [{ read: true }];
+      throw new Error(`unexpected raw query: ${sql.join('?')}`);
+    },
     // Which signings recorded the field rules they were checked under: none here.
     auditEvent: { findMany: async () => [] },
     fieldAttachment: { findMany: async () => [] },
