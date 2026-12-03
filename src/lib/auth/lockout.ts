@@ -124,17 +124,24 @@ export async function reserveLoginAttempt(userId: string): Promise<LoginAttemptR
  * as busy, or failed before it began): the account is left as if it had not
  * been reserved. Only within the series it was counted in: once a sign-in
  * has cleared the count, or a new series has begun, there is nothing of it
- * left to give back. A lock the series reached is lifted when one fewer
- * attempt is below the cap, as it would not have been set without this one;
- * every other reservation keeps its own count, so the series still gets no
- * more than LOCKOUT_MAX_ATTEMPTS verifies. Never throws: an attempt that
- * cannot be given back stays counted, which errs toward the lockout.
+ * left to give back. A lock is lifted only when it is the one this
+ * reservation set (`lockedUntil` still what the reservation wrote), never
+ * one another attempt set: that attempt ran its verify. Deciding by the
+ * count instead was wrong when LOCKOUT_DURATION_MINUTES is shorter than
+ * LOCKOUT_WINDOW_MINUTES: the first reservation after a lock expires, in the
+ * same series, locks again at the cap plus one, and giving it back left the
+ * count at the cap and that new lock in place, so an attempt refused as busy
+ * cost a whole lockout. Every other reservation keeps its own count, so the
+ * series still gets no more than LOCKOUT_MAX_ATTEMPTS verifies. Never
+ * throws: an attempt that cannot be given back stays counted, which errs
+ * toward the lockout.
  */
 export async function giveBackLoginAttempt(
   userId: string,
   reservation: Extract<LoginAttemptReservation, { allowed: true }>,
 ): Promise<void> {
-  const env = getEnv();
+  // As the reservation read it back: timestamp(3) in UTC, so equal to the stored value to the millisecond.
+  const ownLock = reservation.lockedUntil?.toISOString() ?? null;
   try {
     await withAccountRow((tx) => tx.$executeRaw`
       UPDATE "user"
@@ -142,7 +149,7 @@ export async function giveBackLoginAttempt(
         "failedAttempts" = "failedAttempts" - 1,
         "firstFailedAttemptAt" = CASE WHEN "failedAttempts" <= 1 THEN NULL ELSE "firstFailedAttemptAt" END,
         "lockedUntil" = CASE
-          WHEN "failedAttempts" - 1 < ${env.LOCKOUT_MAX_ATTEMPTS}::int THEN NULL
+          WHEN "lockedUntil" = (${ownLock}::text::timestamptz AT TIME ZONE 'UTC')::timestamp(3) THEN NULL
           ELSE "lockedUntil"
         END
       WHERE id = ${userId}
