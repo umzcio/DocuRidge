@@ -110,9 +110,15 @@ describe('giveBackLoginAttempt', () => {
     expect(setTimeout?.text).toMatch(/lock_timeout/);
     expect(update?.text).toMatch(/^ ?UPDATE "user" SET "failedAttempts" = "failedAttempts" - 1/);
     expect(update?.text).toMatch(/"firstFailedAttemptAt"::text = \?/);
-    // A lock is lifted only when one fewer attempt is below the cap.
-    expect(update?.text).toMatch(/WHEN "failedAttempts" - 1 < \?::int THEN NULL ELSE "lockedUntil"/);
-    expect(update?.values).toEqual(expect.arrayContaining(['user-1', reservation.series, 5]));
+    // A lock is lifted only when it is the one this reservation set.
+    expect(update?.text).toMatch(/WHEN "lockedUntil" = \(\?::text::timestamptz AT TIME ZONE 'UTC'\)::timestamp\(3\) THEN NULL ELSE "lockedUntil"/);
+    expect(update?.values).toEqual(expect.arrayContaining(['user-1', reservation.series, null]));
+  });
+
+  it('names the lock this reservation set, to the millisecond, when it set one', async () => {
+    const until = new Date('2026-10-23T12:30:00.123Z');
+    await giveBackLoginAttempt('user-1', { ...reservation, attempts: 5, lockedUntil: until });
+    expect(executed()[1]?.values).toContain('2026-10-23T12:30:00.123Z');
   });
 
   it('never throws: an attempt that cannot be given back stays counted', async () => {
