@@ -16,6 +16,8 @@ interface Row {
 const db = vi.hoisted(() => ({
   rows: [] as Row[],
   queries: [] as Array<{ kind: 'byId'; ids: string[] } | { kind: 'rules' } | { kind: 'formulasRead' }>,
+  /** Whether the last `loadFieldRules` query fetched any formula's text. */
+  rulesFormulaText: false,
 }));
 
 vi.mock('../prisma', () => ({
@@ -33,26 +35,36 @@ vi.mock('../prisma', () => ({
     // envelope's FORMULA fields' string formulas hold at most the limit in
     // code points (`char_length`).
     $queryRaw: async (sql: TemplateStringsArray, ...values: unknown[]) => {
-      if (sql.join('?').includes('char_length')) {
-        db.queries.push({ kind: 'formulasRead' });
-        const [max, envelopeId] = values as [number, string];
-        let chars = 0;
-        for (const r of db.rows) {
-          const formula = r.envelopeId === envelopeId && r.type === 'FORMULA' && r.meta && typeof r.meta === 'object' && !Array.isArray(r.meta)
-            ? (r.meta as Record<string, unknown>).formula : undefined;
-          if (typeof formula === 'string') chars += [...formula].length;
-        }
-        return [{ read: chars <= max }];
-      }
-      // `loadFieldRules`: every field's id, type, and its meta's condition and
-      // (for a FORMULA) formula, as Postgres's `->` gives them.
-      const envelopeId = values[0] as string;
-      db.queries.push({ kind: 'rules' });
+      const text = sql.join('?');
       const key = (meta: unknown, k: string) =>
         meta && typeof meta === 'object' && !Array.isArray(meta) && k in meta ? (meta as Record<string, unknown>)[k] : null;
-      return db.rows
-        .filter((r) => r.envelopeId === envelopeId)
-        .map((r) => ({ id: r.id, type: r.type, condition: key(r.meta, 'condition'), formula: r.type === 'FORMULA' ? key(r.meta, 'formula') : null }));
+      const charsOf = (envelopeId: string) => {
+        let chars = 0;
+        for (const r of db.rows) {
+          const formula = r.envelopeId === envelopeId && r.type === 'FORMULA' ? key(r.meta, 'formula') : undefined;
+          if (typeof formula === 'string') chars += [...formula].length;
+        }
+        return chars;
+      };
+      if (text.includes('AS "condition"')) {
+        // `loadFieldRules`: every field's id, type, and its meta's condition
+        // and (for a FORMULA, when the envelope's formulas are read) formula,
+        // as Postgres's `->` gives them; and whether they are read.
+        const [envelopeId, max] = values as [string, number];
+        db.queries.push({ kind: 'rules' });
+        db.rulesFormulaText = false;
+        const read = charsOf(envelopeId) <= max;
+        return db.rows
+          .filter((r) => r.envelopeId === envelopeId)
+          .map((r) => {
+            const formula = r.type === 'FORMULA' && read ? key(r.meta, 'formula') : null;
+            if (typeof formula === 'string') db.rulesFormulaText = true;
+            return { id: r.id, type: r.type, condition: key(r.meta, 'condition'), formula, formulasRead: read };
+          });
+      }
+      db.queries.push({ kind: 'formulasRead' });
+      const [max, envelopeId] = values as [number, string];
+      return [{ read: charsOf(envelopeId) <= max }];
     },
     // Alice signed under the current field rules (fields/visibility.ts).
     auditEvent: { findMany: async () => [{ type: 'recipient.signed', actorRecipientId: 'r1', data: { visibility: 1 } }] },
@@ -165,7 +177,7 @@ describe('an envelope sent with more formula text than MAX_ENVELOPE_FORMULA_CHAR
   const heavy = (): Row[] => [
     row('a-num', { type: 'NUMBER', value: '4' }),
     row('a-total', { type: 'FORMULA', meta: { formula: '{a-num} * 2' } }),
-    ...Array.from({ length: 60 }, (_, i) => row(`a-pad${i}`, { type: 'FORMULA', meta: { formula: '{'.repeat(MAX_FORMULA_LENGTH) } })),
+    ...Array.from({ length: 60 }, (_, i) => row(`a-pad${i}`, { type: 'FORMULA', meta: { formula: '{'.repeat(2000) } })),
   ];
   const bobsTotal = { id: 'b-total', type: 'FORMULA', recipientId: 'r2', meta: { formula: '{a-total} + {a-num}' } };
   const bobsIf8 = { id: 'b-if8', type: 'TEXT', recipientId: 'r2', meta: { condition: { whenFieldId: 'a-total', equals: '8' } } };
@@ -205,6 +217,8 @@ describe('an envelope sent with more formula text than MAX_ENVELOPE_FORMULA_CHAR
     const loaded = await loadReferencedFields('env1', many);
     // Without the formulas, c0 names only a-num.
     expect([...loaded.keys()].sort()).toEqual(['a-num', 'c0']);
+    // Nor was any formula's text fetched to find that out.
+    expect(db.rulesFormulaText).toBe(false);
     // The envelope's rules were read whole, so they answered whether its formulas are read.
     expect(db.queries.map((q) => q.kind)).toEqual(['rules', 'byId']);
   });
