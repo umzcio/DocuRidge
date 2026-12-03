@@ -27,13 +27,13 @@ import {
 import { ENVELOPE_BINDING_VERSION, routingCondition, titleDigest } from '../audit/binding';
 import { SEAL_BINDING_MESSAGE, SealBindingError } from '../audit/seal-binding';
 import {
-  LayoutBindingError, assertRowsMatchLayoutInTx, assertSkipMatchesLayoutInTx, envelopeLayoutInTx, layoutAfterChange,
-  recipientBindingInTx, type LayoutChange, type LayoutChecked,
+  LayoutBindingError, assertNotASettledRuleInputInTx, assertRowsMatchLayoutInTx, assertSkipMatchesLayoutInTx,
+  envelopeLayoutInTx, layoutAfterChange, recipientBindingInTx, type LayoutChange, type LayoutChecked,
 } from './signing-binding';
 import { inheritedAttachmentFields, lastChangeOfHands } from './attachment-holder';
 import { FIELD_VISIBILITY_VERSION, conditionMet, isSigningRole, resolveFieldStates, type RuleField, type RuleRecipient } from '../fields/visibility';
 import { assertFieldRulesEnforceable, storedFieldRules } from '../fields/rules';
-import { loadOutsideSources, loadReferencedFields, withLegacySigners } from './field-sources';
+import { fieldStatesFromStoredSources, loadOutsideSources, loadReferencedFields, withLegacySigners } from './field-sources';
 import { sendMail } from '../mail';
 import { envelopeSentTemplate, envelopeCompletedTemplate, envelopeReminderTemplate } from '../email/templates';
 import { getEnv } from '../env';
@@ -118,6 +118,9 @@ const LINK_NO_LONGER_VALID_MESSAGE =
 
 const ENVELOPE_CLOSED_MESSAGE =
   'This document is no longer awaiting signature: it was completed, declined, voided or expired meanwhile. Reload the page to see its current status.';
+
+const FIELDS_CHANGED_MESSAGE =
+  'The sender changed another recipient of this document while you were signing, which changes the fields shown to you. Nothing was recorded. Reload the page, check your entries and sign again.';
 
 /**
  * The only statuses in which a signature, decline or completion may commit.
@@ -1744,7 +1747,22 @@ export async function completeRecipientSigning(args: {
     // of `recipient.signed` refuses a recipient the chain already records as
     // signed or skipped (`EnvelopeEventRepeatedError`), so a row set back to
     // NOT_SIGNED cannot have a second commitment recorded over changed rows.
-    const binding = await recipientBindingInTx(tx, recipient.id);
+    //
+    // Which of the signer's fields were shown is part of what they signed
+    // (`shown`): the seal draws only fields its own working-out shows, and
+    // refuses where that differs. Where their rules read other recipients'
+    // rows, those are read again here with the chain lock held (a
+    // replacement or removal of a recipient holds it while it reads who has
+    // signed: signing-binding.ts `assertNotASettledRuleInputInTx`), and must
+    // give what this submission was checked against: a change of recipients
+    // that committed since they were read refuses the signing, nothing
+    // written, rather than record what the rows no longer give.
+    const settled = await fieldStatesFromStoredSources(tx, { envelopeId: args.envelopeId, recipientId: recipient.id, ownFields: ruleFields });
+    if (settled && fields.some((f) => settled.isVisible(f.id) !== isVisible(f)
+        || (f.type === 'FORMULA' && isVisible(f) && settled.valueOf(f.id) !== states.valueOf(f.id)))) {
+      throw new RecipientChangedError(FIELDS_CHANGED_MESSAGE);
+    }
+    const binding = await recipientBindingInTx(tx, recipient.id, new Set(fields.filter(isVisible).map((f) => f.id)));
 
     for (const f of fields) {
       const v = args.fieldValues[f.id];
@@ -2622,6 +2640,8 @@ export async function rebindRecipient(args: {
       data: { signingStatus: 'NOT_SIGNED' },
     });
     const checked = await assertRowsMatchLayoutInTx(tx, args.event.envelopeId);
+    // Not a name or email a settled recipient's field rules read.
+    await assertNotASettledRuleInputInTx(checked, args.recipientId);
     // Through the one pin, inside the serialised section: a void, decline or
     // expiry that committed before this is seen here, so a closed envelope
     // gets no new holder, no link and no invite.
@@ -2776,6 +2796,8 @@ export async function removePendingRecipient(args: {
       data: { signingStatus: 'NOT_SIGNED' },
     });
     const checked = await assertRowsMatchLayoutInTx(tx, args.envelopeId);
+    // Not fields a settled recipient's field rules read.
+    await assertNotASettledRuleInputInTx(checked, args.recipientId);
     // Field rows reference the recipient (onDelete: Restrict), so they go
     // first; attachments cascade with their field, comments SetNull.
     await tx.field.deleteMany({ where: { recipientId: args.recipientId } });

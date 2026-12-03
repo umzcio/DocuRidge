@@ -27,6 +27,7 @@ vi.mock('../audit/envelope', () => ({
   recordEnvelopeEvent: vi.fn(),
   commitWithEnvelopeEvents: async (_envelopeId: string, fn: (tx: unknown, record: unknown) => unknown) =>
     mocks.transaction(fn),
+  lockEnvelopeChain: async () => undefined,
 }));
 vi.mock('../mail', () => ({ sendMail: vi.fn() }));
 vi.mock('../fields/pattern-server', async (importOriginal) => {
@@ -340,8 +341,11 @@ function persistInto(stored: Record<string, string>, onSignedAt?: (at: Date) => 
         update: vi.fn(async ({ where, data }: { where: { id: string }; data: { value: string } }) => {
           stored[where.id] = data.value;
         }),
-        findMany: async () => [],
+        // Other recipients' fields, read again in the transaction where the signer's rules name them.
+        findMany: async (args: { where: { id?: unknown } }) => (args.where.id ? mocks.findFields(args) : []),
       },
+      $queryRaw: mocks.findRules,
+      auditEvent: { findMany: mocks.findEvents },
       signature: { create: vi.fn(), findMany: async () => [] },
       recipient: {
         updateMany: vi.fn(async ({ data }: { data: { signedAt: Date } }) => {
@@ -349,8 +353,13 @@ function persistInto(stored: Record<string, string>, onSignedAt?: (at: Date) => 
           return { count: 1 };
         }),
         findUnique: async () => ({ name: 'Signer', email: 'signer@example.com', signingStatus: 'SIGNED', signedAt: new Date() }),
+        // The recipients as the transaction reads them: the ones the submission read.
+        findMany: async () => (await mocks.findRecipient()).envelope.recipients,
       },
-      envelope: { updateMany: vi.fn(async () => ({ count: 1 })) },
+      envelope: {
+        updateMany: vi.fn(async () => ({ count: 1 })),
+        findUnique: async () => ({ routingMode: (await mocks.findRecipient()).envelope.routingMode }),
+      },
       user: { findUnique: vi.fn(async () => null), update: vi.fn() },
       fieldAttachment: { findMany: async () => [] },
     };

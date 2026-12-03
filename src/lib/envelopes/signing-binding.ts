@@ -16,6 +16,7 @@ import {
   type StampedSignature,
 } from '../audit/binding';
 import { lockEnvelopeChain } from '../audit/envelope';
+import { ruleSourceRecipients } from '../fields/visibility';
 
 /**
  * What the chain records about a recipient at the moment they sign or are
@@ -26,6 +27,8 @@ import { lockEnvelopeChain } from '../audit/envelope';
 export async function recipientBindingInTx(
   tx: Prisma.TransactionClient,
   recipientId: string,
+  /** A signing's: the ids of the recipient's fields it showed them (audit/binding.ts `shown`). */
+  shown?: ReadonlySet<string>,
 ): Promise<{ bound: SigningBinding; valueSha256: Map<string, string | null> }> {
   const recipient = await tx.recipient.findUnique({
     where: { id: recipientId },
@@ -51,6 +54,7 @@ export async function recipientBindingInTx(
       signedAt: recipient.signingStatus === 'SIGNED' ? recipient.signedAt : null,
       fields: fields.map(stampedField),
       signatures,
+      ...(shown ? { shown } : {}),
     }),
     valueSha256: new Map(fields.map((f) => [f.id, storedValueDigest(f.value)])),
   };
@@ -252,6 +256,52 @@ async function storedRows(tx: Prisma.TransactionClient, envelopeId: string): Pro
     })),
     fields: fields.map((f) => ({ ...stampedField(f), recipientId: f.recipientId, defaultValue: f.defaultValue ?? null })),
   };
+}
+
+/**
+ * A replacement or removal would change which fields a recipient who has
+ * already signed or been skipped has drawn: refused, nothing written.
+ */
+export class SettledRuleInputError extends Error {
+  readonly code = 'settled_rule_input';
+  constructor() {
+    super(
+      "This recipient's fields decide which fields are shown to a recipient who has already signed or been skipped, so this recipient cannot be replaced, reassigned or removed now. Nothing was changed. Only the sender can change this, by voiding the envelope and sending a corrected copy.",
+    );
+    this.name = 'SettledRuleInputError';
+  }
+}
+
+/**
+ * Before a replacement or removal of `recipientId` (a correction, or a
+ * reassignment) writes anything, in the transaction that checked the rows
+ * (`assertRowsMatchLayoutInTx`, chain lock held): refuse it when a condition
+ * or formula of a field of a recipient who has signed or been skipped reads
+ * a field of theirs, directly or through other fields' rules
+ * (fields/visibility.ts `ruleSourceRecipients`). Their NAME and EMAIL fields
+ * give their name and email, and a removal takes their fields away, so
+ * either would change which of the settled recipient's fields the seal
+ * draws: a signing commits to what it showed (audit/binding.ts `shown`), and
+ * the seal of the changed rows would be refused, so it is refused here,
+ * where the sender can be told. A copy recipient's field counts as settled
+ * for every signer (which is why a signer's rule may read it); this keeps
+ * it so once someone's signing has read it.
+ *
+ * The statuses are read after the chain lock, which a signing takes before
+ * it works out from the rows what it showed (lifecycle.ts
+ * `completeRecipientSigning`): one that committed first is seen here as
+ * signed, and one that commits after this works its fields out from the
+ * rows this change leaves.
+ */
+export async function assertNotASettledRuleInputInTx(checked: LayoutChecked, recipientId: string): Promise<void> {
+  const { tx, envelopeId } = checked;
+  const recipients = await tx.recipient.findMany({ where: { envelopeId }, select: { id: true, signingStatus: true } });
+  const settled = new Set(recipients.filter((r) => r.signingStatus === 'SIGNED' || r.signingStatus === 'SKIPPED').map((r) => r.id));
+  if (settled.size === 0) return;
+  // The rows the layout check read, where it read them (an envelope sent with `binding`).
+  const fields = checked.rows?.fields
+    ?? await tx.field.findMany({ where: { envelopeId }, select: { id: true, type: true, recipientId: true, meta: true } });
+  if (ruleSourceRecipients(fields, settled).has(recipientId)) throw new SettledRuleInputError();
 }
 
 /**

@@ -17,7 +17,10 @@ import { canonicalJson } from './canonical';
  *    `signer` (the recipient's name and email), `signedAt`, and `content`:
  *    one digest over every field of the recipient as the seal reads it
  *    (place, type, value, meta with any stamp image, attachment) and over
- *    their adopted signature and initials (image and typed text).
+ *    their adopted signature and initials (image and typed text). A signing
+ *    (not a skip) recorded since 2026-12-02 also has `shown`: the digest of
+ *    which of their fields the field rules showed them (fields/visibility.ts),
+ *    which the seal's own working-out must give again.
  *  - `envelope.sent`: `documents` (each item's canonical copy, recorded
  *    since 2026-10-24) and `binding`, which says that every signing and skip
  *    of this envelope carries `bound`. With `binding` it also carries what
@@ -142,6 +145,14 @@ export function stampedContentDigest(fields: readonly StampedField[], signatures
   return sha256Text(canonicalJson({ fields: fieldPart, signatures: markPart }));
 }
 
+/**
+ * The digest of which of a recipient's fields are shown (fields/visibility.ts):
+ * their ids, in no particular order. A field not among them draws nothing.
+ */
+export function shownFieldsDigest(fieldIds: Iterable<string>): string {
+  return sha256Text(canonicalJson([...new Set(fieldIds)].sort()));
+}
+
 /** `bound`, as a `recipient.signed` or `recipient.skipped_by_condition` event carries it. */
 export interface SigningBinding {
   v: typeof SIGNING_BINDING_VERSION;
@@ -149,17 +160,30 @@ export interface SigningBinding {
   /** The recipient's `signedAt`; absent on a skip. */
   signedAt?: string;
   content: string;
+  /**
+   * A signing recorded since 2026-12-02: `shownFieldsDigest` of the fields of
+   * theirs that the signing showed them and checked (what other recipients'
+   * rows gave it read again in its transaction, with the chain lock held:
+   * lifecycle.ts `completeRecipientSigning`). The seal draws a signer's
+   * fields only if its own working-out gives the same set (seal-binding.ts).
+   * Absent on a skip (nobody was shown anything) and on a signing recorded
+   * before.
+   */
+  shown?: string;
 }
 
 export function signingBinding(args: {
   name: string; email: string; signedAt?: Date | null;
   fields: readonly StampedField[]; signatures: readonly StampedSignature[];
+  /** The ids of the recipient's fields their signing showed them (a signing only). */
+  shown?: Iterable<string>;
 }): SigningBinding {
   return {
     v: SIGNING_BINDING_VERSION,
     signer: signerIdentityDigest(args.name, args.email),
     ...(args.signedAt ? { signedAt: args.signedAt.toISOString() } : {}),
     content: stampedContentDigest(args.fields, args.signatures),
+    ...(args.shown ? { shown: shownFieldsDigest(args.shown) } : {}),
   };
 }
 
@@ -179,11 +203,14 @@ export function readSigningBinding(data: unknown): SigningBinding | 'unreadable'
   if (typeof b.signer !== 'string' || !SHA256_HEX.test(b.signer)) return 'unreadable';
   if (typeof b.content !== 'string' || !SHA256_HEX.test(b.content)) return 'unreadable';
   if (b.signedAt !== undefined && typeof b.signedAt !== 'string') return 'unreadable';
+  // Absent from a signing recorded before it existed; one that is there must be whole.
+  if (b.shown !== undefined && (typeof b.shown !== 'string' || !SHA256_HEX.test(b.shown))) return 'unreadable';
   return {
     v: SIGNING_BINDING_VERSION,
     signer: b.signer,
     ...(typeof b.signedAt === 'string' ? { signedAt: b.signedAt } : {}),
     content: b.content,
+    ...(typeof b.shown === 'string' ? { shown: b.shown } : {}),
   };
 }
 

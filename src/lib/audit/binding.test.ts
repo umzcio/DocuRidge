@@ -14,6 +14,7 @@ import {
   titleDigest,
   readSigningBinding,
   routingCondition,
+  shownFieldsDigest,
   signerIdentityDigest,
   signingBinding,
   stampedContentDigest,
@@ -242,6 +243,31 @@ describe('reading bindings back from events', () => {
   });
 });
 
+describe('what a signing records it showed (`shown`, since 2026-12-02)', () => {
+  const bound = (shown?: string[]) => signingBinding({
+    name: 'Alice', email: 'alice@example.com', signedAt: new Date('2026-12-02T10:00:00.000Z'), fields: [field()], signatures: [mark],
+    ...(shown ? { shown } : {}),
+  });
+
+  it('is one digest over the ids shown, whatever order they come in; no other part of the binding changes', () => {
+    expect(shownFieldsDigest(['b', 'a'])).toBe(shownFieldsDigest(['a', 'b', 'a']));
+    expect(shownFieldsDigest(['a'])).not.toBe(shownFieldsDigest(['a', 'b']));
+    expect(shownFieldsDigest([])).toMatch(HEX);
+    const { shown, ...rest } = bound(['f1']);
+    expect(shown).toBe(shownFieldsDigest(['f1']));
+    expect(rest).toEqual(bound());
+  });
+
+  it('reads as before where a signing recorded none, and a malformed one as unreadable', () => {
+    expect(readSigningBinding({ bound: bound() })).toEqual(bound());
+    expect(readSigningBinding({ bound: bound() })).not.toHaveProperty('shown');
+    expect(readSigningBinding({ bound: bound(['f1']) })).toEqual(bound(['f1']));
+    for (const shown of ['x', null, 7, 'A'.repeat(64)]) {
+      expect(readSigningBinding({ bound: { ...bound(), shown } })).toBe('unreadable');
+    }
+  });
+});
+
 describe('the layout records every recipient\'s routing condition (`routing`, since 2026-12-02)', () => {
   const recipients = [
     { id: 'r1', recipientRole: 'SIGNER', name: 'Alice', email: 'alice@example.com', signingOrder: 1, meta: null },
@@ -294,6 +320,8 @@ describe('SECURITY: the bytes a binding adds fit the size the chain\'s arithmeti
     name: 'N'.repeat(400), email: `${'e'.repeat(300)}@example.com`, signedAt: new Date('2026-11-21T15:20:00.000Z'),
     fields: [field({ value: 'x'.repeat(100_000), meta: { stampImageBase64: 'A'.repeat(500_000) } })],
     signatures: [{ ...mark, imagePngBase64: 'B'.repeat(500_000) }],
+    // A signing records which of its fields were shown (since 2026-12-02): one more fixed-length digest.
+    shown: Array.from({ length: 2_000 }, (_, i) => `c${String(i).padStart(24, '0')}`),
   });
   const measured = (e: RecordEnvelopeEventArgs) => eventTextBytes(e) + EVENT_FIXED_BYTES;
 

@@ -29,15 +29,23 @@ vi.mock('../prisma', () => ({
 }));
 vi.mock('../audit/envelope', () => {
   const tx = {
-    recipient: { updateMany: async () => ({ count: 1 }), findUnique: async () => ({ name: 'Signer', email: 'signer@example.com', signingStatus: 'SIGNED', signedAt: new Date() }) },
-    envelope: { updateMany: async () => ({ count: 1 }) },
-    // The commit reads back the signer's own rows (by `recipientId`) for the chain.
-    field: { update: db.fieldUpdate, findMany: async () => [] },
+    recipient: {
+      updateMany: async () => ({ count: 1 }),
+      findUnique: async () => ({ name: 'Signer', email: 'signer@example.com', signingStatus: 'SIGNED', signedAt: new Date() }),
+      // Read again in the transaction: as the submission read them.
+      findMany: async () => (await db.recipientFindUnique()).envelope.recipients,
+    },
+    envelope: {
+      updateMany: async () => ({ count: 1 }),
+      findUnique: async () => ({ routingMode: (await db.recipientFindUnique()).envelope.routingMode }),
+    },
+    // The commit reads back the signer's own rows (by `recipientId`) for the
+    // chain, and the other fields its rules name again (by `id`).
+    field: { update: db.fieldUpdate, findMany: async (args: { where: { id?: unknown } }) => (args.where.id ? db.fieldFindMany(args) : []) },
+    auditEvent: { findMany: async () => [] },
     signature: { create: vi.fn(), findMany: async () => [] },
     user: { findUnique: async () => null },
     fieldAttachment: { findMany: async () => [] },
-    // A skip holds the rows to the chain's layout first: this chain has none.
-    auditEvent: { findMany: async () => [] },
   };
   return {
     recordEnvelopeEvent: vi.fn(),
@@ -174,8 +182,11 @@ describe('completeRecipientSigning', () => {
     // The condition on Alice's answer held, and the formula used her count.
     const written = Object.fromEntries(db.fieldUpdate.mock.calls.map((c) => [c[0].where.id, c[0].data.value]));
     expect(written).toMatchObject({ 'b-text': 'shown', 'b-num': '3', 'b-total': '13' });
+    // The commit reads the same fields again, with the chain lock held, and
+    // nothing more (what decides which of Bob's fields were shown).
+    expect(valueReads[1]).toEqual(valueReads[0]);
     // Routing reads only the field a pending recipient's condition names.
-    expect(valueReads[1]).toEqual({
+    expect(valueReads[2]).toEqual({
       where: { envelopeId: 'env1', id: { in: ['b-num'] } },
       select: { id: true, type: true, recipientId: true, value: true, defaultValue: true, meta: true },
     });

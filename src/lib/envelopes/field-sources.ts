@@ -1,4 +1,6 @@
+import type { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
+import { lockEnvelopeChain } from '../audit/envelope';
 import {
   conditionMet,
   fieldCondition,
@@ -7,10 +9,17 @@ import {
   formulaRefs,
   resolveFieldStates,
   sourceCounts,
+  type FieldStates,
   type OutsideSources,
   type RuleField,
   type RuleRecipient,
 } from '../fields/visibility';
+
+/**
+ * Where the rows are read from: the global client, or a transaction's, so a
+ * caller holding the chain lock reads them as that transaction sees them.
+ */
+export type FieldSourceDb = Pick<Prisma.TransactionClient, 'field' | 'auditEvent' | 'recipient' | 'envelope' | '$queryRaw'>;
 
 /** The ids of other fields these fields' conditions and formulas name (fields/visibility.ts reads no others). */
 export function referencedFieldIds(fields: ReadonlyArray<{ type: string; meta?: unknown }>): Set<string> {
@@ -54,6 +63,7 @@ export async function loadReferencedFields(
   envelopeId: string,
   ids: readonly string[],
   exclude: ReadonlySet<string> = new Set(),
+  db: FieldSourceDb = prisma,
 ): Promise<Map<string, RuleField>> {
   const loaded = new Map<string, RuleField>();
   const asked = new Set<string>();
@@ -62,13 +72,13 @@ export async function loadReferencedFields(
 
   if (pending.length <= DIRECT_READ_MAX_IDS) {
     for (const id of pending) asked.add(id);
-    const rows = await prisma.field.findMany({ where: { envelopeId, id: { in: pending } }, select: FIELD_RULE_SELECT });
+    const rows = await db.field.findMany({ where: { envelopeId, id: { in: pending } }, select: FIELD_RULE_SELECT });
     for (const row of rows) loaded.set(row.id, row);
     pending = [...referencedFieldIds(rows)].filter((id) => !exclude.has(id) && !asked.has(id));
     if (pending.length === 0) return loaded;
   }
 
-  const rules = await loadFieldRules(envelopeId);
+  const rules = await loadFieldRules(envelopeId, db);
   const reached: string[] = [];
   for (const id of pending) asked.add(id);
   while (pending.length > 0) {
@@ -85,7 +95,7 @@ export async function loadReferencedFields(
   }
   if (reached.length === 0) return loaded;
   // Only fields this envelope holds, so no more ids than its field cap.
-  const rows = await prisma.field.findMany({ where: { envelopeId, id: { in: reached } }, select: FIELD_RULE_SELECT });
+  const rows = await db.field.findMany({ where: { envelopeId, id: { in: reached } }, select: FIELD_RULE_SELECT });
   for (const row of rows) loaded.set(row.id, row);
   return loaded;
 }
@@ -95,8 +105,11 @@ export async function loadReferencedFields(
  * it: its type, and its meta's `condition` and (for a FORMULA) `formula`.
  * Not the rest of its meta (a stamp's image), nor its value or default.
  */
-async function loadFieldRules(envelopeId: string): Promise<Map<string, { type: string; meta: unknown }>> {
-  const rows = await prisma.$queryRaw<Array<{ id: string; type: string; condition: unknown; formula: unknown }>>`
+async function loadFieldRules(
+  envelopeId: string,
+  db: Pick<Prisma.TransactionClient, '$queryRaw'> = prisma,
+): Promise<Map<string, { type: string; meta: unknown }>> {
+  const rows = await db.$queryRaw<Array<{ id: string; type: string; condition: unknown; formula: unknown }>>`
     SELECT "id", "type"::text AS "type", "meta" -> 'condition' AS "condition",
            CASE WHEN "type" = 'FORMULA' THEN "meta" -> 'formula' END AS "formula"
     FROM "field" WHERE "envelopeId" = ${envelopeId}`;
@@ -111,9 +124,10 @@ async function loadFieldRules(envelopeId: string): Promise<Map<string, { type: s
 export async function withLegacySigners(
   envelopeId: string,
   recipients: ReadonlyArray<RuleRecipient & { signingStatus?: string }>,
+  db: FieldSourceDb = prisma,
 ): Promise<RuleRecipient[]> {
   if (!recipients.some((r) => r.signingStatus === 'SIGNED')) return [...recipients];
-  const events = await prisma.auditEvent.findMany({
+  const events = await db.auditEvent.findMany({
     where: { envelopeId, type: 'recipient.signed' },
     select: { type: true, actorRecipientId: true, data: true },
   });
@@ -142,15 +156,17 @@ export async function loadOutsideSources(args: {
   ownFields: readonly RuleField[];
   recipients: ReadonlyArray<RuleRecipient & { signingStatus?: string }>;
   routingMode: string;
+  db?: FieldSourceDb;
 }): Promise<OutsideSources> {
   const ownIds = new Set(args.ownFields.map((f) => f.id));
   const named = [...referencedFieldIds(args.ownFields)].filter((id) => !ownIds.has(id));
   if (named.length === 0) return {};
-  const loaded = await loadReferencedFields(args.envelopeId, named, ownIds);
+  const db = args.db ?? prisma;
+  const loaded = await loadReferencedFields(args.envelopeId, named, ownIds, db);
 
   // Their fields as the seal will read them: a recipient who signed before
   // the current rules keeps the rule they signed under.
-  const recipients = await withLegacySigners(args.envelopeId, args.recipients);
+  const recipients = await withLegacySigners(args.envelopeId, args.recipients, db);
   const states = resolveFieldStates({ fields: [...loaded.values()], recipients, routingMode: args.routingMode });
   const recipientById = new Map(args.recipients.map((r) => [r.id, r]));
   const read = (id: string): { type: string | undefined; value: string } => {
@@ -173,4 +189,47 @@ export async function loadOutsideSources(args: {
     }
   }
   return { met, values };
+}
+
+/**
+ * One recipient's field states (fields/visibility.ts), as the submission
+ * works them out, but with what other recipients' rows give read again
+ * through `db` now: the envelope's routing mode, every recipient's role,
+ * turn, name and email, and the fields of others that their rules name.
+ * Their own fields are taken as given (`ownFields`, with the values the
+ * submission settled: nobody else writes them). Null when their rules name
+ * no field of anyone else, so nothing outside their own row decides them.
+ *
+ * It takes the envelope's chain lock in `tx` first (a replacement or removal
+ * of a recipient holds it while it reads who has signed: signing-binding.ts
+ * `assertNotASettledRuleInputInTx`). The signing runs it in its own
+ * transaction and refuses when it differs from what the submission was
+ * checked against: a change of recipients that committed after the page's
+ * values were read would otherwise have the signing record, as what it
+ * showed, a set of fields the rows no longer give (audit/binding.ts `shown`).
+ */
+export async function fieldStatesFromStoredSources(
+  tx: Prisma.TransactionClient,
+  args: { envelopeId: string; recipientId: string; ownFields: readonly RuleField[] },
+): Promise<FieldStates | null> {
+  const ownIds = new Set(args.ownFields.map((f) => f.id));
+  if (![...referencedFieldIds(args.ownFields)].some((id) => !ownIds.has(id))) return null;
+  await lockEnvelopeChain(tx, args.envelopeId);
+  const db: FieldSourceDb = tx;
+  const envelope = await db.envelope.findUnique({ where: { id: args.envelopeId }, select: { routingMode: true } });
+  if (!envelope) throw new Error('Envelope not found');
+  const recipients = await db.recipient.findMany({
+    where: { envelopeId: args.envelopeId },
+    select: { id: true, name: true, email: true, recipientRole: true, signingOrder: true, signingStatus: true },
+  });
+  const self = recipients.find((r) => r.id === args.recipientId);
+  if (!self) throw new Error('Recipient not found');
+  const routingMode = envelope.routingMode ?? 'SEQUENTIAL';
+  const recipient: RuleRecipient = {
+    id: self.id, name: self.name, email: self.email, recipientRole: self.recipientRole, signingOrder: self.signingOrder,
+  };
+  const outside = await loadOutsideSources({
+    envelopeId: args.envelopeId, recipient, ownFields: args.ownFields, recipients, routingMode, db,
+  });
+  return resolveFieldStates({ fields: args.ownFields, recipients: [recipient], routingMode, outside });
 }

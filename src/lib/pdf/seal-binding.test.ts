@@ -46,7 +46,7 @@ vi.mock('../crypto/org-key', async () => {
 
 import { buildSealedEnvelope } from './seal';
 import { prepareEnvelopeEvent, type PreparedEnvelopeEvent, type RecordEnvelopeEventArgs } from '../audit/envelope';
-import { envelopeLayout, signingBinding, stampedField, storedValueDigest, titleDigest } from '../audit/binding';
+import { envelopeLayout, shownFieldsDigest, signingBinding, stampedField, storedValueDigest, titleDigest } from '../audit/binding';
 import { SealBindingError } from '../audit/seal-binding';
 import { verifySealedPdf } from '../verify/sealed-pdf';
 import { makeTestKey, solidPng } from '../verify/__fixtures__/sealed-pdf';
@@ -801,6 +801,49 @@ describe('SECURITY: which fields a condition shows is held to the routing and tu
     const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
     expect((await verifySealedPdf(build.bytes, trust())).ok).toBe(true);
     expect(await drawnText(build.bytes)).not.toContain(ACCEPTED);
+  });
+
+  // A signing since 2026-12-02 records which of its fields it showed; here
+  // each signer was shown all of theirs (Bob's `fee`, Alice's box ticked).
+  const withShown = async (events: PreparedEnvelopeEvent[], env: Envelope) => {
+    const rebuilt: PreparedEnvelopeEvent[] = [];
+    for (const e of events) {
+      let data = e.data ?? undefined;
+      if (e.type === 'recipient.signed' && e.actorRecipientId) {
+        const ids = env.fields.filter((f) => f.recipientId === e.actorRecipientId).map((f) => f.id as string);
+        const bound = (e.data as { bound: Record<string, unknown> }).bound;
+        data = { ...e.data, bound: { ...bound, shown: shownFieldsDigest(ids) } };
+      }
+      rebuilt.push(await prepareEnvelopeEvent({
+        key: state.key, prior: rebuilt.at(-1) ?? null, createdAt: e.createdAt,
+        event: { envelopeId: 'env1', type: e.type, actorUserId: e.actorUserId, actorRecipientId: e.actorRecipientId, data },
+      }));
+    }
+    return rebuilt;
+  };
+
+  it('control: signings that recorded the fields they showed seal unchanged rows, draw those fields, and verify', async () => {
+    const env = bothSigned();
+    env.auditEvents = await withShown(await chain(env), env);
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    const result = await verifySealedPdf(build.bytes, { ...trust(), strict: true });
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+    expect(await drawnText(build.bytes)).toContain(ACCEPTED);
+  });
+
+  it('SECURITY: on a layout recorded before it named the turns, a signing that recorded what it showed closes the known gap: swapped turns sign nothing', async () => {
+    const env = bothSigned();
+    env.auditEvents = await withShown(await sentBefore(env), env);
+    recipient(env, 'r1').signingOrder = 2;
+    recipient(env, 'r2').signingOrder = 1;
+    state.envelope = env;
+    const err = await buildSealedEnvelope({ envelopeId: 'env1', completion }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SealBindingError);
+    expect((err as SealBindingError).subject).toBe('recipient');
+    expect((err as SealBindingError).detail).toEqual({ recipientId: 'r2', event: 'recipient.signed', differs: ['fields shown'] });
+    expect(state.manifestsSigned).toBe(0);
   });
 
   it('REGRESSION: a chain whose envelope.sent carries no routing mode is read as before', async () => {

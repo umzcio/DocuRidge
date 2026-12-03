@@ -543,6 +543,9 @@ export async function runSealJob(
  * The fields that are shown, so drawn: every field but those whose condition
  * was unmet for their recipient (fields/visibility.ts). Recipients who signed
  * before those rules keep the rule they were shown their fields under.
+ * Before this runs, the parent held the same working-out, over the same
+ * rows, to the fields each signing recorded it showed (audit/seal-binding.ts,
+ * `shown`), and refused the seal where it differs.
  */
 function shownFields(input: SealRenderInput): Set<SealRenderField> {
   const all = input.items.flatMap((item) => item.fields);
