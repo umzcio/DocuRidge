@@ -99,6 +99,34 @@ describe('cloneEnvelopeAction', () => {
     expect(mocks.readPdfFromStorage).not.toHaveBeenCalled();
   });
 
+  it('refuses a source holding a formula the evaluator cannot read, stored before such formulas were refused, before creating anything', async () => {
+    mocks.findFirst.mockResolvedValue({
+      ...source,
+      fields: [...source.fields, { ...source.fields[0]!, id: 'f2', type: 'FORMULA', required: false, meta: { formula: '{'.repeat(2000) } }],
+    });
+    const result = await clone();
+    expect(result.error).toMatch(/^This envelope cannot be copied\. A formula cannot be read as written \(Unclosed \{/);
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+    expect(mocks.readPdfFromStorage).not.toHaveBeenCalled();
+  });
+
+  it("renames a formula's references to the copy's fields, the rest of its text as written", async () => {
+    mocks.findFirst.mockResolvedValue({
+      ...source,
+      fields: [
+        ...source.fields,
+        { ...source.fields[0]!, id: 'n1', type: 'NUMBER', required: false },
+        { ...source.fields[0]!, id: 't1', type: 'FORMULA', required: false, meta: { formula: ' ( { n1 } + {elsewhere}) * 2' } },
+      ],
+    });
+    mocks.addField.mockImplementation(async (args: { type: string }) => ({ id: `new-${args.type.toLowerCase()}` }));
+    await expect(clone()).rejects.toThrow('REDIRECT:/dashboard/envelopes/env_2');
+    const { prisma } = await import('@/lib/prisma');
+    expect(prisma.field.update).toHaveBeenCalledWith({
+      where: { id: 'new-formula' }, data: { meta: { formula: ' ( {new-number} + {elsewhere}) * 2' } },
+    });
+  });
+
   it('returns a missing envelope as state', async () => {
     mocks.findFirst.mockResolvedValue(null);
     await expect(clone()).resolves.toEqual({ error: 'Envelope not found.' });

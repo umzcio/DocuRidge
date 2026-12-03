@@ -876,6 +876,16 @@ describe('SECURITY: the seal draws nothing for a field its condition hid', () =>
     expect((await rendered([qty, total, signedWhen('total', '4')])).images).toBe(1);
   });
 
+  it('reads no formula of an envelope holding more formula text than MAX_ENVELOPE_FORMULA_CHARS, as its signing pages did not', async () => {
+    const qty = { ...field('NUMBER', 1, '2'), id: 'qty', y: 0.3 };
+    const total = { ...field('FORMULA', 1, null), id: 'total', y: 0.4, meta: { formula: '{qty} * 2' } };
+    // Stored before the limit was refused: 2,000 characters each, never worked out to anything.
+    const pad = (n: number) => Array.from({ length: n }, (_, i) => ({ ...field('FORMULA', 1, null), id: `pad${i}`, y: 0.5, meta: { formula: '{'.repeat(2000) } }));
+    expect((await rendered([qty, total, ...pad(49), signedWhen('total', '4')])).images).toBe(1);
+    expect((await rendered([qty, total, ...pad(50), signedWhen('total', '4')])).images).toBe(0);
+    expect((await rendered([qty, total, ...pad(50), signedWhen('total', '')])).images).toBe(1);
+  });
+
   it('reads a source with nothing stored as its default, which that signing page started it with', async () => {
     // `answer` was itself hidden on that page (its box unticked), so it was never posted or stored,
     // but the page held its default and showed the signature that named it.

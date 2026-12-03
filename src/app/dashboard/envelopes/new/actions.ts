@@ -45,6 +45,7 @@ import {
 import { requestDeadline, type RequestDeadline } from '@/lib/request-deadline';
 import { fieldRuleProblem } from '@/lib/fields/rules';
 import { formulaRefs } from '@/lib/fields/visibility';
+import { renameFormulaReferences } from '@/lib/formula/eval';
 import { EnvelopeNotSealableError, assertEnvelopeCostsSealable } from '@/lib/pdf/envelope-seal-check';
 import type { PdfSealCost } from '@/lib/pdf/seal-limits';
 
@@ -432,6 +433,7 @@ async function createAndSend(
       type: f.type,
       recipientId: f.recipientClientId,
       condition: f.condition,
+      formula: f.formula,
       formulaRefs: f.type === 'FORMULA' && f.formula
         ? formulaRefs(f.formula).flatMap((ref) => {
             const id = fieldClientIds.has(ref) ? ref : clientIdByLabel.get(ref);
@@ -686,17 +688,13 @@ async function createAndSend(
      * Rewrite `{token}` refs inside a formula. token may be either a client-side
      * UUID (form-time) or a sender-supplied dataLabel; both resolve to the same
      * source field's DB id. Unknown tokens are preserved verbatim so the sender
-     * sees the broken ref in their builder rather than a silent NaN.
+     * sees the broken ref in their builder rather than a silent NaN. The refs
+     * are the evaluator's own (`renameFormulaReferences`); a formula it cannot
+     * read was refused above, so none is kept as it came.
      */
     function rewriteFormulaRefs(src: string): string {
-      return src.replace(/\{([^}]+)\}/g, (_match, raw: string) => {
-        const key = raw.trim();
-        const byClientId = fieldClientIdToDbId.get(key);
-        if (byClientId) return `{${byClientId}}`;
-        const byLabel = dataLabelToDbId.get(key);
-        if (byLabel) return `{${byLabel}}`;
-        return `{${key}}`;
-      });
+      return renameFormulaReferences(src, (key) =>
+        fieldClientIdToDbId.get(key) ?? dataLabelToDbId.get(key) ?? key) ?? src;
     }
 
     // Second pass: cross-field reference remapping. Both Conditional logic

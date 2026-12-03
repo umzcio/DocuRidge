@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { FIELD_VISIBILITY_VERSION, legacySignerIds, resolveFieldStates, type RuleField } from './visibility';
+import {
+  FIELD_VISIBILITY_VERSION,
+  MAX_ENVELOPE_FORMULA_CHARS,
+  envelopeFormulasRead,
+  formulaRefs,
+  legacySignerIds,
+  resolveFieldStates,
+  type RuleField,
+} from './visibility';
+import { MAX_FORMULA_LENGTH } from '../formula/eval';
 
 const me = { id: 'r', name: 'Pat', email: 'pat@example.com', recipientRole: 'SIGNER', signingOrder: 1 };
 const f = (id: string, type: string, o: Partial<RuleField> = {}): RuleField => ({ id, type, recipientId: 'r', value: null, ...o });
@@ -106,5 +115,99 @@ describe('legacy signings', () => {
     expect(states.isVisible('ifPat')).toBe(true);
     // What these fields give the current rules is unchanged: the FORMULA is worked out again.
     expect(states.valueOf('total')).toBe('4');
+  });
+});
+
+describe('formulas the evaluator cannot read, stored before they were refused', () => {
+  it('name no field, and work out to nothing, on every step alike', () => {
+    for (const formula of ['{'.repeat(MAX_FORMULA_LENGTH), '{qty} $ 2', '{qty} * {', '{} + {qty}']) {
+      expect(formulaRefs(formula)).toEqual([]);
+      const states = resolve([
+        f('qty', 'NUMBER', { value: '2' }),
+        f('total', 'FORMULA', { meta: { formula } }),
+        f('ifBlank', 'TEXT', { meta: when('total', ''), value: 'shown' }),
+      ]);
+      expect(states.valueOf('total')).toBe('');
+      expect(states.isVisible('ifBlank')).toBe(true);
+    }
+  });
+
+  it('are in no loop: what they once named is not read', () => {
+    // The old reading named `dep` here, a loop that hid `dep`.
+    const states = resolve([
+      f('total', 'FORMULA', { meta: { formula: '{dep} $' } }),
+      f('dep', 'TEXT', { meta: when('total', ''), value: 'x' }),
+    ]);
+    expect(states.isVisible('dep')).toBe(true);
+    expect(states.valueOf('dep')).toBe('x');
+  });
+
+  it(`a formula longer than ${MAX_FORMULA_LENGTH} characters is not read, nor one nested too deeply worked out`, () => {
+    const long = `{qty}${' '.repeat(MAX_FORMULA_LENGTH)}`;
+    const deep = '('.repeat(101) + '{qty}' + ')'.repeat(101);
+    const states = resolve([
+      f('qty', 'NUMBER', { value: '2' }),
+      f('long', 'FORMULA', { meta: { formula: long } }),
+      f('deep', 'FORMULA', { meta: { formula: deep } }),
+      f('fine', 'FORMULA', { meta: { formula: '({qty}) * 2' } }),
+    ]);
+    expect([states.valueOf('long'), states.valueOf('deep'), states.valueOf('fine')]).toEqual(['', '', '4']);
+  });
+});
+
+describe('MAX_ENVELOPE_FORMULA_CHARS', () => {
+  const formulaField = (formula: unknown) => ({ type: 'FORMULA', meta: { formula } });
+
+  it('reads an envelope whose formulas hold up to the limit in all, and none of one that holds more', () => {
+    const piece = '1+'.repeat(999) + '1'; // 1,999 characters
+    const fields = Array.from({ length: Math.floor(MAX_ENVELOPE_FORMULA_CHARS / piece.length) }, () => formulaField(piece));
+    const rest = MAX_ENVELOPE_FORMULA_CHARS - fields.length * piece.length;
+    fields.push(formulaField('1'.repeat(rest)));
+    expect(envelopeFormulasRead(fields)).toBe(true);
+    expect(envelopeFormulasRead([...fields, formulaField('1')])).toBe(false);
+  });
+
+  it('counts code points, as Postgres does, and only the formulas the rules read', () => {
+    const astral = `{${'\u{1F600}'.repeat(MAX_ENVELOPE_FORMULA_CHARS - 2)}}`;
+    expect(astral.length).toBeGreaterThan(MAX_ENVELOPE_FORMULA_CHARS);
+    expect(envelopeFormulasRead([formulaField(astral)])).toBe(true);
+    expect(envelopeFormulasRead([formulaField(astral), formulaField('1')])).toBe(false);
+    const big = 'x'.repeat(MAX_ENVELOPE_FORMULA_CHARS + 1);
+    expect(envelopeFormulasRead([{ type: 'TEXT', meta: { formula: big } }, formulaField(7), { type: 'FORMULA', meta: [big] }])).toBe(true);
+  });
+
+  it('with `formulasUnread`, no formula is read: each works out to nothing and names nothing', () => {
+    const fields = [
+      f('qty', 'NUMBER', { value: '2' }),
+      f('total', 'FORMULA', { meta: { formula: '{qty} * 3' } }),
+      f('if6', 'TEXT', { meta: when('total', '6'), value: 'x' }),
+      f('loop', 'FORMULA', { meta: { formula: '{loop}' } }),
+      f('ifLoopBlank', 'TEXT', { meta: when('loop', ''), value: 'y' }),
+    ];
+    const read = resolve(fields);
+    expect([read.valueOf('total'), read.isVisible('if6'), read.isVisible('ifLoopBlank')]).toEqual(['6', true, true]);
+    const unread = resolve(fields, { formulasUnread: true });
+    expect([unread.valueOf('total'), unread.isVisible('if6'), unread.isVisible('ifLoopBlank')]).toEqual(['', false, true]);
+  });
+});
+
+describe('SECURITY: reading the references of the most formula text an envelope may hold is linear and quick', () => {
+  const timed = (fn: () => unknown) => {
+    const t0 = performance.now();
+    fn();
+    return performance.now() - t0;
+  };
+  const median = (xs: number[]) => xs.sort((a, b) => a - b)[xs.length >> 1]!;
+
+  it('a run of opening braces: doubling it about doubles the time, as it did not before', () => {
+    const read = (n: number) => () => { for (let i = 0; i < 2000; i++) formulaRefs('{'.repeat(n)); };
+    const halves: number[] = [];
+    const fulls: number[] = [];
+    for (let r = 0; r < 9; r++) {
+      halves.push(timed(read(MAX_FORMULA_LENGTH / 2)));
+      fulls.push(timed(read(MAX_FORMULA_LENGTH)));
+    }
+    // Linear: 2; the backtracking match it replaced: 4.
+    expect(median(fulls) / median(halves)).toBeLessThan(3);
   });
 });

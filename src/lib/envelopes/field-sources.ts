@@ -1,6 +1,8 @@
 import { prisma } from '../prisma';
 import {
+  MAX_ENVELOPE_FORMULA_CHARS,
   conditionMet,
+  envelopeFormulasRead,
   fieldCondition,
   legacySignerIds,
   fieldFormula,
@@ -22,6 +24,29 @@ export function referencedFieldIds(fields: ReadonlyArray<{ type: string; meta?: 
     if (formula) for (const ref of formulaRefs(formula)) ids.add(ref);
   }
   return ids;
+}
+
+/**
+ * Whether the envelope's formulas are read (`envelopeFormulasRead` in
+ * fields/visibility.ts, which the seal asks of the rows it holds): whether
+ * its FORMULA fields hold no more than MAX_ENVELOPE_FORMULA_CHARS of formula
+ * text in all. Postgres counts it, so the formulas are not read here to find
+ * out whether to read them.
+ */
+export async function storedFormulasRead(envelopeId: string): Promise<boolean> {
+  const rows = await prisma.$queryRaw<Array<{ read: boolean }>>`
+    SELECT COALESCE(SUM(char_length("meta" ->> 'formula')), 0) <= ${MAX_ENVELOPE_FORMULA_CHARS} AS "read"
+    FROM "field"
+    WHERE "envelopeId" = ${envelopeId} AND "type" = 'FORMULA' AND jsonb_typeof("meta" -> 'formula') = 'string'`;
+  return rows[0]?.read !== false;
+}
+
+/** The field as the rules read it when its envelope's formulas are not: with no formula. */
+function withoutFormula<T extends { meta?: unknown }>(field: T): T {
+  const meta = field.meta;
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta) || !('formula' in meta)) return field;
+  const { formula: _formula, ...rest } = meta as Record<string, unknown>;
+  return { ...field, meta: rest };
 }
 
 /**
@@ -49,26 +74,39 @@ const FIELD_RULE_SELECT = { id: true, type: true, recipientId: true, value: true
  * fields it reaches. The sender builds the chain, and it could otherwise
  * cost a query per link on every signing page load. The fields loaded are
  * the ones a query per link would load, so every rule reads the same.
+ *
+ * When the envelope's formulas are not read (`formulasRead`; when not
+ * given, worked out only once a field with a formula is loaded: from the
+ * envelope's rules if those were read, else by `storedFormulasRead`, one
+ * query more), the fields come back with no formula, and the chain is
+ * followed through conditions alone.
  */
 export async function loadReferencedFields(
   envelopeId: string,
   ids: readonly string[],
   exclude: ReadonlySet<string> = new Set(),
+  formulasRead?: boolean,
 ): Promise<Map<string, RuleField>> {
   const loaded = new Map<string, RuleField>();
   const asked = new Set<string>();
   let pending = [...new Set(ids)].filter((id) => !exclude.has(id));
   if (pending.length === 0) return loaded;
+  let read = formulasRead;
+  const asRead = <T extends { meta?: unknown }>(field: T): T => (read === false ? withoutFormula(field) : field);
 
   if (pending.length <= DIRECT_READ_MAX_IDS) {
     for (const id of pending) asked.add(id);
-    const rows = await prisma.field.findMany({ where: { envelopeId, id: { in: pending } }, select: FIELD_RULE_SELECT });
+    let rows = await prisma.field.findMany({ where: { envelopeId, id: { in: pending } }, select: FIELD_RULE_SELECT });
+    if (read === undefined && rows.some((row) => fieldFormula(row))) read = await storedFormulasRead(envelopeId);
+    rows = rows.map(asRead);
     for (const row of rows) loaded.set(row.id, row);
     pending = [...referencedFieldIds(rows)].filter((id) => !exclude.has(id) && !asked.has(id));
     if (pending.length === 0) return loaded;
   }
 
   const rules = await loadFieldRules(envelopeId);
+  // Every formula of the envelope is here, so this is `storedFormulasRead`'s answer.
+  read ??= envelopeFormulasRead(rules.values());
   const reached: string[] = [];
   for (const id of pending) asked.add(id);
   while (pending.length > 0) {
@@ -77,7 +115,7 @@ export async function loadReferencedFields(
     // Not a field of this envelope: it reads as empty, and names nothing.
     if (!field) continue;
     reached.push(id);
-    for (const ref of referencedFieldIds([field])) {
+    for (const ref of referencedFieldIds([asRead(field)])) {
       if (exclude.has(ref) || asked.has(ref)) continue;
       asked.add(ref);
       pending.push(ref);
@@ -86,7 +124,7 @@ export async function loadReferencedFields(
   if (reached.length === 0) return loaded;
   // Only fields this envelope holds, so no more ids than its field cap.
   const rows = await prisma.field.findMany({ where: { envelopeId, id: { in: reached } }, select: FIELD_RULE_SELECT });
-  for (const row of rows) loaded.set(row.id, row);
+  for (const row of rows) loaded.set(row.id, asRead(row));
   return loaded;
 }
 
@@ -135,6 +173,14 @@ export async function withLegacySigners(
  * reads it hands on only whether each condition is met, and the values the
  * recipient's formulas take from those fields (a formula's result shows
  * them anyway), not the values a condition compared.
+ *
+ * Whether the envelope's formulas are read at all (`storedFormulasRead`) is
+ * asked before any formula is read: first, if the recipient's fields hold
+ * one; when they are not, `formulasUnread` says so, and the rules of the
+ * recipient's own fields read none either (`resolveFieldStates`). The
+ * formula text read here, and by the caller's `resolveFieldStates`, is then
+ * at most MAX_ENVELOPE_FORMULA_CHARS, each part of it read a fixed number of
+ * times, however much a sender stored.
  */
 export async function loadOutsideSources(args: {
   envelopeId: string;
@@ -143,15 +189,20 @@ export async function loadOutsideSources(args: {
   recipients: ReadonlyArray<RuleRecipient & { signingStatus?: string }>;
   routingMode: string;
 }): Promise<OutsideSources> {
-  const ownIds = new Set(args.ownFields.map((f) => f.id));
-  const named = [...referencedFieldIds(args.ownFields)].filter((id) => !ownIds.has(id));
-  if (named.length === 0) return {};
-  const loaded = await loadReferencedFields(args.envelopeId, named, ownIds);
+  // Asked before any of the recipient's own formulas is read; with none,
+  // `loadReferencedFields` asks if it loads one.
+  const formulasRead = args.ownFields.some((f) => fieldFormula(f)) ? await storedFormulasRead(args.envelopeId) : undefined;
+  const unread: OutsideSources = formulasRead === false ? { formulasUnread: true } : {};
+  const ownFields = formulasRead === false ? args.ownFields.map(withoutFormula) : args.ownFields;
+  const ownIds = new Set(ownFields.map((f) => f.id));
+  const named = [...referencedFieldIds(ownFields)].filter((id) => !ownIds.has(id));
+  if (named.length === 0) return unread;
+  const loaded = await loadReferencedFields(args.envelopeId, named, ownIds, formulasRead);
 
   // Their fields as the seal will read them: a recipient who signed before
   // the current rules keeps the rule they signed under.
   const recipients = await withLegacySigners(args.envelopeId, args.recipients);
-  const states = resolveFieldStates({ fields: [...loaded.values()], recipients, routingMode: args.routingMode });
+  const states = resolveFieldStates({ fields: [...loaded.values()], recipients, routingMode: args.routingMode, outside: unread });
   const recipientById = new Map(args.recipients.map((r) => [r.id, r]));
   const read = (id: string): { type: string | undefined; value: string } => {
     const src = loaded.get(id);
@@ -161,7 +212,7 @@ export async function loadOutsideSources(args: {
   };
   const met: Record<string, boolean> = {};
   const values: Record<string, string> = {};
-  for (const f of args.ownFields) {
+  for (const f of ownFields) {
     const cond = fieldCondition(f.meta);
     if (cond && !ownIds.has(cond.whenFieldId)) {
       const src = read(cond.whenFieldId);
@@ -172,5 +223,5 @@ export async function loadOutsideSources(args: {
       for (const ref of formulaRefs(formula)) if (!ownIds.has(ref) && ref !== '__proto__') values[ref] = read(ref).value;
     }
   }
-  return { met, values };
+  return { met, values, ...unread };
 }
