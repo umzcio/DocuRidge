@@ -24,15 +24,16 @@ import {
   clampAuditText,
   AUDIT_ACTOR_TEXT_MAX_BYTES,
 } from '../audit/chain-budget';
-import { ENVELOPE_BINDING_VERSION, titleDigest } from '../audit/binding';
+import { ENVELOPE_BINDING_VERSION, routingCondition, titleDigest } from '../audit/binding';
 import { SEAL_BINDING_MESSAGE, SealBindingError } from '../audit/seal-binding';
 import {
-  assertRowsMatchLayoutInTx, envelopeLayoutInTx, layoutAfterChange, recipientBindingInTx, type LayoutChange, type LayoutChecked,
+  LayoutBindingError, assertNotASettledRuleInputInTx, assertRowsMatchLayoutInTx, assertSkipMatchesLayoutInTx,
+  envelopeLayoutInTx, layoutAfterChange, recipientBindingInTx, type LayoutChange, type LayoutChecked,
 } from './signing-binding';
 import { inheritedAttachmentFields, lastChangeOfHands } from './attachment-holder';
 import { FIELD_VISIBILITY_VERSION, conditionMet, isSigningRole, resolveFieldStates, type RuleField, type RuleRecipient } from '../fields/visibility';
 import { assertFieldRulesEnforceable, storedFieldRules } from '../fields/rules';
-import { loadOutsideSources, loadReferencedFields, withLegacySigners } from './field-sources';
+import { fieldStatesFromStoredSources, loadOutsideSources, loadReferencedFields, withLegacySigners } from './field-sources';
 import { sendMail } from '../mail';
 import { envelopeSentTemplate, envelopeCompletedTemplate, envelopeReminderTemplate } from '../email/templates';
 import { getEnv } from '../env';
@@ -117,6 +118,9 @@ const LINK_NO_LONGER_VALID_MESSAGE =
 
 const ENVELOPE_CLOSED_MESSAGE =
   'This document is no longer awaiting signature: it was completed, declined, voided or expired meanwhile. Reload the page to see its current status.';
+
+const FIELDS_CHANGED_MESSAGE =
+  'The sender changed another recipient of this document while you were signing, which changes the fields shown to you. Nothing was recorded. Reload the page, check your entries and sign again.';
 
 /**
  * The only statuses in which a signature, decline or completion may commit.
@@ -1717,7 +1721,22 @@ export async function completeRecipientSigning(args: {
     // of `recipient.signed` refuses a recipient the chain already records as
     // signed or skipped (`EnvelopeEventRepeatedError`), so a row set back to
     // NOT_SIGNED cannot have a second commitment recorded over changed rows.
-    const binding = await recipientBindingInTx(tx, recipient.id);
+    //
+    // Which of the signer's fields were shown is part of what they signed
+    // (`shown`): the seal draws only fields its own working-out shows, and
+    // refuses where that differs. Where their rules read other recipients'
+    // rows, those are read again here with the chain lock held (a
+    // replacement or removal of a recipient holds it while it reads who has
+    // signed: signing-binding.ts `assertNotASettledRuleInputInTx`), and must
+    // give what this submission was checked against: a change of recipients
+    // that committed since they were read refuses the signing, nothing
+    // written, rather than record what the rows no longer give.
+    const settled = await fieldStatesFromStoredSources(tx, { envelopeId: args.envelopeId, recipientId: recipient.id, ownFields: ruleFields });
+    if (settled && fields.some((f) => settled.isVisible(f.id) !== isVisible(f)
+        || (f.type === 'FORMULA' && isVisible(f) && settled.valueOf(f.id) !== states.valueOf(f.id)))) {
+      throw new RecipientChangedError(FIELDS_CHANGED_MESSAGE);
+    }
+    const binding = await recipientBindingInTx(tx, recipient.id, new Set(fields.filter(isVisible).map((f) => f.id)));
 
     for (const f of fields) {
       const v = args.fieldValues[f.id];
@@ -1827,12 +1846,15 @@ async function advanceOrComplete(
   // field values is moved to SKIPPED with an audit event. The condition
   // can only reference earlier-signed fields by construction (the builder
   // restricts the source picker), so values are deterministic at this point.
-  // Only the fields a pending recipient's condition names are read.
+  // Only the fields a pending recipient's condition names are read. The
+  // condition is read as the layout records it (audit/binding.ts
+  // `routingCondition`), and a skip is recorded only while the rows still
+  // hold the one it was decided on (`assertSkipMatchesLayoutInTx`).
   const conditionSources = new Set<string>();
   for (const r of env.recipients) {
     if (r.signingStatus !== 'NOT_SIGNED') continue;
-    const source = (r.meta && typeof r.meta === 'object' ? r.meta : {}) as { condition?: { whenFieldId?: unknown } };
-    if (typeof source.condition?.whenFieldId === 'string') conditionSources.add(source.condition.whenFieldId);
+    const condition = routingCondition(r.meta);
+    if (condition) conditionSources.add(condition.whenFieldId);
   }
   // A source gives the value the field rules give it (fields/visibility.ts),
   // as the signing of its own recipient settled it: empty if it was hidden,
@@ -1851,10 +1873,8 @@ async function advanceOrComplete(
     if (r.recipientRole !== 'SIGNER' && r.recipientRole !== 'APPROVER'
         && r.recipientRole !== 'WITNESS' && r.recipientRole !== 'IN_PERSON_SIGNER') continue;
     if (r.signingStatus !== 'NOT_SIGNED') continue;
-    const meta = (r.meta && typeof r.meta === 'object' ? r.meta : {}) as {
-      condition?: { whenFieldId: string; equals: string };
-    };
-    if (!meta.condition) continue;
+    const condition = routingCondition(r.meta);
+    if (!condition) continue;
     // Only evaluate once the source is settled: its recipient has signed or
     // been skipped, or never signs. A condition on a recipient still to sign
     // defers to a later advance (sequential routing won't reach this
@@ -1862,16 +1882,16 @@ async function advanceOrComplete(
     // pending conditional recipient would be skipped at send time. A source
     // left empty is settled too, and read as empty: a box left unticked
     // meets "Unchecked". A source the envelope does not hold never skips.
-    const src = sourceFields.get(meta.condition.whenFieldId);
+    const src = sourceFields.get(condition.whenFieldId);
     if (!src) continue;
     const owner = recipientById.get(src.recipientId);
     if (!owner || (isSigningRole(owner.recipientRole) && owner.signingStatus === 'NOT_SIGNED')) continue;
     const actual = sourceStates.valueOf(src.id);
-    if (conditionMet(src.type, actual, meta.condition.equals)) continue;
+    if (conditionMet(src.type, actual, condition.equals)) continue;
     skipsThisAdvance.push({
       id: r.id,
-      sourceFieldId: meta.condition.whenFieldId,
-      equals: meta.condition.equals,
+      sourceFieldId: condition.whenFieldId,
+      equals: condition.equals,
       actual,
     });
   }
@@ -1885,6 +1905,12 @@ async function advanceOrComplete(
           data: { signingStatus: 'SKIPPED' },
         });
         if (count === 0) return;
+        // The row's lock, then the chain's: the condition it is skipped on
+        // must be the one the chain's latest layout records, or nothing is
+        // written (a condition set or changed with no event).
+        await assertSkipMatchesLayoutInTx(tx, env.id, {
+          recipientId: s.id, condition: { whenFieldId: s.sourceFieldId, equals: s.equals },
+        });
         await record({
           envelopeId: env.id,
           type: 'recipient.skipped_by_condition',
@@ -1905,6 +1931,12 @@ async function advanceOrComplete(
       // that disagree with the chain (the seal would refuse them too). The
       // signing that led here has committed, so its signer is not told of a
       // failure that is not theirs.
+      // Likewise rows that are not what the chain's latest layout records
+      // (a routing condition among them): nothing written, nothing routed.
+      if (err instanceof LayoutBindingError) {
+        log.error({ envelopeId: env.id, recipientId: s.id, ...err.detail }, 'skip refused: the rows do not match the recorded layout');
+        return { envelopeStatus: 'IN_PROGRESS' };
+      }
       if (!(err instanceof EnvelopeEventRepeatedError)) throw err;
       log.error({ envelopeId: env.id, recipientId: s.id }, 'skip refused: the chain already records this recipient as signed or skipped');
       return { envelopeStatus: 'IN_PROGRESS' };
@@ -2630,6 +2662,8 @@ export async function rebindRecipient(args: {
       data: { signingStatus: 'NOT_SIGNED' },
     });
     const checked = await assertRowsMatchLayoutInTx(tx, args.event.envelopeId);
+    // Not a name or email a settled recipient's field rules read.
+    await assertNotASettledRuleInputInTx(checked, args.recipientId);
     // Through the one pin, inside the serialised section: a void, decline or
     // expiry that committed before this is seen here, so a closed envelope
     // gets no new holder, no link and no invite.
@@ -2784,6 +2818,8 @@ export async function removePendingRecipient(args: {
       data: { signingStatus: 'NOT_SIGNED' },
     });
     const checked = await assertRowsMatchLayoutInTx(tx, args.envelopeId);
+    // Not fields a settled recipient's field rules read.
+    await assertNotASettledRuleInputInTx(checked, args.recipientId);
     // Field rows reference the recipient (onDelete: Restrict), so they go
     // first; attachments cascade with their field, comments SetNull.
     await tx.field.deleteMany({ where: { recipientId: args.recipientId } });

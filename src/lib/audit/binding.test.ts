@@ -13,6 +13,8 @@ import {
   readSentBinding,
   titleDigest,
   readSigningBinding,
+  routingCondition,
+  shownFieldsDigest,
   signerIdentityDigest,
   signingBinding,
   stampedContentDigest,
@@ -241,6 +243,76 @@ describe('reading bindings back from events', () => {
   });
 });
 
+describe('what a signing records it showed (`shown`, since 2026-12-02)', () => {
+  const bound = (shown?: string[]) => signingBinding({
+    name: 'Alice', email: 'alice@example.com', signedAt: new Date('2026-12-02T10:00:00.000Z'), fields: [field()], signatures: [mark],
+    ...(shown ? { shown } : {}),
+  });
+
+  it('is one digest over the ids shown, whatever order they come in; no other part of the binding changes', () => {
+    expect(shownFieldsDigest(['b', 'a'])).toBe(shownFieldsDigest(['a', 'b', 'a']));
+    expect(shownFieldsDigest(['a'])).not.toBe(shownFieldsDigest(['a', 'b']));
+    expect(shownFieldsDigest([])).toMatch(HEX);
+    const { shown, ...rest } = bound(['f1']);
+    expect(shown).toBe(shownFieldsDigest(['f1']));
+    expect(rest).toEqual(bound());
+  });
+
+  it('reads as before where a signing recorded none, and a malformed one as unreadable', () => {
+    expect(readSigningBinding({ bound: bound() })).toEqual(bound());
+    expect(readSigningBinding({ bound: bound() })).not.toHaveProperty('shown');
+    expect(readSigningBinding({ bound: bound(['f1']) })).toEqual(bound(['f1']));
+    for (const shown of ['x', null, 7, 'A'.repeat(64)]) {
+      expect(readSigningBinding({ bound: { ...bound(), shown } })).toBe('unreadable');
+    }
+  });
+});
+
+describe('the layout records every recipient\'s routing condition (`routing`, since 2026-12-02)', () => {
+  const recipients = [
+    { id: 'r1', recipientRole: 'SIGNER', name: 'Alice', email: 'alice@example.com', signingOrder: 1, meta: null },
+    { id: 'r2', recipientRole: 'SIGNER', name: 'Bob', email: 'bob@example.com', signingOrder: 2, meta: { condition: { whenFieldId: 'f1', equals: 'yes' } } },
+  ];
+  const fields = [{ ...field(), recipientId: 'r1', defaultValue: null }];
+  const layout = (rs: typeof recipients) => envelopeLayout({ routingMode: 'SEQUENTIAL', recipients: rs, fields });
+  const withMeta = (meta: unknown) => [recipients[0]!, { ...recipients[1]!, meta }] as typeof recipients;
+
+  it('changes with a condition set, removed, or pointed at another field or value, and with nothing else of the meta', () => {
+    const base = layout(recipients);
+    expect(base.routing).toMatch(HEX);
+    for (const meta of [null, { condition: { whenFieldId: 'f2', equals: 'yes' } }, { condition: { whenFieldId: 'f1', equals: 'no' } }]) {
+      const other = layout(withMeta(meta));
+      expect(other.routing).not.toBe(base.routing);
+      expect({ ...other, routing: base.routing }).toEqual(base);
+      expect(layoutDifferences(other, base)).toEqual(['routing conditions']);
+    }
+    // Read as routing reads it: what it does not read does not change it.
+    expect(layout(withMeta({ condition: { whenFieldId: 'f1', equals: 'yes' }, note: 'x' }))).toEqual(base);
+    expect(layout(withMeta({}))).toEqual(layout(withMeta(null)));
+    // An absent meta is no condition, as a null one is.
+    expect(layout([{ ...recipients[0]!, meta: undefined as never }, recipients[1]!])).toEqual(base);
+  });
+
+  it('a layout recorded before it holds the rows to the rest alone; one with it must carry it whole', () => {
+    const base = layout(recipients);
+    const { routing, ...before } = base;
+    expect(readEnvelopeLayout({ layout: before })).toEqual(before);
+    expect(layoutDifferences(layout(withMeta(null)), before)).toEqual([]);
+    expect(routing).toMatch(HEX);
+    for (const broken of ['x', null, 1]) expect(readEnvelopeLayout({ layout: { ...base, routing: broken } })).toBe('unreadable');
+  });
+
+  it('reads a condition exactly as the field rules read one (fields/visibility.ts fieldCondition)', async () => {
+    const { fieldCondition } = await import('../fields/visibility');
+    for (const meta of [
+      null, undefined, 'x', {}, { condition: null }, { condition: 'x' }, { condition: {} }, { condition: { whenFieldId: 7 } },
+      { condition: { whenFieldId: 'f1' } }, { condition: { whenFieldId: 'f1', equals: 5 } }, { condition: { whenFieldId: 'f1', equals: 'yes', extra: 1 } },
+    ]) {
+      expect(routingCondition(meta) ?? undefined).toEqual(fieldCondition(meta));
+    }
+  });
+});
+
 describe('SECURITY: the bytes a binding adds fit the size the chain\'s arithmetic gives each event', () => {
   const UA = 'U'.repeat(AUDIT_USER_AGENT_MAX_BYTES);
   const IP = '2001:0db8:85a3:0000:0000:8a2e:0370:7334'.padEnd(AUDIT_IP_MAX_BYTES, 'f');
@@ -248,6 +320,8 @@ describe('SECURITY: the bytes a binding adds fit the size the chain\'s arithmeti
     name: 'N'.repeat(400), email: `${'e'.repeat(300)}@example.com`, signedAt: new Date('2026-11-21T15:20:00.000Z'),
     fields: [field({ value: 'x'.repeat(100_000), meta: { stampImageBase64: 'A'.repeat(500_000) } })],
     signatures: [{ ...mark, imagePngBase64: 'B'.repeat(500_000) }],
+    // A signing records which of its fields were shown (since 2026-12-02): one more fixed-length digest.
+    shown: Array.from({ length: 2_000 }, (_, i) => `c${String(i).padStart(24, '0')}`),
   });
   const measured = (e: RecordEnvelopeEventArgs) => eventTextBytes(e) + EVENT_FIXED_BYTES;
 

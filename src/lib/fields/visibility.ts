@@ -7,6 +7,13 @@
  * The seal works it out again from the stored rows, which give the same
  * answer the signing did: a hidden field's value was never stored, and
  * every value a rule may read was settled before the dependent signed.
+ * That is held, not assumed (since 2026-12-02): a signing records which of
+ * its fields it showed (audit/binding.ts `shown`), worked out in its own
+ * transaction, and the seal refuses rows that give another answer
+ * (audit/seal-binding.ts); a replacement or removal of a recipient whose
+ * fields a settled recipient's rules read (`ruleSourceRecipients`), a copy
+ * recipient's NAME for one, is refused (envelopes/signing-binding.ts
+ * `assertNotASettledRuleInputInTx`).
  *
  * Only values the server itself settles or stores decide anything:
  *
@@ -409,6 +416,42 @@ export function resolveFieldStates(args: {
       return f ? valueOf(f) : '';
     },
   };
+}
+
+/**
+ * The recipients owning a field that a condition or formula of a field of
+ * one of `of`'s recipients reads, directly or through the conditions and
+ * formulas of the fields it reads, and so on: every recipient whose rows
+ * (their name and email, through a NAME or EMAIL field; their fields being
+ * there at all; their turn) can decide which of those fields are shown.
+ * Every reference is followed, whether or not it counts for its dependent
+ * (`sourceCounts`): wider than the rules read, never narrower. `of`'s own
+ * recipients are among them only where such a chain reaches their fields.
+ */
+export function ruleSourceRecipients(
+  fields: ReadonlyArray<{ id: string; type: string; recipientId: string; meta?: unknown }>,
+  of: ReadonlySet<string>,
+): Set<string> {
+  const byId = new Map(fields.map((f) => [f.id, f]));
+  const owners = new Set<string>();
+  const seen = new Set<string>();
+  const pending = fields.filter((f) => of.has(f.recipientId));
+  for (const f of pending) seen.add(f.id);
+  while (pending.length > 0) {
+    const f = pending.pop()!;
+    const cond = fieldCondition(f.meta);
+    const formula = fieldFormula(f);
+    for (const ref of [...(cond ? [cond.whenFieldId] : []), ...(formula ? formulaRefs(formula) : [])]) {
+      const src = byId.get(ref);
+      // A field the envelope does not hold reads as empty whoever holds what.
+      if (!src) continue;
+      owners.add(src.recipientId);
+      if (seen.has(src.id)) continue;
+      seen.add(src.id);
+      pending.push(src);
+    }
+  }
+  return owners;
 }
 
 /** `record[key]` if the record holds it itself (a ref may be spelled `constructor`). */

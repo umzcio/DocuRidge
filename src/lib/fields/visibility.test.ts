@@ -6,6 +6,7 @@ import {
   formulaRefs,
   legacySignerIds,
   resolveFieldStates,
+  ruleSourceRecipients,
   type RuleField,
 } from './visibility';
 import { MAX_FORMULA_LENGTH } from '../formula/eval';
@@ -209,5 +210,36 @@ describe('SECURITY: reading the references of the most formula text an envelope 
     }
     // Linear: 2; the backtracking match it replaced: 4.
     expect(median(fulls) / median(halves)).toBeLessThan(3);
+  });
+});
+
+describe('ruleSourceRecipients: whose rows decide which fields of these recipients are shown', () => {
+  const f = (id: string, recipientId: string, type: string, meta: unknown = null) => ({ id, recipientId, type, meta });
+  const when = (whenFieldId: string) => ({ condition: { whenFieldId, equals: 'x' } });
+
+  it('follows conditions and formulas from their fields, through other fields\' rules, to the recipients holding what they read', () => {
+    const fields = [
+      f('a1', 'alice', 'SIGNATURE', when('c1')),
+      f('a2', 'alice', 'FORMULA', { formula: '{b1} + 1' }),
+      f('c1', 'copy', 'TEXT', when('d1')),
+      f('d1', 'dana', 'NAME'),
+      f('b1', 'bob', 'NUMBER'),
+      f('e1', 'eve', 'NAME'),
+      // A rule of someone else's field that reads Eve: not one of Alice's.
+      f('z1', 'zed', 'TEXT', when('e1')),
+    ];
+    expect(ruleSourceRecipients(fields, new Set(['alice']))).toEqual(new Set(['copy', 'dana', 'bob']));
+    expect(ruleSourceRecipients(fields, new Set(['zed']))).toEqual(new Set(['eve']));
+    expect(ruleSourceRecipients(fields, new Set(['eve']))).toEqual(new Set());
+  });
+
+  it('ends on loops and on references to fields the envelope does not hold, and counts the recipients\' own fields only when reached', () => {
+    const fields = [
+      f('a1', 'alice', 'TEXT', when('a2')),
+      f('a2', 'alice', 'TEXT', when('a1')),
+      f('a3', 'alice', 'TEXT', when('gone')),
+    ];
+    expect(ruleSourceRecipients(fields, new Set(['alice']))).toEqual(new Set(['alice']));
+    expect(ruleSourceRecipients([f('a3', 'alice', 'TEXT', when('gone'))], new Set(['alice']))).toEqual(new Set());
   });
 });

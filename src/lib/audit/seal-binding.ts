@@ -4,6 +4,7 @@ import {
   envelopeLayout,
   layoutDifferences,
   routingModeDifference,
+  shownFieldsDigest,
   signingBinding,
   stampedField,
   titleDigest,
@@ -11,6 +12,7 @@ import {
   type SigningBinding,
   type StampedSignature,
 } from './binding';
+import { legacySignerIds, resolveFieldStates, type FieldStates } from '../fields/visibility';
 
 /**
  * The seal's reconciliation of the rows it is about to stamp with the audit
@@ -26,6 +28,12 @@ import {
  *    carries a binding, the recipient's name, email and `signedAt`, every
  *    field of theirs as the seal reads it and their signature rows must give
  *    the same digests;
+ *  - where that event records `shown` (a signing since 2026-12-02), the
+ *    fields of theirs that the field rules show, worked out from the rows
+ *    as the render will work them out (fields/visibility.ts), must be the
+ *    ones it records: the render draws nothing else of theirs, and the
+ *    rules read rows a later change could otherwise have moved (another
+ *    recipient's name, a field taken away, a turn or the routing mode);
  *  - likewise a SKIPPED recipient and its `recipient.skipped_by_condition`;
  *  - every recipient the chain records a signing of is still there as
  *    SIGNED, and every one it records a skip of as SKIPPED;
@@ -50,7 +58,11 @@ import {
  *    was not shown, or leave out one they filled. A layout recorded before
  *    has no `rules`: its routing mode is held to the one `envelope.sent`
  *    recorded (every send has), and its signing order and field defaults,
- *    which nothing recorded, are sealed as they are, as before.
+ *    which nothing recorded, are sealed as they are, as before;
+ *  - where that layout records `routing` (since 2026-12-02), every
+ *    recipient's routing condition must give it too: it decided who was
+ *    skipped. A layout recorded before has none, and its conditions are
+ *    sealed as they are, as before.
  *
  * What cannot be: a signing recorded before bindings existed committed to
  * nothing, so its rows are sealed as they are, as before, and an envelope
@@ -88,6 +100,8 @@ export interface BindingSource {
     id: string; name: string; email: string; recipientRole: string; signingStatus: string; signedAt: Date | null;
     /** Read as the field rules read it (fields/visibility.ts): 0 when absent. */
     signingOrder?: number;
+    /** The row's `meta`, which holds its routing condition (absent: none). */
+    meta?: unknown;
     signatures: ReadonlyArray<StampedSignature>;
   }>;
   fields: ReadonlyArray<FieldRow>;
@@ -112,6 +126,9 @@ function readChain(env: BindingSource): ChainBindings {
 export function assertRecipientsMatchChain(env: BindingSource): void {
   const chain = readChain(env);
   const strict = chain.sent?.everySigningBound === true;
+  // Which fields are shown, worked out once, only if a signing recorded it.
+  let states: FieldStates | null = null;
+  const shownStates = () => (states ??= sealFieldStates(env));
   for (const r of env.recipients) {
     const signed = r.signingStatus === 'SIGNED';
     if (!signed && r.signingStatus !== 'SKIPPED') continue;
@@ -136,6 +153,8 @@ export function assertRecipientsMatchChain(env: BindingSource): void {
       ...(stored.signer !== bound.signer ? ['name or email'] : []),
       ...(signed && stored.signedAt !== bound.signedAt ? ['signedAt'] : []),
       ...(stored.content !== bound.content ? ['fields or signature'] : []),
+      // A signing recorded before `shown` existed is drawn by the rules as they read the rows now, as before.
+      ...(signed && bound.shown !== undefined && shownDigestOf(env, r.id, shownStates()) !== bound.shown ? ['fields shown'] : []),
     ];
     if (differs.length > 0) throw new SealBindingError('recipient', { recipientId: r.id, event, differs });
   }
@@ -196,6 +215,40 @@ export function assertRecipientsMatchChain(env: BindingSource): void {
     ...(titleDigest(env.title) !== chain.sent?.title ? ['title'] : []),
   ];
   if (differs.length > 0) throw new SealBindingError('envelope', { differs });
+}
+
+/**
+ * Which fields the render will draw (seal-render.ts `shownFields`), from the
+ * same rows and with the same reading: a recipient whose signing recorded no
+ * field rules (`legacySignerIds`) keeps the rule they signed under, an
+ * absent routing mode is SEQUENTIAL.
+ */
+function sealFieldStates(env: BindingSource): FieldStates {
+  const legacy = legacySignerIds(env.recipients, env.auditEvents);
+  // The render is handed the fields of the envelope's items only (pdf/seal.ts).
+  const items = new Set(env.items.map((i) => i.id));
+  return resolveFieldStates({
+    fields: env.fields.filter((f) => items.has(f.envelopeItemId)).map((f) => ({
+      id: f.id, type: f.type, recipientId: f.recipientId, meta: f.meta, value: f.value, defaultValue: f.defaultValue,
+    })),
+    recipients: env.recipients.map((r) => ({
+      id: r.id, name: r.name, email: r.email, recipientRole: r.recipientRole, signingOrder: r.signingOrder,
+      legacy: legacy.has(r.id),
+    })),
+    routingMode: env.routingMode ?? 'SEQUENTIAL',
+  });
+}
+
+/**
+ * `shownFieldsDigest` of the fields of `recipientId` that `states` shows. A
+ * field the render is not handed (on no item of the envelope) is drawn by
+ * nobody, so it counts as not shown.
+ */
+function shownDigestOf(env: BindingSource, recipientId: string, states: FieldStates): string {
+  const items = new Set(env.items.map((i) => i.id));
+  return shownFieldsDigest(env.fields
+    .filter((f) => f.recipientId === recipientId && items.has(f.envelopeItemId) && states.isVisible(f.id))
+    .map((f) => f.id));
 }
 
 /** Hold the canonical copies about to be sealed, in item order, to the ones `envelope.sent` recorded. */

@@ -48,6 +48,8 @@ vi.mock('./signing-binding', async (actual) => ({
   ...(await actual<typeof import('./signing-binding')>()),
   envelopeLayoutInTx: async () => ({ v: 1, roster: 'a'.repeat(64), fields: 'b'.repeat(64), standing: 'c'.repeat(64) }),
   assertRowsMatchLayoutInTx: async (tx: unknown, envelopeId: string) => ({ tx, envelopeId }),
+  // Nobody has signed here, so no settled recipient's rules read the row.
+  assertNotASettledRuleInputInTx: async () => undefined,
 }));
 vi.mock('../audit/envelope', async () => {
   const { prisma } = await import('../prisma');

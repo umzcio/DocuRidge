@@ -905,6 +905,22 @@ describe('verifySealedPdf — the manifest\'s recipients and documents against t
     expect(await verify({ events: await boundChain({ corrections: [{ type: 'envelope.corrected', data: { layout: { v: 2 } } }] }) })).toMatchObject({ ok: false, code: 'binding_version' });
   });
 
+  it('verifies a file sealed since 2026-12-02 (a signing that records the fields it showed, a layout with the routing conditions) exactly as one sealed before', async () => {
+    const before = await verify({});
+    const since = await verify({
+      events: await boundChain({
+        sent: { layout: { ...layoutOf([alice, bob, cc]), routing: '7'.repeat(64) } },
+        signed: { ...bound(alice), shown: '8'.repeat(64) },
+      }),
+    });
+    expect(since.reason).toBeUndefined();
+    expect(since.ok).toBe(true);
+    expect(since.checks).toEqual(before.checks);
+    // Neither is a summary a manifest holds: the seal checks them, the page digests cover what it drew.
+    expect(await verify({ events: await boundChain({ signed: { ...bound(alice), shown: 'x' } }) })).toMatchObject({ ok: false, code: 'binding_version' });
+    expect(await verify({ events: await boundChain({ sent: { layout: { ...layoutOf([alice, bob, cc]), routing: 7 } } }) })).toMatchObject({ ok: false, code: 'binding_version' });
+  });
+
   it('REGRESSION: a file sealed before bindings (no event commits to anything) verifies whatever its summaries say, as before', async () => {
     // The chain of a file sealed after 2026-10-24 and before bindings:
     // envelope.sent lists documents, nothing is bound, no marker.

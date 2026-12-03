@@ -17,7 +17,10 @@ import { canonicalJson } from './canonical';
  *    `signer` (the recipient's name and email), `signedAt`, and `content`:
  *    one digest over every field of the recipient as the seal reads it
  *    (place, type, value, meta with any stamp image, attachment) and over
- *    their adopted signature and initials (image and typed text).
+ *    their adopted signature and initials (image and typed text). A signing
+ *    (not a skip) recorded since 2026-12-02 also has `shown`: the digest of
+ *    which of their fields the field rules showed them (fields/visibility.ts),
+ *    which the seal's own working-out must give again.
  *  - `envelope.sent`: `documents` (each item's canonical copy, recorded
  *    since 2026-10-24) and `binding`, which says that every signing and skip
  *    of this envelope carries `bound`. With `binding` it also carries what
@@ -26,6 +29,8 @@ import { canonicalJson } from './canonical';
  *    and, since 2026-11-29, the routing, turns and field defaults that
  *    decide which fields are shown), `title`, and the sender and
  *    organisation names as the audit page prints them.
+ *    Since 2026-12-02 the layout also records every recipient's routing
+ *    condition (`routing`), which decides who is skipped.
  *  - `envelope.corrected` (a recipient added, replaced or removed) and
  *    `recipient.reassigned`: `layout` again, as it is after the change, so
  *    the latest one in the chain is the one the rows must match. Before the
@@ -140,6 +145,14 @@ export function stampedContentDigest(fields: readonly StampedField[], signatures
   return sha256Text(canonicalJson({ fields: fieldPart, signatures: markPart }));
 }
 
+/**
+ * The digest of which of a recipient's fields are shown (fields/visibility.ts):
+ * their ids, in no particular order. A field not among them draws nothing.
+ */
+export function shownFieldsDigest(fieldIds: Iterable<string>): string {
+  return sha256Text(canonicalJson([...new Set(fieldIds)].sort()));
+}
+
 /** `bound`, as a `recipient.signed` or `recipient.skipped_by_condition` event carries it. */
 export interface SigningBinding {
   v: typeof SIGNING_BINDING_VERSION;
@@ -147,17 +160,30 @@ export interface SigningBinding {
   /** The recipient's `signedAt`; absent on a skip. */
   signedAt?: string;
   content: string;
+  /**
+   * A signing recorded since 2026-12-02: `shownFieldsDigest` of the fields of
+   * theirs that the signing showed them and checked (what other recipients'
+   * rows gave it read again in its transaction, with the chain lock held:
+   * lifecycle.ts `completeRecipientSigning`). The seal draws a signer's
+   * fields only if its own working-out gives the same set (seal-binding.ts).
+   * Absent on a skip (nobody was shown anything) and on a signing recorded
+   * before.
+   */
+  shown?: string;
 }
 
 export function signingBinding(args: {
   name: string; email: string; signedAt?: Date | null;
   fields: readonly StampedField[]; signatures: readonly StampedSignature[];
+  /** The ids of the recipient's fields their signing showed them (a signing only). */
+  shown?: Iterable<string>;
 }): SigningBinding {
   return {
     v: SIGNING_BINDING_VERSION,
     signer: signerIdentityDigest(args.name, args.email),
     ...(args.signedAt ? { signedAt: args.signedAt.toISOString() } : {}),
     content: stampedContentDigest(args.fields, args.signatures),
+    ...(args.shown ? { shown: shownFieldsDigest(args.shown) } : {}),
   };
 }
 
@@ -177,11 +203,14 @@ export function readSigningBinding(data: unknown): SigningBinding | 'unreadable'
   if (typeof b.signer !== 'string' || !SHA256_HEX.test(b.signer)) return 'unreadable';
   if (typeof b.content !== 'string' || !SHA256_HEX.test(b.content)) return 'unreadable';
   if (b.signedAt !== undefined && typeof b.signedAt !== 'string') return 'unreadable';
+  // Absent from a signing recorded before it existed; one that is there must be whole.
+  if (b.shown !== undefined && (typeof b.shown !== 'string' || !SHA256_HEX.test(b.shown))) return 'unreadable';
   return {
     v: SIGNING_BINDING_VERSION,
     signer: b.signer,
     ...(typeof b.signedAt === 'string' ? { signedAt: b.signedAt } : {}),
     content: b.content,
+    ...(typeof b.shown === 'string' ? { shown: b.shown } : {}),
   };
 }
 
@@ -202,6 +231,10 @@ export const ACTIONABLE_ROLES: readonly string[] = ['SIGNER', 'APPROVER', 'WITNE
  *    mode, every recipient's signing order, and every field's default (which
  *    a signer under the earlier field rule had their conditions read from).
  *    A layout recorded before it has none, and its rows are not held to one.
+ *  - `routing` (recorded since 2026-12-02): every recipient's routing
+ *    condition (`routingCondition` of their `meta`), which decides whether
+ *    routing skips them. A layout recorded before has none, and the
+ *    conditions of its rows are not held to one.
  * Recorded at send, and again by every event that changes who the
  * recipients are; a signing changes none of them.
  */
@@ -211,6 +244,24 @@ export interface EnvelopeLayout {
   fields: string;
   standing: string;
   rules?: string;
+  routing?: string;
+}
+
+/**
+ * A recipient's routing condition, as routing reads it (envelopes/lifecycle.ts
+ * `advanceOrComplete`) and as the layout records it: its `meta.condition`
+ * when that names a field by id, with an `equals` that is not a string read
+ * as the empty string. The same reading as fields/visibility.ts
+ * `fieldCondition`, written out again here because the offline verifier
+ * imports this file and nothing beyond it (a test holds the two together).
+ */
+export function routingCondition(meta: unknown): { whenFieldId: string; equals: string } | null {
+  if (!meta || typeof meta !== 'object') return null;
+  const c = (meta as { condition?: unknown }).condition;
+  if (!c || typeof c !== 'object') return null;
+  const { whenFieldId, equals } = c as { whenFieldId?: unknown; equals?: unknown };
+  if (typeof whenFieldId !== 'string') return null;
+  return { whenFieldId, equals: typeof equals === 'string' ? equals : '' };
 }
 
 /** The roster digest, from rows or from a manifest's `recipients`. */
@@ -225,6 +276,8 @@ export function envelopeLayout(args: {
   routingMode: string;
   recipients: ReadonlyArray<{
     id: string; recipientRole: string; name: string; email: string; signingOrder: number;
+    /** The recipient row's `meta`, which holds its routing condition (absent: none). */
+    meta?: unknown;
     signatures?: ReadonlyArray<StampedSignature>;
   }>;
   fields: ReadonlyArray<StampedField & { recipientId: string; defaultValue: string | null }>;
@@ -257,13 +310,16 @@ export function envelopeLayout(args: {
       turns: [...args.recipients].sort(byId).map((r) => ({ id: r.id, signingOrder: r.signingOrder })),
       defaults: fields.map((f) => ({ id: f.id, defaultValue: storedValueDigest(f.defaultValue) })),
     })),
+    routing: sha256Text(canonicalJson(
+      [...args.recipients].sort(byId).map((r) => ({ id: r.id, condition: routingCondition(r.meta) })),
+    )),
   };
 }
 
 /**
  * Which parts of the rows' layout `a` differ from `b`, in fixed words for
- * the log. `rules` is compared only where `b` has it: a layout recorded
- * before `rules` existed holds the rows to the other three alone.
+ * the log. `rules` and `routing` are each compared only where `b` has it: a
+ * layout recorded before one existed holds the rows to the others alone.
  */
 export function layoutDifferences(a: EnvelopeLayout, b: EnvelopeLayout): string[] {
   return [
@@ -271,6 +327,7 @@ export function layoutDifferences(a: EnvelopeLayout, b: EnvelopeLayout): string[
     ...(a.fields !== b.fields ? ['field placement'] : []),
     ...(a.standing !== b.standing ? ['fields of a recipient who does not sign'] : []),
     ...(b.rules !== undefined && a.rules !== b.rules ? ['routing, turns or field defaults'] : []),
+    ...(b.routing !== undefined && a.routing !== b.routing ? ['routing conditions'] : []),
   ];
 }
 
@@ -288,9 +345,11 @@ export function readEnvelopeLayout(data: unknown): EnvelopeLayout | 'unreadable'
   // `rules` is absent from a layout recorded before it existed; one that is
   // there must be whole, never read as absent.
   if (l.rules !== undefined && (typeof l.rules !== 'string' || !SHA256_HEX.test(l.rules))) return 'unreadable';
+  if (l.routing !== undefined && (typeof l.routing !== 'string' || !SHA256_HEX.test(l.routing))) return 'unreadable';
   return {
     v: ENVELOPE_BINDING_VERSION, roster: l.roster as string, fields: l.fields as string, standing: l.standing as string,
     ...(typeof l.rules === 'string' ? { rules: l.rules } : {}),
+    ...(typeof l.routing === 'string' ? { routing: l.routing } : {}),
   };
 }
 
