@@ -74,7 +74,7 @@ async function sentEnvelope(opts: { aliceGated?: boolean; bobCondition?: string 
   const ccname = await place(copy.id, 'NAME');
   const choice = await place(alice.id, 'TEXT');
   const gated = opts.aliceGated
-    ? await place(alice.id, 'SIGNATURE', { meta: { condition: { whenFieldId: ccname.id, equals: 'Dana' } } })
+    ? await place(alice.id, 'SIGNATURE', { meta: { condition: { whenFieldId: ccname.id, equals: 'Copy' } } })
     : null;
   await place(carl.id, 'SIGNATURE', { required: true });
   if (bob) {
@@ -147,10 +147,8 @@ describe.skipIf(!TEST_DATABASE_URL)('rule inputs of settled recipients, against 
     await sign(env.envelopeId, env.alice);
     const signedEvent = (await events(env.envelopeId, 'recipient.signed'))[0]!;
     const own = await prisma.field.findMany({ where: { recipientId: env.alice.id }, select: { id: true } });
-    // Shown: everything of hers but the box shown only to a copy recipient named Dana.
-    expect(readSigningBinding(signedEvent.data)).toMatchObject({
-      shown: shownFieldsDigest(own.map((f) => f.id).filter((id) => id !== env.gated!.id)),
-    });
+    // Shown: everything of hers, the box shown while the copy recipient is named Copy among it.
+    expect(readSigningBinding(signedEvent.data)).toMatchObject({ shown: shownFieldsDigest(own.map((f) => f.id)) });
     expect(await sealCheck(env.envelopeId)).toBeNull();
 
     const before = (await events(env.envelopeId)).length;
@@ -207,13 +205,14 @@ describe.skipIf(!TEST_DATABASE_URL)('rule inputs of settled recipients, against 
     const gate = new Promise<void>((resolve) => { release = resolve; });
     let locked!: () => void;
     const held = new Promise<void>((resolve) => { locked = resolve; });
-    // Stands in for her signing mid-transaction: the claim, then the chain lock, not yet committed.
-    const signing = prisma.$transaction(async (tx) => {
+    // Stands in for her signing mid-transaction: the claim, then the chain
+    // lock and her `recipient.signed` (under the current field rules), not yet committed.
+    const signing = commitWithEnvelopeEvents(env.envelopeId, async (tx, record) => {
       await tx.recipient.update({ where: { id: env.alice.id }, data: { signingStatus: 'SIGNED', signedAt: new Date() } });
-      await lockEnvelopeChain(tx, env.envelopeId);
+      await record({ envelopeId: env.envelopeId, type: 'recipient.signed', actorRecipientId: env.alice.id, data: { visibility: 1 } });
       locked();
       await gate;
-    }, { timeout: 15_000 });
+    });
     await held;
     const replacement = replace(env.envelopeId, env.copy).then(() => null, (e: unknown) => e);
     await sleep(500);

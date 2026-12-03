@@ -3094,21 +3094,35 @@ describe('SECURITY: the fields a signing showed are what the seal draws, and a l
       expect(sealRefusal()).toBeNull();
     });
 
-    it.each([
-      ['a replacement of the copy recipient', replaceCopy],
-      ['a removal of the copy recipient', removeCopy],
-    ])('SECURITY: %s after she signed is refused, nothing written, and the envelope still seals as she signed it', async (_what, change) => {
+    it('SECURITY: a replacement of the copy recipient by a Dana after she signed is refused, nothing written, and the envelope still seals as she signed it', async () => {
       await sign('r1');
       const audit = db.state.audit.length;
       const recipients = structuredClone([...db.state.recipients.values()]);
       const fields = structuredClone(db.state.fields);
 
-      const err = await change().catch((e: unknown) => e);
+      const err = await replaceCopy().catch((e: unknown) => e);
 
       expect(err).toBeInstanceOf(SettledRuleInputError);
       expect(db.state.audit).toHaveLength(audit);
       expect([...db.state.recipients.values()]).toEqual(recipients);
       expect(db.state.fields).toEqual(fields);
+      expect(sealRefusal()).toBeNull();
+    });
+
+    it('control: a replacement or removal that leaves her fields shown as they were goes through, and the envelope seals', async () => {
+      await sign('r1');
+      // Eve is not Dana: the box stays hidden.
+      await rebindRecipient({
+        recipientId: 'r9', from: { email: 'copy@example.com' }, to: { email: 'eve@example.com', name: 'Eve' },
+        event: { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', actorRecipientId: 'r9', data: { operation: 'replaceRecipient', recipientId: 'r9' } },
+        invite: null,
+      });
+      expect(rec('r9').name).toBe('Eve');
+      expect(sealRefusal()).toBeNull();
+      // Without the copy recipient the condition reads as empty: still hidden.
+      await removeCopy();
+      expect(db.state.recipients.has('r9')).toBe(false);
+      await sign('r3');
       expect(sealRefusal()).toBeNull();
     });
 
@@ -3171,6 +3185,78 @@ describe('SECURITY: the fields a signing showed are what the seal draws, and a l
       rec('r9').name = 'Dana';
       expect(sealRefusal()).toBeNull();
     });
+  });
+
+  describe('a signer whose condition reads a copy recipient\'s sender-filled DROPDOWN', () => {
+    // Alice's `gated` box is shown because the sender picked Gold on the copy
+    // recipient's dropdown; Carl keeps the envelope open after she signs.
+    beforeEach(async () => {
+      rec('r1').signingOrder = 1;
+      addRecipient({ id: 'r3', name: 'Carl', signingOrder: 2 });
+      addRecipient({ id: 'r9', name: 'Copy', email: 'copy@example.com', recipientRole: 'CC', signingOrder: 9, tokenJti: null });
+      db.state.fields = [
+        fieldRow('sig', 'r1', 'SIGNATURE', { required: true }),
+        fieldRow('gated', 'r1', 'SIGNATURE', { meta: { condition: { whenFieldId: 'ccpick', equals: 'Gold' } } }),
+        // A reference that does not count (another signer of a parallel envelope): it reads as empty either way.
+        fieldRow('aside', 'r1', 'TEXT', { meta: { condition: { whenFieldId: 'cpick', equals: '' } } }),
+        fieldRow('csig', 'r3', 'SIGNATURE', { required: true }),
+        fieldRow('cpick', 'r3', 'DROPDOWN'),
+        fieldRow('ccpick', 'r9', 'DROPDOWN', { value: 'Gold' }),
+      ];
+      await recordSent();
+      await sign('r1');
+      expect(signed('r1')).toMatchObject({ shown: shownFieldsDigest(['sig', 'gated', 'aside']) });
+    });
+
+    it('a replacement of the copy recipient (a mistyped address) goes through after she signed, and the envelope seals', async () => {
+      await rebindRecipient({
+        recipientId: 'r9', from: { email: 'copy@example.com' }, to: { email: 'copy@example.org', name: 'Copy' },
+        event: { envelopeId: 'env1', type: 'envelope.corrected', actorUserId: 'u1', actorRecipientId: 'r9', data: { operation: 'replaceRecipient', recipientId: 'r9' } },
+        invite: null,
+      });
+      expect(rec('r9').email).toBe('copy@example.org');
+      await sign('r3');
+      expect(sealRefusal()).toBeNull();
+    });
+
+    it('a reassignment by the other signer, whose field her condition names but cannot read, goes through, and the envelope seals', async () => {
+      await reassignRecipient({ ...reassign, recipientId: 'r3', jti: 'r3-jti', newEmail: 'dora@example.com', newName: 'Dora' });
+      expect(rec('r3')).toMatchObject({ name: 'Dora', email: 'dora@example.com' });
+      await sign('r3');
+      expect(sealRefusal()).toBeNull();
+    });
+
+    it('SECURITY: a removal of the copy recipient, which would hide her box, is refused, nothing written', async () => {
+      const audit = db.state.audit.length;
+      const err = await removeCopy().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(SettledRuleInputError);
+      expect(db.state.audit).toHaveLength(audit);
+      expect(db.state.recipients.has('r9')).toBe(true);
+      expect(db.state.fields.some((f) => f.id === 'ccpick')).toBe(true);
+      expect(sealRefusal()).toBeNull();
+    });
+  });
+
+  it('a skipped recipient whose field reads a pending earlier signer\'s dropdown does not stop that signer reassigning', async () => {
+    // Sequential: Alice, then Carl, then Bob, who is routed on Alice answering
+    // "yes". She answers "no", so Bob is skipped while Carl is still to sign.
+    db.state.envelope.routingMode = 'SEQUENTIAL';
+    rec('r1').signingOrder = 1;
+    addRecipient({ id: 'r3', name: 'Carl', signingOrder: 2 });
+    addRecipient({ id: 'r2', name: 'Bob', signingOrder: 3, meta: { condition: { whenFieldId: 'choice', equals: 'yes' } } } as never);
+    db.state.fields = [
+      fieldRow('choice', 'r1', 'TEXT', { required: true }),
+      fieldRow('cpick', 'r3', 'DROPDOWN'),
+      fieldRow('csig', 'r3', 'SIGNATURE', { required: true }),
+      fieldRow('bnote', 'r2', 'NOTE', { meta: { condition: { whenFieldId: 'cpick', equals: '' } } }),
+    ];
+    await recordSent();
+    await sign('r1', { choice: 'no' });
+    expect(rec('r2').signingStatus).toBe('SKIPPED');
+    await reassignRecipient({ ...reassign, recipientId: 'r3', jti: rec('r3').tokenJti as string, newEmail: 'dora@example.com', newName: 'Dora' });
+    expect(rec('r3')).toMatchObject({ name: 'Dora' });
+    await sign('r3');
+    expect(sealRefusal()).toBeNull();
   });
 
   describe.each([
