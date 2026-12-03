@@ -48,6 +48,11 @@ vi.mock('../audit/envelope', () => {
     // chain, and the other fields its rules name again (by `id`).
     field: { update: db.fieldUpdate, findMany: async (args: { where: { id?: unknown } }) => (args.where.id ? db.fieldFindMany(args) : []) },
     auditEvent: { findMany: async () => [] },
+    // `storedFormulasRead`, asked again in the transaction: as outside it.
+    $queryRaw: async (sql: TemplateStringsArray) => {
+      if (sql.join('?').includes('char_length')) return [{ read: true }];
+      throw new Error(`unexpected raw query: ${sql.join('?')}`);
+    },
     signature: { create: vi.fn(), findMany: async () => [] },
     user: { findUnique: async () => null },
     fieldAttachment: { findMany: async () => [] },
