@@ -2662,8 +2662,10 @@ export async function rebindRecipient(args: {
       data: { signingStatus: 'NOT_SIGNED' },
     });
     const checked = await assertRowsMatchLayoutInTx(tx, args.event.envelopeId);
-    // Not a name or email a settled recipient's field rules read.
-    await assertNotASettledRuleInputInTx(checked, args.recipientId);
+    // Not a name or email that decides what a settled recipient's field rules show.
+    await assertNotASettledRuleInputInTx(checked, {
+      kind: 'rebind', recipientId: args.recipientId, name: args.to.name, email: args.to.email,
+    });
     // Through the one pin, inside the serialised section: a void, decline or
     // expiry that committed before this is seen here, so a closed envelope
     // gets no new holder, no link and no invite.
@@ -2818,8 +2820,8 @@ export async function removePendingRecipient(args: {
       data: { signingStatus: 'NOT_SIGNED' },
     });
     const checked = await assertRowsMatchLayoutInTx(tx, args.envelopeId);
-    // Not fields a settled recipient's field rules read.
-    await assertNotASettledRuleInputInTx(checked, args.recipientId);
+    // Not fields that decide what a settled recipient's field rules show.
+    await assertNotASettledRuleInputInTx(checked, { kind: 'remove', recipientId: args.recipientId });
     // Field rows reference the recipient (onDelete: Restrict), so they go
     // first; attachments cascade with their field, comments SetNull.
     await tx.field.deleteMany({ where: { recipientId: args.recipientId } });

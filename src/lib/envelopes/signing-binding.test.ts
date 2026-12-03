@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { envelopeLayout } from '../audit/binding';
-import { LayoutBindingError, layoutAfterChange, rowsAfterChange, type LayoutRows } from './signing-binding';
+import { LayoutBindingError, changesSettledFields, layoutAfterChange, rowsAfterChange, type LayoutRows } from './signing-binding';
 
 /**
  * The layout a change of recipients records is the checked rows with that
@@ -98,5 +98,59 @@ describe('layoutAfterChange', () => {
     // Read back with another turn than the one the change made: refused.
     const other = envelopeLayout(rowsAfterChange(rows, { ...add, recipient: { ...add.recipient, signingOrder: 0 } }));
     expect(() => layoutAfterChange(rows, add, other)).toThrow(LayoutBindingError);
+  });
+});
+
+describe('changesSettledFields: a change of recipients is refused only where it moves what a settled recipient is shown', () => {
+  const when = (whenFieldId: string, equals: string) => ({ meta: { condition: { whenFieldId, equals } } });
+  const settledRows = (signerFields: ReturnType<typeof field>[]): LayoutRows => ({
+    routingMode: 'PARALLEL',
+    recipients: [
+      { id: 'alice', recipientRole: 'SIGNER', name: 'Alice', email: 'alice@example.com', signingOrder: 1, meta: null, signatures: [] },
+      { id: 'carl', recipientRole: 'SIGNER', name: 'Carl', email: 'carl@example.com', signingOrder: 2, meta: null, signatures: [] },
+      { id: 'cc', recipientRole: 'CC', name: 'Copy', email: 'copy@example.com', signingOrder: 9, meta: null, signatures: [] },
+    ],
+    fields: [
+      ...signerFields,
+      field('ccname', 'cc', { type: 'NAME' }),
+      field('ccpick', 'cc', { type: 'DROPDOWN', value: 'Gold' }),
+      field('ccnum', 'cc', { type: 'NUMBER', value: '4' }),
+      field('cpick', 'carl', { type: 'DROPDOWN' }),
+    ],
+  });
+  const settled = new Set(['alice']);
+  const none = new Set<string>();
+  const rename = (recipientId: string, name: string) => ({ kind: 'rebind' as const, recipientId, name, email: `${name.toLowerCase()}@example.com` });
+  const remove = (recipientId: string) => ({ kind: 'remove' as const, recipientId });
+
+  it('a condition on the copy recipient\'s NAME: a replacement that meets it differently is refused, one that does not is not', () => {
+    const rows = settledRows([field('gated', 'alice', when('ccname', 'Copy'))]);
+    expect(changesSettledFields(rows, rename('cc', 'Dana'), settled, none)).toBe(true);
+    expect(changesSettledFields(rows, rename('cc', 'Copy'), settled, none)).toBe(false);
+  });
+
+  it('a condition on the copy recipient\'s sender-filled DROPDOWN: a replacement goes through, a removal is refused', () => {
+    const rows = settledRows([field('gated', 'alice', when('ccpick', 'Gold'))]);
+    expect(changesSettledFields(rows, rename('cc', 'Dana'), settled, none)).toBe(false);
+    expect(changesSettledFields(rows, remove('cc'), settled, none)).toBe(true);
+  });
+
+  it('a FORMULA of the settled recipient that reads the copy recipient: refused where its value would change, though nothing is hidden', () => {
+    const rows = settledRows([field('total', 'alice', { type: 'FORMULA', meta: { formula: '{ccnum} * 2' } })]);
+    expect(changesSettledFields(rows, rename('cc', 'Dana'), settled, none)).toBe(false);
+    expect(changesSettledFields(rows, remove('cc'), settled, none)).toBe(true);
+  });
+
+  it('a reference that does not count (another signer of a parallel envelope) changes nothing, and nor does anyone unsettled', () => {
+    const rows = settledRows([field('aside', 'alice', when('cpick', ''))]);
+    expect(changesSettledFields(rows, rename('carl', 'Dora'), settled, none)).toBe(false);
+    expect(changesSettledFields(rows, remove('carl'), settled, none)).toBe(false);
+    const gated = settledRows([field('gated', 'alice', when('ccname', 'Copy'))]);
+    expect(changesSettledFields(gated, rename('cc', 'Dana'), new Set(), none)).toBe(false);
+  });
+
+  it('a signer under the earlier rule reads only their own fields: another recipient\'s change never moves theirs', () => {
+    const rows = settledRows([field('gated', 'alice', when('ccname', 'Copy'))]);
+    expect(changesSettledFields(rows, rename('cc', 'Dana'), settled, new Set(['alice']))).toBe(false);
   });
 });
