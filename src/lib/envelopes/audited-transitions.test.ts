@@ -2555,7 +2555,7 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
       const rec = r as RecipientRow & { signedAt?: Date | null };
       return {
         id: rec.id, name: rec.name, email: rec.email, recipientRole: rec.recipientRole, signingOrder: rec.signingOrder,
-        signingStatus: rec.signingStatus, signedAt: rec.signedAt ?? null,
+        signingStatus: rec.signingStatus, signedAt: rec.signedAt ?? null, meta: (rec as { meta?: unknown }).meta ?? null,
         signatures: db.state.signatures.filter((s) => s.recipientId === rec.id) as never,
       };
     }),
@@ -2747,6 +2747,8 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
       ['the routing mode', () => { db.state.envelope.routingMode = 'SEQUENTIAL'; }],
       ['a signer\'s turn', () => { row().signingOrder = 5; }],
       ['a field\'s default', () => { (db.state.fields.find((f) => f.id === 'amount') as Record<string, unknown>).defaultValue = 'USD 9,000,000'; }],
+      // Who routing skips rests on this (since 2026-12-02 in the layout).
+      ['a recipient\'s routing condition', () => { (db.state.recipients.get('r2') as unknown as { meta: unknown }).meta = { condition: { whenFieldId: 'choice', equals: 'no' } }; }],
     ];
     const CHANGES: Array<[string, () => Promise<unknown>]> = [
       ['addRecipient', addRecipientAsCorrection],
@@ -2863,6 +2865,85 @@ describe('SECURITY: a signing commits the chain to what it stored', () => {
       expect(db.state.audit.filter((e) => readEnvelopeLayout(e.data))).toHaveLength(5);
       await completeRecipientSigning({ ...submit(), jti: row().tokenJti as string });
       expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+    });
+
+    describe('SECURITY: a routing condition is part of the layout, so a changed one is never signed as a skip', () => {
+      const bob = () => db.state.recipients.get('r2') as unknown as RecipientRow & { meta: unknown };
+      const skips = () => db.state.audit.filter((e) => e.type === 'recipient.skipped_by_condition');
+      /** As if sent with Bob routed on Alice answering "no": she does, so he must sign. */
+      const sentRoutedOnNo = () => {
+        bob().meta = { condition: { whenFieldId: 'choice', equals: 'no' } };
+        (db.state.audit.find((e) => e.type === 'envelope.sent')!.data as { layout: unknown }).layout = layoutNow();
+      };
+
+      it('envelope.sent records every recipient\'s routing condition', () => {
+        expect(lastLayout('envelope.sent')).toHaveProperty('routing');
+        expect(lastLayout('envelope.sent')).toEqual(layoutNow());
+      });
+
+      it('a condition changed with no event refuses the skip: nothing written, Bob still to sign, and the seal refuses the rows', async () => {
+        sentRoutedOnNo();
+        // Someone who writes the rows makes Bob's condition one Alice's answer does not meet.
+        bob().meta = { condition: { whenFieldId: 'choice', equals: 'yes' } };
+
+        const result = await completeRecipientSigning(submit());
+
+        expect(result).toEqual({ envelopeStatus: 'IN_PROGRESS' });
+        expect(row().signingStatus).toBe('SIGNED');
+        expect(bob().signingStatus).toBe('NOT_SIGNED');
+        expect(skips()).toHaveLength(0);
+        expect(db.state.envelope.status).toBe('IN_PROGRESS');
+        const sealErr = (() => { try { assertRecipientsMatchChain(sealSource()); return null; } catch (e) { return e; } })();
+        expect(sealErr).toBeInstanceOf(SealBindingError);
+        expect((sealErr as SealBindingError).detail).toEqual({ differs: ['routing conditions'] });
+      });
+
+      it('a condition set where none was sent refuses the skip the same way', async () => {
+        bob().meta = null;
+        (db.state.audit.find((e) => e.type === 'envelope.sent')!.data as { layout: unknown }).layout = layoutNow();
+        bob().meta = { condition: { whenFieldId: 'choice', equals: 'yes' } };
+        await completeRecipientSigning(submit());
+        expect(bob().signingStatus).toBe('NOT_SIGNED');
+        expect(skips()).toHaveLength(0);
+      });
+
+      it('control: the condition it was sent with routes as before, and the skip is recorded and seals', async () => {
+        await completeRecipientSigning(submit());
+        expect(bob().signingStatus).toBe('SKIPPED');
+        expect(skips()).toHaveLength(1);
+        expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+      });
+
+      it('control: sent routed on "no", Alice\'s "no" leaves Bob to sign, and he can', async () => {
+        sentRoutedOnNo();
+        await completeRecipientSigning(submit());
+        expect(bob().signingStatus).toBe('NOT_SIGNED');
+        expect(skips()).toHaveLength(0);
+      });
+
+      it('REGRESSION: a layout recorded before it named the routing conditions does not hold them, as before, and the next change records them', async () => {
+        sentRoutedOnNo();
+        const sent = db.state.audit.find((e) => e.type === 'envelope.sent')!.data as { layout: Record<string, unknown> };
+        delete sent.layout.routing;
+        bob().meta = { condition: { whenFieldId: 'choice', equals: 'yes' } };
+        expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+        await addRecipientAsCorrection();
+        expect(lastLayout('envelope.corrected')).toEqual(layoutNow());
+        expect(lastLayout('envelope.corrected')).toHaveProperty('routing');
+        // From that layout on, the condition is held.
+        bob().meta = { condition: { whenFieldId: 'choice', equals: 'no' } };
+        await completeRecipientSigning(submit());
+        expect(bob().signingStatus).toBe('NOT_SIGNED');
+        expect(skips()).toHaveLength(0);
+      });
+
+      it('REGRESSION: with such a layout and nothing changed since, the skip is recorded and seals, as before', async () => {
+        const sent = db.state.audit.find((e) => e.type === 'envelope.sent')!.data as { layout: Record<string, unknown> };
+        delete sent.layout.routing;
+        await completeRecipientSigning(submit());
+        expect(bob().signingStatus).toBe('SKIPPED');
+        expect(() => assertRecipientsMatchChain(sealSource())).not.toThrow();
+      });
     });
   });
 

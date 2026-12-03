@@ -5,6 +5,7 @@ import {
   chainBindings,
   envelopeLayout,
   layoutDifferences,
+  routingCondition,
   routingModeDifference,
   signingBinding,
   stampedField,
@@ -105,6 +106,8 @@ export interface LayoutRows {
   readonly routingMode: string;
   readonly recipients: ReadonlyArray<{
     id: string; recipientRole: string; name: string; email: string; signingOrder: number;
+    /** The row's `meta`: its routing condition is part of the layout. */
+    meta: unknown;
     /** Only for a recipient who does not sign: theirs are part of the layout. */
     signatures: ReadonlyArray<StampedSignature>;
   }>;
@@ -128,7 +131,8 @@ export type LayoutChange =
 export function rowsAfterChange(rows: LayoutRows, change: LayoutChange): LayoutRows {
   switch (change.kind) {
     case 'add':
-      return { ...rows, recipients: [...rows.recipients, { ...change.recipient, signatures: [] }] };
+      // A recipient added after send has no routing condition (the correction writes none).
+      return { ...rows, recipients: [...rows.recipients, { ...change.recipient, meta: null, signatures: [] }] };
     case 'rebind':
       return {
         ...rows,
@@ -221,7 +225,7 @@ async function storedRows(tx: Prisma.TransactionClient, envelopeId: string): Pro
   if (!envelope) throw new Error('Envelope not found');
   const recipients = await tx.recipient.findMany({
     where: { envelopeId },
-    select: { id: true, recipientRole: true, name: true, email: true, signingOrder: true },
+    select: { id: true, recipientRole: true, name: true, email: true, signingOrder: true, meta: true },
   });
   const fields = await tx.field.findMany({
     where: { envelopeId },
@@ -248,4 +252,30 @@ async function storedRows(tx: Prisma.TransactionClient, envelopeId: string): Pro
     })),
     fields: fields.map((f) => ({ ...stampedField(f), recipientId: f.recipientId, defaultValue: f.defaultValue ?? null })),
   };
+}
+
+/**
+ * Before a skip is recorded, with the chain lock held: the rows must give
+ * the latest layout in the chain (`assertRowsMatchLayoutInTx`), and the
+ * routing condition the skip was decided on must be the one the rows hold,
+ * which, where that layout records `routing` (since 2026-12-02), is the one
+ * it records. A condition set or changed with no event therefore refuses
+ * the skip with `LayoutBindingError`, nothing written, rather than being
+ * turned into a signed `recipient.skipped_by_condition`. An envelope sent
+ * before bindings has no layout, and its condition is read from the row as
+ * before; so is one whose latest layout has no `routing`, after the rest of
+ * that layout has been held.
+ */
+export async function assertSkipMatchesLayoutInTx(
+  tx: Prisma.TransactionClient,
+  envelopeId: string,
+  skip: { recipientId: string; condition: { whenFieldId: string; equals: string } },
+): Promise<void> {
+  const checked = await assertRowsMatchLayoutInTx(tx, envelopeId);
+  if (!checked.rows) return;
+  const row = checked.rows.recipients.find((r) => r.id === skip.recipientId);
+  const held = row ? routingCondition(row.meta) : null;
+  if (!held || held.whenFieldId !== skip.condition.whenFieldId || held.equals !== skip.condition.equals) {
+    throw new LayoutBindingError({ recipientId: skip.recipientId, differs: ['routing conditions'], when: 'before the skip' });
+  }
 }

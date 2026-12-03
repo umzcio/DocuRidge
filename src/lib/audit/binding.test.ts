@@ -13,6 +13,7 @@ import {
   readSentBinding,
   titleDigest,
   readSigningBinding,
+  routingCondition,
   signerIdentityDigest,
   signingBinding,
   stampedContentDigest,
@@ -238,6 +239,51 @@ describe('reading bindings back from events', () => {
     expect([...chain.signed.keys()]).toEqual(['r1', 'r9']);
     expect(chain.signed.get('r9')).toBeNull();
     expect([...chain.skipped.keys()]).toEqual(['r2']);
+  });
+});
+
+describe('the layout records every recipient\'s routing condition (`routing`, since 2026-12-02)', () => {
+  const recipients = [
+    { id: 'r1', recipientRole: 'SIGNER', name: 'Alice', email: 'alice@example.com', signingOrder: 1, meta: null },
+    { id: 'r2', recipientRole: 'SIGNER', name: 'Bob', email: 'bob@example.com', signingOrder: 2, meta: { condition: { whenFieldId: 'f1', equals: 'yes' } } },
+  ];
+  const fields = [{ ...field(), recipientId: 'r1', defaultValue: null }];
+  const layout = (rs: typeof recipients) => envelopeLayout({ routingMode: 'SEQUENTIAL', recipients: rs, fields });
+  const withMeta = (meta: unknown) => [recipients[0]!, { ...recipients[1]!, meta }] as typeof recipients;
+
+  it('changes with a condition set, removed, or pointed at another field or value, and with nothing else of the meta', () => {
+    const base = layout(recipients);
+    expect(base.routing).toMatch(HEX);
+    for (const meta of [null, { condition: { whenFieldId: 'f2', equals: 'yes' } }, { condition: { whenFieldId: 'f1', equals: 'no' } }]) {
+      const other = layout(withMeta(meta));
+      expect(other.routing).not.toBe(base.routing);
+      expect({ ...other, routing: base.routing }).toEqual(base);
+      expect(layoutDifferences(other, base)).toEqual(['routing conditions']);
+    }
+    // Read as routing reads it: what it does not read does not change it.
+    expect(layout(withMeta({ condition: { whenFieldId: 'f1', equals: 'yes' }, note: 'x' }))).toEqual(base);
+    expect(layout(withMeta({}))).toEqual(layout(withMeta(null)));
+    // An absent meta is no condition, as a null one is.
+    expect(layout([{ ...recipients[0]!, meta: undefined as never }, recipients[1]!])).toEqual(base);
+  });
+
+  it('a layout recorded before it holds the rows to the rest alone; one with it must carry it whole', () => {
+    const base = layout(recipients);
+    const { routing, ...before } = base;
+    expect(readEnvelopeLayout({ layout: before })).toEqual(before);
+    expect(layoutDifferences(layout(withMeta(null)), before)).toEqual([]);
+    expect(routing).toMatch(HEX);
+    for (const broken of ['x', null, 1]) expect(readEnvelopeLayout({ layout: { ...base, routing: broken } })).toBe('unreadable');
+  });
+
+  it('reads a condition exactly as the field rules read one (fields/visibility.ts fieldCondition)', async () => {
+    const { fieldCondition } = await import('../fields/visibility');
+    for (const meta of [
+      null, undefined, 'x', {}, { condition: null }, { condition: 'x' }, { condition: {} }, { condition: { whenFieldId: 7 } },
+      { condition: { whenFieldId: 'f1' } }, { condition: { whenFieldId: 'f1', equals: 5 } }, { condition: { whenFieldId: 'f1', equals: 'yes', extra: 1 } },
+    ]) {
+      expect(routingCondition(meta) ?? undefined).toEqual(fieldCondition(meta));
+    }
   });
 });
 

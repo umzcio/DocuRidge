@@ -15,9 +15,9 @@ const field = (id: string, recipientId: string, extra: Record<string, unknown> =
 const rows: LayoutRows = {
   routingMode: 'SEQUENTIAL',
   recipients: [
-    { id: 'signer', recipientRole: 'SIGNER', name: 'Alice', email: 'alice@example.com', signingOrder: 1, signatures: [] },
+    { id: 'signer', recipientRole: 'SIGNER', name: 'Alice', email: 'alice@example.com', signingOrder: 1, meta: null, signatures: [] },
     {
-      id: 'cc', recipientRole: 'CC', name: 'Copy', email: 'copy@example.com', signingOrder: 2,
+      id: 'cc', recipientRole: 'CC', name: 'Copy', email: 'copy@example.com', signingOrder: 2, meta: null,
       signatures: [{ fieldId: 'signerText', imagePngBase64: null, typedSignature: 'Copy' }],
     },
   ],
@@ -31,7 +31,7 @@ describe('rowsAfterChange', () => {
   it('adds a recipient, with their turn, no fields and no marks', () => {
     const after = rowsAfterChange(rows, { kind: 'add', recipient: { id: 'eli', recipientRole: 'CC', name: 'Eli', email: 'eli@example.com', signingOrder: 3 } });
     expect(after.recipients.map((r) => r.id)).toEqual(['signer', 'cc', 'eli']);
-    expect(after.recipients[2]).toMatchObject({ signingOrder: 3, signatures: [] });
+    expect(after.recipients[2]).toMatchObject({ signingOrder: 3, meta: null, signatures: [] });
     expect(after.fields).toEqual(rows.fields);
     expect(after.routingMode).toBe('SEQUENTIAL');
   });
@@ -76,6 +76,19 @@ describe('layoutAfterChange', () => {
     const err = (() => { try { layoutAfterChange(rows, change, changed); return null; } catch (e) { return e; } })();
     expect(err).toBeInstanceOf(LayoutBindingError);
     expect((err as LayoutBindingError).detail).toEqual({ differs: ['routing, turns or field defaults'], when: 'after the change', change: 'rebind' });
+  });
+
+  it('refuses a routing condition set or changed meanwhile', () => {
+    const conditioned = (r: LayoutRows): LayoutRows => ({
+      ...r, recipients: r.recipients.map((x) => (x.id === 'signer' ? { ...x, meta: { condition: { whenFieldId: 'ccNote', equals: 'no' } } } : x)),
+    });
+    const changed = envelopeLayout(rowsAfterChange(conditioned(rows), change));
+    const err = (() => { try { layoutAfterChange(rows, change, changed); return null; } catch (e) { return e; } })();
+    expect(err).toBeInstanceOf(LayoutBindingError);
+    expect((err as LayoutBindingError).detail).toEqual({ differs: ['routing conditions'], when: 'after the change', change: 'rebind' });
+    // A change keeps every recipient's condition as the checked rows hold it.
+    const kept = conditioned(rows);
+    expect(layoutAfterChange(kept, change, envelopeLayout(rowsAfterChange(kept, change)))).toHaveProperty('routing');
   });
 
   it('records the turn of a recipient a correction adds', () => {

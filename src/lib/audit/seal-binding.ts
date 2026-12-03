@@ -50,7 +50,11 @@ import {
  *    was not shown, or leave out one they filled. A layout recorded before
  *    has no `rules`: its routing mode is held to the one `envelope.sent`
  *    recorded (every send has), and its signing order and field defaults,
- *    which nothing recorded, are sealed as they are, as before.
+ *    which nothing recorded, are sealed as they are, as before;
+ *  - where that layout records `routing` (since 2026-12-02), every
+ *    recipient's routing condition must give it too: it decided who was
+ *    skipped. A layout recorded before has none, and its conditions are
+ *    sealed as they are, as before.
  *
  * What cannot be: a signing recorded before bindings existed committed to
  * nothing, so its rows are sealed as they are, as before, and an envelope
@@ -88,6 +92,8 @@ export interface BindingSource {
     id: string; name: string; email: string; recipientRole: string; signingStatus: string; signedAt: Date | null;
     /** Read as the field rules read it (fields/visibility.ts): 0 when absent. */
     signingOrder?: number;
+    /** The row's `meta`, which holds its routing condition (absent: none). */
+    meta?: unknown;
     signatures: ReadonlyArray<StampedSignature>;
   }>;
   fields: ReadonlyArray<FieldRow>;

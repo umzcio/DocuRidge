@@ -26,6 +26,8 @@ import { canonicalJson } from './canonical';
  *    and, since 2026-11-29, the routing, turns and field defaults that
  *    decide which fields are shown), `title`, and the sender and
  *    organisation names as the audit page prints them.
+ *    Since 2026-12-02 the layout also records every recipient's routing
+ *    condition (`routing`), which decides who is skipped.
  *  - `envelope.corrected` (a recipient added, replaced or removed) and
  *    `recipient.reassigned`: `layout` again, as it is after the change, so
  *    the latest one in the chain is the one the rows must match. Before the
@@ -202,6 +204,10 @@ export const ACTIONABLE_ROLES: readonly string[] = ['SIGNER', 'APPROVER', 'WITNE
  *    mode, every recipient's signing order, and every field's default (which
  *    a signer under the earlier field rule had their conditions read from).
  *    A layout recorded before it has none, and its rows are not held to one.
+ *  - `routing` (recorded since 2026-12-02): every recipient's routing
+ *    condition (`routingCondition` of their `meta`), which decides whether
+ *    routing skips them. A layout recorded before has none, and the
+ *    conditions of its rows are not held to one.
  * Recorded at send, and again by every event that changes who the
  * recipients are; a signing changes none of them.
  */
@@ -211,6 +217,24 @@ export interface EnvelopeLayout {
   fields: string;
   standing: string;
   rules?: string;
+  routing?: string;
+}
+
+/**
+ * A recipient's routing condition, as routing reads it (envelopes/lifecycle.ts
+ * `advanceOrComplete`) and as the layout records it: its `meta.condition`
+ * when that names a field by id, with an `equals` that is not a string read
+ * as the empty string. The same reading as fields/visibility.ts
+ * `fieldCondition`, written out again here because the offline verifier
+ * imports this file and nothing beyond it (a test holds the two together).
+ */
+export function routingCondition(meta: unknown): { whenFieldId: string; equals: string } | null {
+  if (!meta || typeof meta !== 'object') return null;
+  const c = (meta as { condition?: unknown }).condition;
+  if (!c || typeof c !== 'object') return null;
+  const { whenFieldId, equals } = c as { whenFieldId?: unknown; equals?: unknown };
+  if (typeof whenFieldId !== 'string') return null;
+  return { whenFieldId, equals: typeof equals === 'string' ? equals : '' };
 }
 
 /** The roster digest, from rows or from a manifest's `recipients`. */
@@ -225,6 +249,8 @@ export function envelopeLayout(args: {
   routingMode: string;
   recipients: ReadonlyArray<{
     id: string; recipientRole: string; name: string; email: string; signingOrder: number;
+    /** The recipient row's `meta`, which holds its routing condition (absent: none). */
+    meta?: unknown;
     signatures?: ReadonlyArray<StampedSignature>;
   }>;
   fields: ReadonlyArray<StampedField & { recipientId: string; defaultValue: string | null }>;
@@ -257,13 +283,16 @@ export function envelopeLayout(args: {
       turns: [...args.recipients].sort(byId).map((r) => ({ id: r.id, signingOrder: r.signingOrder })),
       defaults: fields.map((f) => ({ id: f.id, defaultValue: storedValueDigest(f.defaultValue) })),
     })),
+    routing: sha256Text(canonicalJson(
+      [...args.recipients].sort(byId).map((r) => ({ id: r.id, condition: routingCondition(r.meta) })),
+    )),
   };
 }
 
 /**
  * Which parts of the rows' layout `a` differ from `b`, in fixed words for
- * the log. `rules` is compared only where `b` has it: a layout recorded
- * before `rules` existed holds the rows to the other three alone.
+ * the log. `rules` and `routing` are each compared only where `b` has it: a
+ * layout recorded before one existed holds the rows to the others alone.
  */
 export function layoutDifferences(a: EnvelopeLayout, b: EnvelopeLayout): string[] {
   return [
@@ -271,6 +300,7 @@ export function layoutDifferences(a: EnvelopeLayout, b: EnvelopeLayout): string[
     ...(a.fields !== b.fields ? ['field placement'] : []),
     ...(a.standing !== b.standing ? ['fields of a recipient who does not sign'] : []),
     ...(b.rules !== undefined && a.rules !== b.rules ? ['routing, turns or field defaults'] : []),
+    ...(b.routing !== undefined && a.routing !== b.routing ? ['routing conditions'] : []),
   ];
 }
 
@@ -288,9 +318,11 @@ export function readEnvelopeLayout(data: unknown): EnvelopeLayout | 'unreadable'
   // `rules` is absent from a layout recorded before it existed; one that is
   // there must be whole, never read as absent.
   if (l.rules !== undefined && (typeof l.rules !== 'string' || !SHA256_HEX.test(l.rules))) return 'unreadable';
+  if (l.routing !== undefined && (typeof l.routing !== 'string' || !SHA256_HEX.test(l.routing))) return 'unreadable';
   return {
     v: ENVELOPE_BINDING_VERSION, roster: l.roster as string, fields: l.fields as string, standing: l.standing as string,
     ...(typeof l.rules === 'string' ? { rules: l.rules } : {}),
+    ...(typeof l.routing === 'string' ? { routing: l.routing } : {}),
   };
 }
 

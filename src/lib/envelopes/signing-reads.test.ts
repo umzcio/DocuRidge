@@ -36,11 +36,14 @@ vi.mock('../audit/envelope', () => {
     signature: { create: vi.fn(), findMany: async () => [] },
     user: { findUnique: async () => null },
     fieldAttachment: { findMany: async () => [] },
+    // A skip holds the rows to the chain's layout first: this chain has none.
+    auditEvent: { findMany: async () => [] },
   };
   return {
     recordEnvelopeEvent: vi.fn(),
     publishEnvelopeEvents: vi.fn(),
     commitWithEnvelopeEvents: async (_id: string, fn: (t: unknown, record: unknown) => unknown) => fn(tx, vi.fn()),
+    lockEnvelopeChain: async () => undefined,
   };
 });
 vi.mock('../mail', () => ({ sendMail: vi.fn(async () => ({ delivered: true })) }));
