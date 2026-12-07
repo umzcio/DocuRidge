@@ -1,6 +1,6 @@
 import { getSession } from '@/lib/auth/session';
 import { can } from '@/lib/authz/can';
-import { checkRateLimit } from '@/lib/ratelimit';
+import { checkRateLimit, giveBackRateLimit, rateLimitHasRoom, rateLimitRetryAfter } from '@/lib/ratelimit';
 import { MAX_PAGE_REQUEST_BYTES, pageSuggestionRequestSchema } from '@/lib/ai/field-suggestions';
 import { AiSuggestionError, BodyTooLargeError, getAiConfiguration, readBoundedJson, suggestPageFields } from '@/lib/ai/provider';
 import { admitAiCall } from '@/lib/ai/admission';
@@ -72,10 +72,22 @@ export async function POST(request: Request) {
       return json({ error: 'AI analysis is busy. Retry this page in a moment.' }, 503, { 'Retry-After': String(AI_BUSY_RETRY_AFTER_S) });
     }
     try {
-      const org = await checkRateLimit(`ai-org:${session.orgId}`, 'ai_field_suggestions_org');
+      // A call is charged to the organisation and the deployment once each,
+      // and only if both have room: the deployment's limit is looked at
+      // first, without counting, so a refusal there costs the organisation
+      // nothing; if another call took the last of it meanwhile, the
+      // organisation's charge is given back.
+      const deploymentFull = () =>
+        json({ error: "AI analysis has reached this server's hourly limit. Try again later." }, 503, { 'Retry-After': String(rateLimitRetryAfter('ai_field_suggestions_all')) });
+      if (!(await rateLimitHasRoom('ai-all', 'ai_field_suggestions_all'))) return deploymentFull();
+      const orgKey = `ai-org:${session.orgId}`;
+      const org = await checkRateLimit(orgKey, 'ai_field_suggestions_org');
       if (!org.allowed) return json({ error: "Your organization has used this hour's AI analysis allowance. Try again later." }, 429, { 'Retry-After': String(org.retryAfterSeconds) });
       const all = await checkRateLimit('ai-all', 'ai_field_suggestions_all');
-      if (!all.allowed) return json({ error: "AI analysis has reached this server's hourly limit. Try again later." }, 503, { 'Retry-After': String(all.retryAfterSeconds) });
+      if (!all.allowed) {
+        await giveBackRateLimit(orgKey, 'ai_field_suggestions_org');
+        return deploymentFull();
+      }
       return json({ suggestions: await suggestPageFields(parsed.data, request.signal) });
     } finally {
       slot.release();
