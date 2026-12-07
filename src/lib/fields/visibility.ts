@@ -13,7 +13,10 @@
  * (audit/seal-binding.ts); a replacement, reassignment or removal of a
  * recipient that would change what a settled recipient's rules show (a copy
  * recipient renamed under a condition on their NAME, for one) is refused
- * (envelopes/signing-binding.ts `assertNotASettledRuleInputInTx`).
+ * (envelopes/signing-binding.ts `assertNotASettledRuleInputInTx`). A
+ * signing recorded before then, which recorded no `shown`, is refused a
+ * seal where its conditions rest on a formula that release reads
+ * differently (`fieldsReadDifferentlyBeforeFormulaLimits`).
  *
  * Only values the server itself settles or stores decide anything:
  *
@@ -73,7 +76,7 @@
  * Pure and dependency-light (the formula evaluator only): the signing page
  * imports it.
  */
-import { evaluateFormula, formatFormulaValue, formulaReferences } from '../formula/eval';
+import { evaluateFormula, formatFormulaValue, formulaReadAsBefore, formulaReferences } from '../formula/eval';
 
 /**
  * Field types whose value is not one a signer gives and a rule could
@@ -437,6 +440,68 @@ export function resolveEnvelopeFieldStates(args: {
     ...args,
     ...(envelopeFormulasRead(args.fields) ? {} : { outside: { formulasUnread: true } }),
   });
+}
+
+/**
+ * The fields among `fields` (every field of an envelope) whose visibility
+ * or value may have come out differently under the formula reading before
+ * 2026-12-02 than under today's. That release stopped reading formulas
+ * longer than MAX_FORMULA_LENGTH or nested deeper than MAX_FORMULA_NESTING,
+ * and every formula of an envelope over MAX_ENVELOPE_FORMULA_CHARS, and
+ * took a formula's references from the evaluator's tokenizer
+ * (formula/eval.ts `formulaReadAsBefore`). Such a formula is read
+ * differently; so may be any field whose condition or formula reaches one,
+ * by any chain of references. Everything else is read alike: a field that
+ * reaches no such formula rests only on references both readings follow,
+ * and on values and rules that did not change.
+ *
+ * A signing recorded before 2026-12-02 did not record which of its fields
+ * it showed (audit/binding.ts `shown`), so nothing can tell which reading it
+ * showed them by: the seal refuses rather than draw such a signer's
+ * conditional field from this set (audit/seal-binding.ts).
+ *
+ * Empty, after reading no formula text, for an envelope with no formula
+ * the 2026-12-02 release reads differently, which is every envelope sent
+ * since. Otherwise linear in the fields and their references, and it reads
+ * no more formula text than `envelopeFormulasRead` and
+ * `formulaReadAsBefore` do.
+ */
+export function fieldsReadDifferentlyBeforeFormulaLimits(
+  fields: readonly { id: string; type: string; meta?: unknown }[],
+): Set<string> {
+  const allRead = envelopeFormulasRead(fields);
+  const changed = new Set<string>();
+  for (const f of fields) {
+    const formula = fieldFormula(f);
+    if (formula && (!allRead || !formulaReadAsBefore(formula))) changed.add(f.id);
+  }
+  if (changed.size === 0) return changed;
+  // Who reads each field: a condition naming it, or a formula read alike
+  // that names it (a formula read differently is in the set already, so
+  // what it names does not matter). Edges counted or not, legacy or not:
+  // more than either reading follows, which only adds to the set.
+  const readers = new Map<string, string[]>();
+  const reads = (source: string, reader: string) => {
+    const list = readers.get(source);
+    if (list) list.push(reader);
+    else readers.set(source, [reader]);
+  };
+  for (const f of fields) {
+    const cond = fieldCondition(f.meta);
+    if (cond) reads(cond.whenFieldId, f.id);
+    const formula = changed.has(f.id) ? undefined : fieldFormula(f);
+    if (formula) for (const ref of formulaRefs(formula)) reads(ref, f.id);
+  }
+  const reached = new Set(changed);
+  const queue = [...changed];
+  while (queue.length > 0) {
+    for (const reader of readers.get(queue.pop()!) ?? []) {
+      if (reached.has(reader)) continue;
+      reached.add(reader);
+      queue.push(reader);
+    }
+  }
+  return reached;
 }
 
 /** `record[key]` if the record holds it itself (a ref may be spelled `constructor`). */

@@ -4,6 +4,7 @@ import {
   MAX_FORMULA_NESTING,
   evaluateFormula,
   formatFormulaValue,
+  formulaReadAsBefore,
   formulaReferences,
   formulaSyntaxError,
   renameFormulaReferences,
@@ -219,6 +220,30 @@ describe('formulaReferences: exactly what the evaluator reads', () => {
   });
 });
 
+describe('formulaReadAsBefore: what the 2026-12-02 limits changed', () => {
+  const nested = (depth: number) => `${'('.repeat(depth)}{qty} * 2${')'.repeat(depth)}`;
+
+  it('reads alike a formula within the limits, an empty one, and one refused for its grammar alone', () => {
+    for (const formula of ['{qty} * 2', nested(MAX_FORMULA_NESTING), '   ', '{qty} +', '((1)', '1 % 2', '1 {} 2']) {
+      expect(formulaReadAsBefore(formula), formula).toBe(true);
+    }
+  });
+
+  it('not one nested past MAX_FORMULA_NESTING, which the earlier evaluator worked out', () => {
+    expect(evaluateFormula(nested(MAX_FORMULA_NESTING + 1), { qty: '2' }).ok).toBe(false);
+    expect(formulaReadAsBefore(nested(MAX_FORMULA_NESTING + 1))).toBe(false);
+    expect(formulaReadAsBefore(`-${'-'.repeat(MAX_FORMULA_NESTING)}1`)).toBe(false);
+  });
+
+  it('not one longer than MAX_FORMULA_LENGTH, which the earlier evaluator read', () => {
+    expect(formulaReadAsBefore(`1${'+1'.repeat(MAX_FORMULA_LENGTH / 2)}`)).toBe(false);
+  });
+
+  it('not one the tokenizer refuses where the earlier pattern found a reference (a loop it closed, say)', () => {
+    for (const formula of ['{total} % 2', '{a} + {', '{a} }', '{a} {}']) expect(formulaReadAsBefore(formula), formula).toBe(false);
+  });
+});
+
 describe('SECURITY: reading a formula takes time linear in its length', () => {
   /**
    * How much longer reading `make(n)` takes than `make(n / 4)`, for n =
@@ -240,7 +265,7 @@ describe('SECURITY: reading a formula takes time linear in its length', () => {
   it.each(shapes)('%s, at the longest a formula may be: four times the length takes about four times as long', (_name, make) => {
     expect(make(MAX_FORMULA_LENGTH).length).toBe(MAX_FORMULA_LENGTH);
     expect(make(MAX_FORMULA_LENGTH / 4).length).toBe(MAX_FORMULA_LENGTH / 4);
-    for (const read of [formulaReferences, formulaSyntaxError, (f: string) => renameFormulaReferences(f, (r) => r)]) {
+    for (const read of [formulaReferences, formulaSyntaxError, formulaReadAsBefore, (f: string) => renameFormulaReferences(f, (r) => r)]) {
       // Linear: 4; quadratic: 16.
       expect(growth(make, read)).toBeLessThan(8);
     }

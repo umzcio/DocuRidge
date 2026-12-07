@@ -25,7 +25,12 @@ import {
   AUDIT_ACTOR_TEXT_MAX_BYTES,
 } from '../audit/chain-budget';
 import { ENVELOPE_BINDING_VERSION, routingCondition, titleDigest } from '../audit/binding';
-import { SEAL_BINDING_MESSAGE, SealBindingError } from '../audit/seal-binding';
+import {
+  SEAL_BINDING_MESSAGE,
+  SEALED_UNDER_EARLIER_FORMULA_READING_MESSAGE,
+  SealBindingError,
+  SealedUnderEarlierFormulaReadingError,
+} from '../audit/seal-binding';
 import {
   LayoutBindingError, assertNotASettledRuleInputInTx, assertRowsMatchLayoutInTx, assertSkipMatchesLayoutInTx,
   envelopeLayoutInTx, layoutAfterChange, recipientBindingInTx, type LayoutChange, type LayoutChecked,
@@ -2259,7 +2264,8 @@ function sealFailureData(stage: 'build' | 'claim' | 'persist', err: unknown): Re
   // The rows the seal would stamp are not the ones the chain recorded: fixed
   // text (the log has the ids), and a verdict on what is stored.
   if (err instanceof SealBindingError) {
-    return { stage, reason: 'binding', subject: err.subject, message: SEAL_BINDING_MESSAGE, verdict: 'stored' };
+    const message = err instanceof SealedUnderEarlierFormulaReadingError ? SEALED_UNDER_EARLIER_FORMULA_READING_MESSAGE : SEAL_BINDING_MESSAGE;
+    return { stage, reason: 'binding', subject: err.subject, message, verdict: 'stored' };
   }
   // The chain itself is too large to copy into a manifest: fixed text, from
   // this process's own ceiling.
@@ -2326,6 +2332,13 @@ function sealFailureMessage(err: unknown, completed = false): string {
   }
   // Not a fault a retry, a setting or another upload cures, and not one to
   // route around: what is stored was changed after it was recorded.
+  // Nothing stored was changed, but no retry or setting changes the answer.
+  if (err instanceof SealedUnderEarlierFormulaReadingError) {
+    const cause = `The final document could not be sealed: ${SEALED_UNDER_EARLIER_FORMULA_READING_MESSAGE}. Nothing was signed, and retrying will not help.`;
+    return completed
+      ? `${cause} ${COMPLETED_REMEDY}`
+      : `${cause} Void the envelope, clone it and send the copy.`;
+  }
   if (err instanceof SealBindingError) {
     return `The final document could not be sealed: ${SEAL_BINDING_MESSAGE}. Nothing was signed, and retrying will not help. Contact your administrator: the stored record has to be examined before this envelope is used.`;
   }

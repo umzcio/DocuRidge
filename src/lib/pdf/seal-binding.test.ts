@@ -47,9 +47,10 @@ vi.mock('../crypto/org-key', async () => {
 import { buildSealedEnvelope } from './seal';
 import { prepareEnvelopeEvent, type PreparedEnvelopeEvent, type RecordEnvelopeEventArgs } from '../audit/envelope';
 import { envelopeLayout, shownFieldsDigest, signingBinding, stampedField, storedValueDigest, titleDigest } from '../audit/binding';
-import { SealBindingError } from '../audit/seal-binding';
+import { SealBindingError, SealedUnderEarlierFormulaReadingError } from '../audit/seal-binding';
 import { verifySealedPdf } from '../verify/sealed-pdf';
 import { makeTestKey, solidPng } from '../verify/__fixtures__/sealed-pdf';
+import { MAX_FORMULA_NESTING } from '../formula/eval';
 import { seedCanonicalDocument } from '../documents/__fixtures__/stored-documents';
 
 state.uploadsDir = mkdtempSync(join(tmpdir(), 'docuridge-seal-binding-'));
@@ -894,5 +895,110 @@ describe('SECURITY: which fields a condition shows is held to the routing and tu
     expect(err).toBeInstanceOf(SealBindingError);
     expect((err as SealBindingError).detail).toEqual({ recipientId: 'r2', event: 'recipient.signed', differs: ['fields shown'] });
     expect(state.manifestsSigned).toBe(0);
+  });
+});
+
+describe('SECURITY: a signing from before 2026-12-02 is not drawn by a formula reading other than the one it was shown by', () => {
+  // Bob (turn 2) signed before 2026-12-02: his signing records the field
+  // rules (`visibility: 1`) but not which fields it showed (`shown`). A box
+  // of his is conditioned on Alice's `total`, which the evaluator then
+  // worked out (4) and which the 2026-12-02 release reads as nothing (nested
+  // past MAX_FORMULA_NESTING, or in an envelope over the formula text limit).
+  const nested = (depth: number) => `${'('.repeat(depth)}{qty} * 2${')'.repeat(depth)}`;
+  function bobSignedEarlier(totalFormula: string, equals: string, pads = 0): Envelope {
+    const env = rows();
+    Object.assign(recipient(env, 'r2'), {
+      signingStatus: 'SIGNED', signedAt: SIGNED_AT, signatures: [{ imagePngBase64: null, typedSignature: 'Bob Mark', fieldId: 'bobsig' }],
+    });
+    env.fields.push(
+      field('qty', 'r1', 'NUMBER', 0.3, { value: '2', required: false }),
+      field('total', 'r1', 'FORMULA', 0.35, { value: '4', required: false, meta: { formula: totalFormula } }),
+      ...Array.from({ length: pads }, (_, i) => field(`pad${i}`, 'r1', 'FORMULA', 0.4, { required: false, meta: { formula: '{'.repeat(2000) } })),
+      field('bobsig', 'r2', 'SIGNATURE', 0.2),
+      field('bobmark', 'r2', 'SIGNATURE', 0.1, { meta: { condition: { whenFieldId: 'total', equals } } }),
+    );
+    return env;
+  }
+  const marks = async (bytes: Uint8Array) => (await drawnText(bytes)).split('\n').filter((line) => line === 'Bob Mark').length;
+  /** The chain, with Bob's signing as one recorded before the field rules' marker (`legacy`) or as it is. */
+  const rechain = async (env: Envelope, legacy: boolean) => {
+    const rebuilt: PreparedEnvelopeEvent[] = [];
+    for (const e of await chain(env)) {
+      let data = e.data ?? undefined;
+      if (legacy && e.type === 'recipient.signed' && e.actorRecipientId === 'r2') {
+        const { visibility: _visibility, ...rest } = e.data as Record<string, unknown>;
+        data = rest;
+      }
+      rebuilt.push(await prepareEnvelopeEvent({
+        key: state.key, prior: rebuilt.at(-1) ?? null, createdAt: e.createdAt,
+        event: { envelopeId: 'env1', type: e.type, actorUserId: e.actorUserId, actorRecipientId: e.actorRecipientId, data },
+      }));
+    }
+    return rebuilt;
+  };
+  const refused = async (env: Envelope) => {
+    state.envelope = env;
+    const err = await buildSealedEnvelope({ envelopeId: 'env1', completion }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SealedUnderEarlierFormulaReadingError);
+    expect(err).toBeInstanceOf(SealBindingError);
+    expect((err as SealBindingError).detail).toEqual({ recipientId: 'r2', event: 'recipient.signed', why: 'signed under the formula reading before 2026-12-02' });
+    expect(state.manifestsSigned).toBe(0);
+  };
+
+  it('control: within the limits both readings agree, so the box his signing showed is drawn with his mark, and the file verifies', async () => {
+    const env = bobSignedEarlier(nested(MAX_FORMULA_NESTING), '4');
+    env.auditEvents = await chain(env);
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    const result = await verifySealedPdf(build.bytes, { ...trust(), strict: true });
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+    expect(await marks(build.bytes)).toBe(2);
+  });
+
+  it('refuses, signing nothing, rather than draw his mark in a box hidden from him (a formula nested past the limit)', async () => {
+    const env = bobSignedEarlier(nested(MAX_FORMULA_NESTING + 1), '');
+    env.auditEvents = await chain(env);
+    await refused(env);
+  });
+
+  it('refuses, signing nothing, rather than leave out a box he was shown and signed in', async () => {
+    const env = bobSignedEarlier(nested(MAX_FORMULA_NESTING + 1), '4');
+    env.auditEvents = await chain(env);
+    await refused(env);
+  });
+
+  it('refuses on an envelope over the formula text limit, whose formulas the earlier reading read', async () => {
+    const env = bobSignedEarlier('{qty} * 2', '', 50);
+    env.auditEvents = await chain(env);
+    await refused(env);
+  });
+
+  it('refuses a re-seal of a COMPLETED envelope alike', async () => {
+    const env = { ...bobSignedEarlier(nested(MAX_FORMULA_NESTING + 1), ''), status: 'COMPLETED', completedAt: COMPLETED_AT };
+    env.auditEvents = await chain(env, 'bound', true);
+    state.envelope = env;
+    await expect(buildSealedEnvelope({ envelopeId: 'env1' })).rejects.toBeInstanceOf(SealedUnderEarlierFormulaReadingError);
+    expect(state.manifestsSigned).toBe(0);
+  });
+
+  it('control: his fields that rest on no such formula are drawn as before, the file verifies', async () => {
+    const env = bobSignedEarlier(nested(MAX_FORMULA_NESTING + 1), '2');
+    fieldOf(env, 'bobmark').meta = { condition: { whenFieldId: 'qty', equals: '2' } };
+    env.auditEvents = await chain(env);
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    expect((await verifySealedPdf(build.bytes, { ...trust(), strict: true })).ok).toBe(true);
+    expect(await marks(build.bytes)).toBe(2);
+  });
+
+  it('control: a signing from before the field rules\' marker keeps the earlier rule, which reads no formula, and seals as before', async () => {
+    // The earlier rule reads another recipient's field as empty: `equals: ''` was shown.
+    const env = bobSignedEarlier(nested(MAX_FORMULA_NESTING + 1), '');
+    env.auditEvents = await rechain(env, true);
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    expect((await verifySealedPdf(build.bytes, { ...trust(), strict: true })).ok).toBe(true);
+    expect(await marks(build.bytes)).toBe(2);
   });
 });

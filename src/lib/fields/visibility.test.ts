@@ -3,12 +3,13 @@ import {
   FIELD_VISIBILITY_VERSION,
   MAX_ENVELOPE_FORMULA_CHARS,
   envelopeFormulasRead,
+  fieldsReadDifferentlyBeforeFormulaLimits,
   formulaRefs,
   legacySignerIds,
   resolveFieldStates,
   type RuleField,
 } from './visibility';
-import { MAX_FORMULA_LENGTH } from '../formula/eval';
+import { MAX_FORMULA_LENGTH, MAX_FORMULA_NESTING } from '../formula/eval';
 import { lengthGrowth } from '../formula/__fixtures__/growth';
 
 const me = { id: 'r', name: 'Pat', email: 'pat@example.com', recipientRole: 'SIGNER', signingOrder: 1 };
@@ -208,5 +209,32 @@ describe('SECURITY: reading the references of the most formula text an envelope 
     // Linear: 4; the backtracking match it replaced: 16.
     const growth = lengthGrowth((n) => '{'.repeat(n), formulaRefs, { short: MAX_FORMULA_LENGTH / 4, long: MAX_FORMULA_LENGTH });
     expect(growth).toBeLessThan(8);
+  });
+});
+
+describe('fieldsReadDifferentlyBeforeFormulaLimits: what a signing from before 2026-12-02 may have been shown otherwise', () => {
+  const deep = `${'('.repeat(MAX_FORMULA_NESTING + 1)}{qty}${')'.repeat(MAX_FORMULA_NESTING + 1)}`;
+  const fields = (formula: string): RuleField[] => [
+    f('qty', 'NUMBER', { value: '2' }),
+    f('total', 'FORMULA', { meta: { formula } }),
+    f('double', 'FORMULA', { meta: { formula: '{total} * 2' } }),
+    f('ifTotal', 'SIGNATURE', { meta: when('total', '2') }),
+    f('ifDouble', 'TEXT', { meta: when('double', '4') }),
+    f('ifQty', 'TEXT', { meta: when('qty', '2') }),
+    f('plain', 'TEXT', { value: 'x' }),
+  ];
+
+  it('none on an envelope whose formulas both readings read alike', () => {
+    expect(fieldsReadDifferentlyBeforeFormulaLimits(fields('{qty}'))).toEqual(new Set());
+  });
+
+  it('a formula nested too deeply, and every field whose condition or formula reaches it, and no other', () => {
+    expect(resolve(fields(deep)).isVisible('ifTotal')).toBe(false);
+    expect(fieldsReadDifferentlyBeforeFormulaLimits(fields(deep))).toEqual(new Set(['total', 'double', 'ifTotal', 'ifDouble']));
+  });
+
+  it('every formula, and what reaches one, on an envelope over MAX_ENVELOPE_FORMULA_CHARS', () => {
+    const over = [...fields('{qty}'), f('pad', 'FORMULA', { meta: { formula: '1'.repeat(MAX_ENVELOPE_FORMULA_CHARS) } })];
+    expect(fieldsReadDifferentlyBeforeFormulaLimits(over)).toEqual(new Set(['total', 'double', 'ifTotal', 'ifDouble', 'pad']));
   });
 });
