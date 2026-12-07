@@ -20,6 +20,8 @@ vi.mock('../prisma', () => ({
     envelope: {
       findFirst: async () => mocks.envelope,
       updateMany: mocks.updateMany,
+      // Saving as a template counts the organisation's templates first.
+      count: async () => 0,
     },
     documentFile: {
       findUnique: async ({ where }: { where: { id: string } }) => {

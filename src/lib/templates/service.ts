@@ -7,6 +7,7 @@ import { childLogger } from '../logger';
 import { assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
 import { assertFieldCaps, assertPatternFieldCap, fieldMetaPattern } from '../envelopes/field-caps';
 import { assertFormulasReadable } from '../fields/rules';
+import { getEnv } from '../env';
 import { beginTemplateCopy } from './copy-gate';
 
 const log = childLogger({ module: 'templates' });
@@ -16,6 +17,27 @@ const COPIED_FIELD = {
   id: true, envelopeItemId: true, recipientId: true, type: true, page: true,
   x: true, y: true, w: true, h: true, required: true, defaultValue: true, meta: true,
 } as const;
+
+export class TemplateLimitError extends Error {
+  constructor(max: number) {
+    super(`Your organisation already has ${max} templates, the most it may have (deleted templates count, as they are kept). Ask your administrator to raise the limit.`);
+    this.name = 'TemplateLimitError';
+  }
+}
+
+/**
+ * Every template is a full copy of its source's field rows and stamp
+ * images, and nothing removes one (a deleted template is only marked so), so
+ * the templates an organisation may hold, deleted ones included, are
+ * bounded (ORG_MAX_TEMPLATES). Called inside the copy gate, where the
+ * organisation runs one copy at a time, so two saves cannot both pass at
+ * the edge.
+ */
+async function assertTemplateRoom(orgId: string): Promise<void> {
+  const max = getEnv().ORG_MAX_TEMPLATES;
+  const held = await prisma.envelope.count({ where: { orgId, type: 'TEMPLATE' } });
+  if (held >= max) throw new TemplateLimitError(max);
+}
 
 /**
  * Save an existing envelope as a reusable template.
@@ -37,12 +59,25 @@ export async function saveEnvelopeAsTemplate(args: {
 }) {
   authorize(args.ctx, 'template:create', { orgId: args.ctx.orgId, createdById: args.ctx.userId });
 
+  // A place in the copy gate before anything of the source is read: one copy
+  // at a time per organisation, a few across the process (copy-gate.ts).
+  const place = await beginTemplateCopy({ orgId: args.ctx.orgId, key: `user:${args.ctx.userId}` });
+  try {
+    return await copyEnvelopeToTemplate(args);
+  } finally {
+    place.release();
+  }
+}
+
+async function copyEnvelopeToTemplate(args: { ctx: AuthnContext; sourceEnvelopeId: string; title: string }) {
+  await assertTemplateRoom(args.ctx.orgId);
+
   const source = await prisma.envelope.findFirst({
     where: { id: args.sourceEnvelopeId, orgId: args.ctx.orgId, deletedAt: null, type: 'DOCUMENT' },
     include: {
       items: { orderBy: { order: 'asc' } },
       recipients: { orderBy: { signingOrder: 'asc' } },
-      fields: true,
+      fields: { select: COPIED_FIELD },
     },
   });
   if (!source) throw new Error('Source envelope not found');
@@ -103,27 +138,7 @@ export async function saveEnvelopeAsTemplate(args: {
     }
 
     // Copy fields, mapping item + recipient ids.
-    for (const f of source.fields) {
-      const itemId = itemIdMap.get(f.envelopeItemId);
-      const recipientId = recipientIdMap.get(f.recipientId);
-      if (!itemId || !recipientId) continue;
-      await tx.field.create({
-        data: {
-          envelopeId: tplEnvelope.id,
-          envelopeItemId: itemId,
-          recipientId,
-          type: f.type,
-          page: f.page,
-          x: f.x,
-          y: f.y,
-          w: f.w,
-          h: f.h,
-          required: f.required,
-          defaultValue: f.defaultValue,
-          meta: f.meta as Prisma.InputJsonValue | undefined,
-        },
-      });
-    }
+    await copyFields(tx, tplEnvelope.id, source.fields, itemIdMap, recipientIdMap);
 
     return tplEnvelope;
   });
