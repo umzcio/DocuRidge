@@ -441,6 +441,21 @@ export async function readCanonicalPdf(doc: { storagePath: string; sha256: strin
   return bytes;
 }
 
+/**
+ * The size of a canonical file, found without reading it: what a seal
+ * reserves room in memory for before it reads the file (pdf/seal.ts). A
+ * missing or unreadable file, or a path outside the uploads root, is
+ * CanonicalUnavailableError, as for `readCanonicalPdf`.
+ */
+export async function canonicalPdfSize(doc: { storagePath: string }): Promise<number> {
+  const full = canonicalPdfPath(doc);
+  try {
+    return (await stat(full)).size;
+  } catch {
+    throw new CanonicalUnavailableError();
+  }
+}
+
 /** Bytes hashed between two turns of the event loop (a few milliseconds' work). */
 const HASH_SLICE_BYTES = 4 * 1024 * 1024;
 

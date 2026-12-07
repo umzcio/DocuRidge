@@ -2153,6 +2153,7 @@ async function completeEnvelope(
       try {
         claim = await claimCompletion({ build, collect: events });
       } catch (err) {
+        build.release?.();
         await liftFence();
         // Not a lost race but a failure (database error, transaction
         // timeout, key lookup): nothing was claimed. Record it so the sender
@@ -2161,6 +2162,9 @@ async function completeEnvelope(
         return { result: { envelopeStatus: 'IN_PROGRESS', sealFailed: true }, error: err };
       }
       await liftFence();
+      // A build that will not be persisted gives back the memory it holds
+      // now (persisting gives it back itself: seal.ts, `release`).
+      if (claim !== 'claimed') build.release?.();
       if (claim === 'lost') return { result: { envelopeStatus: 'IN_PROGRESS' } };
       if (claim === 'stale') continue;
       const persisted = await persistAndNotify(build, events);

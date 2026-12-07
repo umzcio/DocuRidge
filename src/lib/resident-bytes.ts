@@ -2,7 +2,9 @@
  * A process-wide budget on the PDF bytes this process holds between a
  * canonicalize job's answer and the moment its caller stores or drops it:
  * canonical copies (each up to PDF_MAX_SEAL_BYTES) and qpdf-decrypted
- * uploads. The worker's slots bound the jobs that run at once, not the
+ * uploads; and on what a seal build holds (pdf/seal.ts, `admitSealBuild`):
+ * its documents' copies and the sealed file it gets back, reserved before
+ * the first is read and held until the file is stored. The worker's slots bound the jobs that run at once, not the
  * results their callers keep, so concurrent requests that each hold a few
  * copies could otherwise add up past the container's memory limit and take
  * the app down with them.
@@ -26,8 +28,8 @@
  *     all the room uploads may have, as it did before there were shares (a
  *     Save, and its colleagues' uploads beside it);
  *   - 1/RESIDENT_BYTES_SEAL_RESERVE of the budget (one copy, at the
- *     defaults) is kept for the checks a seal runs on its documents
- *     (`who.forSeal`): uploads and previews never take it, so a completed
+ *     defaults) is kept for seals: the checks a seal runs on its documents,
+ *     and its build (`who.forSeal`): uploads and previews never take it, so a completed
  *     envelope's seal does not wait on them for room, its own
  *     organisation's included. This reserve is never lent, unlike the
  *     worker's slot for seals: a reservation can be held for minutes (a

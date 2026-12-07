@@ -1120,6 +1120,26 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
     expect(db.state.audit.at(-1)!.eventHash).toBe(persisted.completionEvent!.eventHash);
   });
 
+  it('gives back the memory a build holds when its claim goes stale, and hands a claimed one to be persisted', async () => {
+    const releases: Array<ReturnType<typeof vi.fn>> = [];
+    vi.mocked(buildSealedEnvelope).mockImplementation(async (args) => {
+      const release = vi.fn();
+      releases.push(release);
+      const build = await fakeBuild(args);
+      if (releases.length === 1) await recordEnvelopeEvent({ envelopeId: 'env1', type: 'comment.added', actorUserId: 'u1' });
+      return { ...build, release };
+    });
+
+    await expect(completeRecipientSigning(submit())).resolves.toEqual({ envelopeStatus: 'COMPLETED' });
+
+    expect(releases).toHaveLength(2);
+    // The stale build was dropped, and gave its room back then.
+    expect(releases[0]).toHaveBeenCalledTimes(1);
+    // The claimed one went to be persisted, which gives it back (seal.ts).
+    expect(releases[1]).not.toHaveBeenCalled();
+    expect(vi.mocked(persistSealedEnvelope).mock.calls[0]![0].release).toBe(releases[1]);
+  });
+
   it('completes despite events appended throughout: the last attempt builds behind the seal fence', async () => {
     const appends: Promise<void>[] = [];
     vi.mocked(buildSealedEnvelope).mockImplementation(async (args) => {
