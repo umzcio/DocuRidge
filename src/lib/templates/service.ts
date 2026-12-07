@@ -6,7 +6,7 @@ import { assertRecipientCount } from '../audit/chain-budget';
 import { childLogger } from '../logger';
 import { assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
 import { assertFieldCaps, assertPatternFieldCap, fieldMetaPattern } from '../envelopes/field-caps';
-import { assertFormulasReadable } from '../fields/rules';
+import { assertFieldDefaultsAllowed, assertFormulasReadable } from '../fields/rules';
 
 const log = childLogger({ module: 'templates' });
 
@@ -47,6 +47,8 @@ export async function saveEnvelopeAsTemplate(args: {
   // The template keeps the source's formulas as they are: one an earlier
   // version stored that the evaluator cannot read is refused (fields/rules.ts).
   assertFormulasReadable(source.fields);
+  // And its defaults, which a template's every use would be refused at send for (fields/defaults.ts).
+  assertFieldDefaultsAllowed(source.fields);
 
   const tpl = await prisma.$transaction(async (tx) => {
     const tplEnvelope = await tx.envelope.create({
@@ -169,6 +171,8 @@ export async function instantiateTemplate(args: {
   // A template stored before formulas were checked as text: refused here,
   // before a draft is left behind, as sendEnvelope would refuse it.
   assertFormulasReadable(tpl.fields);
+  // Likewise a default or read-only flag the signing page cannot show (fields/defaults.ts).
+  assertFieldDefaultsAllowed(tpl.fields);
 
   // Validate every role has a mapping.
   for (const r of tpl.recipients) {

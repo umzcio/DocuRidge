@@ -386,6 +386,22 @@ describe('SECURITY: send refuses conditions and formulas the server could not en
     expect(mocks.updateMany).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['a text default on an ATTACHMENT', { type: 'ATTACHMENT', defaultValue: 'Clause 5 is void', meta: null }],
+    ['a read-only DATE whose default is not a date', { type: 'DATE', defaultValue: 'Clause 5 is void', meta: { readOnly: true } }],
+    ['a read-only flag on a SIGNATURE', { type: 'SIGNATURE', defaultValue: null, meta: { readOnly: true } }],
+  ])('SECURITY: refuses a draft (a clone, a template instance, an API envelope) with %s, and sends nothing', async (_what, over) => {
+    mocks.envelope = envelopeWith(['org1/ok.pdf'], {
+      fields: [
+        { id: 'f1', recipientId: 'r1', required: true, envelopeItemId: 'item0', type: 'SIGNATURE', page: 1, defaultValue: null },
+        { ...at('x', 'TEXT', 'r1'), ...over },
+      ],
+    });
+    await expect(sendEnvelope({ ctx, envelopeId: 'env1' })).rejects.toThrow(FieldRuleError);
+    expect(mocks.commit).not.toHaveBeenCalled();
+    expect(mocks.updateMany).not.toHaveBeenCalled();
+  });
+
   it('refuses a draft (a clone, a template instance, an API envelope) with a chain of references past the limit', async () => {
     const chain = (links: number) => Array.from({ length: links + 1 }, (_, i) =>
       at(`c${i}`, 'CHECKBOX', 'r1', i > 0 ? { condition: { whenFieldId: `c${i - 1}`, equals: 'true' } } : null));

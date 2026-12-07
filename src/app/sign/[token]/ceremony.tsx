@@ -14,6 +14,7 @@ import {
 } from './actions';
 import { DocumentView } from './document-view';
 import { resolveFieldStates, type OutsideSources } from '@/lib/fields/visibility';
+import { initialFieldValues } from '@/lib/signing/initial-values';
 import { Select } from '@/components/ui/select';
 import {
   Dialog,
@@ -340,22 +341,9 @@ function SignStage(props: {
   onDeclineClick: () => void;
   onReassignClick: () => void;
 }) {
-  // Field values
-  const [values, setValues] = useState<Record<string, string>>(() => {
-    const init: Record<string, string> = {};
-    for (const f of props.fields) {
-      if (f.defaultValue) init[f.id] = f.defaultValue;
-      if (f.type === 'NAME') init[f.id] = props.recipient.name;
-      if (f.type === 'EMAIL') init[f.id] = props.recipient.email;
-      // A read-only field keeps the sender's text; the server refuses any other.
-      if (f.readOnly) continue;
-      if (f.type === 'JOB_TITLE' && props.recipient.jobTitle) init[f.id] = props.recipient.jobTitle;
-      if (f.type === 'PHONE' && props.recipient.phone) init[f.id] = props.recipient.phone;
-      if (f.type === 'ADDRESS' && props.recipient.address) init[f.id] = props.recipient.address;
-      if (f.type === 'COMPANY' && props.recipient.company) init[f.id] = props.recipient.company;
-    }
-    return init;
-  });
+  // Field values: each shown on the page as the text it submits
+  // (signing/initial-values.ts).
+  const [values, setValues] = useState<Record<string, string>>(() => initialFieldValues(props.fields, props.recipient));
   // Signature and initials are independent marks — the user is asked to draw
   // them separately because they LOOK different (full signature vs initials).
   // Tracking them as distinct slots keeps each adoption isolated.
@@ -1042,10 +1030,9 @@ function renderCompletedPreview(
   if (f.type === 'NOTE') return ''; // rendered separately as static text
   if (f.type === 'DECLINE') return values[f.id] ?? '';
   if (f.type === 'DATE') {
-    const v = values[f.id];
-    // 'YYYY-MM-DD' parses as UTC midnight: format it in UTC, or signers west
-    // of UTC would see the day before the one stored.
-    return v ? new Date(v).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : 'Today';
+    // As stored and sealed (YYYY-MM-DD), not reworded: what is shown is
+    // exactly what is submitted and drawn.
+    return values[f.id] || 'Today';
   }
   return values[f.id] ?? '';
 }

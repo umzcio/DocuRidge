@@ -44,6 +44,7 @@ import {
 } from '@/lib/envelopes/document-work';
 import { requestDeadline, type RequestDeadline } from '@/lib/request-deadline';
 import { fieldRuleProblem } from '@/lib/fields/rules';
+import { fieldDefaultsProblem } from '@/lib/fields/defaults';
 import { formulaRefs } from '@/lib/fields/visibility';
 import { MAX_TYPED_FORMULA_LENGTH, STORED_FIELD_ID_LENGTH, renameFormulaReferences } from '@/lib/formula/eval';
 import { EnvelopeNotSealableError, assertEnvelopeCostsSealable } from '@/lib/pdf/envelope-seal-check';
@@ -455,6 +456,10 @@ async function createAndSend(
     routingMode: input.routingMode,
   });
   if (ruleProblem) return { ok: false, error: ruleProblem };
+  // A default or read-only flag only where the signing page shows the value
+  // as the text it submits (fields/defaults.ts), refused before anything is written.
+  const defaultsProblem = fieldDefaultsProblem(parsedFields);
+  if (defaultsProblem) return { ok: false, error: defaultsProblem };
 
   // Match lifecycle validation before any writes, so a correctable builder
   // error cannot leave a partially created envelope behind on every retry.

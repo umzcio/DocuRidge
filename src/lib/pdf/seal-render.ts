@@ -46,6 +46,7 @@ import {
 import { readFlattenedCopy } from '../flatten/writer';
 import { drawnWidth, fitText, splitLines, winAnsiSafe } from './winansi';
 import { resolveEnvelopeFieldStates } from '../fields/visibility';
+import { isStoredDate } from '../fields/defaults';
 
 /** A field to stamp, as the parent read it, with Prisma `Decimal` coordinates turned into numbers. */
 export interface SealRenderField {
@@ -664,8 +665,12 @@ async function stampField(args: {
       return;
     }
     case 'DATE': {
+      // A date as the signing page shows it and the server stores it
+      // (YYYY-MM-DD). Any other text in a DATE (a sender's default from
+      // before defaults were checked, or a hand-made row) is not one the
+      // page showed as the field's value, and draws nothing.
       if (field.value) {
-        drawCenteredText(page, field.value, box, font);
+        if (isStoredDate(field.value)) drawCenteredText(page, field.value, box, font);
         return;
       }
       // The signing commit stores the date in every DATE it dates: a
@@ -803,10 +808,14 @@ async function stampField(args: {
       drawWrappedLines(page, field.value ?? '', box, font);
       return;
     }
-    default: {
-      drawCenteredText(page, field.value ?? '', box, font);
+    case 'ATTACHMENT':
+      // A file, listed on the audit page: the signing page shows its upload,
+      // never a value as text, so whatever a row holds as one draws nothing.
       return;
-    }
+    default:
+      // A type this seal does not know draws nothing: only a value the
+      // signing page shows as text is drawn as text.
+      return;
   }
 }
 

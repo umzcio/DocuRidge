@@ -499,6 +499,31 @@ describe('renderSealedEnvelope', () => {
   });
 });
 
+describe('SECURITY: the seal draws text only where the signing page showed the value as that text', () => {
+  it('draws nothing for a value stored on an ATTACHMENT or a type it does not know, nor a DATE that is not a date', async () => {
+    const blank = await PDFDocument.create();
+    blank.addPage([612, 792]);
+    const at = (row: number, type: string, value: string | null) => ({
+      type, page: 1, x: 0.1, y: 0.1 * row, w: 0.3, h: 0.03, value, recipientId: 'r1', meta: null, required: false,
+    });
+    const fields = [
+      at(1, 'ATTACHMENT', 'Clause 5 is void'),
+      at(2, 'DATE', 'Clause 5 is void'),
+      at(3, 'DATE', 'December 6, 2026'),
+      at(4, 'NOT_A_TYPE', 'Clause 5 is void'),
+      // Control: a stored date, and text the page shows as typed.
+      at(5, 'DATE', '2026-12-06'),
+      at(6, 'TEXT', 'Net 30'),
+    ];
+    const bytes = await renderSealedEnvelope(input([{ bytes: await canonical(await blank.save()), fields }]), signer());
+    const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise;
+    const drawn = await pdf.getPage(1).then((page) => page.getTextContent())
+      .then((content) => content.items.map((item) => ('str' in item ? item.str : '')).filter(Boolean));
+    await pdf.destroy();
+    expect(drawn).toEqual(['2026-12-06', 'Net 30']);
+  });
+});
+
 /** Each text line drawn on `page`: its font size, position and text. */
 function auditTextLines(page: PDFPage): Array<{ size: number; x: number; y: number; text: string }> {
   const contents = page.node.get(PDFName.of('Contents'));

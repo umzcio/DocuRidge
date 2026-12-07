@@ -569,6 +569,43 @@ describe("completeRecipientSigning DATE fields carry the server's date", () => {
   });
 });
 
+describe('SECURITY: a sender default the signing page never shows as text is not stored as the signer\'s value', () => {
+  const run = async (fields: unknown[], fieldValues: Record<string, string>) => {
+    withFields(fields);
+    const stored: Record<string, string> = {};
+    persistInto(stored);
+    await expect(completeRecipientSigning({ ...base, fieldValues, timeZone: 'UTC' })).rejects.toThrow('reached persistence');
+    return stored;
+  };
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-07T12:00:00Z'));
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('a read-only DATE whose default is not a date is dated as any DATE, not sealed with the text', async () => {
+    const d = field({ id: 'd', type: 'DATE', required: true, defaultValue: 'Clause 5 is void', meta: { readOnly: true } });
+    expect(await run([d], {})).toEqual({ d: '2026-11-07' });
+    expect(await run([d], { d: 'Clause 5 is void' })).toEqual({ d: '2026-11-07' });
+  });
+
+  it('control: a read-only DATE whose default is a date keeps it', async () => {
+    const d = field({ id: 'd', type: 'DATE', required: true, defaultValue: '2026-01-31', meta: { readOnly: true } });
+    expect(await run([d], {})).toEqual({ d: '2026-01-31' });
+  });
+
+  it.each(['ATTACHMENT', 'SIGNATURE', 'INITIALS', 'STAMP', 'LINE'])('stores nothing posted for a %s, read-only default or not', async (type) => {
+    const f = field({ id: 'x', type, required: false, defaultValue: 'Clause 5 is void', meta: { readOnly: true } });
+    expect(await run([f], { x: 'Clause 5 is void' })).toEqual({});
+    expect(await run([f], {})).toEqual({});
+  });
+
+  it('control: a read-only text field still keeps its default', async () => {
+    const f = field({ id: 'x', type: 'TEXT', defaultValue: 'Net 30', meta: { readOnly: true } });
+    expect(await run([f], {})).toEqual({ x: 'Net 30' });
+  });
+});
+
 describe('SECURITY: visibility and formulas read only values the server settles', () => {
   const run = async (fieldValues: Record<string, string>) => {
     const stored: Record<string, string> = {};

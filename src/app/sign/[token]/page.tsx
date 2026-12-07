@@ -9,6 +9,7 @@ import { prisma } from '@/lib/prisma';
 import { accountDefaultsForRecipient } from '@/lib/signing/account-defaults';
 import { loadOutsideSources } from '@/lib/envelopes/field-sources';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { fieldDefault, fieldReadOnly } from '@/lib/fields/defaults';
 import { SigningCeremony } from './ceremony';
 import { AccessCodeGate } from './access-code-gate';
 
@@ -121,12 +122,15 @@ export default async function SignPage({
             itemId: f.envelopeItemId,
             page: f.page,
             required: f.required,
-            defaultValue: f.defaultValue,
+            // A default and the read-only flag as the signing commit reads
+            // them (fields/defaults.ts): none where the page would not show
+            // the value as the text it submits.
+            defaultValue: fieldDefault(f.type, f.defaultValue) ?? null,
             x: Number(f.x),
             y: Number(f.y),
             w: Number(f.w),
             h: Number(f.h),
-            readOnly: m.readOnly,
+            readOnly: fieldReadOnly(f.type, f.meta, f.defaultValue),
             charLimit: m.charLimit,
             pattern: m.pattern,
             patternMessage: m.patternMessage,

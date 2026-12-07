@@ -38,6 +38,7 @@ import { prisma } from '@/lib/prisma';
 import { revalidatePath } from 'next/cache';
 import { childLogger } from '@/lib/logger';
 import { formulasProblem } from '@/lib/fields/rules';
+import { fieldDefaultsProblem, storedFieldDefaults } from '@/lib/fields/defaults';
 import { renameFormulaReferences } from '@/lib/formula/eval';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { chainRefusalMessage } from '@/lib/audit/chain-budget';
@@ -228,6 +229,9 @@ async function cloneEnvelope(
   // before anything is created, as the builder refuses it (fields/rules.ts).
   const formulaProblem = formulasProblem(source.fields);
   if (formulaProblem) return { error: `This envelope cannot be copied. ${formulaProblem}` };
+  // Likewise a default or read-only flag stored before they were checked (fields/defaults.ts).
+  const defaultsProblem = fieldDefaultsProblem(storedFieldDefaults(source.fields));
+  if (defaultsProblem) return { error: `This envelope cannot be copied. ${defaultsProblem}` };
 
   // 1. New draft
   const draft = await createDraft(ctx, {
