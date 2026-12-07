@@ -15,6 +15,7 @@ import {
 import { DocumentView } from './document-view';
 import { resolveFieldStates, type OutsideSources } from '@/lib/fields/visibility';
 import { initialFieldValues } from '@/lib/signing/initial-values';
+import type { OtherSenderContent } from '@/lib/signing/others-content';
 import { Select } from '@/components/ui/select';
 import {
   Dialog,
@@ -88,6 +89,12 @@ interface Props {
    * as the submission will work it out again.
    */
   outsideSources?: OutsideSources;
+  /**
+   * The sender's content placed for the other recipients who sign (notes,
+   * stamps, lines, locked text; signing/others-content.ts): the seal draws
+   * it on these pages, so the signer is shown it, read-only.
+   */
+  othersContent?: OtherSenderContent[];
   consentAlreadyGiven: boolean;
   isSignedIn: boolean;
   /** Pre-loaded saved signature (drawn or typed) from the recipient's User row, if any. */
@@ -191,6 +198,7 @@ export function SigningCeremony(props: Props) {
           documents={props.documents}
           fields={props.fields}
           outsideSources={props.outsideSources ?? {}}
+          othersContent={props.othersContent ?? []}
           defaultSignature={props.defaultSignature ?? null}
           defaultInitials={props.defaultInitials ?? null}
           isSignedIn={props.isSignedIn}
@@ -337,6 +345,7 @@ function SignStage(props: {
   documents: Array<{ id: string; title: string }>;
   fields: FieldDef[];
   outsideSources: OutsideSources;
+  othersContent: OtherSenderContent[];
   onDone: (msg: string) => void;
   defaultSignature: SavedMark | null;
   defaultInitials: SavedMark | null;
@@ -646,6 +655,9 @@ function SignStage(props: {
               onUnavailable={() => markUnavailable(doc.id)}
               renderPageOverlay={(pageNum) => (
                 <>
+                  {props.othersContent
+                    .filter((c) => c.itemId === doc.id && c.page === pageNum)
+                    .map((c) => <OtherContentOverlay key={c.id} content={c} />)}
                   {visibleFields
                     .filter((f) => f.itemId === doc.id && f.page === pageNum)
                     .map((f) => {
@@ -830,9 +842,17 @@ function SignStage(props: {
             </ul>
 
             <NotesList
-              notes={visibleFields
-                .filter((f) => f.type === 'NOTE')
-                .map((f) => ({ id: f.id, where: `${multiDoc ? `${documentTitle(f.itemId)} · ` : ''}Page ${f.page}`, lines: f.noteLines ?? [] }))}
+              notes={[
+                ...visibleFields
+                  .filter((f) => f.type === 'NOTE')
+                  .map((f) => ({ id: f.id, itemId: f.itemId, page: f.page, lines: f.noteLines ?? [] })),
+                ...props.othersContent
+                  .filter((c) => c.type === 'NOTE')
+                  .map((c) => ({
+                    id: c.id, itemId: c.itemId, page: c.page, lines: c.lines ?? [],
+                    caveat: c.conditional ? 'for another recipient, may not appear' : 'for another recipient',
+                  })),
+              ].map((n) => ({ ...n, where: `${multiDoc ? `${documentTitle(n.itemId)} · ` : ''}Page ${n.page}` }))}
             />
 
             {state.error && (
@@ -1073,6 +1093,53 @@ function NoteOverlay({ field, lines, label = 'Note from the sender' }: {
       }}
     >
       {lines.map((line, i) => (
+        <span key={i} className="block whitespace-pre">{line}</span>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * The sender's content placed for another recipient who signs, read-only
+ * where the seal will draw it: a note's lines, a stamp, a line, a locked
+ * text. Dashed, and said to be so, where it may not appear (it rests on that
+ * recipient's entries or routing).
+ */
+function OtherContentOverlay({ content: c }: { content: OtherSenderContent }) {
+  const label = `Added by the sender for another recipient${c.conditional ? ', may not appear' : ''}`;
+  const box = { left: `${c.x * 100}%`, top: `${c.y * 100}%`, width: `${c.w * 100}%`, height: `${c.h * 100}%` };
+  const dashed = c.conditional ? 'outline outline-1 outline-dashed outline-status-progress' : '';
+  if (c.type === 'NOTE') return <NoteOverlay field={c} lines={c.lines ?? []} label={label} />;
+  if (c.type === 'LINE') {
+    return (
+      <span
+        role="img"
+        aria-label={`${label}: a line`}
+        className={`absolute pointer-events-none ${dashed}`}
+        style={box}
+      >
+        <span
+          className="absolute left-0 right-0 bg-foreground"
+          style={{ top: '50%', height: '2px', transform: 'translateY(-1px)' }}
+        />
+      </span>
+    );
+  }
+  if (c.type === 'STAMP') {
+    return (
+      <div role="img" aria-label={`${label}: a stamp`} className={`absolute pointer-events-none flex items-center justify-center ${dashed}`} style={box}>
+        {c.stampSrc ? <img src={c.stampSrc} alt="" className="max-h-full max-w-full object-contain" /> : null}
+      </div>
+    );
+  }
+  return (
+    <div
+      role="note"
+      aria-label={label}
+      className={`absolute pointer-events-none overflow-hidden rounded-sm border border-dashed border-input bg-card/80 px-1 text-[9px] sm:text-[10px] leading-tight text-foreground ${dashed}`}
+      style={box}
+    >
+      {(c.lines ?? []).map((line, i) => (
         <span key={i} className="block whitespace-pre">{line}</span>
       ))}
     </div>

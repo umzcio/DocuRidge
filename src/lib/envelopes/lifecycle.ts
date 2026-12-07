@@ -39,6 +39,7 @@ import { inheritedAttachmentFields, lastChangeOfHands } from './attachment-holde
 import { FIELD_VISIBILITY_VERSION, conditionMet, isSigningRole, resolveFieldStates, type RuleField, type RuleRecipient } from '../fields/visibility';
 import { assertFieldDefaultsAllowed, assertFieldRulesEnforceable, storedFieldRules } from '../fields/rules';
 import { fieldDefault, fieldReadOnly } from '../fields/defaults';
+import { SENDER_CONTENT_VERSION } from '../fields/sender-content';
 import { fieldStatesFromStoredSources, loadOutsideSources, loadReferencedFields, withLegacySigners } from './field-sources';
 import { sendMail } from '../mail';
 import { envelopeSentTemplate, envelopeCompletedTemplate, envelopeReminderTemplate } from '../email/templates';
@@ -1792,6 +1793,10 @@ export async function completeRecipientSigning(args: {
         // The field rules this submission was checked under: the seal draws
         // its fields by the same ones (fields/visibility.ts).
         visibility: FIELD_VISIBILITY_VERSION,
+        // Its signing page showed the sender's content placed for every
+        // other recipient who signs (fields/sender-content.ts): the seal
+        // draws that content only where every signer's page showed it.
+        senderContent: SENDER_CONTENT_VERSION,
       },
     });
     return storedAttachments.filter((a) => notTheirs.has(a.fieldId)).map((a) => a.storagePath);

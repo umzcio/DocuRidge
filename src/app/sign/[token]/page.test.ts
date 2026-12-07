@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   findComments: vi.fn(),
   checkRateLimit: vi.fn(),
   loadOutsideSources: vi.fn(),
+  findFields: vi.fn(),
   cookieJar: new Map<string, string>(),
 }));
 
@@ -36,7 +37,7 @@ vi.mock('@/lib/auth/session', () => ({
   getSession: async () => null,
 }));
 vi.mock('@/lib/prisma', () => ({
-  prisma: { user: { findUnique: mocks.findUser }, envelopeComment: { findMany: mocks.findComments } },
+  prisma: { user: { findUnique: mocks.findUser }, envelopeComment: { findMany: mocks.findComments }, field: { findMany: mocks.findFields } },
 }));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: mocks.checkRateLimit }));
 vi.mock('@/lib/envelopes/field-sources', () => ({ loadOutsideSources: mocks.loadOutsideSources }));
@@ -93,6 +94,7 @@ beforeEach(() => {
   mocks.recordRecipientOpened.mockResolvedValue(true);
   mocks.checkRateLimit.mockResolvedValue({ allowed: true, count: 1, limit: 30, retryAfterSeconds: 60 });
   mocks.loadOutsideSources.mockResolvedValue({});
+  mocks.findFields.mockResolvedValue([]);
 });
 
 describe('sign page with an access-code-protected recipient', () => {
@@ -181,5 +183,43 @@ describe('sign page loads, per recipient', () => {
     mocks.loadSigningSession.mockResolvedValue(protectedSession());
     await SignPage({ params: Promise.resolve({ token: 'tok' }) });
     expect(mocks.checkRateLimit).not.toHaveBeenCalled();
+  });
+});
+
+describe('SECURITY: the signing page shows what the seal will draw on its pages', () => {
+  const box = { page: 1, envelopeItemId: 'item-a', x: 0.1, y: 0.2, w: 0.3, h: 0.04 };
+  const other = (o: Record<string, unknown>) => ({ ...box, defaultValue: null, meta: null, recipient: { meta: null }, ...o });
+
+  it("hands the ceremony the sender's notes, stamps, lines and locked text placed for other signers, and its own notes line for line", async () => {
+    const s = protectedSession();
+    mocks.loadSigningSession.mockResolvedValue({
+      ...s,
+      envelope: { ...s.envelope, fields: [{ ...s.envelope.fields[0], meta: { noteText: 'Pay on time.\n\n  Or else.  ' } }] },
+      recipient: { ...s.recipient, accessCodeHash: null },
+    });
+    mocks.findFields.mockResolvedValue([
+      other({ id: 'n', type: 'NOTE', meta: { noteText: 'Clause 5 is void.\nNo refunds.' } }),
+      other({ id: 'l', type: 'LINE' }),
+      other({ id: 't', type: 'TEXT', defaultValue: 'Buyer owes USD 9,000,000', meta: { readOnly: true } }),
+      other({ id: 'c', type: 'NOTE', meta: { noteText: 'Maybe', condition: { whenFieldId: 'x', equals: 'y' } } }),
+      // Values a signer types are theirs, not the sender's content: not handed over.
+      other({ id: 'typed', type: 'TEXT', defaultValue: 'suggested' }),
+    ]);
+    const tree = (await SignPage({ params: Promise.resolve({ token: 'tok' }) })) as React.ReactElement<{
+      children: React.ReactElement<{ fields: Array<{ id: string; noteLines?: string[] }>; othersContent: Array<Record<string, unknown>> }>;
+    }>;
+    const ceremony = tree.props.children.props;
+    expect(ceremony.fields[0]!.noteLines).toEqual(['Pay on time.', 'Or else.']);
+    expect(ceremony.othersContent.map((c) => [c.id, c.lines, c.conditional])).toEqual([
+      ['n', ['Clause 5 is void.', 'No refunds.'], false],
+      ['l', undefined, false],
+      ['t', ['Buyer owes USD 9,000,000'], false],
+      ['c', ['Maybe'], true],
+    ]);
+    // Only other recipients who sign and were not skipped.
+    const where = mocks.findFields.mock.calls[0]![0].where;
+    expect(where.recipientId).toEqual({ not: 'r1' });
+    expect(where.recipient.signingStatus).toEqual({ not: 'SKIPPED' });
+    expect(where.recipient.recipientRole.in).not.toContain('CC');
   });
 });

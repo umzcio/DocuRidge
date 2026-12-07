@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as ed from '@noble/ed25519';
 import { PDFDocument } from 'pdf-lib';
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 /**
  * The seal signs what the field, signature, recipient and item rows hold
@@ -444,7 +445,7 @@ describe('SECURITY: rows no signing covers are held to the layout the chain last
     await prepareEnvelopeEvent({ key: state.key, prior: events.at(-1)!, createdAt: SIGNED_AT, event: { envelopeId: 'env1', ...event } }),
   ];
 
-  it('control: an envelope sent with a copy recipient and their field seals, draws the field, and verifies', async () => {
+  it('control: an envelope sent with a copy recipient and their field seals and verifies; the field, which nobody signed for, draws nothing', async () => {
     const env = rowsWithCopy();
     env.auditEvents = await chain(env);
     state.envelope = env;
@@ -453,7 +454,7 @@ describe('SECURITY: rows no signing covers are held to the layout the chain last
     expect(result.reason).toBeUndefined();
     expect(result.ok).toBe(true);
     expect(result.checks).toContain('3 recipient(s) are the ones the audit chain recorded, in the roles it recorded');
-    expect(await drawnText(build.bytes)).toContain('For your records');
+    expect(await drawnText(build.bytes)).not.toContain('For your records');
   });
 
   it.each([
@@ -1000,5 +1001,100 @@ describe('SECURITY: a signing from before 2026-12-02 is not drawn by a formula r
     const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
     expect((await verifySealedPdf(build.bytes, { ...trust(), strict: true })).ok).toBe(true);
     expect(await marks(build.bytes)).toBe(2);
+  });
+});
+
+describe("SECURITY: the seal draws only what a signer signed for or was shown, not other recipients' sender content they never saw", () => {
+  const VOID = 'Clause 5 is void';
+  /** Alice signed; Bob, a second signer, too; Cara is a copy recipient. */
+  function threeRecipients(): Envelope {
+    const env = rows();
+    Object.assign(recipient(env, 'r2'), {
+      signingStatus: 'SIGNED', signedAt: SIGNED_AT, signatures: [{ imagePngBase64: null, typedSignature: 'Bob', fieldId: 'bobsig' }],
+    });
+    env.recipients.push(copyRecipient({ name: 'Cara Copy' }));
+    env.fields = env.fields.filter((f) => f.id !== 'bobname');
+    env.fields.push(field('bobsig', 'r2', 'SIGNATURE', 0.2));
+    return env;
+  }
+  /** The chain, each signing recorded with the sender-content marker (`marked`: the recipients whose signing page showed it). */
+  const chainMarked = async (env: Envelope, marked: string[]) => {
+    const rebuilt: PreparedEnvelopeEvent[] = [];
+    for (const e of await chain(env)) {
+      let data = e.data ?? undefined;
+      if (e.type === 'recipient.signed' && e.actorRecipientId && marked.includes(e.actorRecipientId)) data = { ...e.data, senderContent: 1 };
+      rebuilt.push(await prepareEnvelopeEvent({
+        key: state.key, prior: rebuilt.at(-1) ?? null, createdAt: e.createdAt,
+        event: { envelopeId: 'env1', type: e.type, actorUserId: e.actorUserId, actorRecipientId: e.actorRecipientId, data },
+      }));
+    }
+    return rebuilt;
+  };
+  const seal = async (env: Envelope) => {
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    const result = await verifySealedPdf(build.bytes, { ...trust(), strict: true });
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+    // The document's page as pdf.js reads it (the audit page after it lists every recipient).
+    const pdf = await getDocument({ data: new Uint8Array(build.bytes), verbosity: 0 }).promise;
+    const items = await pdf.getPage(1).then((page) => page.getTextContent());
+    await pdf.destroy();
+    return items.items.map((item) => ('str' in item ? item.str : '')).filter(Boolean).join('\n');
+  };
+
+  it.each([
+    ['a NOTE', (env: Envelope) => env.fields.push(field('ccnote', 'r9', 'NOTE', 0.15, { required: false, meta: { noteText: VOID } }))],
+    ['a NAME', (env: Envelope) => env.fields.push(field('ccname', 'r9', 'NAME', 0.15, { required: false }))],
+    ['a required DATE (once sealed with the seal\'s date)', (env: Envelope) => env.fields.push(field('ccdate', 'r9', 'DATE', 0.15))],
+  ])("draws nothing for %s placed for a copy recipient, who never signs, and still verifies", async (_what, add) => {
+    const env = threeRecipients();
+    add(env);
+    env.auditEvents = await chainMarked(env, ['r1', 'r2']);
+    const text = await seal(env);
+    expect(text).not.toContain(VOID);
+    expect(text).not.toContain('Cara Copy');
+    expect(text).not.toMatch(/\d{4}-\d{2}-\d{2}/);
+  });
+
+  it("draws nothing for a skipped recipient's NAME, which no signer was shown", async () => {
+    const env = rows();
+    env.auditEvents = await chain(env);
+    expect(await seal(env)).not.toContain('Bob');
+  });
+
+  it("draws another signer's note and stamp where every signer's page showed them (each signing recorded the marker)", async () => {
+    const env = threeRecipients();
+    env.fields.push(field('bobnote', 'r2', 'NOTE', 0.15, { required: false, meta: { noteText: VOID } }));
+    env.auditEvents = await chainMarked(env, ['r1', 'r2']);
+    expect(await seal(env)).toContain(VOID);
+  });
+
+  it("an envelope in flight, one of whose signers signed before signing pages showed it: another signer's note draws nothing", async () => {
+    const env = threeRecipients();
+    env.fields.push(field('bobnote', 'r2', 'NOTE', 0.15, { required: false, meta: { noteText: VOID } }));
+    // Alice signed before this release; Bob, whose note it is, after.
+    env.auditEvents = await chainMarked(env, ['r2']);
+    const text = await seal(env);
+    expect(text).not.toContain(VOID);
+    // Alice's own fields, and Bob's own entries, are drawn as before.
+    expect(text).toContain('USD 10,000');
+    expect(text).toContain('Bob');
+  });
+
+  it("an envelope in flight: a locked default another signer's field holds draws nothing either, though stored as theirs", async () => {
+    const env = threeRecipients();
+    env.fields.push(field('boblocked', 'r2', 'TEXT', 0.15, { required: false, value: VOID, defaultValue: VOID, meta: { readOnly: true } }));
+    env.auditEvents = await chainMarked(env, ['r2']);
+    expect(await seal(env)).not.toContain(VOID);
+    env.auditEvents = await chainMarked(env, ['r1', 'r2']);
+    expect(await seal(env)).toContain(VOID);
+  });
+
+  it('control: on an envelope only one recipient signed, their own note draws, whenever they signed', async () => {
+    const env = rows();
+    env.fields.push(field('alicenote', 'r1', 'NOTE', 0.15, { required: false, meta: { noteText: VOID } }));
+    env.auditEvents = await chain(env);
+    expect(await seal(env)).toContain(VOID);
   });
 });

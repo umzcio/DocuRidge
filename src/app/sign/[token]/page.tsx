@@ -11,6 +11,7 @@ import { loadOutsideSources } from '@/lib/envelopes/field-sources';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { fieldDefault, fieldReadOnly } from '@/lib/fields/defaults';
 import { noteLinesAsSealed } from '@/lib/signing/note-lines';
+import { othersSenderContent } from '@/lib/signing/others-content';
 import { SigningCeremony } from './ceremony';
 import { AccessCodeGate } from './access-code-gate';
 
@@ -95,6 +96,11 @@ export default async function SignPage({
     noteLines.set(f.id, await noteLinesAsSealed(meta.noteText));
   }
 
+  // The sender's content placed for the other recipients who sign (notes,
+  // stamps, lines, locked text): the seal draws it on the pages this
+  // recipient signs, so they are shown it too (fields/sender-content.ts).
+  const othersContent = await othersSenderContent(session.envelope.id, session.recipient.id);
+
   return (
     <div className="min-h-screen bg-background">
       <SigningCeremony
@@ -158,6 +164,7 @@ export default async function SignPage({
           };
         })}
         outsideSources={outsideSources}
+        othersContent={othersContent}
         consentAlreadyGiven={!!session.recipient.consentGivenAt}
         isSignedIn={!!dashSession}
         comments={comments.map((c) => ({

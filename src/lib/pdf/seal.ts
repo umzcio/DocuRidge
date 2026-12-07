@@ -32,6 +32,7 @@ import { QpdfMissingError } from './decrypt';
 import { PdfComplexityError, assertEnvelopeItemCount, getEnvelopeSealLimits } from './seal-limits';
 import { getSealImagePixelLimit } from '../signing/signature-image';
 import { legacySignerIds } from '../fields/visibility';
+import { undrawnFieldIds } from '../fields/sender-content';
 import type {
   AuditPageData,
   SealJobOutput,
@@ -364,12 +365,15 @@ async function canonicalSealSource(
 async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInput; documents: CanonicalDocument[] }> {
   const documents: CanonicalDocument[] = [];
   const items: SealRenderInput['items'] = [];
+  // Fields nobody signed for, and sender content a signer was not shown,
+  // draw nothing (fields/sender-content.ts).
+  const undrawn = undrawnFieldIds({ recipients: env.recipients, fields: env.fields, events: env.auditEvents });
   for (const item of env.items) {
     const { document, bytes, rechecked } = await canonicalSealSource(item);
     documents.push(document);
     items.push({
       bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
-      fields: env.fields.filter((f) => f.envelopeItemId === item.id).map(renderField),
+      fields: env.fields.filter((f) => f.envelopeItemId === item.id).map((f) => renderField(f, undrawn.has(f.id))),
       // A flattened copy (version 7) is held to the flattener's shape instead of the draw-alike rules.
       ...((document.canonicalVersion ?? 0) >= FIRST_FLATTENED_CANONICAL_VERSION ? { flattened: true } : {}),
       // Checked when it was written, or just now in a job of its own: these same bytes either way.
@@ -480,7 +484,7 @@ function checkedWhenCanonicalized(
   );
 }
 
-function renderField(f: SealSource['fields'][number]): SealRenderField {
+function renderField(f: SealSource['fields'][number], undrawn: boolean): SealRenderField {
   return {
     id: f.id,
     type: f.type,
@@ -495,6 +499,7 @@ function renderField(f: SealSource['fields'][number]): SealRenderField {
     required: f.required,
     // Only where there is one: a legacy signer's condition may read it.
     ...(f.defaultValue ? { defaultValue: f.defaultValue } : {}),
+    ...(undrawn ? { undrawn: true } : {}),
   };
 }
 

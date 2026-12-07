@@ -67,6 +67,12 @@ export interface SealRenderField {
   required?: boolean;
   /** The sender's default: read only where a recipient who signed under the earlier field rule names it (fields/visibility.ts). */
   defaultValue?: string | null;
+  /**
+   * Set by the parent for a field no signer signed for or was shown
+   * (fields/sender-content.ts `undrawnFieldIds`): it draws nothing, though
+   * the conditions and formulas that name it still read it.
+   */
+  undrawn?: boolean;
 }
 
 export interface SealRenderRecipient {
@@ -546,7 +552,9 @@ export async function runSealJob(
  * before those rules keep the rule they were shown their fields under.
  * Before this runs, the parent held the same working-out, over the same
  * rows, to the fields each signing recorded it showed (audit/seal-binding.ts,
- * `shown`), and refused the seal where it differs.
+ * `shown`), and refused the seal where it differs. Less any field the
+ * parent marked `undrawn` (one of a recipient who did not sign, or the
+ * sender's content a signer was not shown: fields/sender-content.ts).
  */
 function shownFields(input: SealRenderInput): Set<SealRenderField> {
   const all = input.items.flatMap((item) => item.fields);
@@ -565,7 +573,7 @@ function shownFields(input: SealRenderInput): Set<SealRenderField> {
     })),
     routingMode: input.routingMode ?? 'SEQUENTIAL',
   });
-  return new Set(all.filter((_, i) => states.isVisible(ids[i]!)));
+  return new Set(all.filter((field, i) => field.undrawn !== true && states.isVisible(ids[i]!)));
 }
 
 /**
