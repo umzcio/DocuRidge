@@ -9,6 +9,7 @@ import {
   reserveResidentGroup,
   residentBytesHeld,
   residentBytesWaiting,
+  type ResidentBytesGroup,
   type ResidentBytesLease,
 } from './resident-bytes';
 
@@ -254,6 +255,48 @@ describe('SECURITY: whose reservation fits', () => {
       await vi.advanceTimersByTimeAsync(2000 + i * 613);
       (lease as ResidentBytesLease).release();
     }
+    stopped = true;
+    await vi.advanceTimersByTimeAsync(120_000);
+  });
+
+  // The finding: previews of one copy each, kept in flight by accounts of
+  // two or three organisations, each within its share. Each copy given back
+  // left room for one copy, which went to the next preview, never two or
+  // three copies together: a Save of two or three documents waited out its
+  // 30 s and was refused, on every retry.
+  it('SECURITY: previews kept cycling by other organisations do not keep out a Save of two or three documents', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    let stopped = false;
+    let previews = 0;
+    for (let i = 0; i < 6; i++) {
+      void (async () => {
+        await new Promise((r) => setTimeout(r, i * 4000));
+        while (!stopped) {
+          const lease = await reserveResidentBytes(200, 30_000, org(`attacker-${i % 3}`)).catch(() => null);
+          if (!lease) continue;
+          previews++;
+          await new Promise((r) => setTimeout(r, 25_000));
+          lease.release();
+        }
+      })();
+    }
+    await vi.advanceTimersByTimeAsync(5 * 60_000 + 3000);
+    expect(residentBytesHeld()).toBe(1000);
+    for (const [round, bytes] of [400, 600, 400, 600].entries()) {
+      let save: ResidentBytesGroup | 'busy' | undefined;
+      void reserveResidentGroup(bytes, 30_000, org('victim')).then((g) => (save = g), () => (save = 'busy'));
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(save, `a Save of ${bytes / 200} documents, round ${round}`).not.toBe('busy');
+      expect(save).toBeDefined();
+      // The Save prepares its documents for a while, then gives everything back.
+      await vi.advanceTimersByTimeAsync(5000);
+      (save as ResidentBytesGroup).release();
+      await vi.advanceTimersByTimeAsync(7000 + round * 1300);
+    }
+    // And the previews were served throughout.
+    const before = previews;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(previews).toBeGreaterThan(before);
     stopped = true;
     await vi.advanceTimersByTimeAsync(120_000);
   });

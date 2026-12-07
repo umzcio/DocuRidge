@@ -46,19 +46,36 @@
  * So the property is: a waiting request that is within its caller's share
  * is passed over only for a request whose caller has used less than its own
  * (or the same, and asked earlier),
- * or for one that fits where it does not (a smaller one, or one of a kind
- * with a reserve). How many requests other callers have waiting, how much
- * they hold and how often they give it back and return do not move them
- * ahead. Nothing is taken back once granted, so the wait of a caller that
- * has used nothing is for one holding to end, not for a line to clear.
+ * or for one that fits where it does not (one of a kind with a reserve, or
+ * a smaller one: but by a smaller one that asked after it, only
+ * `KEEP_ROOM_AFTER` times, see below). How many requests other callers have
+ * waiting, how much they hold and how often they give it back and return do
+ * not move them ahead. Nothing is taken back once granted, so the wait of a
+ * caller that has used nothing is for one holding to end, not for a line to
+ * clear.
  *
- * A request that does not fit never holds back one that does: a caller
+ * Sizes. Smaller requests fit where a larger one does not, and every unit
+ * given back is room for one of them, so a steady supply of small requests,
+ * each within its caller's share, could keep a larger one waiting for good
+ * (the shares of several callers can add up to more than the capacity).
+ * So once a waiting request within its share, and no larger than a share,
+ * has been passed `KEEP_ROOM_AFTER` times by smaller ones that asked after
+ * it, room is kept for it: nothing else is granted room it would need (a
+ * kind's own unused reserve, which it could never have, is not that room),
+ * so it is granted after at most as many holdings end as it is units short.
+ * One request at a time, the best ranked; for as long as it waits within
+ * its share, and never longer than its wait.
+ *
+ * A request that never fits never holds back one that does: a caller
  * whose requests are never granted has used nothing, would rank first for
  * good, and could otherwise stand in everyone's way by asking for more than
- * there is. Nor does a full wait list: its caps (`maxWaiting`, per share,
- * per key) are applied to a request only once it has been gone through with
- * the rest and would wait, so whoever can fill the list cannot keep out a
- * request that fits.
+ * there is. Room is kept only for a request no larger than its kind can
+ * ever have and than a share (a caller that holds nothing may still ask for
+ * more, and have it once it fits, but not with the rest left idle for it),
+ * and for no longer than it waits. Nor does a full wait list: its caps
+ * (`maxWaiting`, per share, per key) are applied to a request only once it
+ * has been gone through with the rest and would wait, so whoever can fill
+ * the list cannot keep out a request that fits.
  *
  * What this does not do: tell one person from many. Callers nobody has seen
  * all count as having used nothing, and are served in the order they asked.
@@ -203,6 +220,8 @@ interface Waiting {
   grant: () => void;
   /** Put out of the wait list to make room (`makeRoom`): refused as busy. */
   evict: () => void;
+  /** Times a smaller request that asked after it was granted room it needed (see `KEEP_ROOM_AFTER`). */
+  passed: number;
 }
 
 export interface FairGateState {
@@ -213,6 +232,8 @@ export interface FairGateState {
   /** The same for each share (`rankByShare`). */
   usedByShare?: Map<string, { amount: number; at: number }>;
   asked: number;
+  /** The waiting request room is being kept for, if any (see `KEEP_ROOM_AFTER`). */
+  keptFor?: Waiting | null;
 }
 
 export function newFairGateState(): FairGateState {
@@ -231,6 +252,16 @@ export interface FairGate<C extends string> {
 }
 
 const whole = (n: number): number => (Number.isFinite(n) && n > 0 ? Math.ceil(n) : 0);
+
+/**
+ * How often a waiting request within its share may be passed over by a
+ * smaller one that asked after it and took room it needed, before room is
+ * kept for it. Smaller requests fit where a larger one does not, so without
+ * this a steady supply of them, each within its own share, kept a larger
+ * one waiting until its wait ran out, however its caller ranked (a Save of
+ * several documents behind other organisations' previews).
+ */
+export const KEEP_ROOM_AFTER = 1;
 
 export function fairGate<C extends string>(state: FairGateState, rules: FairGateRules<C>): FairGate<C> {
   const now = () => performance.now();
@@ -270,6 +301,7 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
   };
 
   function admit(): void {
+    if (state.keptFor && !state.waiting.includes(state.keptFor)) state.keptFor = null;
     if (state.waiting.length === 0) return;
     const at = now();
     const capacity = rules.capacity();
@@ -331,7 +363,41 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
       }
       return room;
     };
+    /**
+     * Whether granting `w` leaves a request of kind `cls` less room: always,
+     * unless all of it comes out of the unused reserve of `w`'s own kind,
+     * which a request of another kind could never have had.
+     */
+    const takesFrom = (w: Waiting, cls: string): boolean => {
+      if (w.units === 0) return false;
+      if (w.cls === cls) return true;
+      const kept = whole(reserved.find(([other]) => other === w.cls)?.[1] ?? 0);
+      return w.units > Math.max(0, kept - (byClass.get(w.cls) ?? 0));
+    };
+    // Room kept for one request (`KEEP_ROOM_AFTER`): nothing else is granted
+    // room it needs, so it has the next that comes free. Only while it waits
+    // within its share, and only for a request no larger than a share (a
+    // caller that holds nothing may ask for more, but not have the rest kept
+    // waiting for it) and than its kind can ever have.
+    const largestKept = new Map<string, number>();
+    const keepable = (w: Waiting): boolean => {
+      let most = largestKept.get(w.cls);
+      if (most === undefined) {
+        most = Math.min(rules.sharePerCaller(capacity, w.cls as C), ceiling(capacity, w.cls));
+        largestKept.set(w.cls, most);
+      }
+      return w.units <= most && entitled(w);
+    };
+    let keptFor = state.keptFor ?? null;
+    if (keptFor && !keepable(keptFor)) keptFor = null;
+    const blocked = (w: Waiting): boolean => keptFor !== null && w !== keptFor && takesFrom(w, keptFor.cls);
+    const kinds = new Set(state.waiting.map((w) => w.cls));
+    const grants: Array<{ w: Waiting; from: Set<string> }> = [];
+    const grantedNow = new Set<Waiting>();
     const grant = (w: Waiting): void => {
+      grants.push({ w, from: new Set([...kinds].filter((cls) => takesFrom(w, cls))) });
+      grantedNow.add(w);
+      if (w === keptFor) keptFor = null;
       total += w.units;
       byClass.set(w.cls, (byClass.get(w.cls) ?? 0) + w.units);
       byShare.set(w.share, (byShare.get(w.share) ?? 0) + w.units);
@@ -339,6 +405,7 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
       state.waiting.splice(state.waiting.indexOf(w), 1);
       w.grant();
     };
+    if (keptFor && keptFor.units <= roomFor(keptFor.cls)) grant(keptFor);
     // In order of rank, and a grant only ever leaves less room, so a request
     // passed over stays passed over until something is given back.
     const order = [...state.waiting].sort(
@@ -348,7 +415,7 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
     // leaving every other kind its reserve.
     const rest: Waiting[] = [];
     for (const w of order) {
-      if (entitled(w) && w.units <= roomFor(w.cls)) grant(w);
+      if (entitled(w) && w.units <= roomFor(w.cls) && !blocked(w)) grant(w);
       else rest.push(w);
     }
     // Then what nobody else is waiting for. Past its share: only while no
@@ -372,7 +439,7 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
     };
     recount();
     for (const w of rest) {
-      if (!withinCaps(w)) continue;
+      if (blocked(w) || !withinCaps(w)) continue;
       const otherEntitled = entitledKeys.size > 1 || (entitledKeys.size === 1 && !entitledKeys.has(w.key));
       if (!withinShare(w) && otherEntitled) continue;
       const lent = rules.lendReserves
@@ -383,6 +450,17 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
       granted.add(w);
       recount();
     }
+    // A request within its share that a smaller one, asking after it, has
+    // taken room from: once that has happened `KEEP_ROOM_AFTER` times, room
+    // is kept for it (for the best ranked such request, one at a time).
+    if (grants.length > 0) {
+      for (const w of state.waiting) {
+        if (!keepable(w)) continue;
+        if (grants.some((g) => g.w.asked > w.asked && g.w.units < w.units && g.from.has(w.cls))) w.passed++;
+      }
+    }
+    keptFor ??= order.find((w) => !grantedNow.has(w) && w.passed >= KEEP_ROOM_AFTER && keepable(w)) ?? null;
+    state.keptFor = keptFor;
   }
 
   function hold(key: string, share: string, cls: string, units: number): FairGateHolding {
@@ -502,6 +580,7 @@ export function fairGate<C extends string>(state: FairGateState, rules: FairGate
           cls,
           units,
           asked: state.asked++,
+          passed: 0,
           grant: () => {
             clearTimeout(timer);
             signal?.removeEventListener('abort', onAbort);
