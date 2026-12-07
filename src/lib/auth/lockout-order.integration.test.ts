@@ -28,7 +28,7 @@ const TEST_DATABASE_URL = vi.hoisted(() => {
 
 import { prisma } from '../prisma';
 import { getEnv } from '../env';
-import { accountLockout, giveBackLoginAttempt, reserveLoginAttempt, type LoginAttemptReservation } from './lockout';
+import { accountLockout, giveBackAccountAttempt, reserveAccountAttempt, type AccountReservation } from './lockout';
 
 const run = randomUUID().slice(0, 8);
 
@@ -93,16 +93,16 @@ describe.skipIf(!TEST_DATABASE_URL)('lockout reservations written out of start o
     const n = max + 3;
 
     // Begin each reservation's transaction in turn, in different milliseconds.
-    const pending: Array<Promise<LoginAttemptReservation>> = [];
+    const pending: Array<Promise<AccountReservation>> = [];
     for (let i = 0; i < n; i++) {
-      pending.push(reserveLoginAttempt(user.id));
+      pending.push(reserveAccountAttempt(user.id));
       while (gates.length <= i) await sleep(1);
       await gates[i]!.begun;
       await sleep(3);
     }
 
     // Let them write last-begun first, each finishing before the next is let go.
-    const results = new Array<LoginAttemptReservation>(n);
+    const results = new Array<AccountReservation>(n);
     let previous = await row(user.id);
     for (let i = n - 1; i >= 0; i--) {
       gates[i]!.open();
@@ -136,9 +136,9 @@ describe.skipIf(!TEST_DATABASE_URL)('lockout reservations written out of start o
     const user = await makeUser('contended');
     const gates = gateTransactions();
     const n = max + 4;
-    const pending: Array<Promise<LoginAttemptReservation>> = [];
+    const pending: Array<Promise<AccountReservation>> = [];
     for (let i = 0; i < n; i++) {
-      pending.push(reserveLoginAttempt(user.id));
+      pending.push(reserveAccountAttempt(user.id));
       while (gates.length <= i) await sleep(1);
       await gates[i]!.begun;
       await sleep(2);
@@ -161,23 +161,23 @@ describe.skipIf(!TEST_DATABASE_URL)('lockout reservations written out of start o
       UPDATE "user" SET "failedAttempts" = 2,
         "firstFailedAttemptAt" = (now() AT TIME ZONE 'UTC')::timestamp(3) + interval '1 hour'
       WHERE id = ${user.id}`;
-    const first = await reserveLoginAttempt(user.id);
+    const first = await reserveAccountAttempt(user.id);
     expect(first).toMatchObject({ allowed: true, attempts: 1, lockedUntil: null });
     const after = await row(user.id);
     expect(after.firstFailedAttemptAt!.getTime()).toBeLessThanOrEqual(Date.now() + 1_000);
-    for (let i = 2; i < max; i++) expect(await reserveLoginAttempt(user.id)).toMatchObject({ allowed: true, attempts: i });
-    const last = await reserveLoginAttempt(user.id);
+    for (let i = 2; i < max; i++) expect(await reserveAccountAttempt(user.id)).toMatchObject({ allowed: true, attempts: i });
+    const last = await reserveAccountAttempt(user.id);
     expect(last.allowed && last.lockedUntil).toBeInstanceOf(Date);
-    expect(await reserveLoginAttempt(user.id)).toEqual({ allowed: false });
+    expect(await reserveAccountAttempt(user.id)).toEqual({ allowed: false });
   });
 
   it('still gives back an attempt whose turn was refused, after the burst', async () => {
     const user = await makeUser('give-back-after');
-    const first = await reserveLoginAttempt(user.id);
-    const second = await reserveLoginAttempt(user.id);
+    const first = await reserveAccountAttempt(user.id);
+    const second = await reserveAccountAttempt(user.id);
     if (!first.allowed || !second.allowed) throw new Error('expected attempts');
     expect(second.series).toBe(first.series);
-    await giveBackLoginAttempt(user.id, second);
+    await giveBackAccountAttempt(user.id, second);
     expect((await row(user.id)).failedAttempts).toBe(1);
   });
 });

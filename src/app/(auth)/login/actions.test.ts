@@ -12,7 +12,10 @@ const mocks = vi.hoisted(() => ({
   clearFailedAttempts: vi.fn(),
   createSession: vi.fn(),
   checkRateLimit: vi.fn(),
+  rateLimitHasRoom: vi.fn(),
   recordUserSecurityEvent: vi.fn(),
+  trustedBrowserId: vi.fn(),
+  trustBrowser: vi.fn(),
   ip: { current: '203.0.113.1' },
   /** The Argon2 turn is refused as busy (argon.ts). */
   busy: { current: false },
@@ -51,11 +54,15 @@ vi.mock('@/lib/auth/lockout', () => ({
   clearFailedAttempts: mocks.clearFailedAttempts,
   LoginAttemptBusyError: mocks.LoginAttemptBusyError,
 }));
+vi.mock('@/lib/auth/trusted-browser', () => ({
+  trustedBrowserId: mocks.trustedBrowserId,
+  trustBrowser: mocks.trustBrowser,
+}));
 vi.mock('@/lib/auth/session', () => ({
   createSession: mocks.createSession,
   captureClientContext: () => ({ ipAddress: mocks.ip.current, userAgent: 'vitest' }),
 }));
-vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: mocks.checkRateLimit }));
+vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: mocks.checkRateLimit, rateLimitHasRoom: mocks.rateLimitHasRoom }));
 vi.mock('@/lib/audit/user-security', () => ({ recordUserSecurityEvent: mocks.recordUserSecurityEvent }));
 vi.mock('@/lib/logger', () => ({
   childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
@@ -82,6 +89,15 @@ function form(email: string, password: string): FormData {
   return data;
 }
 
+/** An allowed reservation as reserveLoginAttempt returns it: counted for its source and, for a client, on the account. */
+function slot(attempts: number, lockedUntil: Date | null = null, sourceLockedUntil: Date | null = null) {
+  return {
+    allowed: true as const,
+    source: { key: 'source-1', bucket: new Date(0), attempts, lockedUntil: sourceLockedUntil },
+    account: { allowed: true as const, attempts, lockedUntil, series: 'series-1' },
+  };
+}
+
 /** Stand-in for the conditional UPDATE: each call atomically takes one slot. */
 function atomicReservations() {
   let attempts = 0;
@@ -90,20 +106,23 @@ function atomicReservations() {
     if (locked) return { allowed: false as const };
     attempts += 1;
     if (attempts >= MAX_ATTEMPTS) locked = true;
-    return { allowed: true as const, attempts, lockedUntil: locked ? new Date() : null, series: 'series-1' };
+    return slot(attempts, locked ? new Date() : null);
   };
 }
 
-/** Stand-in for the per-minute bucket table, counting per key. */
+/** Stand-in for the per-minute bucket table, counting per key; `hasRoom` reads it without counting. */
 function perKeyBuckets(limits: Record<string, number>) {
   const counts = new Map<string, number>();
-  return async (key: string, action: string) => {
+  const check = async (key: string, action: string) => {
     const bucketKey = `${action}:${key}`;
     const count = (counts.get(bucketKey) ?? 0) + 1;
     counts.set(bucketKey, count);
     const limit = limits[action] ?? Infinity;
     return { allowed: count <= limit, count, limit, retryAfterSeconds: 60 };
   };
+  const hasRoom = async (key: string, action: string) => (counts.get(`${action}:${key}`) ?? 0) < (limits[action] ?? Infinity);
+  mocks.rateLimitHasRoom.mockImplementation(hasRoom);
+  return check;
 }
 
 beforeEach(() => {
@@ -120,6 +139,7 @@ beforeEach(() => {
   mocks.verifyDummyPassword.mockResolvedValue(false);
   mocks.reserveLoginAttempt.mockImplementation(atomicReservations());
   mocks.createSession.mockResolvedValue('session-1');
+  mocks.trustedBrowserId.mockResolvedValue(null);
 });
 
 describe('loginAction lockout reservation', () => {
@@ -127,7 +147,7 @@ describe('loginAction lockout reservation', () => {
     const order: string[] = [];
     mocks.reserveLoginAttempt.mockImplementation(async () => {
       order.push('reserve');
-      return { allowed: true, attempts: 1, lockedUntil: null, series: 'series-1' };
+      return slot(1);
     });
     mocks.verifyPassword.mockImplementation(async () => {
       order.push('verify');
@@ -183,7 +203,7 @@ describe('loginAction lockout reservation', () => {
     await expect(loginAction({ ok: false }, form(victim.email, CORRECT))).rejects.toThrow(
       'REDIRECT:/dashboard',
     );
-    expect(mocks.clearFailedAttempts).toHaveBeenCalledWith(victim.id);
+    expect(mocks.clearFailedAttempts).toHaveBeenCalledWith(victim.id, { kind: 'client', key: 'ip:203.0.113.1' });
     expect(mocks.createSession).toHaveBeenCalledOnce();
   });
 
@@ -192,7 +212,7 @@ describe('loginAction lockout reservation', () => {
 
     const result = await loginAction({ ok: false }, form(victim.email, CORRECT));
     expect(result.error).toMatch(/verify your email/i);
-    expect(mocks.clearFailedAttempts).toHaveBeenCalledWith(victim.id);
+    expect(mocks.clearFailedAttempts).toHaveBeenCalledWith(victim.id, { kind: 'client', key: 'ip:203.0.113.1' });
     expect(mocks.createSession).not.toHaveBeenCalled();
   });
 });
@@ -200,7 +220,7 @@ describe('loginAction lockout reservation', () => {
 describe('loginAction per-account rate limit', () => {
   it('limits on the normalized email, independent of the source address', async () => {
     mocks.checkRateLimit.mockImplementation(perKeyBuckets({ login: 10, login_account: 3 }));
-    mocks.reserveLoginAttempt.mockResolvedValue({ allowed: true, attempts: 1, lockedUntil: null, series: 'series-1' });
+    mocks.reserveLoginAttempt.mockResolvedValue(slot(1));
 
     for (let i = 0; i < 6; i++) {
       mocks.ip.current = `198.51.100.${i + 1}`;
@@ -211,7 +231,42 @@ describe('loginAction per-account rate limit', () => {
     expect(mocks.verifyPassword).toHaveBeenCalledTimes(3);
   });
 
-  it('refuses before looking the account up once the account bucket is spent', async () => {
+  it('counts no more than half of an account\'s allowance for one client, so another client in the same minute is still checked', async () => {
+    mocks.checkRateLimit.mockImplementation(perKeyBuckets({ login: 10, login_account: 10, login_account_client: 5 }));
+    mocks.reserveLoginAttempt.mockResolvedValue(slot(1));
+    for (let i = 0; i < 10; i++) await loginAction({ ok: false }, form(victim.email, `wrong-guess-${i}-xyz`));
+    // All ten of its own limit get through (the lockout decides what they get), but only five spent the account's.
+    expect(mocks.verifyPassword).toHaveBeenCalledTimes(10);
+    expect(mocks.checkRateLimit.mock.calls.filter(([, a]) => a === 'login_account')).toHaveLength(5);
+    expect(mocks.rateLimitHasRoom).toHaveBeenCalledTimes(5);
+    expect(mocks.checkRateLimit).toHaveBeenCalledWith('email:victim@example.com|ip:203.0.113.1', 'login_account_client');
+
+    mocks.ip.current = '198.51.100.7';
+    await expect(loginAction({ ok: false }, form(victim.email, CORRECT))).rejects.toThrow('REDIRECT:/dashboard');
+    expect(mocks.verifyPassword).toHaveBeenCalledTimes(11);
+  });
+
+  it('refuses a client past its half once the account\'s allowance is spent, without counting it', async () => {
+    mocks.checkRateLimit.mockImplementation(perKeyBuckets({ login: 100, login_account: 10, login_account_client: 5 }));
+    mocks.reserveLoginAttempt.mockResolvedValue(slot(1));
+    for (const ip of ['198.51.100.1', '198.51.100.2']) {
+      mocks.ip.current = ip;
+      for (let i = 0; i < 5; i++) await loginAction({ ok: false }, form(victim.email, `wrong-guess-${i}-xyz`));
+    }
+    mocks.verifyPassword.mockClear();
+    const results = [];
+    for (const ip of ['198.51.100.1', '198.51.100.3']) {
+      mocks.ip.current = ip;
+      results.push(await loginAction({ ok: false }, form(victim.email, CORRECT)));
+    }
+    expect(results).toEqual([
+      { ok: false, error: 'Too many attempts. Try again in a minute.' },
+      { ok: false, error: 'Too many attempts. Try again in a minute.' },
+    ]);
+    expect(mocks.verifyPassword).not.toHaveBeenCalled();
+  });
+
+  it('refuses without reserving or comparing once the account bucket is spent', async () => {
     mocks.checkRateLimit.mockImplementation(async (_key: string, action: string) =>
       action === 'login_account'
         ? { allowed: false, count: 11, limit: 10, retryAfterSeconds: 30 }
@@ -220,9 +275,54 @@ describe('loginAction per-account rate limit', () => {
 
     const result = await loginAction({ ok: false }, form(victim.email, CORRECT));
     expect(result.error).toMatch(/too many attempts/i);
-    expect(mocks.findUnique).not.toHaveBeenCalled();
     expect(mocks.reserveLoginAttempt).not.toHaveBeenCalled();
     expect(mocks.verifyPassword).not.toHaveBeenCalled();
+  });
+});
+
+describe('loginAction from a browser the owner has signed in from', () => {
+  it('counts the attempt for that browser alone: not on the per-account limit, and as its own source', async () => {
+    mocks.trustedBrowserId.mockResolvedValue('browser-1');
+    mocks.checkRateLimit.mockImplementation(async (_key: string, action: string) =>
+      action === 'login' ? { allowed: true, count: 1, limit: 10, retryAfterSeconds: 30 } : { allowed: false, count: 99, limit: 10, retryAfterSeconds: 30 },
+    );
+    await expect(loginAction({ ok: false }, form(victim.email, CORRECT))).rejects.toThrow('REDIRECT:/dashboard');
+    expect(mocks.trustedBrowserId).toHaveBeenCalledWith(victim.id, victim.passwordHash);
+    expect(mocks.checkRateLimit.mock.calls.map(([, action]) => action)).toEqual(['login']);
+    expect(mocks.reserveLoginAttempt).toHaveBeenCalledWith(victim.id, { kind: 'browser', id: 'browser-1' });
+    expect(mocks.clearFailedAttempts).toHaveBeenCalledWith(victim.id, { kind: 'browser', id: 'browser-1' });
+  });
+
+  it('marks the browser after a sign-in that created a session, under the password it verified, and not otherwise', async () => {
+    await expect(loginAction({ ok: false }, form(victim.email, CORRECT))).rejects.toThrow('REDIRECT:/dashboard');
+    expect(mocks.trustBrowser).toHaveBeenCalledWith(victim.id, victim.passwordHash);
+    expect(mocks.trustBrowser.mock.invocationCallOrder[0]).toBeGreaterThan(mocks.createSession.mock.invocationCallOrder[0]!);
+
+    vi.clearAllMocks();
+    await loginAction({ ok: false }, form(victim.email, 'wrong-guess-123'));
+    mocks.createSession.mockResolvedValue(null);
+    await loginAction({ ok: false }, form(victim.email, CORRECT));
+    mocks.findUnique.mockResolvedValue({ ...victim, emailVerifiedAt: null });
+    await loginAction({ ok: false }, form(victim.email, CORRECT));
+    expect(mocks.trustBrowser).not.toHaveBeenCalled();
+  });
+
+  it('asks about the mark only for an account with a password, so an unknown address is answered as before', async () => {
+    mocks.findUnique.mockResolvedValue(null);
+    await loginAction({ ok: false }, form('nobody@example.com', 'wrong-guess-123'));
+    expect(mocks.trustedBrowserId).not.toHaveBeenCalled();
+  });
+
+  it('records which lock a failed attempt set: the account-wide one, or its source\'s own', async () => {
+    const until = new Date('2026-12-06T12:30:00.000Z');
+    mocks.reserveLoginAttempt.mockResolvedValueOnce(slot(5, null, until)).mockResolvedValueOnce(slot(10, until));
+    await loginAction({ ok: false }, form(victim.email, 'wrong-guess-123'));
+    await loginAction({ ok: false }, form(victim.email, 'wrong-guess-456'));
+    const locks = mocks.recordUserSecurityEvent.mock.calls.map(([e]) => e as { type: string; data?: unknown }).filter((e) => e.type === 'lockout_triggered');
+    expect(locks.map((e) => e.data)).toEqual([
+      { scope: 'source', attempts: 5, until: until.toISOString() },
+      { scope: 'account', attempts: 10, until: until.toISOString() },
+    ]);
   });
 });
 
@@ -307,7 +407,7 @@ describe('loginAction when password checks are busy', () => {
     mocks.reserveLoginAttempt.mockImplementation(async () => {
       if (attempts >= MAX_ATTEMPTS) return { allowed: false };
       attempts += 1;
-      return { allowed: true, attempts, lockedUntil: null, series: 'series-1' };
+      return slot(attempts);
     });
     mocks.giveBackLoginAttempt.mockImplementation(async () => void (attempts -= 1));
     mocks.busy.current = true;
@@ -332,7 +432,7 @@ describe('loginAction when password checks are busy', () => {
     const order: string[] = [];
     mocks.reserveLoginAttempt.mockImplementation(async () => {
       order.push(`reserve (turns taken: ${mocks.turns.length})`);
-      return { allowed: true, attempts: 1, lockedUntil: null, series: 'series-1' };
+      return slot(1);
     });
     await loginAction({ ok: false }, form(victim.email, 'wrong-guess-123'));
     expect(order).toEqual(['reserve (turns taken: 0)']);

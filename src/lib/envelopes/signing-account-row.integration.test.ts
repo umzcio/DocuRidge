@@ -65,7 +65,7 @@ vi.mock('../audit/envelope', async (importOriginal) => {
 
 import { prisma } from '../prisma';
 import { completeRecipientSigning } from './lifecycle';
-import { giveBackLoginAttempt, reserveLoginAttempt, type LoginAttemptReservation } from '../auth/lockout';
+import { giveBackAccountAttempt, reserveAccountAttempt, type AccountReservation } from '../auth/lockout';
 
 const run = randomUUID().slice(0, 8);
 const FIELDS = 200;
@@ -114,12 +114,12 @@ describe.skipIf(!TEST_DATABASE_URL)('a signed-in signing and the signer\'s accou
   });
 
   it('reserves a sign-in attempt for the signer at once while the signing appends its per-field events', async () => {
-    let reserved: LoginAttemptReservation | 'still waiting' | Error | null = null;
+    let reserved: AccountReservation | 'still waiting' | Error | null = null;
     let waitedMs = -1;
     probe.atFirstFieldAppend = async () => {
       const started = Date.now();
       reserved = await Promise.race([
-        reserveLoginAttempt(userId).catch((e: Error) => e),
+        reserveAccountAttempt(userId).catch((e: Error) => e),
         new Promise<'still waiting'>((r) => setTimeout(() => r('still waiting'), 3_000)),
       ]);
       waitedMs = Date.now() - started;
@@ -133,7 +133,7 @@ describe.skipIf(!TEST_DATABASE_URL)('a signed-in signing and the signer\'s accou
     expect(probe.atFirstFieldAppend).toBeNull(); // the probe ran, inside the transaction
     expect(reserved).toMatchObject({ allowed: true, attempts: 1 });
     expect(waitedMs).toBeLessThan(500);
-    await giveBackLoginAttempt(userId, reserved as unknown as Extract<LoginAttemptReservation, { allowed: true }>);
+    await giveBackAccountAttempt(userId, reserved as unknown as Extract<AccountReservation, { allowed: true }>);
 
     // The signing committed, and the marks were saved as the account's defaults after it.
     expect((await prisma.recipient.findUniqueOrThrow({ where: { id: recipientId } })).signingStatus).toBe('SIGNED');
