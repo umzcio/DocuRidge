@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
   resolvePdfWorkerEntry: vi.fn(),
   runPdfJob: vi.fn(),
   logError: vi.fn(),
+  storage: vi.fn(),
 }));
 
 vi.mock('@/lib/prisma', () => ({ prisma: { $queryRaw: mocks.queryRaw } }));
@@ -12,6 +13,7 @@ vi.mock('@/lib/pdf-worker/entry', () => ({ resolvePdfWorkerEntry: mocks.resolveP
 vi.mock('@/lib/logger', () => ({
   getLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: mocks.logError, debug: vi.fn() }),
 }));
+vi.mock('@/lib/storage-quota', () => ({ storageReadiness: mocks.storage }));
 vi.mock('@/lib/pdf-worker/runner', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/pdf-worker/runner')>()),
   runPdfJob: mocks.runPdfJob,
@@ -28,15 +30,25 @@ describe('GET /readyz', () => {
     mocks.queryRaw.mockReset().mockResolvedValue([{ '?column?': 1 }]);
     mocks.resolvePdfWorkerEntry.mockReset().mockReturnValue({ file: '/app/pdf-worker.cjs', execArgv: [], sandboxed: true });
     mocks.runPdfJob.mockReset().mockResolvedValue('pong');
+    mocks.storage.mockReset().mockResolvedValue({ status: 'ok', freeBytes: 1e12, reserveBytes: 2 ** 31, pendingSealBytes: 0 });
   });
 
   it('is ready when the database answers and the pdf worker runs a job', async () => {
     const res = await GET();
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ status: 'ready', database: 'ok', pdfWorker: 'ok' });
+    expect(await res.json()).toEqual({ status: 'ready', database: 'ok', pdfWorker: 'ok', storage: 'ok' });
     // A job in each bundle: the main one, and the flatten one, which starts PDFium.
     expect(mocks.runPdfJob).toHaveBeenCalledWith('ping', {}, expect.any(Object));
     expect(mocks.runPdfJob).toHaveBeenCalledWith('flattenPing', {}, expect.any(Object));
+  });
+
+  it('reports a data volume under its reserve, and stays ready: signing and sealing go on', async () => {
+    mocks.storage.mockResolvedValue({ status: 'low', freeBytes: 1, reserveBytes: 2 ** 31, pendingSealBytes: 0 });
+    const res = await GET();
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: 'ready', database: 'ok', pdfWorker: 'ok', storage: 'low' });
+    mocks.storage.mockRejectedValue(new Error('statfs failed'));
+    expect(await (await GET()).json()).toMatchObject({ status: 'ready', storage: 'unknown' });
   });
 
   it('reports failed when the flatten bundle cannot start PDFium', async () => {

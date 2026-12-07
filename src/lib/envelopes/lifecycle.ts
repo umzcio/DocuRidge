@@ -67,6 +67,7 @@ import {
 } from '../signing/signature-image';
 import { PdfWorkerError, pdfSealJobTimeoutMs, pdfWorkerQueueMs } from '../pdf-worker/runner';
 import { EnvelopeNotSealableError, assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
+import { StorageFullError, admitEnvelopeSend } from '../storage-quota';
 import {
   FOREIGN_FIELD_VALUES_MESSAGE,
   FieldCapError,
@@ -148,6 +149,20 @@ function assertSealImagesFit(
     assertSealImageBudget(sealImageSet(recipients, fields));
   } catch (err) {
     if (isSealImageBudgetError(err)) onOver();
+    throw err;
+  }
+}
+
+/**
+ * `admitEnvelopeSend` (storage-quota.ts), its refusal said as a send's: an
+ * organisation at its budget is not retryable as it is; a volume short of
+ * space is (503 to the API).
+ */
+async function admitSendStorage(orgId: string, envelopeId: string): Promise<() => void> {
+  try {
+    return await admitEnvelopeSend(orgId, envelopeId);
+  } catch (err) {
+    if (err instanceof StorageFullError) throw new EnvelopeNotSealableError(err.message, { retryable: err.reason === 'volume_low' });
     throw err;
   }
 }
@@ -286,6 +301,9 @@ export async function sendEnvelope(args: {
   const shownSender = await prisma.user.findUnique({ where: { id: env.createdById }, select: { name: true, email: true } });
   const shownOrg = await prisma.organisation.findUnique({ where: { id: env.orgId }, select: { name: true } });
 
+  // Its sealed file counts against the organisation's storage budget from
+  // the send, and must fit now: refused before anyone signs, never at the seal.
+  const releaseSendStorage = await admitSendStorage(env.orgId, env.id);
   await commitWithEnvelopeEvents(env.id, async (tx, record) => {
     // Two concurrent sends must not both dispatch invites.
     const { count } = await tx.envelope.updateMany({
@@ -318,7 +336,7 @@ export async function sendEnvelope(args: {
         org: clampAuditText(shownOrg?.name ?? null, AUDIT_ACTOR_TEXT_MAX_BYTES),
       },
     });
-  });
+  }).finally(releaseSendStorage);
 
   const sender = await prisma.user.findUnique({ where: { id: env.createdById } });
   const org = await prisma.organisation.findUnique({ where: { id: env.orgId } });

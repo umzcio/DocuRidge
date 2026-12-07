@@ -57,6 +57,12 @@ vi.mock('../audit/envelope', () => ({
   publishEnvelopeEvents: vi.fn(),
 }));
 vi.mock('../pdf/seal', () => ({ buildSealedEnvelope: vi.fn(), persistSealedEnvelope: vi.fn() }));
+// The storage budget's queries are not modelled by these stand-ins; it is
+// under test in storage-quota.integration.test.ts.
+vi.mock('../storage-quota', async (actual) => ({
+  ...(await actual<typeof import('../storage-quota')>()),
+  admitEnvelopeSend: async () => () => undefined,
+}));
 vi.mock('../mail', () => ({ sendMail: vi.fn() }));
 vi.mock('../env', () => ({ getEnv: () => ({ PUBLIC_URL: 'https://docs.example.edu', UPLOADS_DIR: mocks.uploadsDir }) }));
 

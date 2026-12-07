@@ -462,9 +462,11 @@ export async function main(argv: string[], io: BackfillIo = {}): Promise<number>
     return 2;
   }
 
-  // Sealed outputs have no envelope item and are not source documents.
+  // Sealed outputs have no envelope item and are not source documents. A row
+  // marked deleted names files that reclaiming removed (storage-reclaim.ts):
+  // nothing will be sent or sealed from it.
   const targets = await prisma.documentFile.findMany({
-    where: { envelopeItems: { some: {} } },
+    where: { deletedAt: null, envelopeItems: { some: {} } },
     select: { id: true },
     orderBy: { id: 'asc' },
   });

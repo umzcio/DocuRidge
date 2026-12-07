@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { parseSsoIssuerBindings } from './auth/sso-bindings';
 import { databaseUrlProblem } from './database-password';
 import { SECRET_SPECS } from './secret-check';
+import { orgQuotasProblem } from './storage-settings';
 import { describeProblem, effectiveSecret } from './secret-store';
 
 /**
@@ -227,6 +228,24 @@ const Schema = z.object({
   UPLOADS_DIR: z.string().default('/data/uploads'),
   SEALED_DIR: z.string().default('/data/sealed'),
   ATTACHMENTS_DIR: z.string().default('/data/attachments'),
+  /**
+   * What one organisation may hold on the data volume, in bytes: its files
+   * plus what the sealed files of its sent envelopes will take
+   * (src/lib/storage-quota.ts). 1 GiB by default; STORAGE_ORG_QUOTAS sets it
+   * apart for named organisations (`<slug or id>=<bytes>`, comma-separated;
+   * 0 stores nothing more). STORAGE_FREE_RESERVE_BYTES is kept free on the
+   * volume: uploads, attachments and sends leave it, and the room the seals
+   * to come will take; seals leave half of it, for the database.
+   */
+  STORAGE_ORG_QUOTA_BYTES: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(1024 * 1024 * 1024),
+  STORAGE_ORG_QUOTAS: z
+    .string()
+    .default('')
+    .superRefine((raw, ctx) => {
+      const problem = orgQuotasProblem(raw);
+      if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+    }),
+  STORAGE_FREE_RESERVE_BYTES: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(2 * 1024 * 1024 * 1024),
   KEYS_DIR: z.string().default('/data/keys'),
   MAX_UPLOAD_BYTES: z.coerce.number().int().positive().default(26214400),
   /**

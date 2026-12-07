@@ -63,6 +63,10 @@ COPY --from=build /app/vendor/pdfium/licenses ./licenses/pdfium/third_party
 # worker bundle, mode 0644.
 COPY --from=build /app/dist/canonical-backfill.cjs ./canonical-backfill.cjs
 RUN chmod 0644 /app/canonical-backfill.cjs
+# The operator's storage tool (esbuild bundle of scripts/storage-admin.ts):
+# usage, sweep, purge-org; see DEPLOYMENT.md §12. Root-owned, mode 0644.
+COPY --from=build /app/dist/storage-admin.cjs ./storage-admin.cjs
+RUN chmod 0644 /app/storage-admin.cjs
 # Secret check the entrypoint runs first (esbuild bundle of
 # scripts/boot-secrets.ts); operators run it with --check, see SECURITY.md
 # §3.9.2. Root-owned like the bundles above.

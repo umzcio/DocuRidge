@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { isPdfWorkerAvailable } from '@/lib/pdf-worker/runner';
 import { pdfWorkerSmokeTest } from '@/lib/pdf-worker/smoke';
+import { storageReadiness } from '@/lib/storage-quota';
 
 /**
  * Readiness: process up, DB reachable, and the PDF worker able to run a job
@@ -11,6 +12,11 @@ import { pdfWorkerSmokeTest } from '@/lib/pdf-worker/smoke';
  * `'ping'` job in a real child the first time (pdf-worker/smoke.ts): cached
  * for the life of the process once it passes, retried at most once a minute
  * while it fails. A worker busy with other jobs counts as up.
+ *
+ * `storage` says whether the data volume still has its free-space reserve
+ * and room for the seals to come (storage-quota.ts). `low` does not make the
+ * instance not ready: it still signs and seals; it refuses uploads,
+ * attachments and sends until space is freed. Watch for it.
  */
 export async function GET() {
   let pdfWorker: 'ok' | 'missing' | 'failed' = 'missing';
@@ -22,8 +28,12 @@ export async function GET() {
     dbError = err instanceof Error ? err.message : String(err);
   }
 
+  const storage = await storageReadiness()
+    .then((s) => s.status)
+    .catch(() => 'unknown' as const);
+
   if (dbError === null && pdfWorker === 'ok') {
-    return NextResponse.json({ status: 'ready', database: 'ok', pdfWorker }, { status: 200 });
+    return NextResponse.json({ status: 'ready', database: 'ok', pdfWorker, storage }, { status: 200 });
   }
   const errors: string[] = [];
   if (dbError !== null) errors.push(dbError);
@@ -34,6 +44,7 @@ export async function GET() {
       status: 'not_ready',
       database: dbError === null ? 'ok' : 'unreachable',
       pdfWorker,
+      storage,
       error: errors.join('; '),
     },
     { status: 503 },

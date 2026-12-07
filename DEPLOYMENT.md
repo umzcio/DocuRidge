@@ -1057,3 +1057,89 @@ anything on the host connects to `127.0.0.1:54317` (a backup job, a
 monitoring probe, an inventory that lists the port), move it to
 `docker compose exec` first, or add `docker-compose.db-port.yml` before that
 recreate.
+
+## 12. Storage: budgets, the free-space reserve and reclaiming (2026-12)
+
+Every organisation's files share the data volume, which by default also
+holds the database, the signing keys and the generated secrets, and
+registration is open. Before this release nothing bounded what was stored:
+a template's canonical copies are up to 128 MiB each however small the
+upload, each envelope made from it gets a sealed file of its own on
+completion, and a public form makes and sends one for every visitor. Nothing
+was ever removed either. Now (`src/lib/storage-quota.ts`,
+`src/lib/storage-reclaim.ts`):
+
+**An organisation's budget** (`STORAGE_ORG_QUOTA_BYTES`, 1 GiB by default).
+What it holds is what is on disk under its directories (uploads and canonical
+copies, sealed files, attachments) plus, from the moment an envelope is sent
+until its sealed file is written, what that file will take (its documents'
+recorded stream bytes and 1 MiB). An upload (the builder's Save and Send,
+adding a document, cloning), a recipient's attachment, and a send (from the
+dashboard, the API, bulk send or a public form) that would take it past the
+budget is refused before anything is written, with a message that says so.
+A seal is never refused for the budget: it was counted when its envelope was
+sent, so a signed envelope is never left unsealed for it. Give an
+organisation a budget of its own with `STORAGE_ORG_QUOTAS`
+(`<slug or id>=<bytes>`, comma-separated; `0` stores nothing more):
+
+```
+STORAGE_ORG_QUOTAS=finance=10737418240,abusive-org=0
+```
+
+Production use at the time of writing is a few MiB per organisation. An
+envelope at the envelope-wide seal cap (256 MiB of canonical copies, and its
+sealed file) takes about half the default budget before its uploads: an
+organisation that works with documents that large needs a budget of its own.
+
+**The volume's reserve** (`STORAGE_FREE_RESERVE_BYTES`, 2 GiB by default).
+Uploads, attachments and sends must leave the reserve free plus the room
+every envelope awaiting its seal will take, so those envelopes can always be
+sealed; seals must leave half the reserve, which is the database's. Under it,
+those requests are refused (retryable: the API answers a send 503) and
+`/readyz` reports `"storage": "low"` while staying ready, since signing and
+sealing go on. Watch for it, and size the reserve to your volume: the default
+is for a small disk, and a large one may want more.
+
+**Reclaiming.** Deleting drafts and templates now removes the documents only
+they held, at once, and the organisation's count drops with them. A document
+another row still names (the same bytes uploaded again, a template's
+document that sent envelopes use) is kept, and nothing a sent envelope that
+is not closed holds, no sealed file and no audit event is ever removed.
+The rest is the operator's, with `storage-admin.cjs` in the app container:
+
+```bash
+# What each organisation holds and has awaiting seals, against its budget; the volume's state.
+docker exec -w /app <app-container> node storage-admin.cjs usage
+# What a sweep would give back; then do it.
+docker exec -w /app <app-container> node storage-admin.cjs sweep
+docker exec -w /app <app-container> node storage-admin.cjs sweep --apply
+# With a retention rule: also what only envelopes voided, declined or expired 365 days ago hold.
+docker exec -w /app <app-container> node storage-admin.cjs sweep --closed-older-than-days 365 --apply
+# Remove every stored file of an abusive organisation (and switch its public forms off).
+docker exec -w /app <app-container> node storage-admin.cjs purge-org <slug> --apply
+```
+
+A sweep removes: documents only deleted drafts and templates hold (any left
+behind, and those deleted before this release), leaving a file used in the
+last hour; files no row names, once a day old (a save that failed after
+writing, a seal whose row never committed), and staged `.partial` files once
+an hour old. There is no retention rule by default: the documents and
+attachments of voided, declined and expired envelopes are kept until a sweep
+is run with `--closed-older-than-days`. They can never be signed or sealed,
+but they are records; choose the period your organisation keeps such records
+for. Their rows and audit events stay, so the envelope's history is intact;
+its documents can no longer be opened. `purge-org` leaves the organisation's
+rows, members and audit events, marks its document rows deleted and removes
+its files: its envelopes can no longer be signed, sealed or read. Set its
+budget to 0 first, or it can store again.
+
+**Upgrading.** No migration and nothing to do: existing organisations get the
+default budget, and every one in production is far under it. The first sweep
+after the upgrade finds the documents of drafts and templates deleted before
+it. The deploy's `canonical-backfill.cjs` run skips document rows marked
+deleted, whose files reclaiming may have removed.
+
+What this does not do: count an organisation's database rows (bounded per
+organisation by the caps on envelopes, fields and audit events), or tell many
+organisations made by one person apart. The reserve keeps those from filling
+the volume, and `usage` shows who holds what.
