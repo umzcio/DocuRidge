@@ -161,8 +161,11 @@ export default async function EnvelopeDetailPage({
 
   // The envelope's share links (forwards of the sealed PDF), so that one sent
   // to the wrong person can be turned off. Only a COMPLETED envelope is
-  // forwarded; FORWARDS_MAX bounds how many it has.
-  const shares = env.status === 'COMPLETED'
+  // forwarded; FORWARDS_MAX bounds how many it has. A link, and the outside
+  // addresses it went to, is shown only to whoever may revoke it: an ADMIN,
+  // the envelope's sender, or the SENDER who forwarded it. A VIEWER, who can
+  // neither forward nor revoke, is not even asked about.
+  const shares = env.status === 'COMPLETED' && can(ctx, 'envelope:send', { orgId: env.orgId })
     ? await prisma.envelopeShare.findMany({
         where: { envelopeId: env.id },
         orderBy: { createdAt: 'desc' },
@@ -174,11 +177,12 @@ export default async function EnvelopeDetailPage({
         },
       })
     : [];
-  const shareRows = shares.map((s) => ({
-    ...s,
-    state: s.revokedAt ? 'revoked' as const : s.expiresAt.getTime() <= Date.now() ? 'expired' as const : 'active' as const,
-    mayRevoke: mayRevokeShare(ctx, s, env),
-  }));
+  const shareRows = shares
+    .filter((s) => mayRevokeShare(ctx, s, env))
+    .map((s) => ({
+      ...s,
+      state: s.revokedAt ? 'revoked' as const : s.expiresAt.getTime() <= Date.now() ? 'expired' as const : 'active' as const,
+    }));
   // The outcome of the last "Resend signing links", from the audit trail: it
   // is here after a reload even when the request that ran it timed out.
   const resent = env.status === 'SENT' || env.status === 'IN_PROGRESS' ? await loadLastResend(env.id) : null;
@@ -486,7 +490,7 @@ export default async function EnvelopeDetailPage({
                         ? <>Last used {fmtDate(s.lastViewedAt)} · {s.viewCount} use{s.viewCount === 1 ? '' : 's'}</>
                         : 'Not opened yet'}
                     </p>
-                    {s.state === 'active' && s.mayRevoke && (
+                    {s.state === 'active' && (
                       <div className="mt-1">
                         <RevokeShareButton envelopeId={env.id} shareId={s.id} />
                       </div>
