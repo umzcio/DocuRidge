@@ -15,9 +15,11 @@ import {
   clearFailedAttempts,
   LoginAttemptBusyError,
   type LoginAttemptReservation,
+  type SignInSource,
 } from '@/lib/auth/lockout';
+import { trustBrowser, trustedBrowserId } from '@/lib/auth/trusted-browser';
 import { recordUserSecurityEvent } from '@/lib/audit/user-security';
-import { checkRateLimit } from '@/lib/ratelimit';
+import { checkRateLimit, rateLimitHasRoom } from '@/lib/ratelimit';
 import { childLogger } from '@/lib/logger';
 import { emailSchema } from '@/lib/auth/passwords';
 import { clientLimitKey, getClientIp } from '@/lib/util';
@@ -57,12 +59,7 @@ export async function loginAction(
   }
 
   const { email, password } = parsed.data;
-
-  const accountRl = await checkRateLimit(`email:${email}`, 'login_account');
-  if (!accountRl.allowed) {
-    log.warn({ email, ipAddress, count: accountRl.count }, 'login rate-limited for account');
-    return { ok: false, error: 'Too many attempts. Try again in a minute.' };
-  }
+  const client = clientLimitKey(ipAddress);
 
   // One message for unknown, deleted, password-less, locked and wrong-password
   // alike, each after one Argon2 verify: no oracle for whether the email exists.
@@ -73,6 +70,27 @@ export async function loginAction(
     include: { memberships: true },
   });
 
+  // A browser the owner has signed in from (trusted-browser.ts) is counted on
+  // a lock of its own, not on the per-account limit or the account-wide lock,
+  // which strangers who know the address can spend; anyone else on both.
+  // Only the first half of the per-account limit's worth of one client's
+  // requests in a minute (`login_account_client`) count on it; the rest are
+  // refused once it is spent but do not spend it, so no one client can.
+  // Until 2026-12 every request counted, and one client's ten a minute (its
+  // own limit) spent the account's ten for everyone.
+  const browserId = user && !user.deletedAt && user.passwordHash ? await trustedBrowserId(user.id, user.passwordHash) : null;
+  const source: SignInSource = browserId ? { kind: 'browser', id: browserId } : { kind: 'client', key: client };
+  if (!browserId) {
+    const share = await checkRateLimit(`email:${email}|${client}`, 'login_account_client');
+    const allowed = share.allowed
+      ? (await checkRateLimit(`email:${email}`, 'login_account')).allowed
+      : await rateLimitHasRoom(`email:${email}`, 'login_account');
+    if (!allowed) {
+      log.warn({ email, ipAddress }, 'login rate-limited for account');
+      return { ok: false, error: 'Too many attempts. Try again in a minute.' };
+    }
+  }
+
   // The lockout attempt first, then the verify's turn, and the turn holds
   // nothing but the verify (argon.ts): the reservation writes the account
   // row, and a sign-in waiting on that row must not keep an Argon2 slot from
@@ -80,12 +98,12 @@ export async function loginAction(
   // turn is refused because the server is busy, says nothing about the
   // password and costs the account nothing: the first writes nothing, the
   // second is given back. Unknown and known accounts get the same busy answer.
-  const caller = { entry: 'login' as const, client: clientLimitKey(ipAddress) };
+  const caller = { entry: 'login' as const, client };
   type Checked = { ok: true } | { ok: false; locked?: true; reservation?: Extract<LoginAttemptReservation, { allowed: true }> };
   let checked: Checked;
   let reservation: LoginAttemptReservation | null = null;
   try {
-    if (user && !user.deletedAt && user.passwordHash) reservation = await reserveLoginAttempt(user.id);
+    if (user && !user.deletedAt && user.passwordHash) reservation = await reserveLoginAttempt(user.id, source);
     if (!user || user.deletedAt || !user.passwordHash || !reservation?.allowed) {
       await verifyDummyPassword(password, caller);
       checked = reservation ? { ok: false, locked: true } : { ok: false };
@@ -131,20 +149,26 @@ export async function loginAction(
       userAgent,
       data: { reason: 'bad_password' },
     });
+    // The account-wide lock, or this source's own, if this attempt took its last check.
     const reservation = checked.reservation;
-    if (reservation?.lockedUntil) {
+    const lock = reservation?.account?.lockedUntil
+      ? { scope: 'account', attempts: reservation.account.attempts, until: reservation.account.lockedUntil }
+      : reservation?.source.lockedUntil
+        ? { scope: 'source', attempts: reservation.source.attempts, until: reservation.source.lockedUntil }
+        : null;
+    if (lock) {
       await recordUserSecurityEvent({
         userId: user.id,
         type: 'lockout_triggered',
         ipAddress,
         userAgent,
-        data: { attempts: reservation.attempts, until: reservation.lockedUntil.toISOString() },
+        data: { scope: lock.scope, attempts: lock.attempts, until: lock.until.toISOString() },
       });
     }
     return { ok: false, error: GENERIC_FAIL };
   }
 
-  await clearFailedAttempts(user.id);
+  await clearFailedAttempts(user.id, source);
 
   // Password OK — now we can safely return the verification-required message
   // because the caller has proved they own the account.
@@ -177,6 +201,7 @@ export async function loginAction(
     log.info({ userId: user.id }, 'login refused — the password changed while it was checked');
     return { ok: false, error: GENERIC_FAIL };
   }
+  await trustBrowser(user.id, user.passwordHash);
   await prisma.user.update({
     where: { id: user.id },
     data: { lastSignedInAt: new Date() },

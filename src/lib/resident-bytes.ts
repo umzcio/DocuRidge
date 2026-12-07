@@ -41,7 +41,12 @@
  *     RESIDENT_BYTES_USE_HALF_LIFE_MS), then to the one that asked first;
  *     one within its organisation's share before any past it. A
  *     reservation that does not fit yet does not hold back a smaller one
- *     that does, unless that one is past its share.
+ *     that does, unless that one is past its share, or the larger one
+ *     (within its share) has already been passed once by a smaller one
+ *     that asked after it: room that comes free is then kept for it, so a
+ *     Save of two or three documents is granted once two or three copies
+ *     have been given back after that, whatever other organisations keep
+ *     asking for.
  * What that does not do: take back what is held. An organisation that was
  * alone, or several each within their share, can hold everything outside
  * the seal reserve for as long as their requests run; whoever waits then

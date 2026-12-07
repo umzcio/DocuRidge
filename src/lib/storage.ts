@@ -858,7 +858,9 @@ export type UploadValidationCode =
   /** The canonical copy stored is not the one the sender reviewed (by its sha256). */
   | 'changed_since_review'
   /** The organisation is at its storage budget, or the volume under its reserve (storage-quota.ts). */
-  | 'storage_full';
+  | 'storage_full'
+  /** The document's name is longer than MAX_DOCUMENT_TITLE_LENGTH (envelopes/document-title.ts). */
+  | 'title_too_long';
 
 /** The stored canonical copy is not the one the sender reviewed (`changed_since_review`). */
 export const CHANGED_SINCE_REVIEW_MESSAGE = 'This document changed since you reviewed it. Add it again.';

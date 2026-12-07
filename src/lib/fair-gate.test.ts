@@ -430,3 +430,114 @@ describe('fairGate', () => {
     expect(gate.inFlight()).toEqual({ held: 0, waiting: 0 });
   });
 });
+
+describe('fairGate: room is kept for a request that smaller ones keep passing', () => {
+  // The resident-bytes shape: six units, one kept for seals, a share of three.
+  const SIX = { capacity: () => 6, reserved: () => ({ seal: 1 }), sharePerCaller: () => 3 } as const;
+
+  /** Units the cyclers have given back. */
+  let releases = 0;
+  /** `key` holds one unit for `holdMs`, gives it back and asks again at once, until `stop()`; returns its grant count. */
+  function cycle(key: string, holdMs: number, startAfterMs = 0) {
+    let running = true;
+    const count = { grants: 0, stop: () => (running = false) };
+    void (async () => {
+      await new Promise((r) => setTimeout(r, startAfterMs));
+      while (running) {
+        const held = await gate.acquire({ key, cls: 'other', units: 1, queueMs: 60_000 }).catch(() => null);
+        if (!held) continue;
+        count.grants++;
+        await new Promise((r) => setTimeout(r, holdMs));
+        releases++;
+        held.release();
+      }
+    })();
+    return count;
+  }
+
+  it('SECURITY: callers keeping one-unit requests cycling do not keep out a two- or three-unit request within its share (was: refused after its wait, every time)', async () => {
+    make(SIX);
+    // Five callers of three parties, one unit each, staggered: one comes free every 200 ms, and its caller asks again.
+    const cyclers = [0, 1, 2, 3, 4].map((i) => cycle(`atk${i % 3}`, 1000, i * 200));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(gate.inFlight()).toEqual({ held: 5, waiting: 0 });
+    for (const units of [2, 3, 2, 3]) {
+      const asked = releases;
+      let after: number | 'busy' | undefined;
+      const want = gate.acquire({ key: 'victim', cls: 'other', units, queueMs: 2000 });
+      void want.then(() => (after = releases - asked), () => (after = 'busy'));
+      await vi.advanceTimersByTimeAsync(2000);
+      // Passed once by the next one-unit request; after that, the room that comes free is kept for it:
+      // one release to pass it, then one per unit it is short.
+      expect(after, `${units} units`).toBeLessThanOrEqual(units + 1);
+      (await want).release();
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    // Room is no longer kept: the one-unit callers fill the five units again, and kept being served throughout.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(gate.inFlight()).toEqual({ held: 5, waiting: 0 });
+    const before = cyclers.map((c) => c.grants);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(cyclers.every((c, i) => c.grants > before[i]!)).toBe(true);
+    for (const c of cyclers) c.stop();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(gate.inFlight()).toEqual({ held: 0, waiting: 0 });
+  });
+
+  it('the control: one smaller request is still let in ahead of a larger one that does not fit, and a seal out of its own reserve always is', async () => {
+    make(SIX);
+    const held = await Promise.all([1, 2, 3, 4].map((i) => ask(`h${i}`)));
+    const large = ask('large', { units: 2, queueMs: 60_000 });
+    // The first smaller one fits and is granted: the larger one is passed once.
+    const small = await ask('small');
+    // From now on room is kept for the larger one, but not the seals' reserve, which it can never have.
+    const seal = await ask('sealer', { cls: 'seal' });
+    const next = ask('next', { queueMs: 60_000 });
+    held[0]!.release();
+    await flush();
+    expect(granted).not.toContain('next');
+    held[1]!.release();
+    await flush();
+    expect(granted.slice(-1)).toEqual(['large']);
+    (await large).release();
+    (await next).release();
+    for (const h of [...held.slice(2), small, seal]) h.release();
+  });
+
+  it('keeps no room for a request larger than a share (asked by a caller that holds nothing), so it cannot hold the rest idle', async () => {
+    make(SIX);
+    const cyclers = [0, 1, 2, 3, 4].map((i) => cycle(`c${i}`, 1000, i * 200));
+    await vi.advanceTimersByTimeAsync(5000);
+    const outcome = gate.acquire({ key: 'big', cls: 'other', units: 5, queueMs: 3000 }).then(
+      () => 'granted',
+      (err: unknown) => err,
+    );
+    const before = cyclers.reduce((n, c) => n + c.grants, 0);
+    await vi.advanceTimersByTimeAsync(3000);
+    // The others were served all the while, and the five units were never left free for it.
+    expect(cyclers.reduce((n, c) => n + c.grants, 0) - before).toBeGreaterThanOrEqual(14);
+    expect(await outcome).toBeInstanceOf(Busy);
+    for (const c of cyclers) c.stop();
+    await vi.advanceTimersByTimeAsync(5000);
+  });
+
+  it('keeps room only while the request waits: once it is refused or withdrawn, what was kept goes to the others', async () => {
+    make(SIX);
+    const held = await Promise.all([1, 2, 3, 4, 5].map((i) => ask(`h${i}`)));
+    const controller = new AbortController();
+    const large = gate.acquire({ key: 'large', cls: 'other', units: 3, queueMs: 60_000, signal: controller.signal });
+    large.catch(() => undefined);
+    held[0]!.release();
+    const small = await ask('small');
+    // Passed once: room is kept for it now, and the next unit given back stays free.
+    const later = ask('later', { queueMs: 60_000 });
+    held[1]!.release();
+    await flush();
+    expect(gate.inFlight()).toEqual({ held: 4, waiting: 2 });
+    controller.abort();
+    await expect(large).rejects.toBeInstanceOf(Busy);
+    (await later).release();
+    for (const h of [...held.slice(2), small]) h.release();
+    expect(gate.inFlight()).toEqual({ held: 0, waiting: 0 });
+  });
+});

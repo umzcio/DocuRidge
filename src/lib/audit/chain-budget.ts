@@ -421,6 +421,13 @@ export type EventPolicy =
       perDay?: { max: number; message: string };
       /** How many of the type one envelope takes in all. */
       total?: { max: number; message: string };
+      /**
+       * A change of the type that `perDay` and `total` do not refuse, though
+       * it counts toward them: one that undoes a change they admitted (a
+       * withdrawal), so that it is never refused and their bound at most
+       * doubles. The caller must make it possible only after such a change.
+       */
+      undoes?: (args: RecordEnvelopeEventArgs) => boolean;
       /** Not held to the append ceiling once the envelope is sealed: nothing depends on the chain's length any more. */
       sealedExempt?: true;
       bound: string;
@@ -451,6 +458,10 @@ export const THIN_STEP = 6;
 export const SEAL_FAILED_MAX = 200;
 /** Forwards of one envelope in any 24 hours. */
 export const FORWARDS_PER_DAY = 20;
+/** Changes to one template's public form in any 24 hours (publishing, rotating and withdrawing it all count). */
+export const PUBLIC_FORM_CHANGES_PER_DAY = 20;
+/** Changes to one template's public form in all. */
+export const PUBLIC_FORM_CHANGES_MAX = 500;
 /**
  * Forwards of one envelope in all. Each makes a share link whose uses the
  * chain records for the link's life (up to a year), sealed or not, so the
@@ -537,8 +548,26 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
   'envelope.voided_by_sender': { kind: 'always', reserve: true, bound: once('envelope') },
   'envelope.expired': { kind: 'always', reserve: true, bound: once('envelope') },
   'template.public_form_changed': {
+    // A template is never sealed, so nothing else would ever bound its
+    // chain, and the envelope page once read a template's chain whole.
+    kind: 'change',
+    perDay: {
+      max: PUBLIC_FORM_CHANGES_PER_DAY,
+      message: `This template's public form has been changed ${PUBLIC_FORM_CHANGES_PER_DAY} times in the last 24 hours. Try again tomorrow.`,
+    },
+    total: {
+      max: PUBLIC_FORM_CHANGES_MAX,
+      message: `This template's public form has been changed ${PUBLIC_FORM_CHANGES_MAX} times, as often as one template's can be. Make a new template from a document to publish another form.`,
+    },
+    // Withdrawing a live form is never refused: the action records one only while the form is live.
+    undoes: (args) => args.data?.enabled === false,
+    bound: `publishing, rotating or withdrawing a template's public form, recorded in the transaction that makes the change: ${PUBLIC_FORM_CHANGES_PER_DAY} in any 24 hours and ${PUBLIC_FORM_CHANGES_MAX} in all, counted under the chain lock, withdrawals of a live form past both (one per publication at most), and the append ceiling`,
+  },
+  // Never refused: turning a leaked link off must not depend on the chain's
+  // room. Shares exist only on COMPLETED envelopes, whose signers are done.
+  'envelope.share_revoked': {
     kind: 'always',
-    bound: 'an ADMIN publishing, rotating or withdrawing a template\'s public form: always evidence, and a template is never sealed',
+    bound: `once per share link: written in the transaction that sets its revokedAt, only while it has none; ${FORWARDS_MAX} links per envelope at most (share/revoke.ts)`,
   },
 
   // What a signer does to finish. Never refused, never thinned.
@@ -747,12 +776,13 @@ async function admitChange(
   now: Date,
 ): Promise<boolean> {
   const { envelopeId, type } = args;
+  const limited = !policy.undoes?.(args);
   // The number for all time first: once it is spent, "try again tomorrow" would not be true.
-  if (policy.total) {
+  if (policy.total && limited) {
     const all = await tx.auditEvent.count({ where: { envelopeId, type } });
     if (all >= policy.total.max) throw new EnvelopeEventBudgetError(envelopeId, type, policy.total.message);
   }
-  if (policy.perDay) {
+  if (policy.perDay && limited) {
     const today = await tx.auditEvent.count({ where: { envelopeId, type, createdAt: { gt: new Date(now.getTime() - DAY) } } });
     if (today >= policy.perDay.max) throw new EnvelopeEventBudgetError(envelopeId, type, policy.perDay.message);
   }

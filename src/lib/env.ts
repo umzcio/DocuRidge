@@ -78,6 +78,12 @@ const Schema = z.object({
    * keep receiving events. Read by `src/lib/webhooks/limits.ts`.
    */
   WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG: z.coerce.number().int().positive().default(10),
+  /**
+   * Live folders one org may hold. Lowering it deletes nothing: an org
+   * holding more keeps them and cannot create another until it is under the
+   * limit. Read by `src/lib/folders/limits.ts`.
+   */
+  FOLDER_MAX_PER_ORG: z.coerce.number().int().positive().default(500),
 
   /**
    * Operator-set SSO bindings: comma-separated `<org-slug>=<issuer-url>`
@@ -124,6 +130,13 @@ const Schema = z.object({
    */
   RATELIMIT_CLEANUP_INTERVAL_MINUTES: z.coerce.number().int().positive().default(15),
 
+  /**
+   * Password sign-in lockout (`src/lib/auth/lockout.ts`): LOCKOUT_MAX_ATTEMPTS
+   * checks per account and source (client address block, or a browser the
+   * owner has signed in from) in any two consecutive LOCKOUT_WINDOW_MINUTES
+   * buckets; the sources that are not the owner's browsers share an
+   * account-wide lock (`accountLockout`) no one source can reach alone.
+   */
   LOCKOUT_MAX_ATTEMPTS: z.coerce.number().int().positive().default(5),
   LOCKOUT_WINDOW_MINUTES: z.coerce.number().int().positive().default(15),
   LOCKOUT_DURATION_MINUTES: z.coerce.number().int().positive().default(15),
@@ -180,6 +193,10 @@ const Schema = z.object({
   /**
    * Login attempts per minute against one email address, whatever the source
    * address. The per-IP limit alone does not bound guesses from many IPs.
+   * At most half of it counts one client's requests (`login_account_client`;
+   * the rest are refused once it is spent, but do not spend it), so no one
+   * client can spend it all; a browser the owner has signed in from is not
+   * counted on it.
    */
   RL_LOGIN_ACCOUNT_PER_MIN: z.coerce.number().int().positive().default(10),
   RL_REGISTER_PER_MIN: z.coerce.number().int().positive().default(5),
@@ -320,6 +337,18 @@ const Schema = z.object({
    * `src/lib/signing/signature-image.ts`.
    */
   SEAL_MAX_IMAGE_BYTES: z.coerce.number().int().positive().default(33554432),
+  /**
+   * Stored (base64) STAMP image bytes one organisation may write in all,
+   * every copy counted (builder Save, clone, save as template, template use
+   * from the dashboard, API, public form and bulk send). Default 1 GiB.
+   * Read by `src/lib/envelopes/stamp-budget.ts`.
+   */
+  ORG_STAMP_IMAGE_MAX_BYTES: z.coerce.number().int().positive().default(1073741824),
+  /**
+   * Templates one organisation may hold, deleted ones included (their rows
+   * are kept). Read by `src/lib/templates/service.ts`.
+   */
+  ORG_MAX_TEMPLATES: z.coerce.number().int().positive().default(500),
   ENVELOPE_MAX_FIELDS: z.coerce.number().int().positive().default(2000),
   /**
    * The seal ceiling on an envelope's audit chain, in events and in measured

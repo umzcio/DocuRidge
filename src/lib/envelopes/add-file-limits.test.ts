@@ -140,3 +140,27 @@ describe('addEnvelopeFile envelope-wide caps', () => {
     expect(mocks.createItem).not.toHaveBeenCalled();
   });
 });
+
+describe('addEnvelopeFile document name', () => {
+  const named = (filename: string) => addEnvelopeFile({
+    ctx, envelopeId: 'env1', buffer: Buffer.from('%PDF-new'), declaredMime: 'application/pdf', filename,
+  });
+
+  it('refuses a name over 255 characters before storing anything, for every caller (builder, clone)', async () => {
+    for (const filename of [`${'a'.repeat(252)}.pdf`, 'a'.repeat(10_000_000)]) {
+      const err = await named(filename).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(UploadValidationError);
+      expect((err as UploadValidationError).code).toBe('title_too_long');
+      expect((err as Error).message).toBe('A document name can be at most 255 characters. Rename the file and add it again.');
+    }
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(mocks.createFile).not.toHaveBeenCalled();
+    expect(mocks.createItem).not.toHaveBeenCalled();
+  });
+
+  it('stores a name of 255 characters as it is', async () => {
+    const filename = `${'é'.repeat(251)}.pdf`;
+    await named(filename);
+    expect(mocks.createItem).toHaveBeenCalledWith({ data: expect.objectContaining({ title: filename }) });
+  });
+});

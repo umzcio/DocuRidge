@@ -44,8 +44,9 @@ import {
   type PdfSealCost,
 } from './seal-limits';
 import { readFlattenedCopy } from '../flatten/writer';
-import { drawnWidth, fitText, splitLines, winAnsiSafe } from './winansi';
+import { drawnLines, drawnWidth, fitText, winAnsiSafe } from './winansi';
 import { resolveEnvelopeFieldStates } from '../fields/visibility';
+import { isStoredDate } from '../fields/defaults';
 
 /** A field to stamp, as the parent read it, with Prisma `Decimal` coordinates turned into numbers. */
 export interface SealRenderField {
@@ -66,6 +67,12 @@ export interface SealRenderField {
   required?: boolean;
   /** The sender's default: read only where a recipient who signed under the earlier field rule names it (fields/visibility.ts). */
   defaultValue?: string | null;
+  /**
+   * Set by the parent for a field no signer signed for or was shown
+   * (fields/sender-content.ts `undrawnFieldIds`): it draws nothing, though
+   * the conditions and formulas that name it still read it.
+   */
+  undrawn?: boolean;
 }
 
 export interface SealRenderRecipient {
@@ -545,7 +552,9 @@ export async function runSealJob(
  * before those rules keep the rule they were shown their fields under.
  * Before this runs, the parent held the same working-out, over the same
  * rows, to the fields each signing recorded it showed (audit/seal-binding.ts,
- * `shown`), and refused the seal where it differs.
+ * `shown`), and refused the seal where it differs. Less any field the
+ * parent marked `undrawn` (one of a recipient who did not sign, or the
+ * sender's content a signer was not shown: fields/sender-content.ts).
  */
 function shownFields(input: SealRenderInput): Set<SealRenderField> {
   const all = input.items.flatMap((item) => item.fields);
@@ -564,7 +573,7 @@ function shownFields(input: SealRenderInput): Set<SealRenderField> {
     })),
     routingMode: input.routingMode ?? 'SEQUENTIAL',
   });
-  return new Set(all.filter((_, i) => states.isVisible(ids[i]!)));
+  return new Set(all.filter((field, i) => field.undrawn !== true && states.isVisible(ids[i]!)));
 }
 
 /**
@@ -664,8 +673,12 @@ async function stampField(args: {
       return;
     }
     case 'DATE': {
+      // A date as the signing page shows it and the server stores it
+      // (YYYY-MM-DD). Any other text in a DATE (a sender's default from
+      // before defaults were checked, or a hand-made row) is not one the
+      // page showed as the field's value, and draws nothing.
       if (field.value) {
-        drawCenteredText(page, field.value, box, font);
+        if (isStoredDate(field.value)) drawCenteredText(page, field.value, box, font);
         return;
       }
       // The signing commit stores the date in every DATE it dates: a
@@ -727,10 +740,11 @@ async function stampField(args: {
       drawCenteredText(page, field.value ?? '', box, font);
       return;
     case 'NOTE': {
-      // Sender-authored static annotation; pull text from meta.
-      const meta = field.meta as { noteText?: string } | null | undefined;
-      const note = meta?.noteText ?? '';
-      drawWrappedLines(page, note, box, font);
+      // Sender-authored static annotation; pull text from meta. Drawn as the
+      // signing page shows it: every line, whole (`drawWholeLines`).
+      const meta = field.meta as { noteText?: unknown } | null | undefined;
+      const note = typeof meta?.noteText === 'string' ? meta.noteText : '';
+      drawWholeLines(page, drawnLines(note, font), box, font);
       return;
     }
     case 'DECLINE':
@@ -803,10 +817,14 @@ async function stampField(args: {
       drawWrappedLines(page, field.value ?? '', box, font);
       return;
     }
-    default: {
-      drawCenteredText(page, field.value ?? '', box, font);
+    case 'ATTACHMENT':
+      // A file, listed on the audit page: the signing page shows its upload,
+      // never a value as text, so whatever a row holds as one draws nothing.
       return;
-    }
+    default:
+      // A type this seal does not know draws nothing: only a value the
+      // signing page shows as text is drawn as text.
+      return;
   }
 }
 
@@ -860,7 +878,7 @@ function drawWrappedLines(
   font: PDFFont,
 ) {
   if (!text) return;
-  const rawLines = splitLines(text).map((l) => winAnsiSafe(l, font).trim()).filter(Boolean);
+  const rawLines = drawnLines(text, font);
   if (rawLines.length === 0) return;
   const lineHeightFactor = 1.25;
   let size = Math.min(box.height / (rawLines.length * lineHeightFactor), 12);
@@ -883,6 +901,34 @@ function drawWrappedLines(
       font,
       color: rgb(0, 0, 0),
     });
+  }
+}
+
+/**
+ * `lines` top-down inside the box, each one whole: the type is made as
+ * small as it takes for the widest line to fit the box's width and every
+ * line its height, never cut. For a NOTE, whose signing page shows every
+ * line of it in full (app/sign/[token]/ceremony.tsx): the sealed file holds
+ * exactly that text, however small a long note in a small box comes out.
+ */
+function drawWholeLines(
+  page: PDFPage,
+  lines: readonly string[],
+  box: { x: number; y: number; width: number; height: number },
+  font: PDFFont,
+) {
+  if (lines.length === 0) return;
+  const lineHeightFactor = 1.25;
+  const inset = Math.min(4, box.width / 4);
+  const room = box.width - 2 * inset;
+  let widest = 0;
+  for (const line of lines) widest = Math.max(widest, drawnWidth(line, font, 1));
+  const size = Math.min(12, box.height / (lines.length * lineHeightFactor), widest > 0 ? room / widest : 12);
+  if (!(size > 0)) return;
+  const lineH = size * lineHeightFactor;
+  const startY = box.y + (box.height + lines.length * lineH) / 2 - size;
+  for (let i = 0; i < lines.length; i++) {
+    page.drawText(lines[i]!, { x: box.x + inset, y: startY - i * lineH, size, font, color: rgb(0, 0, 0) });
   }
 }
 

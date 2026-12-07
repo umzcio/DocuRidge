@@ -48,7 +48,9 @@
  *     BODY_USE_HALF_LIFE_MS), then to the one that asked first. An address
  *     that keeps the pool full ranks behind one that holds nothing, so a
  *     newcomer waits for ONE holding to end, never for the holders' next
- *     requests;
+ *     requests (or, where room is being kept for an earlier, larger request
+ *     that smaller ones had passed, fair-gate.ts `KEEP_ROOM_AFTER`, for the
+ *     few holdings that one is short as well);
  *   - every holding ends within `holdMs`, which the app enforces whatever
  *     the proxy does: the longest builder request's own overall limit
  *     (envelopes/document-work.ts: a Save/Send, 100 s by default) plus

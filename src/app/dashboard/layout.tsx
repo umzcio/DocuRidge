@@ -1,6 +1,7 @@
 import { redirect } from 'next/navigation';
 import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
+import { sidebarFolders } from '@/lib/folders/service';
 import { Sidebar } from '@/components/dashboard/sidebar';
 import { TopBar } from '@/components/dashboard/topbar';
 
@@ -67,17 +68,10 @@ export default async function DashboardLayout({
       take: 6,
       include: { envelope: { select: { id: true, title: true } } },
     }).catch(() => []),
-    // Sidebar folders: org-scoped, top-level only (parentId null) for v1.
-    // Each carries its envelope count for the badge.
-    prisma.folder.findMany({
-      where: { orgId: session.orgId, deletedAt: null, type: 'DOCUMENT', parentId: null },
-      orderBy: { name: 'asc' },
-      select: {
-        id: true,
-        name: true,
-        _count: { select: { envelopes: { where: { deletedAt: null } } } },
-      },
-    }).catch(() => []),
+    // Sidebar folders: org-scoped, top-level only (parentId null) for v1,
+    // each with its envelope count for the badge. A fixed number of them,
+    // however many the org has: this runs on every dashboard request.
+    sidebarFolders(session.orgId).catch(() => ({ folders: [], more: false })),
   ]);
 
   // Resolve actor names for the notifications dropdown so we don't show
@@ -104,7 +98,8 @@ export default async function DashboardLayout({
     <div className="flex min-h-screen bg-background">
       <Sidebar
         counts={counts}
-        folders={folders.map((f) => ({ id: f.id, name: f.name, count: f._count.envelopes }))}
+        folders={folders.folders}
+        moreFolders={folders.more}
         user={{ name: session.user.name, email: session.user.email, role: session.role, avatarSrc }}
       />
       <div className="flex flex-1 min-w-0 flex-col">

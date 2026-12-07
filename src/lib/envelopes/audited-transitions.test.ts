@@ -76,16 +76,21 @@ vi.mock('../prisma', () => {
   // Equality plus the few Prisma filter operators lifecycle.ts uses.
   const matchesValue = (actual: unknown, cond: unknown): boolean => {
     if (cond && typeof cond === 'object' && !(cond instanceof Date)) {
-      const op = cond as { in?: unknown[]; notIn?: unknown[]; lte?: Date; gt?: number };
+      const op = cond as { in?: unknown[]; notIn?: unknown[]; lte?: Date; lt?: Date; gt?: number };
       if (op.in) return op.in.includes(actual);
       if (op.notIn) return !op.notIn.includes(actual);
       if (op.lte) return actual instanceof Date && actual.getTime() <= op.lte.getTime();
+      if (op.lt) return actual instanceof Date && actual.getTime() < op.lt.getTime();
       if (op.gt !== undefined) return (typeof actual === 'number' || actual instanceof Date) && Number(actual) > Number(op.gt);
     }
+    // A column a row was built without is NULL to the database.
+    if (cond === null) return actual === null || actual === undefined;
     return actual === cond;
   };
-  const matches = (row: Record<string, unknown>, where: Record<string, unknown>) =>
-    Object.entries(where).every(([k, v]) => matchesValue(row[k], v));
+  // Columns, and `OR` (a reminder's claim of its throttle).
+  const matches = (row: Record<string, unknown>, where: Record<string, unknown>): boolean =>
+    Object.entries(where).every(([k, v]) =>
+      k === 'OR' ? (v as Array<Record<string, unknown>>).some((w) => matches(row, w)) : matchesValue(row[k], v));
   // An audit event filter: columns, `data: { path: [key], equals }` (a
   // JSON-path filter on the event data) and `OR`.
   const matchesEvent = (e: Record<string, unknown>, where: Record<string, unknown>): boolean => {
@@ -132,6 +137,10 @@ vi.mock('../prisma', () => {
             : null;
         },
         findMany: async () => copyRecipients(holder),
+        findFirst: async ({ where }: { where: Record<string, unknown> }) => {
+          const r = [...holder.recipients.values()].find((x) => matches(x as Record<string, unknown>, where));
+          return r ? { ...(r as object) } : null;
+        },
         // An added recipient is counted against the cap (chain-budget.ts).
         count: async () => holder.recipients.size,
         // A recipient a correction adds after send.

@@ -2,31 +2,57 @@
 
 import { useActionState, useEffect, useState, useRef } from 'react';
 import { useRouter } from 'next/navigation';
-import { moveEnvelopeToFolderAction, type FolderActionState } from '@/app/dashboard/folders/actions';
+import { moveEnvelopeToFolderAction, searchFoldersAction, type FolderActionState } from '@/app/dashboard/folders/actions';
 
 const initial: FolderActionState = { ok: false };
 
 /**
  * Detail-page picker for moving an envelope into / out of a folder. Renders
- * a dropdown of every org-scoped folder (passed in by the server) plus a
- * "(no folder)" option at the top. Selection submits the move action and
- * refreshes the page on success.
+ * a dropdown of the org's folders passed in by the server (the first
+ * FOLDER_LIST_MAX by name, plus the envelope's own) and a "(no folder)"
+ * option at the top. When the org has more (`moreFolders`), a search box
+ * asks the server for up to that many folders matching what is typed.
+ * Selection submits the move action and refreshes the page on success.
  */
 export function FolderPicker({
   envelopeId,
   currentFolderId,
   folders,
+  moreFolders = false,
 }: {
   envelopeId: string;
   currentFolderId: string | null;
   folders: Array<{ id: string; name: string }>;
+  moreFolders?: boolean;
 }) {
   const [state, action] = useActionState(moveEnvelopeToFolderAction, initial);
   const [open, setOpen] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [found, setFound] = useState<{ folders: Array<{ id: string; name: string }>; more: boolean } | null>(null);
   const router = useRouter();
   const wrapRef = useRef<HTMLDivElement>(null);
   const current = folders.find((f) => f.id === currentFolderId);
+  const shown = found ? found.folders : folders;
+  const more = found ? found.more : moreFolders;
+
+  // Search as the sender types, a moment after they stop; the latest answer wins.
+  useEffect(() => {
+    if (!moreFolders) return;
+    const text = query.trim();
+    if (!text) {
+      setFound(null);
+      return;
+    }
+    let live = true;
+    const t = setTimeout(() => {
+      void searchFoldersAction(text).then((r) => { if (live) setFound(r); }, () => undefined);
+    }, 250);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [query, moreFolders]);
 
   useEffect(() => {
     if (state.ok && state.success) {
@@ -71,20 +97,40 @@ export function FolderPicker({
             isActive={!currentFolderId}
             action={action}
           />
-          {folders.length > 0 && <div className="my-1 border-t border-border" />}
-          {folders.map((f) => (
-            <FolderRow
-              key={f.id}
-              envelopeId={envelopeId}
-              folderId={f.id}
-              label={f.name}
-              isActive={currentFolderId === f.id}
-              action={action}
-            />
-          ))}
-          {folders.length === 0 && (
+          {moreFolders && (
+            <div className="px-2 pt-1 pb-1.5">
+              <input
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.currentTarget.value)}
+                maxLength={80}
+                placeholder="Search folders"
+                aria-label="Search folders"
+                className="w-full h-7 px-2 rounded border border-border bg-card text-[12.5px] text-foreground placeholder:text-faint outline-none focus:border-primary"
+              />
+            </div>
+          )}
+          {shown.length > 0 && <div className="my-1 border-t border-border" />}
+          <div className="max-h-72 overflow-y-auto">
+            {shown.map((f) => (
+              <FolderRow
+                key={f.id}
+                envelopeId={envelopeId}
+                folderId={f.id}
+                label={f.name}
+                isActive={currentFolderId === f.id}
+                action={action}
+              />
+            ))}
+          </div>
+          {shown.length === 0 && (
             <p className="px-3 py-2 text-[11.5px] text-faint">
-              No folders yet. Create one in the sidebar.
+              {found ? 'No folder matches that name.' : 'No folders yet. Create one in the sidebar.'}
+            </p>
+          )}
+          {more && (
+            <p className="px-3 pt-1.5 pb-1 text-[11px] text-faint">
+              {found ? 'More folders match: type more of the name.' : 'Only the first folders are listed: search for the others.'}
             </p>
           )}
         </div>

@@ -861,6 +861,85 @@ describe('SECURITY: a delivery that has ended leaves nothing behind that can tou
     expect(_webhookQueueStats()).toMatchObject({ activeQuick: 0, activeSlow: WEBHOOK_SLOW_CONCURRENCY });
   });
 
+  /**
+   * A transport whose Promise never settles and which ignores its signal:
+   * what `guardedFetch` did for a receiver answering `101 Switching
+   * Protocols`. Was: the deadline only asked for an abort, so every such
+   * delivery held its slot for the life of the process, and four orgs with
+   * three such receivers each held all twelve.
+   */
+  it('SECURITY: a transport that never settles still ends its delivery by the deadline; slot, lane and charge come back, the failure counts, other orgs are served', async () => {
+    orgsHold(3);
+    const ignored: Array<Promise<Response>> = [];
+    _setWebhookTransport({
+      fetch: async (raw, init, opts) => {
+        const { hostname } = new URL(raw);
+        if (!partsOf(hostname).org.startsWith('hang')) return fakeFetch(raw, init, opts);
+        await opts!.resolve!(hostname);
+        requests.push({ org: partsOf(hostname).org, sub: partsOf(hostname).sub, at: Date.now() } as (typeof requests)[0]);
+        const never = new Promise<Response>(() => undefined);
+        ignored.push(never);
+        return never;
+      },
+      publicLookup: lookup,
+    });
+
+    for (let o = 0; o < 4; o++) dispatchWebhooks(eventFor(`hang${o}`));
+    await advance(WEBHOOK_QUICK_MS + 10);
+    // Each org: one delivery moved into its slow-lane slot, one cut off (its quick slot given back,
+    // though its request never ends), and the third started in the slot that freed.
+    expect(_webhookQueueStats()).toMatchObject({ activeQuick: 4, activeSlow: WEBHOOK_SLOW_CONCURRENCY });
+
+    // Another org is served while they hang, in its own good time plus the wait for a quick slot.
+    const took = await timeToDeliver(eventFor('good'));
+    expect(historyOf('good_')).toEqual([200, 200, 200]);
+    expect(took).toBeLessThanOrEqual(WEBHOOK_QUICK_DNS_MS + WEBHOOK_QUICK_MS + 100);
+
+    // Every hanging delivery ends by its deadline: three per org, through the org's one slow-lane slot.
+    await advance(3 * (WEBHOOK_DELIVERY_TIMEOUT_MS + WEBHOOK_QUICK_MS) + 1000);
+    expect(_webhookQueueStats()).toMatchObject({ active: 0, activeQuick: 0, activeSlow: 0, queuedEvents: 0, orgs: 0 });
+    for (let o = 0; o < 4; o++) {
+      expect(_webhookOrgState(`hang${o}`)).toMatchObject({ held: 0, heldBytes: 0 });
+      // Recorded against each subscription, and counted toward suspension.
+      for (let s = 0; s < 3; s++) {
+        expect(historyOf(`hang${o}_sub_${s}`)).toEqual([`no response within ${WEBHOOK_DELIVERY_TIMEOUT_MS / 1000} s`]);
+        expect(_webhookSubscriptionState(`hang${o}_sub_${s}`).failures).toBe(1);
+      }
+    }
+    expect(ignored.length).toBeGreaterThanOrEqual(12);
+
+    // And the lanes are whole: four other orgs' overruns move into the slow lane at once.
+    behaviour = () => ({ answer: 2000 });
+    for (let o = 0; o < WEBHOOK_SLOW_CONCURRENCY; o++) dispatchWebhooks(eventFor(`after${o}`));
+    await advance(WEBHOOK_QUICK_MS + 10);
+    expect(_webhookQueueStats().activeSlow).toBe(WEBHOOK_SLOW_CONCURRENCY);
+  });
+
+  it('a transport that settles only after its delivery has ended is ignored: one outcome, the deadline\'s, and the slot given back once', async () => {
+    orgsHold(1);
+    let settleLate: (res: Response) => void = () => undefined;
+    _setWebhookTransport({
+      fetch: async (raw, _init, opts) => {
+        await opts!.resolve!(new URL(raw).hostname);
+        return new Promise<Response>((resolve) => (settleLate = resolve));
+      },
+      publicLookup: lookup,
+    });
+    // It overruns its quick-lane second and moves into the slow lane, so only the deadline ends it.
+    dispatchWebhooks(eventFor('late'));
+    await advance(WEBHOOK_QUICK_MS + 10);
+    expect(_webhookQueueStats()).toMatchObject({ activeQuick: 0, activeSlow: 1 });
+    await advance(WEBHOOK_DELIVERY_TIMEOUT_MS);
+    expect(_webhookQueueStats()).toMatchObject({ active: 0, orgs: 0 });
+    expect(historyOf('late_')).toEqual([`no response within ${WEBHOOK_DELIVERY_TIMEOUT_MS / 1000} s`]);
+
+    settleLate(new Response(null, { status: 200 }));
+    await advance(100);
+    expect(historyOf('late_')).toHaveLength(1);
+    expect(_webhookSubscriptionState('late_sub_0').failures).toBe(1);
+    expect(_webhookQueueStats()).toMatchObject({ active: 0, activeQuick: 0, activeSlow: 0, orgs: 0 });
+  });
+
   it('a stopped clock arms nothing, whatever it is told afterwards', async () => {
     const onOverrun = vi.fn();
     const onDeadline = vi.fn();

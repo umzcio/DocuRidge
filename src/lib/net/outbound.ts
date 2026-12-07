@@ -15,7 +15,10 @@
  *   3. connects to exactly those vetted addresses through a pinned `lookup`,
  *      so a second DNS answer between check and connect cannot change the
  *      target, while Host and TLS SNI still carry the original name,
- *   4. never follows redirects (a 3xx comes back as a non-ok Response).
+ *   4. never follows redirects (a 3xx comes back as a non-ok Response),
+ *   5. settles however the request ends: a `101` protocol switch is refused
+ *      and its socket closed, a connection closed without an answer is a
+ *      rejection, and the deadline rejects even a request already torn down.
  *
  * Operators can exempt specific hostnames (e.g. a receiver deliberately on the
  * internal network) with an allowlist; exempt names skip the shape and range
@@ -23,7 +26,7 @@
  */
 import http from 'node:http';
 import https from 'node:https';
-import { isIP, type LookupFunction } from 'node:net';
+import { isIP, type LookupFunction, type Socket } from 'node:net';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { classifyIp, type IpRejection } from './ip-policy';
 
@@ -251,7 +254,33 @@ export async function guardedFetch(
   const maxBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
   const client = url.protocol === 'https:' ? https : http;
 
-  return new Promise<Response>((resolve, reject) => {
+  // The Promise must settle however the request ends, not only through
+  // 'response' or 'error'. Node's client answers a `101` it was not asked
+  // for by destroying the socket and emitting nothing but 'close' (and a
+  // request in that state ignores its signal), so a peer could otherwise
+  // keep a caller (a webhook slot) waiting for good. Hence: an 'upgrade'
+  // handler that refuses the switch, a 'close' handler for an end without an
+  // answer, and the deadline and the caller's abort rejecting here directly,
+  // whatever state the request is in.
+  return new Promise<Response>((resolveOuter, rejectOuter) => {
+    let settled = false;
+    let responded = false;
+    const onAbort = () => reject(signal.reason ?? new Error('Outbound request aborted'));
+    const finish = () => {
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+    };
+    const resolve = (res: Response) => {
+      if (settled) return;
+      finish();
+      resolveOuter(res);
+    };
+    const reject = (err: unknown) => {
+      if (settled) return;
+      finish();
+      rejectOuter(err);
+      req.destroy();
+    };
     const req = client.request(
       {
         protocol: url.protocol,
@@ -267,6 +296,17 @@ export async function guardedFetch(
         signal,
       },
       (res) => {
+        responded = true;
+        // A switch of protocol is never what was asked for (a 101 that Node
+        // did not take as an upgrade lands here), and no other 1xx reaches
+        // this callback; anything outside 200-599 cannot be a Response.
+        const code = res.statusCode ?? 0;
+        if (code < 200 || code > 599) {
+          res.on('error', () => undefined);
+          res.destroy();
+          reject(new Error(`Outbound response refused (HTTP ${code})`));
+          return;
+        }
         const responseHeaders = () => {
           const out = new Headers();
           for (const [key, value] of Object.entries(res.headers)) {
@@ -299,6 +339,8 @@ export async function guardedFetch(
           chunks.push(chunk);
         });
         res.on('error', reject);
+        // Closed before the body ended, with no error: still an end.
+        res.on('close', () => reject(new Error('Outbound response ended early')));
         res.on('end', () => {
           try {
             const status = res.statusCode ?? 0;
@@ -310,7 +352,19 @@ export async function guardedFetch(
         });
       },
     );
+    req.on('upgrade', (res: http.IncomingMessage, socket: Socket) => {
+      responded = true;
+      socket.destroy();
+      reject(new Error(`Outbound response refused: protocol switch (HTTP ${res.statusCode ?? 0})`));
+    });
     req.on('error', reject);
+    // Ended with neither an answer nor an error (a buffered answer settles
+    // through its own 'end' or 'close' above).
+    req.on('close', () => {
+      if (!responded) reject(new Error('Outbound request closed without a response'));
+    });
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
     req.end(payload);
   });
 }

@@ -16,8 +16,11 @@ const mocks = vi.hoisted(() => ({
   envelopeFindFirst: vi.fn(),
   envelopeUpdate: vi.fn(),
   txEnvelopeUpdateMany: vi.fn(),
+  txEnvelopeCount: vi.fn(),
   commitWithEnvelopeEvents: vi.fn(),
   record: vi.fn(),
+  allowed: true,
+  rateKeys: [] as Array<[string, string]>,
 }));
 
 vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }));
@@ -26,11 +29,18 @@ vi.mock('@/lib/logger', () => ({
   childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
 vi.mock('@/lib/audit/envelope', () => ({ commitWithEnvelopeEvents: mocks.commitWithEnvelopeEvents }));
+vi.mock('@/lib/ratelimit', () => ({
+  checkRateLimit: async (key: string, action: string) => {
+    mocks.rateKeys.push([key, action]);
+    return { allowed: mocks.allowed, count: 11, limit: 10, retryAfterSeconds: 30 };
+  },
+}));
 vi.mock('@/lib/prisma', () => ({
   prisma: { envelope: { findFirst: mocks.envelopeFindFirst, update: mocks.envelopeUpdate } },
 }));
 
 import { togglePublicFormAction } from './actions';
+import { EnvelopeEventBudgetError } from '@/lib/audit/chain-budget';
 
 type Role = 'ADMIN' | 'SENDER' | 'VIEWER';
 function actAs(userId: string, role: Role) {
@@ -68,9 +78,12 @@ beforeEach(() => {
   actAs('u_owner', 'SENDER');
   mocks.envelopeFindFirst.mockImplementation(async () => template());
   mocks.txEnvelopeUpdateMany.mockResolvedValue({ count: 1 });
+  mocks.txEnvelopeCount.mockResolvedValue(1);
+  mocks.allowed = true;
+  mocks.rateKeys = [];
   mocks.commitWithEnvelopeEvents.mockImplementation(
     async (_id: string, fn: (tx: unknown, record: unknown) => Promise<unknown>) =>
-      fn({ envelope: { updateMany: mocks.txEnvelopeUpdateMany } }, mocks.record),
+      fn({ envelope: { updateMany: mocks.txEnvelopeUpdateMany, count: mocks.txEnvelopeCount } }, mocks.record),
   );
 });
 
@@ -157,5 +170,47 @@ describe('togglePublicFormAction — audit', () => {
     expect(mocks.record).toHaveBeenCalledWith(expect.objectContaining({
       data: { templateId: 'tpl_1', enabled: false, rotated: false },
     }));
+  });
+});
+
+// A template is never sealed, so nothing else bounds its chain: the user's
+// rate, and the chain's own limits on the type (chain-budget.ts, tested
+// against Postgres in envelopes/[id]/audit-reads.integration.test.ts).
+describe('togglePublicFormAction — bounds', () => {
+  it('is limited per user: past the limit, refused with nothing written', async () => {
+    mocks.allowed = false;
+    const result = await togglePublicFormAction({ ok: false }, toggleForm(true));
+    expect(result).toEqual({ ok: false, error: 'Too many public form changes in a short time. Wait a minute, then try again.' });
+    expect(mocks.rateKeys).toEqual([['public-form:org_1:u_owner', 'public_form_change']]);
+    expectNothingWritten();
+  });
+
+  it('refused by the chain\'s limits: the change is not made and the person is told why', async () => {
+    const message = "This template's public form has been changed 20 times in the last 24 hours. Try again tomorrow.";
+    mocks.record.mockRejectedValue(new EnvelopeEventBudgetError('tpl_1', 'template.public_form_changed', message));
+    const result = await togglePublicFormAction({ ok: false }, toggleForm(true));
+    expect(result).toEqual({ ok: false, error: message });
+  });
+
+  it('a withdrawal changes only a live form, so it cannot be repeated to grow the chain', async () => {
+    await togglePublicFormAction({ ok: false }, toggleForm(false));
+    expect(mocks.txEnvelopeUpdateMany).toHaveBeenCalledWith({
+      where: { id: 'tpl_1', orgId: 'org_1', deletedAt: null, type: 'TEMPLATE', publicFormEnabled: true },
+      data: { publicFormEnabled: false, publicFormToken: null },
+    });
+  });
+
+  it('withdrawing a form that is not live answers as before and records nothing', async () => {
+    mocks.txEnvelopeUpdateMany.mockResolvedValue({ count: 0 });
+    mocks.txEnvelopeCount.mockResolvedValue(1);
+    expect(await togglePublicFormAction({ ok: false }, toggleForm(false))).toEqual({ ok: true, token: null });
+    expect(mocks.record).not.toHaveBeenCalled();
+  });
+
+  it('withdrawing the form of a template deleted since it was read is reported', async () => {
+    mocks.txEnvelopeUpdateMany.mockResolvedValue({ count: 0 });
+    mocks.txEnvelopeCount.mockResolvedValue(0);
+    expect(await togglePublicFormAction({ ok: false }, toggleForm(false))).toEqual({ ok: false, error: 'Template not found.' });
+    expect(mocks.record).not.toHaveBeenCalled();
   });
 });

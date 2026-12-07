@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
   reserveLoginAttempt: vi.fn(),
   giveBackLoginAttempt: vi.fn(),
   clearFailedAttempts: vi.fn(),
+  trustedBrowserId: vi.fn(),
+  trustBrowser: vi.fn(),
   checkRateLimit: vi.fn(),
   recordUserSecurityEvent: vi.fn(),
   /** The Argon2 turn is refused as busy (argon.ts). */
@@ -52,6 +54,10 @@ vi.mock('@/lib/auth/lockout', () => ({
   clearFailedAttempts: mocks.clearFailedAttempts,
   LoginAttemptBusyError: mocks.LoginAttemptBusyError,
 }));
+vi.mock('@/lib/auth/trusted-browser', () => ({
+  trustedBrowserId: mocks.trustedBrowserId,
+  trustBrowser: mocks.trustBrowser,
+}));
 vi.mock('@/lib/auth/session', () => ({
   captureClientContext: () => ({ ipAddress: '203.0.113.1', userAgent: 'vitest' }),
 }));
@@ -84,7 +90,12 @@ beforeEach(() => {
     expiresAt: new Date(Date.now() + 60_000),
   });
   mocks.userFindUnique.mockResolvedValue({ id: 'user-1', passwordHash: 'registrant-hash', deletedAt: null });
-  mocks.reserveLoginAttempt.mockResolvedValue({ allowed: true, attempts: 1, lockedUntil: null, series: 'series-1' });
+  mocks.reserveLoginAttempt.mockResolvedValue({
+    allowed: true,
+    source: { key: 'source-1', bucket: new Date(0), attempts: 1, lockedUntil: null },
+    account: { allowed: true, attempts: 1, lockedUntil: null, series: 'series-1' },
+  });
+  mocks.trustedBrowserId.mockResolvedValue(null);
   mocks.verifyPassword.mockImplementation(async (_h: string, plain: string) => plain === REGISTRANT_PASSWORD);
   mocks.tokenUpdateMany.mockImplementation((args: unknown) => ({ op: 'tokens', args }));
   mocks.userUpdate.mockImplementation((args: unknown) => ({ op: 'user', args }));
@@ -111,7 +122,16 @@ describe('confirmEmailAction', () => {
       { op: 'tokens', args: { where: { userId: 'user-1', consumedAt: null }, data: { consumedAt: expect.any(Date) } } },
       { op: 'user', args: { where: { id: 'user-1' }, data: { emailVerifiedAt: expect.any(Date) } } },
     ]);
-    expect(mocks.clearFailedAttempts).toHaveBeenCalledWith('user-1');
+    expect(mocks.clearFailedAttempts).toHaveBeenCalledWith('user-1', { kind: 'client', key: 'ip:203.0.113.1' });
+    // The registration password and the mailbox both proven: this browser is the owner's.
+    expect(mocks.trustBrowser).toHaveBeenCalledWith('user-1', 'registrant-hash');
+  });
+
+  it('counts the check for a browser the owner has signed in from as that browser\'s own', async () => {
+    mocks.trustedBrowserId.mockResolvedValue('browser-1');
+    await expect(confirmEmailAction({ ok: false }, form('verify-token', REGISTRANT_PASSWORD))).rejects.toThrow('REDIRECT:/login?verified=1');
+    expect(mocks.trustedBrowserId).toHaveBeenCalledWith('user-1', 'registrant-hash');
+    expect(mocks.reserveLoginAttempt).toHaveBeenCalledWith('user-1', { kind: 'browser', id: 'browser-1' });
   });
 
   it('counts the check against the account lockout and refuses without comparing once locked', async () => {
@@ -178,7 +198,7 @@ describe('confirmEmailAction when password checks are busy', () => {
     expect(result).toEqual({ ok: false, error: 'DocuRidge is busy. Try again in a moment.' });
     expect(mocks.verifyPassword).not.toHaveBeenCalled();
     expect(mocks.giveBackLoginAttempt).toHaveBeenCalledOnce();
-    expect(mocks.giveBackLoginAttempt).toHaveBeenCalledWith('user-1', expect.objectContaining({ allowed: true, series: 'series-1' }));
+    expect(mocks.giveBackLoginAttempt).toHaveBeenCalledWith('user-1', expect.objectContaining({ allowed: true, account: expect.objectContaining({ series: 'series-1' }) }));
     expect(mocks.transaction).not.toHaveBeenCalled();
     // The same link works once the crowd has gone.
     mocks.busy.current = false;

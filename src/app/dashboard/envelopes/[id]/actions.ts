@@ -4,7 +4,7 @@ import { redirect } from 'next/navigation';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { getSession } from '@/lib/auth/session';
-import { can } from '@/lib/authz/can';
+import { AuthorizationError, can } from '@/lib/authz/can';
 import {
   voidEnvelope,
   sendReminderToNextSigner,
@@ -39,11 +39,14 @@ import { prisma } from '@/lib/prisma';
 import { revalidatePath } from 'next/cache';
 import { childLogger } from '@/lib/logger';
 import { formulasProblem } from '@/lib/fields/rules';
+import { fieldDefaultsProblem, storedFieldDefaults } from '@/lib/fields/defaults';
 import { renameFormulaReferences } from '@/lib/formula/eval';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { StampBudgetError, chargeOrgStampBytes, stampImageBytes } from '@/lib/envelopes/stamp-budget';
 import { chainRefusalMessage } from '@/lib/audit/chain-budget';
 import { claimForwardMails, forwardOutcome, queueForwardMails, retryableForward, settleForwardMail } from '@/lib/share/forward-retry';
 import { EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE, isEmailAddress } from '@/lib/email-address';
+import { revokeShare, ShareNotFoundError } from '@/lib/share/revoke';
 
 export interface VoidActionState {
   ok: boolean;
@@ -116,6 +119,11 @@ export async function sendReminderAction(
     revalidatePath(`/dashboard/envelopes/${envelopeId}`);
     return { ok: true, messageText: `Reminder sent to ${result.recipientName}.` };
   } catch (err) {
+    // Owner-scoped like resend: refused before anything is written or mailed.
+    if (err instanceof AuthorizationError) {
+      log.warn({ envelopeId, userId: ctx.userId, role: ctx.role }, 'reminder refused: not owner');
+      return { ok: false, error: "Only the envelope's sender or an org admin can send a reminder." };
+    }
     const message = err instanceof Error ? err.message : 'Failed to send reminder';
     log.error({ err: message, envelopeId }, 'reminder failed');
     revalidatePath(`/dashboard/envelopes/${envelopeId}`);
@@ -229,6 +237,17 @@ async function cloneEnvelope(
   // before anything is created, as the builder refuses it (fields/rules.ts).
   const formulaProblem = formulasProblem(source.fields);
   if (formulaProblem) return { error: `This envelope cannot be copied. ${formulaProblem}` };
+  // Likewise a default or read-only flag stored before they were checked (fields/defaults.ts).
+  const defaultsProblem = fieldDefaultsProblem(storedFieldDefaults(source.fields));
+  if (defaultsProblem) return { error: `This envelope cannot be copied. ${defaultsProblem}` };
+  // The copy keeps its own copy of every stamp image: counted against the
+  // organisation's budget before anything is created (stamp-budget.ts).
+  try {
+    await chargeOrgStampBytes(ctx.orgId, stampImageBytes(source.fields));
+  } catch (err) {
+    if (err instanceof StampBudgetError) return { error: `This envelope cannot be copied. ${err.message}` };
+    throw err;
+  }
 
   // 1. New draft
   const draft = await createDraft(ctx, {
@@ -515,7 +534,14 @@ export async function forwardCompletedAction(
   }
 
   const viewUrl = `${getEnv().PUBLIC_URL}/share/${encodeURIComponent(attempt.token)}`;
-  const forwarderName = env.createdBy?.name ?? session.user.name ?? 'A DocuRidge user';
+  // The member who forwards is the sharer, and the author of the note: the
+  // same user the share row records (`createdById`) and the share page names.
+  // A retry is that user's too (retryableForward finds only their shares).
+  // The envelope's creator, when someone else, is named only as the original
+  // sender, so no colleague's name ever stands over another's note.
+  const forwarderName = session.user.name?.trim() || session.user.email || 'A DocuRidge user';
+  const originalSenderName =
+    env.createdById !== session.user.id && env.createdBy?.name ? env.createdBy.name : undefined;
 
   // The addresses still to be mailed are claimed, one conditional update for
   // them all: an address is mailed by the one request that claimed it, so a
@@ -535,6 +561,7 @@ export async function forwardCompletedAction(
     const tmpl = envelopeForwardTemplate({
       recipientEmail: email,
       forwarderName,
+      originalSenderName,
       documentTitle: env.title,
       viewUrl,
       note: attempt.note ?? undefined,
@@ -581,6 +608,52 @@ export async function forwardCompletedAction(
     };
   }
   return { ok: true, delivered, failed, success: `${retry ? 'Sent again' : 'Forwarded'} to ${count(delivered.length)}.` };
+}
+
+/**
+ * Turn off one share link of a completed envelope (see `revokeShare`): an
+ * ADMIN of the org, or the SENDER who forwarded it or sent the envelope.
+ * Recorded as `envelope.share_revoked`; from then on the link's page and
+ * download refuse it. Not rate-limited: each link is revoked once, and
+ * turning a leaked link off must never have to wait.
+ */
+export interface RevokeShareActionState {
+  ok: boolean;
+  error?: string;
+  messageText?: string;
+}
+
+export async function revokeShareAction(
+  _prev: RevokeShareActionState,
+  formData: FormData,
+): Promise<RevokeShareActionState> {
+  const log = childLogger({ action: 'envelope_revoke_share' });
+  const session = await getSession();
+  if (!session) return { ok: false, error: 'Sign in required.' };
+  const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
+
+  const envelopeId = String(formData.get('envelopeId') ?? '').trim();
+  const shareId = String(formData.get('shareId') ?? '').trim();
+  if (!envelopeId || !shareId) return { ok: false, error: 'Share link not found.' };
+
+  try {
+    const outcome = await revokeShare({ ctx, envelopeId, shareId });
+    log.info({ envelopeId, shareId, outcome }, 'share link revoked');
+    revalidatePath(`/dashboard/envelopes/${envelopeId}`);
+    return {
+      ok: true,
+      messageText: outcome === 'revoked' ? 'Link revoked. It no longer opens the document.' : 'This link was already revoked.',
+    };
+  } catch (err) {
+    if (err instanceof AuthorizationError) {
+      log.warn({ envelopeId, shareId, userId: ctx.userId, role: ctx.role }, 'share revoke refused');
+      return { ok: false, error: 'Only the member who forwarded this link, the envelope\'s sender or an org admin can revoke it.' };
+    }
+    if (err instanceof ShareNotFoundError) return { ok: false, error: err.message };
+    const message = err instanceof Error ? err.message : 'Failed to revoke the link.';
+    log.error({ err: message, envelopeId, shareId }, 'share revoke failed');
+    return { ok: false, error: 'The link could not be revoked. Try again.' };
+  }
 }
 
 /**

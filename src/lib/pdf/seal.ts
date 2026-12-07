@@ -40,6 +40,7 @@ import { QpdfMissingError } from './decrypt';
 import { PdfComplexityError, assertEnvelopeItemCount, getEnvelopeSealLimits, type PdfSealCost } from './seal-limits';
 import { getSealImagePixelLimit, sealImageDeclaredPixels, sealImageSet } from '../signing/signature-image';
 import { legacySignerIds } from '../fields/visibility';
+import { undrawnFieldIds } from '../fields/sender-content';
 import type {
   AuditPageData,
   SealJobOutput,
@@ -112,7 +113,7 @@ export interface SealWorkerLimits {
  *     order the user uploaded them, stamps fields onto each, then appends a
  *     human-readable audit page and embeds a signed JSON manifest as a PDF
  *     attachment. A document with no canonical copy yet is canonicalized
- *     first (see `canonicalSealSource`).
+ *     first (see `checkedSealSource`).
  *   - Document hashes (the SHA-256 of each uploaded file and of its
  *     canonical copy) are recorded in the manifest, plus the chain head, so
  *     a verifier can confirm the seal bound the exact inputs. The manifest
@@ -485,12 +486,15 @@ async function admitSealBuild(
 async function sealRenderInput(env: SealSource, sources: readonly SealSourceCopy[]): Promise<SealRenderInput> {
   const documents = sources.map((source) => source.document);
   const items: SealRenderInput['items'] = [];
+  // Fields nobody signed for, and sender content a signer was not shown,
+  // draw nothing (fields/sender-content.ts).
+  const undrawn = undrawnFieldIds({ recipients: env.recipients, fields: env.fields, events: env.auditEvents });
   for (const source of sources) {
     const { item, document, rechecked } = source;
     const bytes = await readSealSource(source);
     items.push({
       bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
-      fields: env.fields.filter((f) => f.envelopeItemId === item.id).map(renderField),
+      fields: env.fields.filter((f) => f.envelopeItemId === item.id).map((f) => renderField(f, undrawn.has(f.id))),
       // A flattened copy (version 7) is held to the flattener's shape instead of the draw-alike rules.
       ...((document.canonicalVersion ?? 0) >= FIRST_FLATTENED_CANONICAL_VERSION ? { flattened: true } : {}),
       // Checked when it was written, or just now in a job of its own: these same bytes either way.
@@ -581,7 +585,7 @@ function signedWithOneMark(events: SealSource['auditEvents']): Set<string> {
  * records COPY_CHECKS_VERSION (the draw-alike checks of version 6, which
  * copies older than version 7 are held to) at the current revision of those
  * checks (`copyChecksCurrent`: COPY_CHECKS_REVISION beside its seal cost),
- * and the copy `canonicalSealSource` read is the one that row names. Its
+ * and the copy `readSealSource` read is the one that row names. Its
  * bytes were checked against that same sha256 when read (`readCanonicalPdf`),
  * so the current checks were run on these exact bytes: when the version 6
  * canonicalizer wrote them, or when `ensureCanonicalChecked` read a copy an
@@ -601,7 +605,7 @@ function checkedWhenCanonicalized(
   );
 }
 
-function renderField(f: SealSource['fields'][number]): SealRenderField {
+function renderField(f: SealSource['fields'][number], undrawn: boolean): SealRenderField {
   return {
     id: f.id,
     type: f.type,
@@ -616,6 +620,7 @@ function renderField(f: SealSource['fields'][number]): SealRenderField {
     required: f.required,
     // Only where there is one: a legacy signer's condition may read it.
     ...(f.defaultValue ? { defaultValue: f.defaultValue } : {}),
+    ...(undrawn ? { undrawn: true } : {}),
   };
 }
 

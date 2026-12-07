@@ -7,10 +7,11 @@ import {
   ApiValidationError,
   buildRoleMappings,
 } from '@/lib/api/create-envelope';
-import { serializeEnvelopeSummary } from '@/lib/api/serializers';
+import { ENVELOPE_SUMMARY_SELECT, serializeEnvelopeSummary } from '@/lib/api/serializers';
 import { instantiateTemplate } from '@/lib/templates/service';
 import { sendEnvelope } from '@/lib/envelopes/lifecycle';
 import { EnvelopeNotSealableError } from '@/lib/pdf/envelope-seal-check';
+import { TemplateCopyBusyError } from '@/lib/templates/copy-gate';
 import { childLogger } from '@/lib/logger';
 import type { Prisma } from '@prisma/client';
 
@@ -100,7 +101,7 @@ export async function GET(req: NextRequest) {
       { id: 'desc' },
     ],
     take: limit + 1,
-    include: { recipients: { orderBy: { signingOrder: 'asc' } } },
+    select: ENVELOPE_SUMMARY_SELECT,
   });
 
   const hasMore = rows.length > limit;
@@ -187,6 +188,10 @@ export async function POST(req: NextRequest) {
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to create envelope.';
     log.error({ err: message, templateId: template.id }, 'API envelope creation failed');
+    if (err instanceof TemplateCopyBusyError) {
+      // The organisation's (or the server's) template copies were all in use: the request was fine.
+      return NextResponse.json({ error: message }, { status: 503, headers: { 'Retry-After': '10' } });
+    }
     if (err instanceof EnvelopeNotSealableError && err.retryable) {
       // The PDF worker was busy or could not start: the request was fine.
       return NextResponse.json({ error: message }, { status: 503, headers: { 'Retry-After': '60' } });

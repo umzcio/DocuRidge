@@ -108,10 +108,15 @@ export const MAX_FORMULA_NESTING = 100;
 class Parser {
   private i = 0;
   private depth = 0;
+  /** Whether parsing stopped at MAX_FORMULA_NESTING (`formulaReadAsBefore`). */
+  nestedTooDeeply = false;
   constructor(private tokens: Token[], private values: Record<string, string>) {}
 
   private deeper(): void {
-    if (++this.depth > MAX_FORMULA_NESTING) throw new Error('Formula is nested too deeply');
+    if (++this.depth > MAX_FORMULA_NESTING) {
+      this.nestedTooDeeply = true;
+      throw new Error('Formula is nested too deeply');
+    }
   }
 
   parseExpr(): number { return this.parseAddSub(); }
@@ -224,6 +229,51 @@ export function formulaReferences(formula: string): string[] {
   const refs: string[] = [];
   for (const t of read.tokens) if (t.kind === 'ref') refs.push(t.value);
   return refs;
+}
+
+/**
+ * Whether the evaluator before 2026-12-02 read `formula` exactly as this one
+ * does: the same references and, for any values, the same result. That
+ * release refused to read a formula longer than MAX_FORMULA_LENGTH or
+ * nested deeper than MAX_FORMULA_NESTING (the earlier one worked both out),
+ * and took a formula's references from its tokenizer (the earlier one took
+ * every non-empty `{…}` by a pattern, even in a formula its tokenizer
+ * refused). Everything else is unchanged: the same tokenizer and grammar,
+ * and on a formula the tokenizer accepts the pattern found the same
+ * references. A formula the tokenizer refuses works out to nothing either
+ * way, so it is read alike when the pattern found no reference in it.
+ * Reads no more than MAX_FORMULA_LENGTH of the text.
+ */
+export function formulaReadAsBefore(formula: string): boolean {
+  if (formula.length > MAX_FORMULA_LENGTH) return false;
+  const read = readFormula(formula);
+  if (!('tokens' in read)) return !hasPatternReference(formula);
+  if (read.tokens.length === 0) return true;
+  const parser = new Parser(read.tokens, {});
+  try {
+    parser.parseExpr();
+  } catch {
+    // Refused for its grammar: refused before 2026-12-02 too, unless for its depth.
+  }
+  return !parser.nestedTooDeeply;
+}
+
+/**
+ * Whether the earlier reference pattern (`/\{([^}]*)\}/g`, each match
+ * trimmed, empty ones dropped) finds a reference in `text`. Its matches do
+ * not overlap and each runs from a `{` to the first `}` after it, so one
+ * forward pass finds them.
+ */
+function hasPatternReference(text: string): boolean {
+  let at = 0;
+  for (;;) {
+    const open = text.indexOf('{', at);
+    if (open < 0) return false;
+    const close = text.indexOf('}', open + 1);
+    if (close < 0) return false;
+    if (text.slice(open + 1, close).trim()) return true;
+    at = close + 1;
+  }
 }
 
 /**

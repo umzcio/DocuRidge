@@ -30,7 +30,8 @@ vi.mock('../prisma', () => ({
 vi.mock('../env', () => ({ getEnv: () => ({ UPLOADS_DIR: mocks.uploadsDir }) }));
 vi.mock('../audit/envelope', () => ({ recordEnvelopeEvent: vi.fn() }));
 
-import { instantiateTemplate } from './service';
+import { instantiateTemplate, templateSnapshot } from './service';
+import { DEFAULT_ENVELOPE_MAX_FIELDS } from '../envelopes/field-caps';
 import { EnvelopeNotSealableError } from '../pdf/envelope-seal-check';
 
 const ctx = { userId: 'u1', orgId: 'org1', role: 'ADMIN' as const };
@@ -69,5 +70,41 @@ describe('instantiateTemplate', () => {
     expect((err as Error).message).toMatch(/^"Contract\.pdf" can't be sent: This PDF uses a font it does not include/);
     expect(mocks.rows.get('df1')!.canonicalRefusal).toBe('unembedded_font');
     expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+});
+
+describe('templateSnapshot', () => {
+  /** A template at the caps: 25 documents, 100 roles, 2,000 fields each with a 2,000-character default. */
+  function fullTemplate(defaultValue: string) {
+    return {
+      id: 'c'.repeat(25),
+      items: Array.from({ length: 25 }, (_, i) => ({
+        id: `item-${i}`, order: i, title: `${'T'.repeat(200)}.pdf`, pageCount: 2000, documentFileId: `file-${i}`,
+      })),
+      recipients: Array.from({ length: 100 }, (_, i) => ({
+        id: `role-${i}`, roleLabel: 'R'.repeat(200), signingOrder: i + 1, recipientRole: 'SIGNER',
+      })),
+      fields: Array.from({ length: DEFAULT_ENVELOPE_MAX_FIELDS }, (_, i) => ({
+        id: `field-${i}`, envelopeItemId: `item-${i % 25}`, recipientId: `role-${i % 100}`, type: 'TEXT', page: 1,
+        x: 0.123456, y: 0.654321, w: 0.1, h: 0.05, required: true, defaultValue,
+      })),
+    };
+  }
+
+  it('stays under 400 bytes for a template at the field and default-value caps', () => {
+    const snapshot = templateSnapshot(fullTemplate('d'.repeat(2000)), new Date('2026-12-06T00:00:00Z'));
+    expect(JSON.stringify(snapshot).length).toBeLessThan(400);
+    expect(snapshot).toMatchObject({
+      version: 2, templateId: 'c'.repeat(25), capturedAt: '2026-12-06T00:00:00.000Z',
+      itemCount: 25, recipientCount: 100, fieldCount: DEFAULT_ENVELOPE_MAX_FIELDS,
+    });
+    expect(snapshot.sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('still tells templates apart: any change to a field gives another digest, the same template the same one', () => {
+    const at = new Date('2026-12-06T00:00:00Z');
+    const a = templateSnapshot(fullTemplate('one'), at).sha256;
+    expect(templateSnapshot(fullTemplate('one'), at).sha256).toBe(a);
+    expect(templateSnapshot(fullTemplate('two'), at).sha256).not.toBe(a);
   });
 });
