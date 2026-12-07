@@ -13,6 +13,15 @@ import type { EnvelopeStatus, Prisma } from '@prisma/client';
  */
 
 export const PIPELINE_PAGE_SIZE = 50;
+/** Rows one CSV export holds at most, as before it was streamed. */
+export const PIPELINE_EXPORT_MAX_ROWS = 5000;
+/**
+ * Rows the export reads per query. The export holds one batch at a time,
+ * so this, not the size of the export, is what one download costs in
+ * memory: at most 100 envelopes, each with its title and up to 100
+ * recipients' names and addresses.
+ */
+export const PIPELINE_EXPORT_BATCH_ROWS = 100;
 
 const DEFAULT_STATUSES: EnvelopeStatus[] = ['SENT', 'IN_PROGRESS'];
 const ALL_STATUSES: EnvelopeStatus[] = [
@@ -33,8 +42,6 @@ export interface PipelineFilters {
   to?: string;
   /** Pagination offset in rows of PIPELINE_PAGE_SIZE. */
   offset?: number;
-  /** Export mode: skip pagination and return every matching row (capped). */
-  all?: boolean;
 }
 
 export interface PipelineRow {
@@ -144,43 +151,101 @@ export function toPipelineRow(
   };
 }
 
-/** The one query behind both the table and the CSV export. Ordered by sentAt
- *  ascending (oldest pending first) so the aging view reads top-down. */
+/**
+ * The columns the table and the export show, and only those. An envelope
+ * row also holds columns no list reads, among them an instantiated
+ * template's `templateSnapshot`, so a list that loaded whole rows would cost
+ * whatever the largest of those holds, times the rows it reads.
+ */
+export const PIPELINE_SELECT = {
+  id: true,
+  title: true,
+  status: true,
+  updatedAt: true,
+  sentAt: true,
+  createdBy: { select: { name: true, email: true } },
+  recipients: {
+    orderBy: { signingOrder: 'asc' },
+    select: { name: true, email: true, signingStatus: true },
+  },
+} satisfies Prisma.EnvelopeSelect;
+
+/**
+ * Oldest sent first, so the aging view reads top-down. A draft has no
+ * sentAt and comes last; the id orders rows sent at the same moment, so the
+ * export can resume after the last row it read.
+ */
+const PIPELINE_ORDER: Prisma.EnvelopeOrderByWithRelationInput[] = [
+  { sentAt: { sort: 'asc', nulls: 'last' } },
+  { id: 'asc' },
+];
+
+/** The table's query: one page of PIPELINE_PAGE_SIZE rows and the total. */
 export async function pipelineQuery(
   orgId: string,
   filters: PipelineFilters,
 ): Promise<{ rows: PipelineRow[]; total: number }> {
   const where = buildPipelineWhere(orgId, filters);
   const now = new Date();
-
-  if (filters.all) {
-    const envelopes = await prisma.envelope.findMany({
-      where,
-      orderBy: { sentAt: 'asc' },
-      take: 5000,
-      include: {
-        recipients: { orderBy: { signingOrder: 'asc' } },
-        createdBy: { select: { name: true, email: true } },
-      },
-    });
-    return { rows: envelopes.map((e) => toPipelineRow(e, now)), total: envelopes.length };
-  }
-
   const offset = Math.max(0, filters.offset ?? 0);
   const [envelopes, total] = await Promise.all([
     prisma.envelope.findMany({
       where,
-      orderBy: { sentAt: 'asc' },
+      orderBy: PIPELINE_ORDER,
       skip: offset,
       take: PIPELINE_PAGE_SIZE,
-      include: {
-        recipients: { orderBy: { signingOrder: 'asc' } },
-        createdBy: { select: { name: true, email: true } },
-      },
+      select: PIPELINE_SELECT,
     }),
     prisma.envelope.count({ where }),
   ]);
   return { rows: envelopes.map((e) => toPipelineRow(e, now)), total };
+}
+
+/**
+ * The rows after `last` in PIPELINE_ORDER: a later sentAt, the same one
+ * and a later id, or (after a row that was sent) any row not sent yet.
+ */
+function after(last: { id: string; sentAt: Date | null }): Prisma.EnvelopeWhereInput {
+  if (last.sentAt === null) return { sentAt: null, id: { gt: last.id } };
+  return {
+    OR: [
+      { sentAt: { gt: last.sentAt } },
+      { sentAt: last.sentAt, id: { gt: last.id } },
+      { sentAt: null },
+    ],
+  };
+}
+
+/**
+ * The export's rows, the same filters and order as the table, in batches
+ * of PIPELINE_EXPORT_BATCH_ROWS read one at a time as the caller asks for
+ * them, up to PIPELINE_EXPORT_MAX_ROWS in all. Each batch resumes after the
+ * last row of the one before, so no batch rereads what came earlier.
+ */
+export async function* pipelineExportBatches(
+  orgId: string,
+  filters: PipelineFilters,
+): AsyncGenerator<PipelineRow[]> {
+  const where = buildPipelineWhere(orgId, filters);
+  let last: { id: string; sentAt: Date | null } | null = null;
+  let read = 0;
+  while (read < PIPELINE_EXPORT_MAX_ROWS) {
+    const take = Math.min(PIPELINE_EXPORT_BATCH_ROWS, PIPELINE_EXPORT_MAX_ROWS - read);
+    const batchWhere: Prisma.EnvelopeWhereInput = last ? { AND: [where, after(last)] } : where;
+    const envelopes = await prisma.envelope.findMany({
+      where: batchWhere,
+      orderBy: PIPELINE_ORDER,
+      take,
+      select: PIPELINE_SELECT,
+    });
+    if (envelopes.length === 0) return;
+    read += envelopes.length;
+    const tail = envelopes[envelopes.length - 1]!;
+    last = { id: tail.id, sentAt: tail.sentAt };
+    const now = new Date();
+    yield envelopes.map((e) => toPipelineRow(e, now));
+    if (envelopes.length < take) return;
+  }
 }
 
 const CSV_HEADER = [
@@ -193,19 +258,66 @@ const CSV_HEADER = [
  *  `csvRow`, which quotes it and neutralises spreadsheet formulas — titles
  *  and signer names can come from anonymous public-form submissions. */
 export function toCsv(rows: PipelineRow[]): string {
-  const lines = [csvRow(CSV_HEADER)];
-  for (const r of rows) {
-    lines.push(csvRow([
-      r.title,
-      r.status,
-      r.senderName,
-      r.senderEmail,
-      r.currentSigners.join('; '),
-      r.currentSignerEmails.join('; '),
-      r.daysPending,
-      r.sentAt ? r.sentAt.toISOString().slice(0, 10) : '',
-      r.updatedAt.toISOString().slice(0, 10),
-    ]));
-  }
-  return lines.join('\r\n');
+  return [csvRow(CSV_HEADER), ...rows.map(csvLine)].join('\r\n');
+}
+
+function csvLine(r: PipelineRow): string {
+  return csvRow([
+    r.title,
+    r.status,
+    r.senderName,
+    r.senderEmail,
+    r.currentSigners.join('; '),
+    r.currentSignerEmails.join('; '),
+    r.daysPending,
+    r.sentAt ? r.sentAt.toISOString().slice(0, 10) : '',
+    r.updatedAt.toISOString().slice(0, 10),
+  ]);
+}
+
+/**
+ * The export as a stream: the same text as `toCsv` over every row, read a
+ * batch at a time as the client takes it (`pull`), so a download holds one
+ * batch in memory however many rows it has and however slowly it is read.
+ * `onEnd` runs once, when the stream is done, fails or is cancelled.
+ */
+export function pipelineCsvStream(
+  orgId: string,
+  filters: PipelineFilters,
+  onEnd: () => void = () => undefined,
+): ReadableStream<Uint8Array> {
+  const batches = pipelineExportBatches(orgId, filters);
+  const encoder = new TextEncoder();
+  let ended = false;
+  const end = () => {
+    if (ended) return;
+    ended = true;
+    onEnd();
+  };
+  let header = true;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (header) {
+          header = false;
+          controller.enqueue(encoder.encode(csvRow(CSV_HEADER)));
+          return;
+        }
+        const next = await batches.next();
+        if (next.done) {
+          controller.close();
+          end();
+          return;
+        }
+        controller.enqueue(encoder.encode(next.value.map((r) => `\r\n${csvLine(r)}`).join('')));
+      } catch (err) {
+        end();
+        controller.error(err);
+      }
+    },
+    async cancel() {
+      end();
+      await batches.return(undefined);
+    },
+  });
 }

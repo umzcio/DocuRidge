@@ -6,6 +6,7 @@ import { getSession } from '@/lib/auth/session';
 import { instantiateTemplate } from '@/lib/templates/service';
 import { sendEnvelope } from '@/lib/envelopes/lifecycle';
 import { childLogger } from '@/lib/logger';
+import { checkRateLimit } from '@/lib/ratelimit';
 
 export interface InstantiateState {
   ok: boolean;
@@ -20,6 +21,14 @@ export async function instantiateTemplateAction(
   const session = await getSession();
   if (!session) return { ok: false, error: 'Sign in required.' };
   const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
+
+  // The builder's Save/Send limit, in the same bucket: an envelope made from
+  // a template is a new envelope like any other. Counted before the request
+  // is parsed, so a refused one counts too.
+  const limit = await checkRateLimit(`create:${ctx.orgId}:${ctx.userId}`, 'envelope_create');
+  if (!limit.allowed) {
+    return { ok: false, error: 'Too many envelopes saved or sent in a short time. Wait a minute, then try again.' };
+  }
 
   const RolesSchema = z.record(
     z.string().min(1),

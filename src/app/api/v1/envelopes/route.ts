@@ -7,7 +7,7 @@ import {
   ApiValidationError,
   buildRoleMappings,
 } from '@/lib/api/create-envelope';
-import { serializeEnvelopeSummary } from '@/lib/api/serializers';
+import { ENVELOPE_SUMMARY_SELECT, serializeEnvelopeSummary } from '@/lib/api/serializers';
 import { instantiateTemplate } from '@/lib/templates/service';
 import { sendEnvelope } from '@/lib/envelopes/lifecycle';
 import { EnvelopeNotSealableError } from '@/lib/pdf/envelope-seal-check';
@@ -100,7 +100,7 @@ export async function GET(req: NextRequest) {
       { id: 'desc' },
     ],
     take: limit + 1,
-    include: { recipients: { orderBy: { signingOrder: 'asc' } } },
+    select: ENVELOPE_SUMMARY_SELECT,
   });
 
   const hasMore = rows.length > limit;

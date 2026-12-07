@@ -48,7 +48,9 @@ export type Action =
   /** Saving a default signature or initials image from settings (an image inspection each), per user. */
   | 'default_signature'
   /** The same, per org: all its users together. */
-  | 'default_signature_org';
+  | 'default_signature_org'
+  /** A contract-pipeline CSV export (up to 5,000 rows read in batches), per user. */
+  | 'pipeline_export';
 
 /**
  * Actions counted per clock hour rather than per minute: the mail one address
@@ -89,6 +91,8 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   // A person saves a signature and initials, and perhaps corrects one: a few a minute at most.
   default_signature: () => 10,
   default_signature_org: () => 60,
+  // Someone downloads the report, changes a filter and downloads it again: a few a minute.
+  pipeline_export: () => 6,
 };
 
 export interface RateLimitResult {
