@@ -8,6 +8,7 @@ import { assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
 import { assertFieldCaps, assertPatternFieldCap, fieldMetaPattern } from '../envelopes/field-caps';
 import { assertFormulasReadable } from '../fields/rules';
 import { getEnv } from '../env';
+import { chargeOrgStampBytes, stampImageBytes } from '../envelopes/stamp-budget';
 import { beginTemplateCopy } from './copy-gate';
 
 const log = childLogger({ module: 'templates' });
@@ -91,6 +92,10 @@ async function copyEnvelopeToTemplate(args: { ctx: AuthnContext; sourceEnvelopeI
   assertFormulasReadable(source.fields);
 
   const tpl = await prisma.$transaction(async (tx) => {
+    // The template keeps its own copy of every stamp image: counted against
+    // the organisation's budget, and given back with the rest if this rolls back.
+    await chargeOrgStampBytes(args.ctx.orgId, stampImageBytes(source.fields), tx);
+
     const tplEnvelope = await tx.envelope.create({
       data: {
         orgId: args.ctx.orgId,
@@ -236,6 +241,11 @@ async function copyTemplateToEnvelope(args: {
   }
 
   const created = await prisma.$transaction(async (tx) => {
+    // The envelope keeps its own copy of every stamp image: counted against
+    // the organisation's budget (the template's organisation, for a public
+    // form), and given back with the rest if this rolls back.
+    await chargeOrgStampBytes(args.ctx.orgId, stampImageBytes(tpl.fields), tx);
+
     // Build a snapshot of the template at instantiation time (D-021).
     const snapshot = {
       templateId: tpl.id,
