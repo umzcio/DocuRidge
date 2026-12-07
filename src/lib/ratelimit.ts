@@ -1,5 +1,6 @@
 import { prisma } from './prisma';
 import { getEnv } from './env';
+import { aiOrgPerHour, aiPerHour } from './ai/limits';
 
 /**
  * In-DB token bucket. Composite PK on (key, action, bucket) where bucket is
@@ -10,6 +11,12 @@ import { getEnv } from './env';
 export type Action =
   | 'login'
   | 'login_account'
+  /**
+   * Sign-ins per account and client address block: how many of one client's
+   * requests a minute count on the account's `login_account` allowance (half
+   * of it), so no one client can spend it all (login/actions.ts).
+   */
+  | 'login_account_client'
   | 'register'
   | 'password_reset'
   /** Completing a reset (setting the new password: an Argon2 hash each), per client. */
@@ -17,6 +24,10 @@ export type Action =
   | 'signing_token'
   | 'bulk_send_create'
   | 'ai_field_suggestions'
+  /** AI provider calls per org, all its users together: hourly (`DOCURIDGE_AI_ORG_PER_HOUR`). */
+  | 'ai_field_suggestions_org'
+  /** AI provider calls for the whole deployment, one key: hourly (`DOCURIDGE_AI_PER_HOUR`). */
+  | 'ai_field_suggestions_all'
   /** A sender's look at the canonical copy of a PDF before saving it (one worker job each), per user. */
   | 'document_preview'
   /**
@@ -48,19 +59,33 @@ export type Action =
   /** Saving a default signature or initials image from settings (an image inspection each), per user. */
   | 'default_signature'
   /** The same, per org: all its users together. */
-  | 'default_signature_org';
+  | 'default_signature_org'
+  /**
+   * Saving an envelope as a template, or making and sending an envelope from one, from the
+   * dashboard (a copy of up to 2,000 field rows each), per user.
+   */
+  | 'template_copy'
+  /** The same, per org: all its users together. */
+  | 'template_copy_org';
 
 /**
  * Actions counted per clock hour rather than per minute: the mail one address
  * receives, which a requester who changes address (or a botnet) must not be
  * able to multiply. Their limit is per hour.
  */
-const HOURLY: ReadonlySet<Action> = new Set<Action>(['password_reset_mail', 'registration_mail']);
+const HOURLY: ReadonlySet<Action> = new Set<Action>([
+  'password_reset_mail',
+  'registration_mail',
+  // A resource billed to the operator: accounts are free, so the bound that matters is not per user.
+  'ai_field_suggestions_org',
+  'ai_field_suggestions_all',
+]);
 
 /** Requests allowed per minute (per hour for the HOURLY actions). */
 const LIMITS_PER_MIN: Record<Action, () => number> = {
   login: () => getEnv().RL_LOGIN_PER_MIN,
   login_account: () => getEnv().RL_LOGIN_ACCOUNT_PER_MIN,
+  login_account_client: () => Math.max(1, Math.floor(getEnv().RL_LOGIN_ACCOUNT_PER_MIN / 2)),
   register: () => getEnv().RL_REGISTER_PER_MIN,
   password_reset: () => getEnv().RL_PASSWORD_RESET_PER_MIN,
   // The sign-in limit: like a sign-in, one hash each, and room for someone who mistypes the new password.
@@ -68,6 +93,8 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   signing_token: () => getEnv().RL_SIGNING_TOKEN_PER_MIN,
   bulk_send_create: () => 5,
   ai_field_suggestions: () => 20,
+  ai_field_suggestions_org: aiOrgPerHour,
+  ai_field_suggestions_all: aiPerHour,
   // Above an envelope's document cap (PDF_MAX_ENVELOPE_ITEMS, 25 by default), so one full envelope fits in a minute.
   document_preview: () => 30,
   // Each request may prepare a full envelope (PDF_MAX_ENVELOPE_ITEMS documents), but a user runs one
@@ -89,6 +116,10 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   // A person saves a signature and initials, and perhaps corrects one: a few a minute at most.
   default_signature: () => 10,
   default_signature_org: () => 60,
+  // The builder's limit: a sender who sends several envelopes from templates in a row, or retries
+  // a refused one, fits; each also runs one at a time per user (document-work.ts).
+  template_copy: () => 20,
+  template_copy_org: () => 60,
 };
 
 export interface RateLimitResult {
@@ -141,6 +172,18 @@ export async function checkRateLimit(
   maybeCleanup();
 
   return result;
+}
+
+/**
+ * Whether the current bucket of `action` for `key` still has room, without
+ * counting this request in it.
+ */
+export async function rateLimitHasRoom(key: string, action: Action): Promise<boolean> {
+  const row = await prisma.rateLimit.findUnique({
+    where: { key_action_bucket: { key, action, bucket: bucketStart(HOURLY.has(action)) } },
+    select: { count: true },
+  });
+  return (row?.count ?? 0) < LIMITS_PER_MIN[action]();
 }
 
 /**

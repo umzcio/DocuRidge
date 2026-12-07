@@ -61,6 +61,27 @@ export async function loadSigningFieldMeta(
   return new Map(rows.map((r) => [r.id, { meta: r.meta, stampDigest: r.stampDigest }]));
 }
 
+/**
+ * The fields of `envelopeId` with these ids, whoever they are for: their
+ * meta without the stamp image, and the image's digest. For the sender's
+ * content placed for other recipients that the signing page shows
+ * (others-content.ts).
+ */
+export async function loadFieldMetaByIds(
+  envelopeId: string,
+  ids: readonly string[],
+): Promise<Map<string, SigningFieldMeta>> {
+  if (ids.length === 0) return new Map();
+  const rows = await prisma.$queryRaw<Array<{ id: string; meta: Prisma.JsonValue | null; stampDigest: string | null }>>`
+    SELECT id,
+      CASE WHEN jsonb_typeof(meta) = 'object' THEN meta - 'stampImageBase64' ELSE meta END AS meta,
+      CASE WHEN type = 'STAMP' AND jsonb_typeof(meta -> 'stampImageBase64') = 'string'
+        THEN encode(sha256(convert_to(meta ->> 'stampImageBase64', 'UTF8')), 'hex') END AS "stampDigest"
+    FROM field
+    WHERE "envelopeId" = ${envelopeId} AND id = ANY(${[...ids]}::text[])`;
+  return new Map(rows.map((r) => [r.id, { meta: r.meta, stampDigest: r.stampDigest }]));
+}
+
 /** One of `recipientId`'s own fields' meta, without the stamp image: undefined when there is no such field. */
 export async function loadOneSigningFieldMeta(
   envelopeId: string,
@@ -75,19 +96,20 @@ export async function loadOneSigningFieldMeta(
 }
 
 /**
- * The stamp image of one of `recipientId`'s own STAMP fields, as stored, and
- * its digest (as `loadSigningFieldMeta` gives it); null when it has none.
+ * The stamp image of a STAMP field of `envelopeId`, as stored, and its digest
+ * (as `loadSigningFieldMeta` gives it); null when it has none. The caller has
+ * checked the field is one the signing page shows this recipient: one of
+ * their own, or the sender's content placed for another (stamp/route.ts).
  */
 export async function readSigningStamp(
   envelopeId: string,
-  recipientId: string,
   fieldId: string,
 ): Promise<{ stamp: string; digest: string } | null> {
   const rows = await prisma.$queryRaw<Array<{ stamp: string; digest: string }>>`
     SELECT meta ->> 'stampImageBase64' AS stamp,
       encode(sha256(convert_to(meta ->> 'stampImageBase64', 'UTF8')), 'hex') AS digest
     FROM field
-    WHERE id = ${fieldId} AND "envelopeId" = ${envelopeId} AND "recipientId" = ${recipientId}
+    WHERE id = ${fieldId} AND "envelopeId" = ${envelopeId}
       AND type = 'STAMP' AND jsonb_typeof(meta -> 'stampImageBase64') = 'string'`;
   return rows[0] ?? null;
 }
@@ -109,6 +131,27 @@ export async function storedFieldMetaBytes(envelopeId: string, recipientId: stri
     FROM field
     WHERE "envelopeId" = ${envelopeId} AND "recipientId" = ${recipientId}`;
   return Number(rows[0]?.bytes ?? 0);
+}
+
+/** The same, for the fields of `envelopeId` with these ids. */
+export async function storedFieldMetaBytesByIds(envelopeId: string, ids: readonly string[]): Promise<number> {
+  if (ids.length === 0) return 0;
+  const rows = await prisma.$queryRaw<Array<{ bytes: bigint | number | null }>>`
+    SELECT COALESCE(SUM(pg_column_size(meta)), 0)::bigint AS bytes
+    FROM field
+    WHERE "envelopeId" = ${envelopeId} AND id = ANY(${[...ids]}::text[])`;
+  return Number(rows[0]?.bytes ?? 0);
+}
+
+/** `loadFieldMetaByIds` for the signing page, gated as `loadSigningFieldMetaForPage` is. */
+export async function loadFieldMetaByIdsForPage(
+  caller: DocumentReadCaller,
+  envelopeId: string,
+  ids: readonly string[],
+): Promise<Map<string, SigningFieldMeta>> {
+  const read = () => loadFieldMetaByIds(envelopeId, ids);
+  if ((await storedFieldMetaBytesByIds(envelopeId, ids)) <= FIELD_META_UNGATED_BYTES) return read();
+  return withFieldRead(caller, read);
 }
 
 /**

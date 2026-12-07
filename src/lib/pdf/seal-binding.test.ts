@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as ed from '@noble/ed25519';
 import { PDFDocument } from 'pdf-lib';
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 /**
  * The seal signs what the field, signature, recipient and item rows hold
@@ -47,9 +48,10 @@ vi.mock('../crypto/org-key', async () => {
 import { buildSealedEnvelope } from './seal';
 import { prepareEnvelopeEvent, type PreparedEnvelopeEvent, type RecordEnvelopeEventArgs } from '../audit/envelope';
 import { envelopeLayout, shownFieldsDigest, signingBinding, stampedField, storedValueDigest, titleDigest } from '../audit/binding';
-import { SealBindingError } from '../audit/seal-binding';
+import { SealBindingError, SealedUnderEarlierFormulaReadingError } from '../audit/seal-binding';
 import { verifySealedPdf } from '../verify/sealed-pdf';
 import { makeTestKey, solidPng } from '../verify/__fixtures__/sealed-pdf';
+import { MAX_FORMULA_NESTING } from '../formula/eval';
 import { seedCanonicalDocument } from '../documents/__fixtures__/stored-documents';
 
 state.uploadsDir = mkdtempSync(join(tmpdir(), 'docuridge-seal-binding-'));
@@ -443,7 +445,7 @@ describe('SECURITY: rows no signing covers are held to the layout the chain last
     await prepareEnvelopeEvent({ key: state.key, prior: events.at(-1)!, createdAt: SIGNED_AT, event: { envelopeId: 'env1', ...event } }),
   ];
 
-  it('control: an envelope sent with a copy recipient and their field seals, draws the field, and verifies', async () => {
+  it('control: an envelope sent with a copy recipient and their field seals and verifies; the field, which nobody signed for, draws nothing', async () => {
     const env = rowsWithCopy();
     env.auditEvents = await chain(env);
     state.envelope = env;
@@ -452,7 +454,7 @@ describe('SECURITY: rows no signing covers are held to the layout the chain last
     expect(result.reason).toBeUndefined();
     expect(result.ok).toBe(true);
     expect(result.checks).toContain('3 recipient(s) are the ones the audit chain recorded, in the roles it recorded');
-    expect(await drawnText(build.bytes)).toContain('For your records');
+    expect(await drawnText(build.bytes)).not.toContain('For your records');
   });
 
   it.each([
@@ -894,5 +896,205 @@ describe('SECURITY: which fields a condition shows is held to the routing and tu
     expect(err).toBeInstanceOf(SealBindingError);
     expect((err as SealBindingError).detail).toEqual({ recipientId: 'r2', event: 'recipient.signed', differs: ['fields shown'] });
     expect(state.manifestsSigned).toBe(0);
+  });
+});
+
+describe('SECURITY: a signing from before 2026-12-02 is not drawn by a formula reading other than the one it was shown by', () => {
+  // Bob (turn 2) signed before 2026-12-02: his signing records the field
+  // rules (`visibility: 1`) but not which fields it showed (`shown`). A box
+  // of his is conditioned on Alice's `total`, which the evaluator then
+  // worked out (4) and which the 2026-12-02 release reads as nothing (nested
+  // past MAX_FORMULA_NESTING, or in an envelope over the formula text limit).
+  const nested = (depth: number) => `${'('.repeat(depth)}{qty} * 2${')'.repeat(depth)}`;
+  function bobSignedEarlier(totalFormula: string, equals: string, pads = 0): Envelope {
+    const env = rows();
+    Object.assign(recipient(env, 'r2'), {
+      signingStatus: 'SIGNED', signedAt: SIGNED_AT, signatures: [{ imagePngBase64: null, typedSignature: 'Bob Mark', fieldId: 'bobsig' }],
+    });
+    env.fields.push(
+      field('qty', 'r1', 'NUMBER', 0.3, { value: '2', required: false }),
+      field('total', 'r1', 'FORMULA', 0.35, { value: '4', required: false, meta: { formula: totalFormula } }),
+      ...Array.from({ length: pads }, (_, i) => field(`pad${i}`, 'r1', 'FORMULA', 0.4, { required: false, meta: { formula: '{'.repeat(2000) } })),
+      field('bobsig', 'r2', 'SIGNATURE', 0.2),
+      field('bobmark', 'r2', 'SIGNATURE', 0.1, { meta: { condition: { whenFieldId: 'total', equals } } }),
+    );
+    return env;
+  }
+  const marks = async (bytes: Uint8Array) => (await drawnText(bytes)).split('\n').filter((line) => line === 'Bob Mark').length;
+  /** The chain, with Bob's signing as one recorded before the field rules' marker (`legacy`) or as it is. */
+  const rechain = async (env: Envelope, legacy: boolean) => {
+    const rebuilt: PreparedEnvelopeEvent[] = [];
+    for (const e of await chain(env)) {
+      let data = e.data ?? undefined;
+      if (legacy && e.type === 'recipient.signed' && e.actorRecipientId === 'r2') {
+        const { visibility: _visibility, ...rest } = e.data as Record<string, unknown>;
+        data = rest;
+      }
+      rebuilt.push(await prepareEnvelopeEvent({
+        key: state.key, prior: rebuilt.at(-1) ?? null, createdAt: e.createdAt,
+        event: { envelopeId: 'env1', type: e.type, actorUserId: e.actorUserId, actorRecipientId: e.actorRecipientId, data },
+      }));
+    }
+    return rebuilt;
+  };
+  const refused = async (env: Envelope) => {
+    state.envelope = env;
+    const err = await buildSealedEnvelope({ envelopeId: 'env1', completion }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SealedUnderEarlierFormulaReadingError);
+    expect(err).toBeInstanceOf(SealBindingError);
+    expect((err as SealBindingError).detail).toEqual({ recipientId: 'r2', event: 'recipient.signed', why: 'signed under the formula reading before 2026-12-02' });
+    expect(state.manifestsSigned).toBe(0);
+  };
+
+  it('control: within the limits both readings agree, so the box his signing showed is drawn with his mark, and the file verifies', async () => {
+    const env = bobSignedEarlier(nested(MAX_FORMULA_NESTING), '4');
+    env.auditEvents = await chain(env);
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    const result = await verifySealedPdf(build.bytes, { ...trust(), strict: true });
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+    expect(await marks(build.bytes)).toBe(2);
+  });
+
+  it('refuses, signing nothing, rather than draw his mark in a box hidden from him (a formula nested past the limit)', async () => {
+    const env = bobSignedEarlier(nested(MAX_FORMULA_NESTING + 1), '');
+    env.auditEvents = await chain(env);
+    await refused(env);
+  });
+
+  it('refuses, signing nothing, rather than leave out a box he was shown and signed in', async () => {
+    const env = bobSignedEarlier(nested(MAX_FORMULA_NESTING + 1), '4');
+    env.auditEvents = await chain(env);
+    await refused(env);
+  });
+
+  it('refuses on an envelope over the formula text limit, whose formulas the earlier reading read', async () => {
+    const env = bobSignedEarlier('{qty} * 2', '', 50);
+    env.auditEvents = await chain(env);
+    await refused(env);
+  });
+
+  it('refuses a re-seal of a COMPLETED envelope alike', async () => {
+    const env = { ...bobSignedEarlier(nested(MAX_FORMULA_NESTING + 1), ''), status: 'COMPLETED', completedAt: COMPLETED_AT };
+    env.auditEvents = await chain(env, 'bound', true);
+    state.envelope = env;
+    await expect(buildSealedEnvelope({ envelopeId: 'env1' })).rejects.toBeInstanceOf(SealedUnderEarlierFormulaReadingError);
+    expect(state.manifestsSigned).toBe(0);
+  });
+
+  it('control: his fields that rest on no such formula are drawn as before, the file verifies', async () => {
+    const env = bobSignedEarlier(nested(MAX_FORMULA_NESTING + 1), '2');
+    fieldOf(env, 'bobmark').meta = { condition: { whenFieldId: 'qty', equals: '2' } };
+    env.auditEvents = await chain(env);
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    expect((await verifySealedPdf(build.bytes, { ...trust(), strict: true })).ok).toBe(true);
+    expect(await marks(build.bytes)).toBe(2);
+  });
+
+  it('control: a signing from before the field rules\' marker keeps the earlier rule, which reads no formula, and seals as before', async () => {
+    // The earlier rule reads another recipient's field as empty: `equals: ''` was shown.
+    const env = bobSignedEarlier(nested(MAX_FORMULA_NESTING + 1), '');
+    env.auditEvents = await rechain(env, true);
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    expect((await verifySealedPdf(build.bytes, { ...trust(), strict: true })).ok).toBe(true);
+    expect(await marks(build.bytes)).toBe(2);
+  });
+});
+
+describe("SECURITY: the seal draws only what a signer signed for or was shown, not other recipients' sender content they never saw", () => {
+  const VOID = 'Clause 5 is void';
+  /** Alice signed; Bob, a second signer, too; Cara is a copy recipient. */
+  function threeRecipients(): Envelope {
+    const env = rows();
+    Object.assign(recipient(env, 'r2'), {
+      signingStatus: 'SIGNED', signedAt: SIGNED_AT, signatures: [{ imagePngBase64: null, typedSignature: 'Bob', fieldId: 'bobsig' }],
+    });
+    env.recipients.push(copyRecipient({ name: 'Cara Copy' }));
+    env.fields = env.fields.filter((f) => f.id !== 'bobname');
+    env.fields.push(field('bobsig', 'r2', 'SIGNATURE', 0.2));
+    return env;
+  }
+  /** The chain, each signing recorded with the sender-content marker (`marked`: the recipients whose signing page showed it). */
+  const chainMarked = async (env: Envelope, marked: string[]) => {
+    const rebuilt: PreparedEnvelopeEvent[] = [];
+    for (const e of await chain(env)) {
+      let data = e.data ?? undefined;
+      if (e.type === 'recipient.signed' && e.actorRecipientId && marked.includes(e.actorRecipientId)) data = { ...e.data, senderContent: 1 };
+      rebuilt.push(await prepareEnvelopeEvent({
+        key: state.key, prior: rebuilt.at(-1) ?? null, createdAt: e.createdAt,
+        event: { envelopeId: 'env1', type: e.type, actorUserId: e.actorUserId, actorRecipientId: e.actorRecipientId, data },
+      }));
+    }
+    return rebuilt;
+  };
+  const seal = async (env: Envelope) => {
+    state.envelope = env;
+    const build = await buildSealedEnvelope({ envelopeId: 'env1', completion });
+    const result = await verifySealedPdf(build.bytes, { ...trust(), strict: true });
+    expect(result.reason).toBeUndefined();
+    expect(result.ok).toBe(true);
+    // The document's page as pdf.js reads it (the audit page after it lists every recipient).
+    const pdf = await getDocument({ data: new Uint8Array(build.bytes), verbosity: 0 }).promise;
+    const items = await pdf.getPage(1).then((page) => page.getTextContent());
+    await pdf.destroy();
+    return items.items.map((item) => ('str' in item ? item.str : '')).filter(Boolean).join('\n');
+  };
+
+  it.each([
+    ['a NOTE', (env: Envelope) => env.fields.push(field('ccnote', 'r9', 'NOTE', 0.15, { required: false, meta: { noteText: VOID } }))],
+    ['a NAME', (env: Envelope) => env.fields.push(field('ccname', 'r9', 'NAME', 0.15, { required: false }))],
+    ['a required DATE (once sealed with the seal\'s date)', (env: Envelope) => env.fields.push(field('ccdate', 'r9', 'DATE', 0.15))],
+  ])("draws nothing for %s placed for a copy recipient, who never signs, and still verifies", async (_what, add) => {
+    const env = threeRecipients();
+    add(env);
+    env.auditEvents = await chainMarked(env, ['r1', 'r2']);
+    const text = await seal(env);
+    expect(text).not.toContain(VOID);
+    expect(text).not.toContain('Cara Copy');
+    expect(text).not.toMatch(/\d{4}-\d{2}-\d{2}/);
+  });
+
+  it("draws nothing for a skipped recipient's NAME, which no signer was shown", async () => {
+    const env = rows();
+    env.auditEvents = await chain(env);
+    expect(await seal(env)).not.toContain('Bob');
+  });
+
+  it("draws another signer's note and stamp where every signer's page showed them (each signing recorded the marker)", async () => {
+    const env = threeRecipients();
+    env.fields.push(field('bobnote', 'r2', 'NOTE', 0.15, { required: false, meta: { noteText: VOID } }));
+    env.auditEvents = await chainMarked(env, ['r1', 'r2']);
+    expect(await seal(env)).toContain(VOID);
+  });
+
+  it("an envelope in flight, one of whose signers signed before signing pages showed it: another signer's note draws nothing", async () => {
+    const env = threeRecipients();
+    env.fields.push(field('bobnote', 'r2', 'NOTE', 0.15, { required: false, meta: { noteText: VOID } }));
+    // Alice signed before this release; Bob, whose note it is, after.
+    env.auditEvents = await chainMarked(env, ['r2']);
+    const text = await seal(env);
+    expect(text).not.toContain(VOID);
+    // Alice's own fields, and Bob's own entries, are drawn as before.
+    expect(text).toContain('USD 10,000');
+    expect(text).toContain('Bob');
+  });
+
+  it("an envelope in flight: a locked default another signer's field holds draws nothing either, though stored as theirs", async () => {
+    const env = threeRecipients();
+    env.fields.push(field('boblocked', 'r2', 'TEXT', 0.15, { required: false, value: VOID, defaultValue: VOID, meta: { readOnly: true } }));
+    env.auditEvents = await chainMarked(env, ['r2']);
+    expect(await seal(env)).not.toContain(VOID);
+    env.auditEvents = await chainMarked(env, ['r1', 'r2']);
+    expect(await seal(env)).toContain(VOID);
+  });
+
+  it('control: on an envelope only one recipient signed, their own note draws, whenever they signed', async () => {
+    const env = rows();
+    env.fields.push(field('alicenote', 'r1', 'NOTE', 0.15, { required: false, meta: { noteText: VOID } }));
+    env.auditEvents = await chain(env);
+    expect(await seal(env)).toContain(VOID);
   });
 });

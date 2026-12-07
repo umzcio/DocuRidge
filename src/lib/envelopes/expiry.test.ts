@@ -23,17 +23,23 @@ vi.mock('../prisma', () => {
       update: async ({ data }: { data: Record<string, unknown> }) => Object.assign(db.recipient, data),
       updateMany: async ({ where: full, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
         // `envelope` is a relation filter: a link is pinned only on an open, unexpired envelope.
-        const { envelope: onEnvelope, ...where } = full as {
+        const { envelope: onEnvelope, OR: throttle, ...where } = full as {
           envelope?: { status: { in: string[] }; OR: [{ expiresAt: null }, { expiresAt: { gt: Date } }] };
+          // A reminder's claim: no reminder yet, or the last one before the cutoff.
+          OR?: [{ lastReminderSentAt: null }, { lastReminderSentAt: { lt: Date } }];
         };
         const exp = db.envelope.expiresAt as Date | null;
         if (onEnvelope && (!onEnvelope.status.in.includes(db.envelope.status as string) || (exp && exp <= onEnvelope.OR[1].expiresAt.gt))) {
           return { count: 0 };
         }
+        const last = db.recipient.lastReminderSentAt as Date | null | undefined;
+        if (throttle && last && last >= throttle[1].lastReminderSentAt.lt) return { count: 0 };
         if (Object.entries(where).some(([k, v]) => db.recipient[k] !== v)) return { count: 0 };
         Object.assign(db.recipient, data);
         return { count: 1 };
       },
+      findFirst: async ({ where }: { where: Record<string, unknown> }) =>
+        Object.entries(where).every(([k, v]) => db.recipient[k] === v) ? { ...db.recipient } : null,
     },
     user: { findUnique: async () => ({ name: 'Sender' }) },
     organisation: { findUnique: async () => null },

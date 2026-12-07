@@ -758,7 +758,9 @@ export type UploadValidationCode =
   /** This document would push the envelope past its envelope-wide seal caps. */
   | 'envelope_too_complex'
   /** The canonical copy stored is not the one the sender reviewed (by its sha256). */
-  | 'changed_since_review';
+  | 'changed_since_review'
+  /** The document's name is longer than MAX_DOCUMENT_TITLE_LENGTH (envelopes/document-title.ts). */
+  | 'title_too_long';
 
 /** The stored canonical copy is not the one the sender reviewed (`changed_since_review`). */
 export const CHANGED_SINCE_REVIEW_MESSAGE = 'This document changed since you reviewed it. Add it again.';

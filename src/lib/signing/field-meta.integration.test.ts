@@ -32,12 +32,15 @@ import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
 import { loadSigningSession } from '../envelopes/lifecycle';
 import { mintSigningToken } from './token';
+import { isOthersStampShown } from './others-content';
 import {
   FIELD_META_UNGATED_BYTES,
+  loadFieldMetaByIds,
   loadOneSigningFieldMeta,
   loadSigningFieldMeta,
   readSigningStamp,
   storedFieldMetaBytes,
+  storedFieldMetaBytesByIds,
 } from './field-meta';
 
 const run = randomUUID().slice(0, 8);
@@ -154,11 +157,36 @@ describe.skipIf(!TEST_DATABASE_URL)('SECURITY: signing-link requests do not read
     expect(await loadOneSigningFieldMeta(envelopeId, aliceId, ids.bobs!)).toBeUndefined();
   });
 
-  it("the stamp route's read: one of the recipient's own STAMP fields, and nothing else", async () => {
-    const one = await readSigningStamp(envelopeId, aliceId, ids.stamp7!);
+  it("the stamp route's read: one STAMP field's image on this envelope, and nothing else", async () => {
+    const one = await readSigningStamp(envelopeId, ids.stamp7!);
     expect(one).toEqual({ stamp: stamp(7), digest: sha256(stamp(7)) });
-    expect(await readSigningStamp(envelopeId, aliceId, ids.attachment!)).toBeNull();
-    expect(await readSigningStamp(envelopeId, aliceId, ids.bobs!)).toBeNull();
-    expect(await readSigningStamp(envelopeId, bobId, ids.stamp7!)).toBeNull();
+    // An image on a field that is not a STAMP is never served.
+    expect(await readSigningStamp(envelopeId, ids.attachment!)).toBeNull();
+    // Nor another envelope's field.
+    expect(await readSigningStamp('another-envelope', ids.stamp7!)).toBeNull();
+  });
+
+  it("other recipients' fields, by id, as the page shows the sender's content placed for them", async () => {
+    const meta = await loadFieldMetaByIds(envelopeId, [ids.bobs!, ids.stamp3!]);
+    expect(meta.get(ids.bobs!)).toEqual({ meta: {}, stampDigest: sha256(stamp(1)) });
+    expect(meta.get(ids.stamp3!)?.stampDigest).toBe(sha256(stamp(0)));
+    expect(JSON.stringify([...meta.values()]).length).toBeLessThan(4096);
+    expect(await loadFieldMetaByIds(envelopeId, [])).toEqual(new Map());
+    expect(await storedFieldMetaBytesByIds(envelopeId, [ids.bobs!])).toBeGreaterThan(FIELD_META_UNGATED_BYTES);
+    expect(await storedFieldMetaBytesByIds(envelopeId, [ids.none!])).toBeLessThan(1024);
+  });
+
+  it("the stamp route serves a signer another signer's STAMP only, never their own non-STAMP fields' images", async () => {
+    expect(await isOthersStampShown(envelopeId, aliceId, ids.bobs!)).toBe(true);
+    expect(await isOthersStampShown(envelopeId, bobId, ids.stamp0!)).toBe(true);
+    // Not "another's" when it is one's own (the route checks those from the session), nor a field that is no STAMP.
+    expect(await isOthersStampShown(envelopeId, aliceId, ids.stamp0!)).toBe(false);
+    expect(await isOthersStampShown(envelopeId, bobId, ids.attachment!)).toBe(false);
+    await prisma.recipient.update({ where: { id: bobId }, data: { signingStatus: 'SKIPPED' } });
+    try {
+      expect(await isOthersStampShown(envelopeId, aliceId, ids.bobs!)).toBe(false);
+    } finally {
+      await prisma.recipient.update({ where: { id: bobId }, data: { signingStatus: 'NOT_SIGNED' } });
+    }
   });
 });

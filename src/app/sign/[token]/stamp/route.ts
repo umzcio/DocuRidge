@@ -6,6 +6,7 @@ import { readSigningStamp } from '@/lib/signing/field-meta';
 import { readImageValue } from '@/lib/signing/stored-image';
 import { maxImageBase64Length } from '@/lib/signing/signature-image';
 import { SIGNING_TOKEN_MAX_LENGTH } from '@/lib/signing/form-input';
+import { isOthersStampShown } from '@/lib/signing/others-content';
 
 /**
  * One STAMP field's image, for the signing page (`?field=<field id>&v=<digest>`).
@@ -14,8 +15,9 @@ import { SIGNING_TOKEN_MAX_LENGTH } from '@/lib/signing/form-input';
  * itself carries no image bytes (signing/field-meta.ts).
  *
  * Auth as the document route's: the signing token, bound to its recipient,
- * plus the access-code unlock proof when the recipient has a code; only that
- * recipient's own STAMP fields. Each GET counts against the recipient's
+ * plus the access-code unlock proof when the recipient has a code; only the
+ * STAMP fields the page shows them: their own, and the sender's stamps placed
+ * for other recipients who sign (signing/others-content.ts). Each GET counts against the recipient's
  * `document_read` limit and then holds a slot of the process-wide limit on
  * reads in flight (shared out per organisation, documents/read-gate.ts) from
  * before the image is read until its last byte has been handed on, so the
@@ -41,10 +43,13 @@ async function respond(req: NextRequest, { params }: { params: Promise<{ token: 
   if (!session.ok) return new NextResponse('Not available', { status: 403 });
   const search = new URL(req.url).searchParams;
   const fieldId = search.get('field') ?? '';
-  const field = session.envelope.fields.find(
+  if (fieldId.length === 0 || fieldId.length > 128) return new NextResponse('No stamp', { status: 404 });
+  const own = session.envelope.fields.some(
     (f) => f.id === fieldId && f.recipientId === session.recipient.id && f.type === 'STAMP',
   );
-  if (!field) return new NextResponse('No stamp', { status: 404 });
+  if (!own && !(await isOthersStampShown(session.envelope.id, session.recipient.id, fieldId))) {
+    return new NextResponse('No stamp', { status: 404 });
+  }
   if (head) return new NextResponse(null, { status: 200, headers: { 'cache-control': 'private, no-store' } });
 
   const reader = { key: `sign:${session.recipient.id}`, org: session.envelope.orgId };
@@ -61,7 +66,7 @@ async function respond(req: NextRequest, { params }: { params: Promise<{ token: 
   let format: string;
   let cacheable: boolean;
   try {
-    const stored = await readSigningStamp(session.envelope.id, session.recipient.id, field.id);
+    const stored = await readSigningStamp(session.envelope.id, fieldId);
     const read = stored ? readImageValue(stored.stamp, maxImageBase64Length() + 64) : null;
     if (!stored || !read?.ok || !read.format) {
       slot.release();

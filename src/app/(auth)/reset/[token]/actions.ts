@@ -11,6 +11,7 @@ import { childLogger } from '@/lib/logger';
 import { passwordSchema } from '@/lib/auth/passwords';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { clientLimitKey } from '@/lib/util';
+import { trustBrowser } from '@/lib/auth/trusted-browser';
 
 export interface ResetCompleteState {
   ok: boolean;
@@ -120,6 +121,10 @@ export async function completeResetAction(
     await releaseClaim(tokenHash, claimedAt);
     throw err;
   }
+  // Completing a reset proves the mailbox: this browser is the owner's from
+  // now on, and signs in past an account-wide lock that strangers set
+  // (trusted-browser.ts), however soon they set it again.
+  await trustBrowser(verified.userId, passwordHash);
   await recordUserSecurityEvent({
     userId: verified.userId,
     type: 'password_reset_completed',

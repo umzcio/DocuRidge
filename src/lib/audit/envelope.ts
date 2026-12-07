@@ -77,6 +77,8 @@ export const ENVELOPE_EVENT_TYPES = [
   'envelope.share_viewed',
   /** The sealed PDF was served through a share link (`data.shareId`), to whoever holds the link. */
   'envelope.share_downloaded',
+  /** A member turned a share link off (`data.shareId`): its page and download refuse it from then on. */
+  'envelope.share_revoked',
   'recipient.reassigned',
   'comment.added',
   'envelope.advanced',

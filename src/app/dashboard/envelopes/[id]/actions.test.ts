@@ -36,6 +36,8 @@ const mocks = vi.hoisted(() => ({
   forwardMails: [] as Array<{ id: string; toAddress: string }>,
   sendMail: vi.fn(),
   mayMailRecipient: vi.fn(),
+  forwardTemplate: vi.fn(),
+  revokeShare: vi.fn(),
 }));
 
 vi.mock('next/navigation', () => ({ redirect: (url: string) => { throw new Error(`REDIRECT:${url}`); } }));
@@ -91,10 +93,13 @@ vi.mock('@/lib/share/forward-retry', async (actual) => ({
   claimForwardMails: mocks.claimForwardMails,
   settleForwardMail: mocks.settleForwardMail,
 }));
-vi.mock('@/lib/email/templates', () => ({
-  envelopeForwardTemplate: () => ({ subject: 'Forwarded', text: 'text', html: '<p>html</p>' }),
-}));
+vi.mock('@/lib/email/templates', () => ({ envelopeForwardTemplate: mocks.forwardTemplate }));
 vi.mock('@/lib/env', () => ({ getEnv: () => ({ PUBLIC_URL: 'https://sign.example.com' }) }));
+// Who may revoke and what it writes are revoke.ts's (revoke.integration.test.ts, against Postgres).
+vi.mock('@/lib/share/revoke', async (actual) => ({
+  ...(await actual<typeof import('@/lib/share/revoke')>()),
+  revokeShare: mocks.revokeShare,
+}));
 
 import {
   bulkDeleteDraftsAction,
@@ -102,8 +107,12 @@ import {
   correctEnvelopeAction,
   forwardCompletedAction,
   retrySealingAction,
+  sendReminderAction,
+  revokeShareAction,
   voidEnvelopeAction,
 } from './actions';
+import { ShareNotFoundError } from '@/lib/share/revoke';
+import { AuthorizationError } from '@/lib/authz/can';
 import { VOID_REASON_MAX } from '@/lib/envelopes/void-reason';
 import { EnvelopeEventBudgetError } from '@/lib/audit/chain-budget';
 
@@ -168,6 +177,7 @@ beforeEach(() => {
   mocks.settleForwardMail.mockResolvedValue(undefined);
   mocks.shareCreate.mockResolvedValue({ id: 'share_1' });
   mocks.sendMail.mockResolvedValue({ delivered: true, refusedByAllowlist: false });
+  mocks.forwardTemplate.mockReturnValue({ subject: 'Forwarded', text: 'text', html: '<p>html</p>' });
   actAs('u_owner', 'SENDER');
   mocks.envelopeFindFirst.mockImplementation(async () => inFlightEnvelope());
   mocks.txRecipientCreate.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
@@ -502,6 +512,54 @@ describe('forwardCompletedAction — recipient list', () => {
   });
 });
 
+describe('forwardCompletedAction — who the mail says shared the document', () => {
+  function forwardForm(): FormData {
+    const data = new FormData();
+    data.set('envelopeId', 'env_1');
+    data.set('emails', 'outsider@example.com');
+    data.set('note', 'Here is the signed lease.');
+    return data;
+  }
+
+  beforeEach(() => {
+    // Created by u_owner ("Owner"), forwarded below by a colleague.
+    mocks.envelopeFindFirst.mockImplementation(async () => ({ ...inFlightEnvelope(), status: 'COMPLETED' }));
+    mocks.mayMailRecipient.mockReturnValue(true);
+  });
+
+  it.each(['SENDER', 'ADMIN'] as const)(
+    'SECURITY: names the %s who forwards as the sharer and the note\'s author, and the creator only as the original sender',
+    async (role) => {
+      actAs('u_colleague', role);
+      const result = await forwardCompletedAction({ ok: false }, forwardForm());
+      expect(result.ok).toBe(true);
+      expect(mocks.forwardTemplate).toHaveBeenCalledWith(expect.objectContaining({
+        forwarderName: 'u_colleague',
+        originalSenderName: 'Owner',
+        note: 'Here is the signed lease.',
+      }));
+      // The share the mail links to is the forwarder's too, as the share page says.
+      expect(mocks.shareCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ createdById: 'u_colleague' }) });
+    },
+  );
+
+  it('SECURITY: a retry of the forward names the forwarder as well', async () => {
+    actAs('u_colleague', 'SENDER');
+    mocks.retryableForward.mockResolvedValue({ shareId: 'share_1', token: 'tok', expiresAt: new Date('2099-01-01'), note: 'Retry note' });
+    mocks.forwardMails = [{ id: 'mail_0', toAddress: 'outsider@example.com' }];
+    await forwardCompletedAction({ ok: false }, forwardForm());
+    expect(mocks.shareCreate).not.toHaveBeenCalled();
+    expect(mocks.forwardTemplate).toHaveBeenCalledWith(expect.objectContaining({ forwarderName: 'u_colleague', note: 'Retry note' }));
+  });
+
+  it('names the creator once, as the sharer, when the creator forwards', async () => {
+    mocks.session = { user: { id: 'u_owner', name: 'Owner', email: 'owner@example.com' }, orgId: 'org_1', role: 'SENDER' };
+    await forwardCompletedAction({ ok: false }, forwardForm());
+    expect(mocks.forwardTemplate).toHaveBeenCalledWith(expect.objectContaining({ forwarderName: 'Owner' }));
+    expect(mocks.forwardTemplate.mock.calls[0]![0].originalSenderName).toBeUndefined();
+  });
+});
+
 describe('forwardCompletedAction — size of the recipient list', () => {
   function forwardForm(emails: string): FormData {
     const data = new FormData();
@@ -570,6 +628,46 @@ describe('forwardCompletedAction — size of the recipient list', () => {
   });
 });
 
+describe('revokeShareAction', () => {
+  const form = (fields: Record<string, string> = { envelopeId: 'env_1', shareId: 'share_1' }) => {
+    const data = new FormData();
+    for (const [k, v] of Object.entries(fields)) data.set(k, v);
+    return data;
+  };
+
+  it('revokes the share named, for the envelope named, as the signed-in member', async () => {
+    mocks.revokeShare.mockResolvedValue('revoked');
+    expect(await revokeShareAction({ ok: false }, form())).toEqual({ ok: true, messageText: 'Link revoked. It no longer opens the document.' });
+    expect(mocks.revokeShare).toHaveBeenCalledWith({
+      ctx: { userId: 'u_owner', orgId: 'org_1', role: 'SENDER' }, envelopeId: 'env_1', shareId: 'share_1',
+    });
+    // Never held back by a rate limit.
+    expect(mocks.rateLimitKeys).toEqual([]);
+  });
+
+  it('says so when the link was already revoked', async () => {
+    mocks.revokeShare.mockResolvedValue('already_revoked');
+    expect(await revokeShareAction({ ok: false }, form())).toEqual({ ok: true, messageText: 'This link was already revoked.' });
+  });
+
+  it('tells a member who may not revoke it who can, and a missing share that it is not found', async () => {
+    actAs('u_colleague', 'SENDER');
+    mocks.revokeShare.mockRejectedValueOnce(
+      new AuthorizationError('envelope:revoke_share', { userId: 'u_colleague', orgId: 'org_1', role: 'SENDER' }),
+    );
+    expect((await revokeShareAction({ ok: false }, form())).error).toBe(
+      'Only the member who forwarded this link, the envelope\'s sender or an org admin can revoke it.',
+    );
+    mocks.revokeShare.mockRejectedValueOnce(new ShareNotFoundError());
+    expect(await revokeShareAction({ ok: false }, form())).toEqual({ ok: false, error: 'Share link not found.' });
+  });
+
+  it('refuses a form without both ids before revoking anything', async () => {
+    expect((await revokeShareAction({ ok: false }, form({ envelopeId: 'env_1' }))).ok).toBe(false);
+    expect(mocks.revokeShare).not.toHaveBeenCalled();
+  });
+});
+
 describe('void reason — bounded on the single and the bulk path', () => {
   function bulkForm(reason?: string): FormData {
     const data = new FormData();
@@ -614,6 +712,31 @@ describe('void reason — bounded on the single and the bulk path', () => {
     const result = await voidEnvelopeAction({ ok: false }, data);
     expect(result.ok).toBe(false);
     expect(mocks.voidEnvelope).not.toHaveBeenCalled();
+  });
+});
+
+describe('sendReminderAction — owner-scoped (envelope:remind, decided in sendReminderToNextSigner)', () => {
+  const form = () => {
+    const data = new FormData();
+    data.set('envelopeId', 'env_1');
+    return data;
+  };
+
+  it('tells a SENDER who did not create the envelope who may remind, not the internal refusal', async () => {
+    actAs('u_colleague', 'SENDER');
+    mocks.sendReminderToNextSigner.mockRejectedValue(
+      new AuthorizationError('envelope:remind', { userId: 'u_colleague', orgId: 'org_1', role: 'SENDER' }),
+    );
+    const result = await sendReminderAction({ ok: false }, form());
+    expect(result).toEqual({ ok: false, error: "Only the envelope's sender or an org admin can send a reminder." });
+  });
+
+  it('reports the reminder it sent', async () => {
+    mocks.sendReminderToNextSigner.mockResolvedValue({ recipientId: 'r1', recipientName: 'Ada' });
+    expect(await sendReminderAction({ ok: false }, form())).toEqual({ ok: true, messageText: 'Reminder sent to Ada.' });
+    expect(mocks.sendReminderToNextSigner).toHaveBeenCalledWith({
+      ctx: { userId: 'u_owner', orgId: 'org_1', role: 'SENDER' }, envelopeId: 'env_1',
+    });
   });
 });
 

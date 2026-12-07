@@ -6,7 +6,10 @@ import { assertRecipientCount } from '../audit/chain-budget';
 import { childLogger } from '../logger';
 import { assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
 import { assertFieldCaps, assertPatternFieldCap, fieldMetaPattern } from '../envelopes/field-caps';
-import { assertFormulasReadable } from '../fields/rules';
+import { assertFieldDefaultsAllowed, assertFormulasReadable } from '../fields/rules';
+import { getEnv } from '../env';
+import { chargeOrgStampBytes, stampImageBytes } from '../envelopes/stamp-budget';
+import { beginTemplateCopy } from './copy-gate';
 import { EMAIL_ADDRESS_MAX } from '../email-address';
 import { isSingleLineText } from '../storable-text';
 
@@ -18,6 +21,33 @@ export const RECIPIENT_DETAILS_INVALID_MESSAGE =
   `A recipient's name can be at most ${RECIPIENT_NAME_MAX} characters and an email address at most ${EMAIL_ADDRESS_MAX}, each on one line.`;
 
 const log = childLogger({ module: 'templates' });
+
+/** The columns of a field a copy writes again: never its value, which a copy drops. */
+const COPIED_FIELD = {
+  id: true, envelopeItemId: true, recipientId: true, type: true, page: true,
+  x: true, y: true, w: true, h: true, required: true, defaultValue: true, meta: true,
+} as const;
+
+export class TemplateLimitError extends Error {
+  constructor(max: number) {
+    super(`Your organisation already has ${max} templates, the most it may have (deleted templates count, as they are kept). Ask your administrator to raise the limit.`);
+    this.name = 'TemplateLimitError';
+  }
+}
+
+/**
+ * Every template is a full copy of its source's field rows and stamp
+ * images, and nothing removes one (a deleted template is only marked so), so
+ * the templates an organisation may hold, deleted ones included, are
+ * bounded (ORG_MAX_TEMPLATES). Called inside the copy gate, where the
+ * organisation runs one copy at a time, so two saves cannot both pass at
+ * the edge.
+ */
+async function assertTemplateRoom(orgId: string): Promise<void> {
+  const max = getEnv().ORG_MAX_TEMPLATES;
+  const held = await prisma.envelope.count({ where: { orgId, type: 'TEMPLATE' } });
+  if (held >= max) throw new TemplateLimitError(max);
+}
 
 /**
  * Save an existing envelope as a reusable template.
@@ -39,12 +69,25 @@ export async function saveEnvelopeAsTemplate(args: {
 }) {
   authorize(args.ctx, 'template:create', { orgId: args.ctx.orgId, createdById: args.ctx.userId });
 
+  // A place in the copy gate before anything of the source is read: one copy
+  // at a time per organisation, a few across the process (copy-gate.ts).
+  const place = await beginTemplateCopy({ orgId: args.ctx.orgId, key: `user:${args.ctx.userId}` });
+  try {
+    return await copyEnvelopeToTemplate(args);
+  } finally {
+    place.release();
+  }
+}
+
+async function copyEnvelopeToTemplate(args: { ctx: AuthnContext; sourceEnvelopeId: string; title: string }) {
+  await assertTemplateRoom(args.ctx.orgId);
+
   const source = await prisma.envelope.findFirst({
     where: { id: args.sourceEnvelopeId, orgId: args.ctx.orgId, deletedAt: null, type: 'DOCUMENT' },
     include: {
       items: { orderBy: { order: 'asc' } },
       recipients: { orderBy: { signingOrder: 'asc' } },
-      fields: true,
+      fields: { select: COPIED_FIELD },
     },
   });
   if (!source) throw new Error('Source envelope not found');
@@ -56,8 +99,14 @@ export async function saveEnvelopeAsTemplate(args: {
   // The template keeps the source's formulas as they are: one an earlier
   // version stored that the evaluator cannot read is refused (fields/rules.ts).
   assertFormulasReadable(source.fields);
+  // And its defaults, which a template's every use would be refused at send for (fields/defaults.ts).
+  assertFieldDefaultsAllowed(source.fields);
 
   const tpl = await prisma.$transaction(async (tx) => {
+    // The template keeps its own copy of every stamp image: counted against
+    // the organisation's budget, and given back with the rest if this rolls back.
+    await chargeOrgStampBytes(args.ctx.orgId, stampImageBytes(source.fields), tx);
+
     const tplEnvelope = await tx.envelope.create({
       data: {
         orgId: args.ctx.orgId,
@@ -105,27 +154,7 @@ export async function saveEnvelopeAsTemplate(args: {
     }
 
     // Copy fields, mapping item + recipient ids.
-    for (const f of source.fields) {
-      const itemId = itemIdMap.get(f.envelopeItemId);
-      const recipientId = recipientIdMap.get(f.recipientId);
-      if (!itemId || !recipientId) continue;
-      await tx.field.create({
-        data: {
-          envelopeId: tplEnvelope.id,
-          envelopeItemId: itemId,
-          recipientId,
-          type: f.type,
-          page: f.page,
-          x: f.x,
-          y: f.y,
-          w: f.w,
-          h: f.h,
-          required: f.required,
-          defaultValue: f.defaultValue,
-          meta: f.meta as Prisma.InputJsonValue | undefined,
-        },
-      });
-    }
+    await copyFields(tx, tplEnvelope.id, source.fields, itemIdMap, recipientIdMap);
 
     return tplEnvelope;
   });
@@ -154,11 +183,14 @@ export async function instantiateTemplate(args: {
    * (canonical-source.ts, `ensureCanonicalChecked`).
    */
   anonymous?: boolean;
+  /** Longest wait for a place in the copy gate (copy-gate.ts); a bulk-send row waits longer than a person. */
+  copyQueueMs?: number;
 }): Promise<{ envelopeId: string }> {
   authorize(args.ctx, 'template:instantiate', { orgId: args.ctx.orgId });
 
   // Where the names and addresses are stored, so held here whoever the
-  // caller is (each bounds them too), before anything is read: by length
+  // caller is (each bounds them too), before anything is read or any place
+  // in the copy gate or charge is taken: by length
   // first, so a value of any size costs nothing, then to one line. The
   // error does not repeat the value.
   for (const m of Object.values(args.roleMappings)) {
@@ -172,12 +204,45 @@ export async function instantiateTemplate(args: {
     }
   }
 
+  // A place in the copy gate before the template is read, whoever asks (the
+  // dashboard, the API, a public form, a bulk-send row): one copy at a time
+  // per organisation, a few across the process (copy-gate.ts). A public
+  // form's visitors are one caller of its organisation's, the form.
+  const place = await beginTemplateCopy({
+    orgId: args.ctx.orgId,
+    key: args.anonymous === true ? `form:${args.templateId}` : `user:${args.ctx.userId}`,
+    queueMs: args.copyQueueMs,
+  });
+  let created: { id: string };
+  let tpl: { id: string; title: string };
+  try {
+    ({ created, tpl } = await copyTemplateToEnvelope(args));
+  } finally {
+    place.release();
+  }
+
+  await recordEnvelopeEvent({
+    envelopeId: created.id,
+    type: 'envelope.created',
+    actorUserId: args.ctx.userId,
+    data: { fromTemplate: tpl.id, fromTemplateTitle: tpl.title },
+  });
+  log.info({ envelopeId: created.id, templateId: tpl.id, userId: args.ctx.userId }, 'template instantiated');
+  return { envelopeId: created.id };
+}
+
+async function copyTemplateToEnvelope(args: {
+  ctx: AuthnContext;
+  templateId: string;
+  roleMappings: Record<string, { name: string; email: string }>;
+  anonymous?: boolean;
+}) {
   const tpl = await prisma.envelope.findFirst({
     where: { id: args.templateId, orgId: args.ctx.orgId, deletedAt: null, type: 'TEMPLATE' },
     include: {
       items: { orderBy: { order: 'asc' } },
       recipients: { orderBy: { signingOrder: 'asc' } },
-      fields: true,
+      fields: { select: COPIED_FIELD },
     },
   });
   if (!tpl) throw new Error('Template not found');
@@ -193,6 +258,8 @@ export async function instantiateTemplate(args: {
   // A template stored before formulas were checked as text: refused here,
   // before a draft is left behind, as sendEnvelope would refuse it.
   assertFormulasReadable(tpl.fields);
+  // Likewise a default or read-only flag the signing page cannot show (fields/defaults.ts).
+  assertFieldDefaultsAllowed(tpl.fields);
 
   // Validate every role has a mapping.
   for (const r of tpl.recipients) {
@@ -203,6 +270,11 @@ export async function instantiateTemplate(args: {
   }
 
   const created = await prisma.$transaction(async (tx) => {
+    // The envelope keeps its own copy of every stamp image: counted against
+    // the organisation's budget (the template's organisation, for a public
+    // form), and given back with the rest if this rolls back.
+    await chargeOrgStampBytes(args.ctx.orgId, stampImageBytes(tpl.fields), tx);
+
     // Build a snapshot of the template at instantiation time (D-021).
     const snapshot = {
       templateId: tpl.id,
@@ -263,39 +335,53 @@ export async function instantiateTemplate(args: {
       recipientIdMap.set(r.id, c.id);
     }
 
-    for (const f of tpl.fields) {
-      const itemId = itemIdMap.get(f.envelopeItemId);
-      const recipientId = recipientIdMap.get(f.recipientId);
-      if (!itemId || !recipientId) continue;
-      await tx.field.create({
-        data: {
-          envelopeId: env.id,
-          envelopeItemId: itemId,
-          recipientId,
-          type: f.type,
-          page: f.page,
-          x: f.x,
-          y: f.y,
-          w: f.w,
-          h: f.h,
-          required: f.required,
-          defaultValue: f.defaultValue,
-          meta: f.meta as Prisma.InputJsonValue | undefined,
-        },
-      });
-    }
+    await copyFields(tx, env.id, tpl.fields, itemIdMap, recipientIdMap);
 
     return env;
   });
 
-  await recordEnvelopeEvent({
-    envelopeId: created.id,
-    type: 'envelope.created',
-    actorUserId: args.ctx.userId,
-    data: { fromTemplate: tpl.id, fromTemplateTitle: tpl.title },
-  });
-  log.info({ envelopeId: created.id, templateId: tpl.id, userId: args.ctx.userId }, 'template instantiated');
-  return { envelopeId: created.id };
+  return { created, tpl };
+}
+
+/**
+ * Write copies of `fields` onto `envelopeId`, their document and recipient
+ * ids mapped, in one statement: the transaction holds its connection for one
+ * round trip, not one per field (a template may hold 2,000). Fields whose
+ * document or recipient was not copied are left out, as before.
+ */
+async function copyFields(
+  tx: Prisma.TransactionClient,
+  envelopeId: string,
+  fields: ReadonlyArray<{
+    envelopeItemId: string; recipientId: string; type: Prisma.FieldCreateManyInput['type']; page: number;
+    x: Prisma.Decimal; y: Prisma.Decimal; w: Prisma.Decimal; h: Prisma.Decimal;
+    required: boolean; defaultValue: string | null; meta: Prisma.JsonValue;
+  }>,
+  itemIdMap: ReadonlyMap<string, string>,
+  recipientIdMap: ReadonlyMap<string, string>,
+): Promise<void> {
+  const data: Prisma.FieldCreateManyInput[] = [];
+  for (const f of fields) {
+    const envelopeItemId = itemIdMap.get(f.envelopeItemId);
+    const recipientId = recipientIdMap.get(f.recipientId);
+    if (!envelopeItemId || !recipientId) continue;
+    data.push({
+      envelopeId,
+      envelopeItemId,
+      recipientId,
+      type: f.type,
+      page: f.page,
+      x: f.x,
+      y: f.y,
+      w: f.w,
+      h: f.h,
+      required: f.required,
+      defaultValue: f.defaultValue,
+      // A field without meta is stored with a JSON null, as addField stores it.
+      meta: f.meta === null ? Prisma.JsonNull : (f.meta as Prisma.InputJsonValue),
+    });
+  }
+  if (data.length > 0) await tx.field.createMany({ data });
 }
 
 export async function listTemplates(ctx: AuthnContext) {

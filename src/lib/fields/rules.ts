@@ -43,6 +43,7 @@
  * envelopes to what a person builds by hand and is not what bounds that work.
  */
 import { MAX_FORMULA_LENGTH, formulaSyntaxError } from '../formula/eval';
+import { fieldDefaultsProblem, storedFieldDefaults } from './defaults';
 import {
   CHECKBOX_CONDITION_VALUES,
   MAX_ENVELOPE_FORMULA_CHARS,
@@ -232,5 +233,14 @@ export function storedFieldRules(args: {
 /** Throws FieldRuleError for the first rule that cannot be enforced (`fieldRuleProblem`). */
 export function assertFieldRulesEnforceable(args: Parameters<typeof fieldRuleProblem>[0]): void {
   const problem = fieldRuleProblem(args);
+  if (problem) throw new FieldRuleError(problem);
+}
+
+/**
+ * Throws FieldRuleError for the first stored field whose default value or
+ * read-only flag is refused (fields/defaults.ts `fieldDefaultsProblem`).
+ */
+export function assertFieldDefaultsAllowed(fields: ReadonlyArray<{ type: string; defaultValue: string | null; meta: unknown }>): void {
+  const problem = fieldDefaultsProblem(storedFieldDefaults(fields));
   if (problem) throw new FieldRuleError(problem);
 }

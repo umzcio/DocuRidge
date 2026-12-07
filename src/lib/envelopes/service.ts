@@ -14,10 +14,11 @@ import {
 import { childLogger } from '../logger';
 import type { RequestDeadline } from '../request-deadline';
 import { assertCanAddField } from './field-caps';
-import { assertFormulasReadable } from '../fields/rules';
+import { assertFieldDefaultsAllowed, assertFormulasReadable } from '../fields/rules';
 import { getEnvelopeSealLimits, type PdfSealCost } from '../pdf/seal-limits';
 import { EnvelopeNotSealableError, assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
 import { CURRENT_CANONICAL_VERSION } from '../pdf/canonical-source';
+import { DOCUMENT_TITLE_TOO_LONG_MESSAGE, documentTitleTooLong } from './document-title';
 
 const log = childLogger({ module: 'envelope-service' });
 
@@ -111,6 +112,11 @@ export async function addEnvelopeFile(args: {
    */
   prepared?: PreparedUpload;
 }) {
+  // The name every request for the envelope reads, held to a file name's
+  // length before anything is stored (the column's CHECK holds it too).
+  if (documentTitleTooLong(args.filename)) {
+    throw new UploadValidationError('title_too_long', DOCUMENT_TITLE_TOO_LONG_MESSAGE);
+  }
   const env = await loadEnvelopeForMutation(args.ctx, args.envelopeId);
 
   // Envelope-wide seal caps (seal-limits.ts): the number of documents, and
@@ -302,6 +308,8 @@ export async function addField(args: AddFieldArgs) {
   // Every caller checks the envelope's formulas as a whole first; this one
   // field's formula is checked again here, for any other caller.
   assertFormulasReadable([{ type: args.type, meta: args.meta }]);
+  // Its default and read-only flag, only where the signing page shows the value as text (fields/defaults.ts).
+  assertFieldDefaultsAllowed([{ type: args.type, defaultValue: args.defaultValue ?? null, meta: args.meta ?? null }]);
 
   const page = Math.max(1, args.page | 0);
   assertCanAddField({

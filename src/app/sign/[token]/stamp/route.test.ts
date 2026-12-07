@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   documentReadLimit: vi.fn(),
   admitDocumentRead: vi.fn(),
   readSigningStamp: vi.fn(),
+  isOthersStampShown: vi.fn(),
 }));
 
 vi.mock('@/lib/signing/session-gate', () => ({ loadGatedSigningSession: mocks.loadGatedSigningSession }));
@@ -26,6 +27,7 @@ vi.mock('@/lib/documents/read-gate', () => {
   return { DocumentReadBusyError, DocumentReadAbortedError, admitDocumentRead: mocks.admitDocumentRead };
 });
 vi.mock('@/lib/signing/field-meta', () => ({ readSigningStamp: mocks.readSigningStamp }));
+vi.mock('@/lib/signing/others-content', () => ({ isOthersStampShown: mocks.isOthersStampShown }));
 
 import { GET, HEAD } from './route';
 import { DocumentReadBusyError } from '@/lib/documents/read-gate';
@@ -67,6 +69,7 @@ beforeEach(() => {
     jti: 'j1',
   });
   mocks.documentReadLimit.mockResolvedValue(null);
+  mocks.isOthersStampShown.mockResolvedValue(false);
   mocks.readSigningStamp.mockResolvedValue({ stamp: PNG.toString('base64'), digest: DIGEST });
 });
 
@@ -80,7 +83,7 @@ describe('GET /sign/[token]/stamp', () => {
     expect(res.headers.get('cache-control')).toMatch(/max-age/);
     expect(mocks.documentReadLimit).toHaveBeenCalledWith({ key: 'sign:r1', org: 'org1' });
     expect(mocks.admitDocumentRead).toHaveBeenCalledWith('sign:r1', 'org1', expect.anything());
-    expect(mocks.readSigningStamp).toHaveBeenCalledWith('env1', 'r1', 'stamp');
+    expect(mocks.readSigningStamp).toHaveBeenCalledWith('env1', 'stamp');
     expect(s.released).toBe(false);
     expect(Buffer.from(await res.arrayBuffer()).equals(PNG)).toBe(true);
     expect(s.released).toBe(true);
@@ -114,7 +117,15 @@ describe('GET /sign/[token]/stamp', () => {
     expect(mocks.readSigningStamp).not.toHaveBeenCalled();
   });
 
-  it("reads nothing for a field that is not the recipient's own STAMP, or a link that does not check out", async () => {
+  it("serves a stamp the sender placed for another signer, which the page shows this one", async () => {
+    mocks.admitDocumentRead.mockResolvedValue(slot());
+    mocks.isOthersStampShown.mockImplementation(async (_e: string, _r: string, id: string) => id === 'theirs');
+    expect((await GET(req(`?field=theirs&v=${DIGEST}`), ctx)).status).toBe(200);
+    expect(mocks.isOthersStampShown).toHaveBeenCalledWith('env1', 'r1', 'theirs');
+    expect(mocks.readSigningStamp).toHaveBeenCalledWith('env1', 'theirs');
+  });
+
+  it("reads nothing for a field that is not a STAMP the page shows, or a link that does not check out", async () => {
     for (const q of ['?field=text', '?field=other', '']) {
       expect((await GET(req(q), ctx)).status).toBe(404);
     }

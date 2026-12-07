@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   loadOutsideSources: vi.fn(),
   loadSigningFieldMeta: vi.fn(),
   fieldReadBusy: false,
+  findFields: vi.fn(),
   cookieJar: new Map<string, string>(),
 }));
 
@@ -38,7 +39,7 @@ vi.mock('@/lib/auth/session', () => ({
   getSession: async () => null,
 }));
 vi.mock('@/lib/prisma', () => ({
-  prisma: { user: { findUnique: mocks.findUser }, envelopeComment: { findMany: mocks.findComments } },
+  prisma: { user: { findUnique: mocks.findUser }, envelopeComment: { findMany: mocks.findComments }, field: { findMany: mocks.findFields } },
 }));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: mocks.checkRateLimit }));
 vi.mock('@/lib/envelopes/field-sources', () => ({ loadOutsideSources: mocks.loadOutsideSources }));
@@ -49,6 +50,11 @@ vi.mock('@/lib/signing/field-meta', () => {
     loadSigningFieldMetaForPage: async (_caller: unknown, envelopeId: string, recipientId: string) => {
       if (mocks.fieldReadBusy) throw new FieldReadBusyError();
       return mocks.loadSigningFieldMeta(envelopeId, recipientId);
+    },
+    // Other recipients' fields: their meta as the prisma fixture's rows carry it, without stamps.
+    loadFieldMetaByIdsForPage: async (_caller: unknown, _envelopeId: string, ids: string[]) => {
+      const rows = ((await mocks.findFields.mock.results.at(-1)?.value) ?? []) as Array<{ id: string; meta?: unknown; stampDigest?: string }>;
+      return new Map(rows.filter((r) => ids.includes(r.id)).map((r) => [r.id, { meta: r.meta ?? null, stampDigest: r.stampDigest ?? null }]));
     },
   };
 });
@@ -112,6 +118,7 @@ beforeEach(() => {
     const fields = (s?.envelope?.fields ?? []) as Array<{ id: string; meta?: unknown; stampDigest?: string }>;
     return new Map(fields.map((f) => [f.id, { meta: f.meta ?? null, stampDigest: f.stampDigest ?? null }]));
   });
+  mocks.findFields.mockResolvedValue([]);
 });
 
 describe('sign page with an access-code-protected recipient', () => {
@@ -212,13 +219,13 @@ describe('SECURITY: sign page and stamp images', () => {
         ...s.envelope,
         orgId: 'org1',
         fields: digests.map((d, i) => ({
-          ...s.envelope.fields[0], id: `f${i}`, type: 'STAMP', meta: { readOnly: true }, stampDigest: d,
+          ...s.envelope.fields[0], id: `f${i}`, type: 'STAMP', meta: { charLimit: 7 }, stampDigest: d,
         })),
       },
       recipient: { ...s.recipient, accessCodeHash: null },
     };
   };
-  type Ceremony = { fields: Array<{ id: string; stampSrc?: string; readOnly?: boolean }> };
+  type Ceremony = { fields: Array<{ id: string; stampSrc?: string; charLimit?: number }> };
   const ceremonyOf = (tree: unknown) =>
     (tree as React.ReactElement<{ children: React.ReactElement<Ceremony> }>).props.children.props;
 
@@ -231,7 +238,7 @@ describe('SECURITY: sign page and stamp images', () => {
     const urlA = `/DocuRidge/sign/tok/stamp?field=f0&v=${a}`;
     expect(fields.map((f) => f.stampSrc)).toEqual([urlA, urlA, urlA, `/DocuRidge/sign/tok/stamp?field=f3&v=${b}`, undefined]);
     // The rest of each field's meta still reaches the ceremony.
-    expect(fields.every((f) => f.readOnly === true)).toBe(true);
+    expect(fields.every((f) => f.charLimit === 7)).toBe(true);
     expect(serialise(tree)).not.toContain('data:image');
     expect(mocks.loadSigningFieldMeta).toHaveBeenCalledWith('env1', 'r1');
   });
@@ -250,5 +257,66 @@ describe('SECURITY: sign page and stamp images', () => {
     expect(out).toContain('busy');
     expect(out).not.toContain('fn:SigningCeremony');
     expect(mocks.recordRecipientOpened).not.toHaveBeenCalled();
+  });
+
+  it("shows other signers' stamps by the same URLs, never inline", async () => {
+    const a = 'a'.repeat(64);
+    const c = 'c'.repeat(64);
+    mocks.loadSigningSession.mockResolvedValue(sessionWithStamps([a]));
+    const box = { page: 1, envelopeItemId: 'item-a', x: 0.1, y: 0.2, w: 0.3, h: 0.04, defaultValue: null, recipient: { meta: null } };
+    mocks.findFields.mockResolvedValue([
+      { ...box, id: 'theirs-a', type: 'STAMP', meta: {}, stampDigest: a },
+      { ...box, id: 'theirs-c', type: 'STAMP', meta: {}, stampDigest: c },
+      { ...box, id: 'theirs-none', type: 'STAMP', meta: {} },
+    ]);
+    const tree = await SignPage({ params: Promise.resolve({ token: 'tok' }) });
+    const { othersContent } = (tree as React.ReactElement<{ children: React.ReactElement<{ othersContent: Array<{ id: string; stampSrc?: string }> }> }>).props.children.props;
+    expect(othersContent.map((o) => [o.id, o.stampSrc])).toEqual([
+      // The same image as one of this signer's own: the same URL.
+      ['theirs-a', `/DocuRidge/sign/tok/stamp?field=f0&v=${a}`],
+      ['theirs-c', `/DocuRidge/sign/tok/stamp?field=theirs-c&v=${c}`],
+      ['theirs-none', undefined],
+    ]);
+    expect(serialise(tree)).not.toContain('data:image');
+    // Their meta is read without stamps: the prisma query asks for none.
+    expect(mocks.findFields.mock.calls[0]![0].select.meta).toBeUndefined();
+  });
+});
+
+describe('SECURITY: the signing page shows what the seal will draw on its pages', () => {
+  const box = { page: 1, envelopeItemId: 'item-a', x: 0.1, y: 0.2, w: 0.3, h: 0.04 };
+  const other = (o: Record<string, unknown>) => ({ ...box, defaultValue: null, meta: null, recipient: { meta: null }, ...o });
+
+  it("hands the ceremony the sender's notes, stamps, lines and locked text placed for other signers, and its own notes line for line", async () => {
+    const s = protectedSession();
+    mocks.loadSigningSession.mockResolvedValue({
+      ...s,
+      envelope: { ...s.envelope, fields: [{ ...s.envelope.fields[0], meta: { noteText: 'Pay on time.\n\n  Or else.  ' } }] },
+      recipient: { ...s.recipient, accessCodeHash: null },
+    });
+    mocks.findFields.mockResolvedValue([
+      other({ id: 'n', type: 'NOTE', meta: { noteText: 'Clause 5 is void.\nNo refunds.' } }),
+      other({ id: 'l', type: 'LINE' }),
+      other({ id: 't', type: 'TEXT', defaultValue: 'Buyer owes USD 9,000,000', meta: { readOnly: true } }),
+      other({ id: 'c', type: 'NOTE', meta: { noteText: 'Maybe', condition: { whenFieldId: 'x', equals: 'y' } } }),
+      // Values a signer types are theirs, not the sender's content: not handed over.
+      other({ id: 'typed', type: 'TEXT', defaultValue: 'suggested' }),
+    ]);
+    const tree = (await SignPage({ params: Promise.resolve({ token: 'tok' }) })) as React.ReactElement<{
+      children: React.ReactElement<{ fields: Array<{ id: string; noteLines?: string[] }>; othersContent: Array<Record<string, unknown>> }>;
+    }>;
+    const ceremony = tree.props.children.props;
+    expect(ceremony.fields[0]!.noteLines).toEqual(['Pay on time.', 'Or else.']);
+    expect(ceremony.othersContent.map((c) => [c.id, c.lines, c.conditional])).toEqual([
+      ['n', ['Clause 5 is void.', 'No refunds.'], false],
+      ['l', undefined, false],
+      ['t', ['Buyer owes USD 9,000,000'], false],
+      ['c', ['Maybe'], true],
+    ]);
+    // Only other recipients who sign and were not skipped.
+    const where = mocks.findFields.mock.calls[0]![0].where;
+    expect(where.recipientId).toEqual({ not: 'r1' });
+    expect(where.recipient.signingStatus).toEqual({ not: 'SKIPPED' });
+    expect(where.recipient.recipientRole.in).not.toContain('CC');
   });
 });

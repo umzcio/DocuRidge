@@ -3,6 +3,8 @@ import { can } from '@/lib/authz/can';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { MAX_PAGE_REQUEST_BYTES, pageSuggestionRequestSchema } from '@/lib/ai/field-suggestions';
 import { AiSuggestionError, BodyTooLargeError, getAiConfiguration, readBoundedJson, suggestPageFields } from '@/lib/ai/provider';
+import { admitAiCall } from '@/lib/ai/admission';
+import { AI_BUSY_RETRY_AFTER_S } from '@/lib/ai/limits';
 
 export const runtime = 'nodejs';
 
@@ -60,7 +62,24 @@ export async function POST(request: Request) {
     }
     const parsed = pageSuggestionRequestSchema.safeParse(raw);
     if (!parsed.success) return json({ error: 'Invalid page image, text, or page number.' }, 400);
-    return json({ suggestions: await suggestPageFields(parsed.data, request.signal) });
+    // The provider is shared by every organisation: a slot of its own for
+    // each call in flight, fairly shared (ai/admission.ts), and then the
+    // hourly allowances, counted only for calls that are about to be made.
+    let slot;
+    try { slot = await admitAiCall({ orgId: session.orgId, userId: session.user.id }, request.signal); }
+    catch {
+      if (request.signal.aborted) return json({ error: 'Analysis cancelled.' }, 499);
+      return json({ error: 'AI analysis is busy. Retry this page in a moment.' }, 503, { 'Retry-After': String(AI_BUSY_RETRY_AFTER_S) });
+    }
+    try {
+      const org = await checkRateLimit(`ai-org:${session.orgId}`, 'ai_field_suggestions_org');
+      if (!org.allowed) return json({ error: "Your organization has used this hour's AI analysis allowance. Try again later." }, 429, { 'Retry-After': String(org.retryAfterSeconds) });
+      const all = await checkRateLimit('ai-all', 'ai_field_suggestions_all');
+      if (!all.allowed) return json({ error: "AI analysis has reached this server's hourly limit. Try again later." }, 503, { 'Retry-After': String(all.retryAfterSeconds) });
+      return json({ suggestions: await suggestPageFields(parsed.data, request.signal) });
+    } finally {
+      slot.release();
+    }
   } catch (error) {
     if (error instanceof AiSuggestionError) return json({ error: error.message }, error.status);
     return json({ error: 'AI suggestions are temporarily unavailable.' }, 503);

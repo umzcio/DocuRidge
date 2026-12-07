@@ -8,7 +8,15 @@ import { prisma } from '@/lib/prisma';
 import { accountDefaultsForRecipient } from '@/lib/signing/account-defaults';
 import { loadOutsideSources } from '@/lib/envelopes/field-sources';
 import { checkRateLimit } from '@/lib/ratelimit';
-import { FieldReadBusyError, loadSigningFieldMetaForPage, type SigningFieldMeta } from '@/lib/signing/field-meta';
+import {
+  FieldReadBusyError,
+  loadFieldMetaByIdsForPage,
+  loadSigningFieldMetaForPage,
+  type SigningFieldMeta,
+} from '@/lib/signing/field-meta';
+import { fieldDefault, fieldReadOnly } from '@/lib/fields/defaults';
+import { noteLinesAsSealed } from '@/lib/signing/note-lines';
+import { othersSenderContent, type OtherSenderContent } from '@/lib/signing/others-content';
 import { SigningCeremony } from './ceremony';
 import { AccessCodeGate } from './access-code-gate';
 
@@ -88,10 +96,7 @@ export default async function SignPage({
   for (const f of recipientFields) {
     const digest = fieldMeta.get(f.id)?.stampDigest;
     if (!digest || stampUrlByDigest.has(digest)) continue;
-    stampUrlByDigest.set(
-      digest,
-      `/DocuRidge/sign/${encodeURIComponent(token)}/stamp?field=${encodeURIComponent(f.id)}&v=${digest}`,
-    );
+    stampUrlByDigest.set(digest, stampUrl(token, f.id, digest));
   }
   // Conditions and formulas naming other recipients' fields: worked out here,
   // as the submission works them out (field-sources.ts). The page is handed
@@ -116,6 +121,39 @@ export default async function SignPage({
     const digest = fieldMeta.get(fieldId)?.stampDigest;
     return digest ? stampUrlByDigest.get(digest) : undefined;
   };
+
+  // Each NOTE as the seal will draw it, line for line (signing/note-lines.ts):
+  // the page shows the signer exactly the text that is sealed.
+  const noteLines = new Map<string, string[]>();
+  for (const f of recipientFields) {
+    if (f.type !== 'NOTE') continue;
+    const meta = f.meta && typeof f.meta === 'object' ? (f.meta as { noteText?: unknown }) : {};
+    noteLines.set(f.id, await noteLinesAsSealed(meta.noteText));
+  }
+
+  // The sender's content placed for the other recipients who sign (notes,
+  // stamps, lines, locked text): the seal draws it on the pages this
+  // recipient signs, so they are shown it too (fields/sender-content.ts).
+  // Their meta is read as this recipient's own is, without stamp images
+  // (holding a read slot when it is large), and their stamps are shown by
+  // URL like this recipient's, one URL per distinct image.
+  let othersContent: OtherSenderContent[];
+  try {
+    othersContent = await othersSenderContent(session.envelope.id, session.recipient.id, {
+      readMeta: (ids) => loadFieldMetaByIdsForPage(
+        { key: `sign:${session.recipient.id}`, org: session.envelope.orgId },
+        session.envelope.id,
+        ids,
+      ),
+      stampUrl: (fieldId, digest) => {
+        if (!stampUrlByDigest.has(digest)) stampUrlByDigest.set(digest, stampUrl(token, fieldId, digest));
+        return stampUrlByDigest.get(digest)!;
+      },
+    });
+  } catch (err) {
+    if (err instanceof FieldReadBusyError) return <ErrorState reason="busy" />;
+    throw err;
+  }
 
   return (
     <div className="min-h-screen bg-background">
@@ -144,7 +182,6 @@ export default async function SignPage({
             patternMessage?: string; min?: number; max?: number;
             options?: string[];
             formula?: string;
-            noteText?: string;
             condition?: { whenFieldId: string; equals: string };
           };
           return {
@@ -153,12 +190,15 @@ export default async function SignPage({
             itemId: f.envelopeItemId,
             page: f.page,
             required: f.required,
-            defaultValue: f.defaultValue,
+            // A default and the read-only flag as the signing commit reads
+            // them (fields/defaults.ts): none where the page would not show
+            // the value as the text it submits.
+            defaultValue: fieldDefault(f.type, f.defaultValue) ?? null,
             x: Number(f.x),
             y: Number(f.y),
             w: Number(f.w),
             h: Number(f.h),
-            readOnly: m.readOnly,
+            readOnly: fieldReadOnly(f.type, f.meta, f.defaultValue),
             charLimit: m.charLimit,
             pattern: m.pattern,
             patternMessage: m.patternMessage,
@@ -166,7 +206,7 @@ export default async function SignPage({
             max: m.max,
             options: Array.isArray(m.options) ? m.options : undefined,
             formula: m.formula,
-            noteText: m.noteText,
+            noteLines: noteLines.get(f.id),
             // What the signer is shown is the stored value read by the one
             // reader of image values, the bytes the seal will draw: served
             // by ./stamp, by URL, never inline.
@@ -178,6 +218,7 @@ export default async function SignPage({
           };
         })}
         outsideSources={outsideSources}
+        othersContent={othersContent}
         consentAlreadyGiven={!!session.recipient.consentGivenAt}
         isSignedIn={!!dashSession}
         comments={comments.map((c) => ({
@@ -191,6 +232,11 @@ export default async function SignPage({
       />
     </div>
   );
+}
+
+/** Where the signing page shows a stamp image from: the stamp route (./stamp), by the first field that shows it. */
+function stampUrl(token: string, fieldId: string, digest: string): string {
+  return `/DocuRidge/sign/${encodeURIComponent(token)}/stamp?field=${encodeURIComponent(fieldId)}&v=${digest}`;
 }
 
 async function ErrorState({ reason }: { reason: string }) {
