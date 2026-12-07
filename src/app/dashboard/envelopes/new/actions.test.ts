@@ -32,6 +32,12 @@ vi.mock('@/lib/storage', async (importOriginal) => ({
 }));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: auth.checkRateLimit }));
 vi.mock('@/lib/logger', () => ({ childLogger: () => ({ warn: vi.fn(), error: vi.fn() }) }));
+// The organisation's stamp budget: what is charged, and a refusal (stamp-budget.ts).
+const budget = vi.hoisted(() => ({ charge: vi.fn() }));
+vi.mock('@/lib/envelopes/stamp-budget', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/envelopes/stamp-budget')>()),
+  chargeOrgStampBytes: budget.charge,
+}));
 // The real timing, counted: a request refused for what it says should never get as far.
 const timing = vi.hoisted(() => ({ calls: 0 }));
 vi.mock('@/lib/fields/pattern-server', async (importOriginal) => {
@@ -908,6 +914,19 @@ describe('Save/Send: who may ask, how often, and what its stamp images may cost'
       stampMimeType: 'image/png',
     });
     expect(mocks.sendEnvelope).toHaveBeenCalledOnce();
+    // Every copy stored is charged to the organisation, once, before anything is written.
+    expect(budget.charge).toHaveBeenCalledOnce();
+    expect(budget.charge).toHaveBeenCalledWith(expect.any(String), 30 * seal.stampImageBase64.length);
+    expect(budget.charge.mock.invocationCallOrder[0]!).toBeLessThan(mocks.createDraft.mock.invocationCallOrder[0]!);
+  });
+
+  it('refuses stamps past the organisation\'s stamp budget before anything is written', async () => {
+    const { StampBudgetError } = await import('@/lib/envelopes/stamp-budget');
+    budget.charge.mockRejectedValueOnce(new StampBudgetError(1024 ** 3));
+    const seal = stamp(makePng({ width: 30, height: 30 }));
+    const result = await createAndSendEnvelopeAction({ ok: false }, submission({ fields: [field, { ...seal, id: 's1' }] }));
+    expect(result).toEqual({ ok: false, error: expect.stringMatching(/^Your organisation has used its storage for stamp images \(1 GiB\)/) });
+    expect(mocks.createDraft).not.toHaveBeenCalled();
   });
 
   it('refuses client ids too long to be used as lookup keys', async () => {

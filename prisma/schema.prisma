@@ -188,6 +188,7 @@ model Organisation {
   apiTokens        ApiToken[]
   emailEvents      EmailEvent[]
   signingKeys      OrgSigningKey[]
+  stampUsage       OrgStampUsage?
 
   @@map("organisation")
 }
@@ -912,6 +913,19 @@ model RateLimit {
   @@id([key, action, bucket])
   @@index([bucket])
   @@map("rate_limit")
+}
+
+/// STAMP image bytes (stored base64 in field meta) an org has written, every
+/// copy counted and never given back; held to ORG_STAMP_IMAGE_MAX_BYTES by
+/// src/lib/envelopes/stamp-budget.ts. A table of its own so that the many
+/// reads of an organisation row never carry a BigInt.
+model OrgStampUsage {
+  orgId String @id
+  bytes BigInt @default(0)
+
+  org Organisation @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@map("org_stamp_usage")
 }
 
 model BootstrapState {

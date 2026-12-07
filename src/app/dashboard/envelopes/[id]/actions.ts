@@ -40,6 +40,7 @@ import { childLogger } from '@/lib/logger';
 import { formulasProblem } from '@/lib/fields/rules';
 import { renameFormulaReferences } from '@/lib/formula/eval';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { StampBudgetError, chargeOrgStampBytes, stampImageBytes } from '@/lib/envelopes/stamp-budget';
 import { chainRefusalMessage } from '@/lib/audit/chain-budget';
 import { claimForwardMails, forwardOutcome, queueForwardMails, retryableForward, settleForwardMail } from '@/lib/share/forward-retry';
 import { EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE, isEmailAddress } from '@/lib/email-address';
@@ -234,6 +235,14 @@ async function cloneEnvelope(
   // before anything is created, as the builder refuses it (fields/rules.ts).
   const formulaProblem = formulasProblem(source.fields);
   if (formulaProblem) return { error: `This envelope cannot be copied. ${formulaProblem}` };
+  // The copy keeps its own copy of every stamp image: counted against the
+  // organisation's budget before anything is created (stamp-budget.ts).
+  try {
+    await chargeOrgStampBytes(ctx.orgId, stampImageBytes(source.fields));
+  } catch (err) {
+    if (err instanceof StampBudgetError) return { error: `This envelope cannot be copied. ${err.message}` };
+    throw err;
+  }
 
   // 1. New draft
   const draft = await createDraft(ctx, {
