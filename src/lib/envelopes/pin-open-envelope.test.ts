@@ -113,6 +113,22 @@ describe('a replacement or reassignment (rebindRecipient)', () => {
     expect(db.events).toEqual([]);
   });
 
+  it('refuses a new address longer than any address, whoever the caller: nothing changes hands, no event, no mail', async () => {
+    for (const email of [`${'n'.repeat(309)}@example.com`, `${'n'.repeat(4 * 1024 * 1024)}@example.com`]) {
+      const err = await rebindRecipient({
+        recipientId: 'r1',
+        from: { email: 'old@example.com' },
+        to: { email, name: 'New Person' },
+        event: { envelopeId: 'env', type: 'envelope.corrected', actorUserId: 'u' },
+        invite,
+      }).catch((e: unknown) => e);
+      expect((err as Error).message).toBe('An email address can be at most 320 characters.');
+    }
+    expect(db.recipient).toMatchObject({ email: 'old@example.com', tokenJti: 'old-jti' });
+    expect(db.sendMail).not.toHaveBeenCalled();
+    expect(db.events).toEqual([]);
+  });
+
   it('still tells a changed recipient apart from a closed envelope', async () => {
     db.recipient.signingStatus = 'SIGNED';
     await expect(rebind()).rejects.toThrow(/already signed or was changed/);

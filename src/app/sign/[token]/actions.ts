@@ -34,6 +34,7 @@ import { CANONICAL_BUSY_MESSAGE, CANONICAL_UNAVAILABLE_MESSAGE } from '@/lib/doc
 import { FOREIGN_FIELD_VALUES_MESSAGE } from '@/lib/envelopes/field-caps';
 import { chainRefusalMessage } from '@/lib/audit/chain-budget';
 import { loadOneSigningFieldMeta } from '@/lib/signing/field-meta';
+import { EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE } from '@/lib/email-address';
 import {
   SIGNING_TOKEN_MAX_LENGTH,
   boundedFormTexts,
@@ -595,7 +596,7 @@ export async function addCommentRecipientAction(
 
 const ReassignSchema = z.object({
   token: z.string().min(1),
-  newEmail: z.string().trim().toLowerCase().email('Enter a valid email address'),
+  newEmail: z.string().trim().toLowerCase().max(EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE).email('Enter a valid email address'),
   newName: z.string().trim().min(1, 'Name is required').max(120)
     .refine(isSingleLineText, UNSUPPORTED_TEXT_MESSAGE),
   reason: z.string().trim().max(500).refine(isStorableText, UNSUPPORTED_TEXT_MESSAGE).optional(),
@@ -623,6 +624,11 @@ export async function reassignAction(
   const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
 
+  // The address as typed is held to the longest an address may be, before
+  // it is trimmed, matched, echoed, stored, mailed or logged, and the
+  // refusal does not repeat it.
+  const address = boundedFormTexts(formData, { newEmail: EMAIL_ADDRESS_MAX });
+  if (!address) return { ok: false, error: EMAIL_ADDRESS_TOO_LONG_MESSAGE };
   // The name's and reason's ceilings leave room for white space around them (trimmed below).
   const input = boundedFormTexts(formData, { token: SIGNING_TOKEN_MAX_LENGTH, newName: 240, reason: 1000 });
   if (!input) return { ok: false, error: INVALID_INPUT };
@@ -631,7 +637,7 @@ export async function reassignAction(
   try {
     parsed = ReassignSchema.parse({
       token: input.token,
-      newEmail: formData.get('newEmail'),
+      newEmail: address.newEmail,
       newName: input.newName,
       reason: input.reason || undefined,
     });

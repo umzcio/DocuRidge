@@ -86,6 +86,21 @@ describe('reassignAction input hygiene', () => {
     expect(mocks.reassignRecipient).not.toHaveBeenCalled();
   });
 
+  it('refuses a new address over 320 characters, of any size, with a fixed message, before anything reads it', async () => {
+    for (const newEmail of [`${'b'.repeat(309)}@example.com`, `${'b'.repeat(8 * 1024 * 1024)}@example.com`]) {
+      const res = await reassignAction({ ok: false }, form({ ...base, newEmail }));
+      expect(res).toEqual({ ok: false, error: 'An email address can be at most 320 characters.' });
+    }
+    expect(mocks.loadSigningSession).not.toHaveBeenCalled();
+    expect(mocks.reassignRecipient).not.toHaveBeenCalled();
+  });
+
+  it('takes a new address of 320 characters', async () => {
+    const newEmail = `${'b'.repeat(308)}@example.com`;
+    expect(await reassignAction({ ok: false }, form({ ...base, newEmail }))).toMatchObject({ ok: true });
+    expect(mocks.reassignRecipient).toHaveBeenCalledWith(expect.objectContaining({ newEmail }));
+  });
+
   it('accepts ordinary text', async () => {
     const res = await reassignAction({ ok: false }, form({ ...base, reason: 'On leave — back Monday' }));
     expect(res.ok).toBe(true);
