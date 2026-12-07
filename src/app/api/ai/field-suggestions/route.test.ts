@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const { session, rateLimit } = vi.hoisted(() => ({ session: vi.fn(), rateLimit: vi.fn() }));
 vi.mock('server-only', () => ({}));
 vi.mock('@/lib/auth/session', () => ({ getSession: session }));
-vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: rateLimit }));
+vi.mock('@/lib/ratelimit', () => ({
+  checkRateLimit: rateLimit,
+  rateLimitHasRoom: async () => true,
+  giveBackRateLimit: async () => undefined,
+  rateLimitRetryAfter: () => 60,
+}));
 import { GET, POST } from './route';
 import { MAX_PAGE_REQUEST_BYTES } from '@/lib/ai/field-suggestions';
 

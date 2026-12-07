@@ -19,10 +19,26 @@ vi.mock('@/lib/prisma', () => ({
         mocks.rows.set(id, count);
         return { key, action, bucket, count };
       },
+      findUnique: async ({ where }: { where: { key_action_bucket: { key: string; action: string; bucket: Date } } }) => {
+        const { key, action, bucket } = where.key_action_bucket;
+        const count = mocks.rows.get(`${key}|${action}|${bucket.toISOString()}`);
+        return count === undefined ? null : { count };
+      },
+      updateMany: async ({ where }: { where: { key: string; action: string; bucket: Date } }) => {
+        const id = `${where.key}|${where.action}|${where.bucket.toISOString()}`;
+        const count = mocks.rows.get(id) ?? 0;
+        if (count <= 0) return { count: 0 };
+        mocks.rows.set(id, count - 1);
+        return { count: 1 };
+      },
       deleteMany: async () => ({ count: 0 }),
     },
   },
 }));
+
+/** What the hourly AI buckets hold now (the test's clock sits inside one hour). */
+const hourly = (key: string, action: string) =>
+  [...mocks.rows].filter(([id]) => id.startsWith(`${key}|${action}|`)).reduce((n, [, c]) => n + c, 0);
 vi.mock('@/lib/env', () => ({ getEnv: () => ({ RATELIMIT_CLEANUP_INTERVAL_MINUTES: 15 }) }));
 
 import { POST } from './route';
@@ -184,6 +200,29 @@ describe('SECURITY: provider calls are bounded per hour, per organisation and fo
     // Another organisation is not affected.
     expect((await post('other', 'someone', 1)).status).toBe(200);
     expect(calls).toHaveLength(4);
+  });
+
+  it('a call refused at the deployment\'s ceiling costs its organisation nothing; a call made is charged to each once', async () => {
+    vi.stubEnv('DOCURIDGE_AI_PER_HOUR', '2');
+    expect((await post('a', 'ua', 1)).status).toBe(200);
+    expect(hourly('ai-org:a', 'ai_field_suggestions_org')).toBe(1);
+    expect(hourly('ai-all', 'ai_field_suggestions_all')).toBe(1);
+    expect((await post('b', 'ub', 2)).status).toBe(200);
+    expect(hourly('ai-all', 'ai_field_suggestions_all')).toBe(2);
+    // The deployment is full: refused, and neither count moves (was: the organisation was charged).
+    for (let i = 0; i < 3; i++) expect((await post('b', 'ub', 3 + i)).status).toBe(503);
+    expect(hourly('ai-org:b', 'ai_field_suggestions_org')).toBe(1);
+    expect(hourly('ai-all', 'ai_field_suggestions_all')).toBe(2);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('when another call takes the deployment\'s last room between the look and the charge, the organisation\'s charge is given back', async () => {
+    vi.stubEnv('DOCURIDGE_AI_PER_HOUR', '1');
+    // Two organisations at once: both see room, both charge their organisation, one gets the last of the deployment's.
+    const both = await Promise.all([post('x', 'ux', 1), post('y', 'uy', 2)]);
+    expect(both.map((r) => r.status).sort()).toEqual([200, 503]);
+    expect(hourly('ai-org:x', 'ai_field_suggestions_org') + hourly('ai-org:y', 'ai_field_suggestions_org')).toBe(1);
+    expect(calls).toHaveLength(1);
   });
 
   it('the defaults leave room for real use: a sender analysing several long documents in an hour', async () => {

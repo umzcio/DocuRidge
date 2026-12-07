@@ -199,6 +199,25 @@ export async function rateLimitHasRoom(key: string, action: Action): Promise<boo
 }
 
 /**
+ * Take back one request counted by `checkRateLimit` in the current bucket,
+ * for a request refused afterwards by another limit and never served. Never
+ * below zero; best effort.
+ */
+export async function giveBackRateLimit(key: string, action: Action): Promise<void> {
+  await prisma.rateLimit
+    .updateMany({
+      where: { key, action, bucket: bucketStart(HOURLY.has(action)), count: { gt: 0 } },
+      data: { count: { decrement: 1 } },
+    })
+    .catch(() => undefined);
+}
+
+/** Seconds until the bucket of `action` rolls over (a `Retry-After` for a refusal from `rateLimitHasRoom`). */
+export function rateLimitRetryAfter(action: Action): number {
+  return secondsUntilNextBucket(HOURLY.has(action));
+}
+
+/**
  * Best-effort cleanup of buckets older than 1 hour (an hourly bucket is older
  * than that only once its hour is over). Call from a periodic
  * background job; safe to skip on a fresh stack.
