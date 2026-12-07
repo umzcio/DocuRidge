@@ -51,6 +51,7 @@ import { MAX_FORMULA_LENGTH, MAX_TYPED_FORMULA_LENGTH, formulaReferences } from 
 import { OUT_OF_TIME_MESSAGE, UploadValidationError } from '@/lib/storage';
 import { reserveResidentBytes, residentBytesHeld } from '@/lib/resident-bytes';
 import type { RequestDeadline } from '@/lib/request-deadline';
+import { z } from 'zod';
 import { makePng, maximalPng } from '@/lib/signing/__fixtures__/images';
 
 /** The sha256 of the canonical copy the builder reviewed. */
@@ -926,5 +927,132 @@ describe('Save/Send: who may ask, how often, and what its stamp images may cost'
     const posted = { ...field, id: 's1', type: 'STAMP', stampImageBase64: b64.replace(/(.{76})/g, '$1\r\n'), stampMimeType: 'image/png' };
     await expect(createAndSendEnvelopeAction({ ok: false }, submission({ fields: [field, posted] }))).rejects.toThrow('REDIRECT:');
     expect(mocks.addField.mock.calls[1]![0].meta).toMatchObject({ stampImageBase64: b64, stampMimeType: 'image/png' });
+  });
+});
+
+describe('the JSON sections are bounded before any element is validated', () => {
+  /** Calls of zod's object and string parsers while `run` runs: the per-element work. */
+  async function zodWork(run: () => Promise<unknown>) {
+    const objects = vi.spyOn(z.ZodObject.prototype, '_parse');
+    const strings = vi.spyOn(z.ZodString.prototype, '_parse');
+    try {
+      const result = await run();
+      return { result, calls: objects.mock.calls.length + strings.mock.calls.length };
+    } finally {
+      objects.mockRestore();
+      strings.mockRestore();
+    }
+  }
+  const recipient = (i: number) => ({ ...signer, clientId: `r${i}`, email: `r${i}@example.com`, signingOrder: Math.min(50, i + 1) });
+
+  it('refuses more recipients than an envelope can have by the count, without validating any of them', async () => {
+    const { result, calls } = await zodWork(() => createAndSendEnvelopeAction(
+      { ok: false },
+      submission({ intent: 'save', recipients: Array.from({ length: 51 }, (_, i) => recipient(i)) }),
+    ));
+    expect(result).toEqual({ ok: false, error: 'Recipients: An envelope can have at most 50 recipients.' });
+    expect(calls).toBe(0);
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a million invalid elements', () => JSON.stringify(new Array(1_000_000).fill(0))],
+    ['ten thousand valid recipients', () => JSON.stringify(Array.from({ length: 10_000 }, (_, i) => recipient(i)))],
+  ])('refuses a recipients section of %s by its size, without validating any of them', async (_name, text) => {
+    const data = submission({ intent: 'save' });
+    data.set('recipients', text());
+    const { result, calls } = await zodWork(() => createAndSendEnvelopeAction({ ok: false }, data));
+    expect(result).toEqual({
+      ok: false,
+      error: 'Recipients holds more than an envelope can. Review this section before trying again.',
+    });
+    expect(calls).toBe(0);
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it('refuses more document descriptors than files before validating any', async () => {
+    const data = submission();
+    const descriptor = { clientId: 'document', filename: 'test.pdf', order: 1, canonicalSha256: REVIEWED };
+    data.set('documents', JSON.stringify([descriptor, { ...descriptor, clientId: 'other', order: 2 }]));
+    const { result, calls } = await zodWork(() => createAndSendEnvelopeAction({ ok: false }, data));
+    expect(result).toEqual({ ok: false, error: 'Document mismatch: got 1 files but 2 document descriptors.' });
+    expect(calls).toBe(0);
+  });
+
+  it('refuses a documents section of a million elements by its size, without validating any', async () => {
+    const data = submission();
+    data.set('documents', JSON.stringify(new Array(1_000_000).fill(0)));
+    const { result, calls } = await zodWork(() => createAndSendEnvelopeAction({ ok: false }, data));
+    expect(result).toEqual({ ok: false, error: 'Documents holds more than an envelope can. Review this section before trying again.' });
+    expect(calls).toBe(0);
+  });
+
+  it.each([
+    ['invalid', 0],
+    ['valid', 'Yes'],
+  ])('refuses a field with a hundred thousand %s options by their count, without validating any', async (_name, option) => {
+    const dropdown = { ...field, id: 'dd', type: 'DROPDOWN', y: 0.5, required: false, options: new Array(100_000).fill(option) };
+    const { result, calls } = await zodWork(() => createAndSendEnvelopeAction({ ok: false }, submission({ fields: [field, dropdown] })));
+    expect(result).toEqual({ ok: false, error: 'Fields 2 · options: A field can have at most 50 options.' });
+    expect(calls).toBe(0);
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it('refuses a fields section holding more values than any envelope can, without parsing it', async () => {
+    const data = submission();
+    const text = JSON.stringify([{ ...field, junk: new Array(1_000_000).fill(0) }]);
+    data.set('fields', text);
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      const result = await createAndSendEnvelopeAction({ ok: false }, data);
+      expect(result).toEqual({ ok: false, error: 'Fields holds more than an envelope can. Review this section before trying again.' });
+      expect(parse.mock.calls.some(([arg]) => arg === text)).toBe(false);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
+  it('saves an envelope with as many recipients as the builder allows, every one with a condition', async () => {
+    const recipients = Array.from({ length: 50 }, (_, i) => ({
+      ...recipient(i), clientId: i === 0 ? 'signer' : `r${i}`,
+      name: 'N'.repeat(120), accessCode: 'ABCDEF123456', role: i === 0 ? 'SIGNER' : 'CC',
+      ...(i > 0 ? { condition: { whenFieldId: 'cb', equals: 'true' } } : {}),
+    }));
+    const fields = [field, { ...field, id: 'cb', type: 'CHECKBOX', y: 0.5, required: false }];
+    await expect(createAndSendEnvelopeAction({ ok: false }, submission({ intent: 'save', recipients, fields })))
+      .rejects.toThrow('REDIRECT:/dashboard/envelopes/envelope');
+    expect(mocks.addRecipient).toHaveBeenCalledTimes(50);
+  });
+});
+
+describe('document names', () => {
+  const withName = (filename: string) => {
+    const data = submission({ intent: 'save' });
+    data.set('documents', JSON.stringify([{ clientId: 'document', filename, order: 1, canonicalSha256: REVIEWED }]));
+    return data;
+  };
+
+  it('refuses a name over 255 characters before preparing any document or creating a draft', async () => {
+    const result = await createAndSendEnvelopeAction({ ok: false }, withName(`${'a'.repeat(252)}.pdf`));
+    expect(result).toEqual({
+      ok: false,
+      error: 'Documents 1 · filename: A document name can be at most 255 characters. Rename the file and add it again.',
+    });
+    expect(auth.prepareUploadedPdf).not.toHaveBeenCalled();
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it('refuses a name of megabytes by the section size', async () => {
+    const result = await createAndSendEnvelopeAction({ ok: false }, withName('a'.repeat(10_000_000)));
+    expect(result.error).toBe('Documents holds more than an envelope can. Review this section before trying again.');
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['255 characters', `${'a'.repeat(251)}.pdf`],
+    ['255 characters outside the BMP', `${'😀'.repeat(251)}.pdf`],
+  ])('stores a name of %s', async (_name, filename) => {
+    await expect(createAndSendEnvelopeAction({ ok: false }, withName(filename))).rejects.toThrow('REDIRECT:');
+    expect(mocks.addEnvelopeFile).toHaveBeenCalledWith(expect.objectContaining({ filename }));
   });
 });
