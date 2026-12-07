@@ -31,8 +31,16 @@ import {
 import { isSingleLineText, isStorableText, UNSUPPORTED_TEXT_MESSAGE } from '@/lib/storable-text';
 import { documentsUnavailableMessage } from '@/lib/documents/serve';
 import { CANONICAL_BUSY_MESSAGE, CANONICAL_UNAVAILABLE_MESSAGE } from '@/lib/documents/messages';
-import { FOREIGN_FIELD_VALUES_MESSAGE, submittedKeysAreOwnFields } from '@/lib/envelopes/field-caps';
+import { FOREIGN_FIELD_VALUES_MESSAGE } from '@/lib/envelopes/field-caps';
 import { chainRefusalMessage } from '@/lib/audit/chain-budget';
+import {
+  SIGNING_TOKEN_MAX_LENGTH,
+  boundedFormTexts,
+  fieldValuesAbsoluteMaxLength,
+  fieldValuesMaxLength,
+  ownFieldValues,
+  signingImageValueMaxLength,
+} from '@/lib/signing/form-input';
 
 const log = childLogger({ action: 'signing-ceremony' });
 
@@ -43,6 +51,15 @@ function sessionError(reason: SigningSessionFailureReason): string {
     ? 'Enter the access code to continue.'
     : 'Signing session is no longer valid.';
 }
+
+/**
+ * Every text a signing action reads is held to a ceiling of its own
+ * (signing/form-input.ts) before anything parses, trims or verifies it: the
+ * signing page's path admits a large body on its token's shape alone. Past
+ * a ceiling the action answers this, at once.
+ */
+const INVALID_INPUT = 'Invalid input.';
+const INVALID_SUBMISSION = 'Invalid submission.';
 
 export interface SignActionState {
   ok: boolean;
@@ -57,12 +74,14 @@ export async function consentAction(
 ): Promise<SignActionState> {
   const headerStore = await headers();
   const { ipAddress, userAgent } = captureClientContext(headerStore);
-  const token = String(formData.get('token') ?? '');
-  const session = await loadGatedSigningSession(token);
-  if (!session.ok) return { ok: false, error: sessionError(session.reason) };
+  const input = boundedFormTexts(formData, { token: SIGNING_TOKEN_MAX_LENGTH });
+  if (!input) return { ok: false, error: INVALID_INPUT };
 
   const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
+
+  const session = await loadGatedSigningSession(input.token ?? '');
+  if (!session.ok) return { ok: false, error: sessionError(session.reason) };
 
   const consented = await recordConsent({
     envelopeId: session.envelope.id,
@@ -112,10 +131,10 @@ export async function verifyRecipientAccessCodeAction(
   const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
 
-  const parsed = AccessCodeSchema.safeParse({
-    token: formData.get('token'),
-    code: formData.get('code'),
-  });
+  // The code's ceiling leaves room for white space around it (trimmed below).
+  const input = boundedFormTexts(formData, { token: SIGNING_TOKEN_MAX_LENGTH, code: 256 });
+  if (!input) return { ok: false, error: INVALID_INPUT };
+  const parsed = AccessCodeSchema.safeParse({ token: input.token, code: input.code });
   if (!parsed.success) {
     return { ok: false, error: parsed.error.errors[0]?.message ?? 'Invalid input.' };
   }
@@ -134,9 +153,10 @@ export async function verifyRecipientAccessCodeAction(
 
 const SubmitSchema = z.object({
   token: z.string().min(1),
+  // `fieldValues` is not here: it is parsed only once the link checks out,
+  // and only up to what the recipient's own fields can carry (below).
   // Character checks need each field's type (ADDRESS keeps line breaks):
   // completeRecipientSigning makes them.
-  fieldValues: z.record(z.string()),
   // The images (these two and the DRAWING values) are strings here and no
   // more: what they are is checked for all of them together, once the
   // session says which values are drawings (checkImageSet, below). Checked
@@ -154,6 +174,10 @@ const SubmitSchema = z.object({
   timeZone: z.string().max(64).optional(),
 });
 
+/** A submission whose values are longer than the recipient's fields can hold: not one the signing page makes. */
+const FIELD_VALUES_TOO_LARGE_MESSAGE =
+  'This submission is larger than the fields you sign can hold. Reload the page and try again.';
+
 export async function submitSigningAction(
   _prev: SignActionState,
   formData: FormData,
@@ -164,38 +188,64 @@ export async function submitSigningAction(
   const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
 
-  let parsed;
-  try {
-    parsed = SubmitSchema.parse({
-      token: formData.get('token'),
-      fieldValues: JSON.parse(String(formData.get('fieldValues') ?? '{}')),
-      signatureImagePngBase64: imageField(formData.get('signatureImagePngBase64')),
-      typedSignature: formData.get('typedSignature') || undefined,
-      signatureFont: formData.get('signatureFont') || undefined,
-      initialsImagePngBase64: imageField(formData.get('initialsImagePngBase64')),
-      typedInitials: formData.get('typedInitials') || undefined,
-      initialsFont: formData.get('initialsFont') || undefined,
-      timeZone: formData.get('timeZone') || undefined,
-    });
-  } catch (err) {
-    const issue = err instanceof z.ZodError ? err.errors[0]?.message : undefined;
-    return { ok: false, error: issue ?? 'Invalid submission.' };
-  }
+  // Every input held to its ceiling from its length alone, before anything
+  // reads one: a caller needs no link to post the path's whole body limit.
+  // The values are mostly room for drawings: past their ceiling, the
+  // submission's images together are more than it may carry.
+  const values = boundedFormTexts(formData, { fieldValues: fieldValuesAbsoluteMaxLength() });
+  if (!values) return { ok: false, error: SIGNING_SUBMISSION_TOO_LARGE_MESSAGE };
+  const image = signingImageValueMaxLength();
+  const input = boundedFormTexts(formData, {
+    token: SIGNING_TOKEN_MAX_LENGTH,
+    signatureImagePngBase64: image,
+    typedSignature: 120,
+    signatureFont: 32,
+    initialsImagePngBase64: image,
+    typedInitials: 20,
+    initialsFont: 32,
+    timeZone: 64,
+  });
+  if (!input) return { ok: false, error: INVALID_SUBMISSION };
 
-  const session = await loadGatedSigningSession(parsed.token);
+  const scalars = SubmitSchema.safeParse({
+    token: input.token,
+    signatureImagePngBase64: input.signatureImagePngBase64 || undefined,
+    typedSignature: input.typedSignature || undefined,
+    signatureFont: input.signatureFont || undefined,
+    initialsImagePngBase64: input.initialsImagePngBase64 || undefined,
+    typedInitials: input.typedInitials || undefined,
+    initialsFont: input.initialsFont || undefined,
+    timeZone: input.timeZone || undefined,
+  });
+  if (!scalars.success) return { ok: false, error: scalars.error.errors[0]?.message ?? INVALID_SUBMISSION };
+
+  const session = await loadGatedSigningSession(scalars.data.token);
   if (!session.ok) return { ok: false, error: sessionError(session.reason) };
   if (!session.recipient.consentGivenAt) {
     return { ok: false, error: 'Please give consent before signing.' };
   }
 
-  // The record's keys are the client's: before any work per key, hold them to
-  // this recipient's own fields (completeRecipientSigning checks again).
-  const ownFieldIds = new Set(
-    session.envelope.fields.filter((f) => f.recipientId === session.recipient.id).map((f) => f.id),
-  );
-  if (!submittedKeysAreOwnFields(parsed.fieldValues, ownFieldIds)) {
-    return { ok: false, error: FOREIGN_FIELD_VALUES_MESSAGE };
+  // The values, only now that the link checks out, and only as much text as
+  // this recipient's own fields can carry: refused unparsed past that. Then
+  // the keys are held to those fields and each value must be text, checked
+  // entry by entry up to the first that is not, so nothing is built or
+  // collected per entry of a record that is refused
+  // (completeRecipientSigning checks the keys again).
+  const ownFields = session.envelope.fields.filter((f) => f.recipientId === session.recipient.id);
+  const rawValues = values.fieldValues ?? '{}';
+  if (rawValues.length > fieldValuesMaxLength(ownFields)) {
+    const drawings = ownFields.some((f) => f.type === 'DRAWING');
+    return { ok: false, error: drawings ? SIGNING_SUBMISSION_TOO_LARGE_MESSAGE : FIELD_VALUES_TOO_LARGE_MESSAGE };
   }
+  let posted: unknown;
+  try {
+    posted = JSON.parse(rawValues);
+  } catch {
+    return { ok: false, error: INVALID_SUBMISSION };
+  }
+  const own = ownFieldValues(posted, new Set(ownFields.map((f) => f.id)));
+  if (!own.ok) return { ok: false, error: own.reason === 'foreign' ? FOREIGN_FIELD_VALUES_MESSAGE : INVALID_SUBMISSION };
+  const parsed = { ...scalars.data, fieldValues: own.values };
 
   // DRAWING values ride in the untyped `fieldValues` record, so per-field
   // validation can only happen here, once `session.envelope.fields` gives us
@@ -329,9 +379,12 @@ export async function declineAction(
 ): Promise<SignActionState> {
   const headerStore = await headers();
   const { ipAddress, userAgent } = captureClientContext(headerStore);
+  // The reason's ceiling leaves room for white space around it (trimmed below).
+  const input = boundedFormTexts(formData, { token: SIGNING_TOKEN_MAX_LENGTH, reason: 4000 });
+  if (!input) return { ok: false, error: INVALID_INPUT };
   const parsed = DeclineSchema.safeParse({
-    token: formData.get('token') ?? '',
-    reason: formData.get('reason') || undefined,
+    token: input.token ?? '',
+    reason: input.reason || undefined,
   });
   if (!parsed.success) {
     return { ok: false, error: parsed.error.errors[0]?.message ?? 'Invalid input.' };
@@ -354,11 +407,6 @@ export async function declineAction(
     throw err;
   }
   return { ok: true, message: 'You have declined this document. The sender has been notified.' };
-}
-
-/** A posted image value, as it arrived: read later, with every other image value, by `readImageValue`. */
-function imageField(v: FormDataEntryValue | null): string | undefined {
-  return typeof v === 'string' && v ? v : undefined;
 }
 
 export interface AttachmentActionState {
@@ -387,8 +435,11 @@ export async function uploadAttachmentAction(
   const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
 
-  const token = String(formData.get('token') ?? '');
-  const fieldId = String(formData.get('fieldId') ?? '');
+  // A field id is a 25-character cuid.
+  const input = boundedFormTexts(formData, { token: SIGNING_TOKEN_MAX_LENGTH, fieldId: 128 });
+  if (!input) return { ok: false, error: INVALID_INPUT };
+  const token = input.token ?? '';
+  const fieldId = input.fieldId ?? '';
   const file = formData.get('file');
   if (!token || !fieldId) return { ok: false, error: 'Missing token or field.' };
   if (!(file instanceof File) || file.size === 0) {
@@ -509,10 +560,9 @@ export async function addCommentRecipientAction(
   const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
 
-  const parsed = CommentSchema.safeParse({
-    token: formData.get('token'),
-    body: formData.get('body'),
-  });
+  const input = boundedFormTexts(formData, { token: SIGNING_TOKEN_MAX_LENGTH, body: 8000 });
+  if (!input) return { ok: false, error: INVALID_INPUT };
+  const parsed = CommentSchema.safeParse({ token: input.token, body: input.body });
   if (!parsed.success) {
     return { ok: false, error: parsed.error.errors[0]?.message ?? 'Invalid input.' };
   }
@@ -569,13 +619,17 @@ export async function reassignAction(
   const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
   if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again shortly.' };
 
+  // The name's and reason's ceilings leave room for white space around them (trimmed below).
+  const input = boundedFormTexts(formData, { token: SIGNING_TOKEN_MAX_LENGTH, newName: 240, reason: 1000 });
+  if (!input) return { ok: false, error: INVALID_INPUT };
+
   let parsed;
   try {
     parsed = ReassignSchema.parse({
-      token: formData.get('token'),
+      token: input.token,
       newEmail: formData.get('newEmail'),
-      newName: formData.get('newName'),
-      reason: formData.get('reason') || undefined,
+      newName: input.newName,
+      reason: input.reason || undefined,
     });
   } catch (err) {
     const issue = err instanceof z.ZodError ? err.errors[0]?.message : 'Invalid input.';

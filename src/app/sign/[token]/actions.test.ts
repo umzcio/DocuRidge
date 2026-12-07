@@ -318,8 +318,11 @@ describe("submitSigningAction holds the posted values to the recipient's own fie
   });
 
   it('refuses more keys than the recipient has fields', async () => {
+    // Unparsed, as more text than its fields can hold (actions.bounds.test.ts) …
     const many = Object.fromEntries(Array.from({ length: 100_000 }, (_, i) => [`k${i}`, '']));
-    expect(await submit(many)).toEqual(refusal);
+    expect(await submit(many)).toMatchObject({ ok: false });
+    // … and parsed, as values for fields that are not its own.
+    expect(await submit({ mine: '', k1: '' })).toEqual(refusal);
     expect(mocks.completeRecipientSigning).not.toHaveBeenCalled();
   });
 
