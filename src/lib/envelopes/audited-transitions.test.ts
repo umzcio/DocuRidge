@@ -469,6 +469,7 @@ import { SealedContentStructureError } from '../pdf/page-tree';
 import { CanonicalCheckDeferredError, CanonicalCopyFaultSealError, CanonicalSealSourceError } from '../pdf/seal-errors';
 import { PdfDecodeLimitError, getPdfDecodeLimits } from '../pdf/decode-limits';
 import { PdfWorkerError } from '../pdf-worker/errors';
+import { busySealRetriesPending, clearBusySealRetries, runBusySealRetriesNow } from './seal-retry';
 import { VOID_REASON_MAX } from './void-reason';
 import { AttachmentValidationError } from '../storage';
 import { dispatchWebhooks } from '../webhooks/dispatch';
@@ -534,6 +535,7 @@ beforeEach(async () => {
   db.onNextUserLookup = null;
   db.sendMail.mockReset();
   vi.mocked(buildSealedEnvelope).mockReset().mockImplementation(fakeBuild);
+  clearBusySealRetries();
   vi.mocked(persistSealedEnvelope).mockReset().mockImplementation(fakePersist);
   vi.mocked(dispatchWebhooks).mockClear();
   db.sendMail.mockResolvedValue({ delivered: true, refusedByAllowlist: false, messageId: 'm1' });
@@ -1362,6 +1364,39 @@ describe('completion: build the seal, then claim, then persist, then notify', ()
     expect(persistSealedEnvelope).not.toHaveBeenCalled();
     expect(db.state.audit.at(-1)).toMatchObject({ type: 'envelope.seal_failed', data: { stage: 'build' } });
     expect(db.state.audit.at(-1)!.data).toEqual({ stage: 'build', reason: 'worker_busy' });
+  });
+
+  it('tries a busy completion again by itself, without anyone pressing Retry sealing, and emails once', async () => {
+    vi.mocked(buildSealedEnvelope).mockRejectedValueOnce(new PdfWorkerError('busy'));
+
+    await expect(completeRecipientSigning(submit()))
+      .resolves.toEqual({ envelopeStatus: 'IN_PROGRESS', sealFailed: true });
+    expect(busySealRetriesPending()).toEqual(['env1']);
+    expect(db.sendMail).not.toHaveBeenCalled();
+
+    await runBusySealRetriesNow();
+
+    expect(db.state.envelope.status).toBe('COMPLETED');
+    expect(persistSealedEnvelope).toHaveBeenCalledTimes(1);
+    expect(db.state.sealed).toBeTruthy();
+    expect(types().filter((t) => t === 'envelope.completed')).toHaveLength(1);
+    expect(db.sendMail).toHaveBeenCalledTimes(1);
+    expect(busySealRetriesPending()).toEqual([]);
+  });
+
+  it('does not try again for a failure a retry by itself cannot cure, or once the envelope is closed', async () => {
+    vi.mocked(buildSealedEnvelope).mockRejectedValueOnce(new PdfComplexityError('pages', 'PDF has more than 2000 pages'));
+    await completeRecipientSigning(submit());
+    expect(busySealRetriesPending()).toEqual([]);
+  });
+
+  it('a try that finds the envelope voided meanwhile builds nothing', async () => {
+    vi.mocked(buildSealedEnvelope).mockRejectedValueOnce(new PdfWorkerError('busy'));
+    await completeRecipientSigning(submit());
+    db.state.envelope.status = 'VOIDED';
+    vi.mocked(buildSealedEnvelope).mockClear();
+    await runBusySealRetriesNow();
+    expect(buildSealedEnvelope).not.toHaveBeenCalled();
   });
 
   it('records a busy or timed-out worker in the fenced attempt as a build failure', async () => {

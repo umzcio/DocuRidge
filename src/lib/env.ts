@@ -248,13 +248,13 @@ const Schema = z.object({
   /**
    * What one organisation may hold on the data volume, in bytes: its files
    * plus what the sealed files of its sent envelopes will take
-   * (src/lib/storage-quota.ts). 1 GiB by default; STORAGE_ORG_QUOTAS sets it
+   * (src/lib/storage-quota.ts). 20 GiB by default; STORAGE_ORG_QUOTAS sets it
    * apart for named organisations (`<slug or id>=<bytes>`, comma-separated;
    * 0 stores nothing more). STORAGE_FREE_RESERVE_BYTES is kept free on the
    * volume: uploads, attachments and sends leave it, and the room the seals
    * to come will take; seals leave half of it, for the database.
    */
-  STORAGE_ORG_QUOTA_BYTES: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(1024 * 1024 * 1024),
+  STORAGE_ORG_QUOTA_BYTES: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(20 * 1024 * 1024 * 1024),
   STORAGE_ORG_QUOTAS: z
     .string()
     .default('')
