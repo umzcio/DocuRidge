@@ -6,6 +6,7 @@
  * (plain interfaces) rather than Prisma validator types so the serializers
  * stay unit-testable without a database.
  */
+import type { Prisma } from '@prisma/client';
 
 export interface RecipientSource {
   id: string;
@@ -20,6 +21,42 @@ export interface RecipientSource {
   signedAt: Date | null;
   declinedAt: Date | null;
 }
+
+/** The recipient columns `serializeRecipient` reads. */
+export const RECIPIENT_SOURCE_SELECT = {
+  id: true,
+  name: true,
+  email: true,
+  recipientRole: true,
+  roleLabel: true,
+  signingOrder: true,
+  readStatus: true,
+  signingStatus: true,
+  sentAt: true,
+  signedAt: true,
+  declinedAt: true,
+} satisfies Prisma.RecipientSelect;
+
+/**
+ * The envelope columns an `EnvelopeSummarySource` needs, for a list to read
+ * instead of whole rows: a row also holds columns no summary shows, an
+ * instantiated template's `templateSnapshot` among them.
+ */
+export const ENVELOPE_SUMMARY_SELECT = {
+  id: true,
+  title: true,
+  status: true,
+  routingMode: true,
+  createdById: true,
+  templateOriginId: true,
+  message: true,
+  createdAt: true,
+  updatedAt: true,
+  sentAt: true,
+  completedAt: true,
+  expiresAt: true,
+  recipients: { orderBy: { signingOrder: 'asc' }, select: RECIPIENT_SOURCE_SELECT },
+} satisfies Prisma.EnvelopeSelect;
 
 export interface EnvelopeSummarySource {
   id: string;

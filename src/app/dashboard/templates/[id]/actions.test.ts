@@ -54,6 +54,7 @@ describe('instantiateTemplateAction', () => {
     mocks.checkRateLimit.mockImplementation(async (_key: string, action: string) => ({ allowed: action !== 'template_copy' }));
     expect(await use()).toEqual({ ok: false, error: expect.stringMatching(/^Too many templates/) });
     expect(mocks.instantiateTemplate).not.toHaveBeenCalled();
+    expect(mocks.sendEnvelope).not.toHaveBeenCalled();
   });
 
   it('is refused past the organisation\'s rate, before the template is read', async () => {

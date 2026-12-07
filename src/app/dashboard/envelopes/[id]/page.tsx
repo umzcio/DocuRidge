@@ -3,6 +3,7 @@ import { notFound, redirect } from 'next/navigation';
 import { getSession } from '@/lib/auth/session';
 import { can } from '@/lib/authz/can';
 import { prisma } from '@/lib/prisma';
+import { pickerFolders } from '@/lib/folders/service';
 import { getOrgKeyOnVolume } from '@/lib/crypto/org-key';
 import { getEnvelopeForOwner } from '@/lib/envelopes/service';
 import { expireEnvelope } from '@/lib/envelopes/lifecycle';
@@ -17,7 +18,8 @@ import { RetrySealButton } from './retry-seal-button';
 import { SaveAsTemplateButton } from './save-template-button';
 import { SendReminderButton } from './send-reminder-button';
 import { ResendLinksButton } from './resend-links-button';
-import { lastResend } from '@/lib/envelopes/resend-links';
+import { loadLastResend } from '@/lib/envelopes/resend-links';
+import { ACTIVITY_PAGE_SIZE, activityCursor, activityPage, findLastSealFailure, latestEventHash } from './audit-reads';
 import { SignNowButton } from '../sign-now-button';
 import { CloneButton } from './clone-button';
 import { ForwardButton } from './forward-button';
@@ -38,7 +40,7 @@ export default async function EnvelopeDetailPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ tab?: string }>;
+  searchParams: Promise<{ tab?: string; before?: string }>;
 }) {
   const session = await getSession();
   if (!session) redirect('/login');
@@ -63,11 +65,10 @@ export default async function EnvelopeDetailPage({
       ? await storedPatternWarnings({ envelopeId: env.id, orgId: env.orgId, context: env.status === 'DRAFT' ? 'draft' : 'sent' })
       : [];
 
-  const [auditEvents, sealed, createdBy, allFolders, comments] = await Promise.all([
-    prisma.auditEvent.findMany({
-      where: { envelopeId: env.id },
-      orderBy: { seq: 'asc' },
-    }),
+  // The chain is never read whole here (audit-reads.ts): the activity tab
+  // reads one page of it, the certificate tab one hash, each banner its one event.
+  const [activity, sealed, createdBy, pickable, comments] = await Promise.all([
+    activeTab === 'activity' ? activityPage(env.id, activityCursor(sp.before)) : null,
     prisma.sealedDocument.findUnique({
       where: { envelopeId: env.id },
       include: { documentFile: true },
@@ -76,11 +77,8 @@ export default async function EnvelopeDetailPage({
       where: { id: env.createdById },
       select: { name: true, email: true },
     }),
-    prisma.folder.findMany({
-      where: { orgId: session.orgId, deletedAt: null, type: 'DOCUMENT' },
-      orderBy: { name: 'asc' },
-      select: { id: true, name: true },
-    }),
+    // A fixed number of folders, with the envelope's own, whatever the org holds; the picker searches for the rest.
+    pickerFolders(session.orgId, { currentFolderId: env.folderId }),
     prisma.envelopeComment.findMany({
       where: { envelopeId: env.id },
       orderBy: { createdAt: 'asc' },
@@ -93,7 +91,7 @@ export default async function EnvelopeDetailPage({
   // Resolve actor user names so the activity log doesn't show "System" for
   // every event the sender triggered.
   const actorUserIds = Array.from(
-    new Set(auditEvents.map((e) => e.actorUserId).filter((v): v is string => !!v)),
+    new Set((activity?.events ?? []).map((e) => e.actorUserId).filter((v): v is string => !!v)),
   );
   const actorUsers = actorUserIds.length
     ? await prisma.user.findMany({
@@ -130,7 +128,7 @@ export default async function EnvelopeDetailPage({
     hasSealedDocument: !!sealed,
     recipients: env.recipients,
   });
-  const lastSealFailure = [...auditEvents].reverse().find((e) => e.type === 'envelope.seal_failed');
+  const lastSealFailure = sealMissing ? await findLastSealFailure(env.id) : undefined;
   const sealFailureDetail = (() => {
     const data = lastSealFailure?.data as { message?: unknown } | null | undefined;
     return typeof data?.message === 'string' ? data.message : null;
@@ -183,7 +181,9 @@ export default async function EnvelopeDetailPage({
   }));
   // The outcome of the last "Resend signing links", from the audit trail: it
   // is here after a reload even when the request that ran it timed out.
-  const resent = lastResend(auditEvents);
+  const resent = env.status === 'SENT' || env.status === 'IN_PROGRESS' ? await loadLastResend(env.id) : null;
+  // The certificate tab of an envelope not sealed yet shows the chain's latest hash.
+  const chainHead = activeTab === 'audit' && !sealed ? await latestEventHash(env.id) : null;
   const recipientLabel = (id: string) => {
     const r = env.recipients.find((x) => x.id === id);
     return r ? r.name || r.email : 'a former recipient';
@@ -237,7 +237,8 @@ export default async function EnvelopeDetailPage({
           <FolderPicker
             envelopeId={env.id}
             currentFolderId={env.folderId}
-            folders={allFolders}
+            folders={pickable.folders}
+            moreFolders={pickable.more}
           />
           <CloneButton envelopeId={env.id} />
           {sealed ? (
@@ -346,7 +347,10 @@ export default async function EnvelopeDetailPage({
           )}
           {activeTab === 'activity' && (
             <ActivityPane
-              events={[...auditEvents].reverse().map((e) => ({
+              envelopeId={env.id}
+              newest={!activityCursor(sp.before)}
+              olderBefore={activity?.olderBefore ?? null}
+              events={(activity?.events ?? []).map((e) => ({
                 ...e,
                 actorName:
                   e.actorName ??
@@ -360,7 +364,7 @@ export default async function EnvelopeDetailPage({
           {activeTab === 'audit' && (
             <AuditCertificatePane
               env={env}
-              auditEvents={auditEvents}
+              latestEventHash={chainHead}
               sealed={sealed}
               orgKey={orgKey}
               senderName={createdBy?.name ?? '—'}
@@ -567,8 +571,13 @@ function DocumentPane({
 
 /* ─── Activity tab ─────────────────────────────────────────────── */
 function ActivityPane({
+  envelopeId,
   events,
+  newest,
+  olderBefore,
 }: {
+  envelopeId: string;
+  /** Newest first, at most ACTIVITY_PAGE_SIZE (audit-reads.ts). */
   events: Array<{
     id: string;
     seq: number;
@@ -577,18 +586,40 @@ function ActivityPane({
     actorEmail: string | null;
     ipAddress: string | null;
     createdAt: Date;
-    data: unknown;
   }>;
+  /** This is the page of the latest events. */
+  newest: boolean;
+  /** Where the next older page starts; null when this page reaches the first event. */
+  olderBefore: number | null;
 }) {
+  const paging = (!newest || olderBefore !== null) && (
+    <nav className="mt-4 flex items-center justify-between gap-3 text-[12.5px]" aria-label="Activity pages">
+      {newest ? <span /> : (
+        <Link href={`/dashboard/envelopes/${envelopeId}?tab=activity`} className="text-primary font-medium hover:text-primary-deep">
+          ← Latest events
+        </Link>
+      )}
+      {olderBefore !== null && (
+        <Link href={`/dashboard/envelopes/${envelopeId}?tab=activity&before=${olderBefore}`} className="text-primary font-medium hover:text-primary-deep">
+          Older events →
+        </Link>
+      )}
+    </nav>
+  );
   if (events.length === 0) {
     return (
-      <div className="p-12 text-center text-[13px] text-faint">No activity yet.</div>
+      <div className="p-12 text-center text-[13px] text-faint">
+        {newest ? 'No activity yet.' : 'No older activity.'}
+        {paging}
+      </div>
     );
   }
   return (
     <div className="px-5 py-5">
       <h2 className="text-[14px] font-semibold text-foreground">Activity log</h2>
-      <p className="mt-0.5 text-[12.5px] text-faint">All events related to this document.</p>
+      <p className="mt-0.5 text-[12.5px] text-faint">
+        Events related to this document, latest first, {ACTIVITY_PAGE_SIZE} to a page. The audit JSON download has them all.
+      </p>
       <ol className="mt-4 space-y-2.5">
         {events.map((e) => {
           const meta = activityMeta(e.type);
@@ -615,6 +646,7 @@ function ActivityPane({
           );
         })}
       </ol>
+      {paging}
     </div>
   );
 }
@@ -622,7 +654,7 @@ function ActivityPane({
 /* ─── Audit certificate tab ───────────────────────────────────── */
 function AuditCertificatePane({
   env,
-  auditEvents,
+  latestEventHash,
   sealed,
   orgKey,
   senderName,
@@ -648,15 +680,8 @@ function AuditCertificatePane({
       ipAddress: string | null;
     }>;
   };
-  auditEvents: Array<{
-    seq: number;
-    type: string;
-    eventHash: string;
-    createdAt: Date;
-    actorEmail?: string | null;
-    actorName?: string | null;
-    ipAddress?: string | null;
-  }>;
+  /** The hash of the chain's latest event, read when there is no seal to show instead. */
+  latestEventHash: string | null;
   sealed: { chainHeadHash: string; signedByKeyId?: string; documentFile: { sha256: string } } | null;
   orgKey: { fingerprint: string } | null;
   senderName: string;
@@ -736,11 +761,11 @@ function AuditCertificatePane({
               <p className="text-muted-foreground break-all leading-snug">{sealed.chainHeadHash}</p>
             </>
           )}
-          {!sealed && auditEvents.length > 0 && (
+          {!sealed && latestEventHash && (
             <>
               <p className="text-faint uppercase tracking-[0.06em] text-[10.5px]">Latest event hash</p>
               <p className="text-muted-foreground break-all leading-snug">
-                {auditEvents[auditEvents.length - 1]!.eventHash}
+                {latestEventHash}
               </p>
             </>
           )}

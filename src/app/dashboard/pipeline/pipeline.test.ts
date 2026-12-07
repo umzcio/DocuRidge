@@ -18,7 +18,12 @@ import {
   toPipelineRow,
   toCsv,
   pipelineQuery,
+  pipelineExportBatches,
+  pipelineCsvStream,
   PIPELINE_PAGE_SIZE,
+  PIPELINE_EXPORT_BATCH_ROWS,
+  PIPELINE_EXPORT_MAX_ROWS,
+  PIPELINE_SELECT,
 } from './query';
 
 describe('resolveStatuses', () => {
@@ -263,11 +268,22 @@ describe('pipelineQuery', () => {
 
     expect(findMany).toHaveBeenCalledWith(expect.objectContaining({
       where: expect.objectContaining({ orgId: 'org_1' }),
-      orderBy: { sentAt: 'asc' },
+      orderBy: [{ sentAt: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }],
       skip: 50,
       take: PIPELINE_PAGE_SIZE,
     }));
     expect(count).toHaveBeenCalledWith({ where: expect.objectContaining({ orgId: 'org_1' }) });
+  });
+
+  it('reads only the columns the table shows, never whole envelope rows', async () => {
+    findMany.mockResolvedValue([]);
+    count.mockResolvedValue(0);
+    await pipelineQuery('org_1', {});
+    const arg = findMany.mock.calls[0]?.[0];
+    expect(arg.include).toBeUndefined();
+    expect(arg.select).toBe(PIPELINE_SELECT);
+    expect(Object.keys(arg.select)).not.toContain('templateSnapshot');
+    expect(arg.select.recipients.select).toEqual({ name: true, email: true, signingStatus: true });
   });
 
   it('maps envelopes to rows and returns the total', async () => {
@@ -300,12 +316,112 @@ describe('pipelineQuery', () => {
     expect(row?.daysPending).toBeGreaterThanOrEqual(10);
   });
 
-  it('export mode (all) skips pagination and the count query', async () => {
-    findMany.mockResolvedValue([]);
-    await pipelineQuery('org_1', { all: true });
-    const arg = findMany.mock.calls[0]?.[0];
-    expect(arg.skip).toBeUndefined();
-    expect(arg.take).toBe(5000);
+});
+
+/** `n` envelope rows as the select returns them, sent a day apart from `start`. */
+function rowsFrom(start: number, n: number, sent = true) {
+  return Array.from({ length: n }, (_, i) => ({
+    id: `env_${String(start + i).padStart(5, '0')}`,
+    title: `Doc ${start + i}`,
+    status: 'SENT' as EnvelopeStatus,
+    updatedAt: new Date(Date.UTC(2026, 0, 1)),
+    sentAt: sent ? new Date(Date.UTC(2026, 0, 1) + (start + i) * 86_400_000) : null,
+    createdBy: { name: 'Procurement', email: 'proc@example.edu' },
+    recipients: [{ name: 'Grace', email: 'grace@example.com', signingStatus: 'NOT_SIGNED' }],
+  }));
+}
+
+async function readAll(stream: ReadableStream<Uint8Array>): Promise<string> {
+  return new Response(stream).text();
+}
+
+describe('pipeline export', () => {
+  beforeEach(() => {
+    findMany.mockReset();
+    count.mockReset();
+  });
+
+  it('reads the rows in batches of PIPELINE_EXPORT_BATCH_ROWS, each resuming after the last row read', async () => {
+    findMany
+      .mockResolvedValueOnce(rowsFrom(0, PIPELINE_EXPORT_BATCH_ROWS))
+      .mockResolvedValueOnce(rowsFrom(PIPELINE_EXPORT_BATCH_ROWS, 7));
+    const batches: number[] = [];
+    for await (const rows of pipelineExportBatches('org_1', { status: 'ALL' })) batches.push(rows.length);
+
+    expect(batches).toEqual([PIPELINE_EXPORT_BATCH_ROWS, 7]);
+    expect(findMany).toHaveBeenCalledTimes(2);
+    for (const [arg] of findMany.mock.calls) {
+      expect(arg.take).toBe(PIPELINE_EXPORT_BATCH_ROWS);
+      expect(arg.skip).toBeUndefined();
+      expect(arg.include).toBeUndefined();
+      expect(arg.select).toBe(PIPELINE_SELECT);
+    }
+    const second = findMany.mock.calls[1]![0];
+    const last = rowsFrom(PIPELINE_EXPORT_BATCH_ROWS - 1, 1)[0]!;
+    expect(second.where.AND[0]).toMatchObject({ orgId: 'org_1' });
+    expect(second.where.AND[1]).toEqual({
+      OR: [
+        { sentAt: { gt: last.sentAt } },
+        { sentAt: last.sentAt, id: { gt: last.id } },
+        { sentAt: null },
+      ],
+    });
     expect(count).not.toHaveBeenCalled();
+  });
+
+  it('after an unsent row (a draft), resumes among the unsent rows only', async () => {
+    findMany.mockResolvedValueOnce(rowsFrom(0, PIPELINE_EXPORT_BATCH_ROWS, false)).mockResolvedValueOnce([]);
+    for await (const _rows of pipelineExportBatches('org_1', { status: 'DRAFT' })) { /* drain */ }
+    expect(findMany.mock.calls[1]![0].where.AND[1]).toEqual({ sentAt: null, id: { gt: rowsFrom(PIPELINE_EXPORT_BATCH_ROWS - 1, 1, false)[0]!.id } });
+  });
+
+  it('stops at PIPELINE_EXPORT_MAX_ROWS, as the single query did', async () => {
+    let next = 0;
+    findMany.mockImplementation(async ({ take }: { take: number }) => {
+      const rows = rowsFrom(next, take);
+      next += take;
+      return rows;
+    });
+    let total = 0;
+    for await (const rows of pipelineExportBatches('org_1', {})) total += rows.length;
+    expect(total).toBe(PIPELINE_EXPORT_MAX_ROWS);
+    expect(findMany).toHaveBeenCalledTimes(PIPELINE_EXPORT_MAX_ROWS / PIPELINE_EXPORT_BATCH_ROWS);
+  });
+
+  it('streams the same text toCsv makes, reading a batch only when the client asks for more', async () => {
+    const all = [...rowsFrom(0, PIPELINE_EXPORT_BATCH_ROWS), ...rowsFrom(PIPELINE_EXPORT_BATCH_ROWS, 3)];
+    findMany
+      .mockResolvedValueOnce(all.slice(0, PIPELINE_EXPORT_BATCH_ROWS))
+      .mockResolvedValueOnce(all.slice(PIPELINE_EXPORT_BATCH_ROWS));
+    const onEnd = vi.fn();
+    const stream = pipelineCsvStream('org_1', {}, onEnd);
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let text = decoder.decode((await reader.read()).value); // the header
+    await new Promise((r) => setTimeout(r, 0));
+    // Nothing is read ahead of the client beyond the stream's one queued chunk.
+    expect(findMany.mock.calls.length).toBeLessThanOrEqual(1);
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) text += decoder.decode(chunk.value);
+    const now = new Date();
+    expect(text).toBe(toCsv(all.map((e) => toPipelineRow(e, now))));
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives its slot back once when the client goes away mid-download', async () => {
+    findMany.mockImplementation(async ({ take }: { take: number }) => rowsFrom(0, take));
+    const onEnd = vi.fn();
+    const stream = pipelineCsvStream('org_1', {}, onEnd);
+    const reader = stream.getReader();
+    await reader.read();
+    await reader.read();
+    await reader.cancel();
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives its slot back when a batch cannot be read', async () => {
+    findMany.mockRejectedValueOnce(new Error('db down'));
+    const onEnd = vi.fn();
+    await expect(readAll(pipelineCsvStream('org_1', {}, onEnd))).rejects.toThrow('db down');
+    expect(onEnd).toHaveBeenCalledTimes(1);
   });
 });

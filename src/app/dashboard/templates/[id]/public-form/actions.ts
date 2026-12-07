@@ -7,6 +7,8 @@ import { prisma } from '@/lib/prisma';
 import { childLogger } from '@/lib/logger';
 import { can } from '@/lib/authz/can';
 import { commitWithEnvelopeEvents } from '@/lib/audit/envelope';
+import { chainRefusalMessage } from '@/lib/audit/chain-budget';
+import { checkRateLimit } from '@/lib/ratelimit';
 
 export interface PublicFormActionState {
   ok: boolean;
@@ -24,6 +26,14 @@ export interface PublicFormActionState {
  * (`template:publish_public_form` is owner-scoped for SENDER), and each
  * change is recorded as `template.public_form_changed` with the acting user
  * in the same transaction as the update.
+ *
+ * A template is never sealed, so nothing else bounds its audit chain: each
+ * user may change forms `public_form_change` times a minute, and the chain
+ * takes PUBLIC_FORM_CHANGES_PER_DAY changes of one template in any 24 hours
+ * and PUBLIC_FORM_CHANGES_MAX in all (chain-budget.ts), refusing the change
+ * itself past them so nothing changes unrecorded. Withdrawing a live form is
+ * never refused by those two; withdrawing one that is not live changes and
+ * records nothing, so withdrawals cannot be repeated to grow the chain.
  */
 export async function togglePublicFormAction(
   _prev: PublicFormActionState,
@@ -36,6 +46,11 @@ export async function togglePublicFormAction(
   const templateId = String(formData.get('templateId') ?? '');
   const enable = String(formData.get('enable') ?? '') === '1';
   if (!templateId) return { ok: false, error: 'Template ID required.' };
+
+  const limit = await checkRateLimit(`public-form:${session.orgId}:${session.user.id}`, 'public_form_change');
+  if (!limit.allowed) {
+    return { ok: false, error: 'Too many public form changes in a short time. Wait a minute, then try again.' };
+  }
 
   const tpl = await prisma.envelope.findFirst({
     where: { id: templateId, orgId: session.orgId, deletedAt: null, type: 'TEMPLATE' },
@@ -70,22 +85,39 @@ export async function togglePublicFormAction(
   // Enabling a form that is already live replaces its token, which silently
   // breaks every copy of the old URL: recorded as a rotation.
   const rotated = enable && tpl.publicFormEnabled;
-  const updated = await commitWithEnvelopeEvents(templateId, async (tx, record) => {
-    // Re-check org, type and deletion inside the write, as bulk delete does.
-    const res = await tx.envelope.updateMany({
-      where: { id: templateId, orgId: session.orgId, deletedAt: null, type: 'TEMPLATE' },
-      data: { publicFormEnabled: enable, publicFormToken: token },
+  let updated: 'changed' | 'unchanged' | 'not_found';
+  try {
+    updated = await commitWithEnvelopeEvents(templateId, async (tx, record) => {
+      // Re-check org, type and deletion inside the write, as bulk delete does.
+      const where = { id: templateId, orgId: session.orgId, deletedAt: null, type: 'TEMPLATE' as const };
+      // A withdrawal changes only a live form. The row's lock orders
+      // withdrawals made at once, so one of them finds it live, and the
+      // chain's limits, which a withdrawal passes, cannot be outrun by them.
+      const res = await tx.envelope.updateMany({
+        where: enable ? where : { ...where, publicFormEnabled: true },
+        data: { publicFormEnabled: enable, publicFormToken: token },
+      });
+      if (res.count === 0) {
+        if (enable) return 'not_found';
+        const exists = await tx.envelope.count({ where });
+        return exists > 0 ? 'unchanged' : 'not_found';
+      }
+      await record({
+        envelopeId: templateId,
+        type: 'template.public_form_changed',
+        actorUserId: session.user.id,
+        data: { templateId, enabled: enable, rotated },
+      });
+      return 'changed';
     });
-    if (res.count === 0) return false;
-    await record({
-      envelopeId: templateId,
-      type: 'template.public_form_changed',
-      actorUserId: session.user.id,
-      data: { templateId, enabled: enable, rotated },
-    });
-    return true;
-  });
-  if (!updated) return { ok: false, error: 'Template not found.' };
+  } catch (err) {
+    // Past the chain's limits: refused, the form as it was.
+    const refusal = chainRefusalMessage(err);
+    if (refusal) return { ok: false, error: refusal };
+    throw err;
+  }
+  if (updated === 'not_found') return { ok: false, error: 'Template not found.' };
+  if (updated === 'unchanged') return { ok: true, token: null };
   log.info({ templateId, userId: session.user.id, enabled: enable, rotated }, 'public form toggled');
   revalidatePath(`/dashboard/templates/${templateId}`);
   revalidatePath('/dashboard/templates');

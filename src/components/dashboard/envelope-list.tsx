@@ -1,5 +1,6 @@
 import Link from 'next/link';
 import { prisma } from '@/lib/prisma';
+import { ENVELOPE_LIST_SELECT } from '@/lib/envelopes/list-columns';
 import { Prisma, EnvelopeStatus } from '@prisma/client';
 import { StatusBadge } from '@/components/ui/badge';
 import { AvatarStack } from '@/components/ui/avatar';
@@ -10,6 +11,9 @@ import { EnvelopeListFilters } from './envelope-list-filters';
 const ALL_STATUSES: EnvelopeStatus[] = [
   'DRAFT', 'SENT', 'IN_PROGRESS', 'COMPLETED', 'DECLINED', 'VOIDED', 'EXPIRED',
 ];
+
+/** Rows one list page shows. */
+export const ENVELOPE_LIST_MAX_ROWS = 100;
 
 type Props = {
   title: string;
@@ -78,8 +82,9 @@ export async function EnvelopeListView({
   const envelopes = await prisma.envelope.findMany({
     where,
     orderBy,
-    take: 100,
-    include: { recipients: { orderBy: { signingOrder: 'asc' } } },
+    take: ENVELOPE_LIST_MAX_ROWS,
+    // Only the columns a row shows (list-columns.ts).
+    select: ENVELOPE_LIST_SELECT,
   });
 
   return (

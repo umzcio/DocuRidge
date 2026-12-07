@@ -368,9 +368,15 @@ export async function removeField(args: {
   });
 }
 
+/**
+ * A DOCUMENT envelope of the caller's org, for the envelope page and its
+ * document route. A template id is not found here: a template has its own
+ * page (/dashboard/templates/<id>), and nothing links to one under
+ * /dashboard/envelopes.
+ */
 export async function getEnvelopeForOwner(ctx: AuthnContext, envelopeId: string) {
   const env = await prisma.envelope.findFirst({
-    where: { id: envelopeId, orgId: ctx.orgId, deletedAt: null },
+    where: { id: envelopeId, orgId: ctx.orgId, deletedAt: null, type: 'DOCUMENT' },
     include: {
       items: { include: { documentFile: true }, orderBy: { order: 'asc' } },
       recipients: { orderBy: { signingOrder: 'asc' } },

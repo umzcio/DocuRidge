@@ -406,3 +406,68 @@ export function lastResend(
     undelivered: rows.filter((id) => latestMail.get(id) === 'email.failed'),
   };
 }
+
+/** A run's events the envelope page reads at most: one mail per recipient row (ENVELOPE_MAX_RECIPIENTS) with room to spare. */
+const RESEND_RUN_EVENTS_MAX = 500;
+
+/**
+ * `lastResend` for an envelope, read with three bounded queries instead of
+ * the whole chain, which can hold thousands of events: the envelope page
+ * reads only this, never the chain.
+ *
+ *   1. Which run began last, chosen in the database as `lastResend` chooses
+ *      it: each run's start is its first event's `resendStartedAt`, or that
+ *      event's own time when it has none in the form this app writes
+ *      (`toISOString`), compared as text, which orders that form as time;
+ *      ties go to the run that appeared later in the chain.
+ *   2. That run's mails (one per recipient it mailed).
+ *   3. The latest mail of any kind to each of those recipients.
+ *
+ * `lastResend` then gives the same answer over these as over the whole
+ * chain: the run's events are all there, and each recipient's latest mail
+ * is the last of theirs in order. The latest mails are passed without their
+ * data, so a mail of another run among them does not count as a run.
+ */
+export async function loadLastResend(envelopeId: string): Promise<LastResend | null> {
+  const chosen = await prisma.$queryRaw<Array<{ rid: string }>>`
+    WITH firsts AS (
+      SELECT DISTINCT ON (data->>'resendId')
+        data->>'resendId' AS rid,
+        seq,
+        CASE WHEN data->>'resendStartedAt' ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$'
+          THEN data->>'resendStartedAt'
+          ELSE to_char("createdAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        END AS started
+      FROM audit_event
+      WHERE "envelopeId" = ${envelopeId}
+        AND type IN ('email.sent', 'email.failed')
+        AND jsonb_typeof(data->'resendId') = 'string'
+        AND data->>'resendId' <> ''
+      ORDER BY data->>'resendId', seq ASC
+    )
+    SELECT rid FROM firsts ORDER BY started COLLATE "C" DESC, seq DESC LIMIT 1`;
+  const rid = chosen[0]?.rid;
+  if (!rid) return null;
+
+  const runEvents = await prisma.auditEvent.findMany({
+    where: { envelopeId, type: { in: ['email.sent', 'email.failed'] }, data: { path: ['resendId'], equals: rid } },
+    orderBy: { seq: 'asc' },
+    take: RESEND_RUN_EVENTS_MAX,
+    select: { seq: true, type: true, createdAt: true, actorUserId: true, actorRecipientId: true, data: true },
+  });
+  const rows = [...new Set(runEvents.map((e) => e.actorRecipientId).filter((v): v is string => !!v))];
+  const latest = rows.length === 0 ? [] : await prisma.$queryRaw<Array<{
+    seq: number; type: string; createdAt: Date; actorUserId: string | null; actorRecipientId: string | null;
+  }>>`
+    SELECT DISTINCT ON ("actorRecipientId") seq, type, "createdAt", "actorUserId", "actorRecipientId"
+    FROM audit_event
+    WHERE "envelopeId" = ${envelopeId}
+      AND type IN ('email.sent', 'email.failed')
+      AND "actorRecipientId" = ANY(${rows}::text[])
+    ORDER BY "actorRecipientId", seq DESC`;
+
+  const bySeq = new Map<number, { seq: number; type: string; createdAt: Date; actorUserId: string | null; actorRecipientId: string | null; data: unknown }>();
+  for (const e of latest) bySeq.set(e.seq, { ...e, data: null });
+  for (const e of runEvents) bySeq.set(e.seq, e);
+  return lastResend([...bySeq.values()].sort((a, b) => a.seq - b.seq));
+}

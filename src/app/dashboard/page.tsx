@@ -2,6 +2,7 @@ import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
+import { ENVELOPE_CARD_SELECT } from '@/lib/envelopes/list-columns';
 import { StatusBadge } from '@/components/ui/badge';
 import { AvatarStack } from '@/components/ui/avatar';
 
@@ -33,7 +34,7 @@ export default async function DashboardPage() {
         },
         orderBy: [{ sentAt: 'desc' }],
         take: 5,
-        include: { recipients: { orderBy: { signingOrder: 'asc' } } },
+        select: ENVELOPE_CARD_SELECT,
       }),
       prisma.envelope.count({
         where: {
@@ -46,13 +47,21 @@ export default async function DashboardPage() {
         where: orgFilter,
         orderBy: [{ updatedAt: 'desc' }],
         take: 6,
-        include: { recipients: { orderBy: { signingOrder: 'asc' } } },
+        select: ENVELOPE_CARD_SELECT,
       }),
       prisma.auditEvent.findMany({
         where: { envelope: orgFilter },
         orderBy: { createdAt: 'desc' },
         take: 8,
-        include: { envelope: { select: { id: true, title: true } } },
+        select: {
+          id: true,
+          type: true,
+          envelopeId: true,
+          actorUserId: true,
+          actorName: true,
+          createdAt: true,
+          envelope: { select: { id: true, title: true } },
+        },
       }),
       prisma.envelope.groupBy({
         by: ['status'],

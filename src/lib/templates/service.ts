@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
 import { authorize, type AuthnContext } from '../authz/can';
 import { recordEnvelopeEvent } from '../audit/envelope';
 import { assertRecipientCount } from '../audit/chain-budget';
+import { canonicalJson } from '../audit/canonical';
 import { childLogger } from '../logger';
 import { assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
 import { assertFieldCaps, assertPatternFieldCap, fieldMetaPattern } from '../envelopes/field-caps';
@@ -155,6 +157,57 @@ async function copyEnvelopeToTemplate(args: { ctx: AuthnContext; sourceEnvelopeI
 }
 
 /**
+ * The template as it was when an envelope was made from it (D-021), stored
+ * on the envelope as `templateSnapshot`: which template, when, how many
+ * documents, roles and fields it had, and a SHA-256 over all of them as
+ * they were (each document's id, order, title, page count and file; each
+ * role's id, label, order and role; each field's id, place, type, document,
+ * role, required flag and default value), in the canonical JSON the audit
+ * chain uses.
+ *
+ * The digest stands in for the copies of those lists that version 1 kept.
+ * The new envelope holds its own copy of every document, role and field
+ * anyway, so the lists only repeated them, and a template at the caps
+ * (2,000 fields with 2,000-character defaults) made each instance carry
+ * megabytes that every list of envelopes then read. This is under 400 bytes
+ * whatever the template holds. Envelopes made before keep their version 1
+ * snapshot; nothing reads either version.
+ */
+export function templateSnapshot(
+  tpl: {
+    id: string;
+    items: Array<{ id: string; order: number; title: string | null; pageCount: number | null; documentFileId: string }>;
+    recipients: Array<{ id: string; roleLabel: string | null; signingOrder: number; recipientRole: string }>;
+    fields: Array<{
+      id: string; envelopeItemId: string; recipientId: string; type: string; page: number;
+      x: { toString(): string }; y: { toString(): string }; w: { toString(): string }; h: { toString(): string };
+      required: boolean; defaultValue: string | null;
+    }>;
+  },
+  capturedAt: Date,
+) {
+  const content = {
+    items: tpl.items.map((i) => ({ id: i.id, order: i.order, title: i.title, pageCount: i.pageCount, documentFileId: i.documentFileId })),
+    recipients: tpl.recipients.map((r) => ({ id: r.id, roleLabel: r.roleLabel, signingOrder: r.signingOrder, recipientRole: r.recipientRole })),
+    fields: tpl.fields.map((f) => ({
+      id: f.id, envelopeItemId: f.envelopeItemId, recipientId: f.recipientId,
+      type: f.type, page: f.page,
+      x: f.x.toString(), y: f.y.toString(), w: f.w.toString(), h: f.h.toString(),
+      required: f.required, defaultValue: f.defaultValue,
+    })),
+  };
+  return {
+    version: 2,
+    templateId: tpl.id,
+    capturedAt: capturedAt.toISOString(),
+    itemCount: content.items.length,
+    recipientCount: content.recipients.length,
+    fieldCount: content.fields.length,
+    sha256: createHash('sha256').update(canonicalJson(content)).digest('hex'),
+  };
+}
+
+/**
  * Instantiate a template into a new DOCUMENT envelope and send it.
  *
  * `roleMappings` is keyed by the TEMPLATE's recipient.id → { name, email } for
@@ -250,19 +303,8 @@ async function copyTemplateToEnvelope(args: {
     // form), and given back with the rest if this rolls back.
     await chargeOrgStampBytes(args.ctx.orgId, stampImageBytes(tpl.fields), tx);
 
-    // Build a snapshot of the template at instantiation time (D-021).
-    const snapshot = {
-      templateId: tpl.id,
-      capturedAt: new Date().toISOString(),
-      items: tpl.items.map((i) => ({ id: i.id, order: i.order, title: i.title, pageCount: i.pageCount, documentFileId: i.documentFileId })),
-      recipients: tpl.recipients.map((r) => ({ id: r.id, roleLabel: r.roleLabel, signingOrder: r.signingOrder, recipientRole: r.recipientRole })),
-      fields: tpl.fields.map((f) => ({
-        id: f.id, envelopeItemId: f.envelopeItemId, recipientId: f.recipientId,
-        type: f.type, page: f.page,
-        x: f.x.toString(), y: f.y.toString(), w: f.w.toString(), h: f.h.toString(),
-        required: f.required, defaultValue: f.defaultValue,
-      })),
-    };
+    // A record of the template at instantiation time (D-021).
+    const snapshot = templateSnapshot(tpl, new Date());
 
     const env = await tx.envelope.create({
       data: {
