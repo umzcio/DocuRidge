@@ -49,6 +49,9 @@ import {
 } from './storage';
 import {
   SEALED_FILE_OVERHEAD_BYTES,
+  SEALED_PAGE_OVERHEAD_BYTES,
+  assertBulkSendFits,
+  pendingSealBytesByOrg,
   StorageFullError,
   admitEnvelopeSend,
   orgStoredBytes,
@@ -260,6 +263,28 @@ describe.skipIf(!TEST_DATABASE_URL)('storage bounds and reclaiming, against Post
       const drafts = await Promise.all([1, 2, 3, 4].map(() => envelopeWith(a, [doc.id])));
       const results = await Promise.allSettled(drafts.map((d) => admitEnvelopeSend(a, d.id)));
       expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(2);
+    });
+
+    it('counts an envelope awaiting its seal at its documents and a measured overhead, not a fixed megabyte', async () => {
+      const a = await newOrg();
+      const doc = await storedDocument(a, 4 * KiB, { costBytes: 4 * 1024 * KiB });
+      await envelopeWith(a, [doc.id], { status: 'SENT', sentAt: new Date() });
+      const pending = (await pendingSealBytesByOrg(a)).get(a)!;
+      expect(pending).toBe(4 * 1024 * KiB + SEALED_FILE_OVERHEAD_BYTES + SEALED_PAGE_OVERHEAD_BYTES);
+      expect(pending - 4 * 1024 * KiB).toBeLessThan(100 * KiB);
+    });
+
+    it('a bulk send is judged whole when it is made: 200 rows of a 4 MB template fit the default budget, and not a small one', async () => {
+      const a = await newOrg();
+      const doc = await storedDocument(a, 4 * KiB, { costBytes: 4 * 1024 * KiB });
+      const template = await envelopeWith(a, [doc.id], { type: 'TEMPLATE' });
+      await expect(assertBulkSendFits(a, template.id, 200)).resolves.toBeUndefined();
+      vi.stubEnv('STORAGE_ORG_QUOTA_BYTES', String(500 * 1024 * KiB));
+      const err = await assertBulkSendFits(a, template.id, 200).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(StorageFullError);
+      expect((err as StorageFullError).sizes!.needBytes).toBe(200 * (4 * 1024 * KiB + SEALED_FILE_OVERHEAD_BYTES + SEALED_PAGE_OVERHEAD_BYTES));
+      expect((err as StorageFullError).sizes!.leftBytes).toBeLessThan(500 * 1024 * KiB);
+      await expect(assertBulkSendFits(a, template.id, 100)).resolves.toBeUndefined();
     });
 
     it('takes a budget set apart for an organisation by its slug, 0 refusing everything', async () => {

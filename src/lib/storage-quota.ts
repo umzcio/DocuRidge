@@ -17,12 +17,12 @@ import { parseOrgQuotas } from './storage-settings';
  * completion), so one organisation, or many made for the purpose, could fill
  * it, and with it every other tenant's uploads, seals and sign-ins. So:
  *
- *   - an organisation's budget (STORAGE_ORG_QUOTA_BYTES, 1 GiB by default;
+ *   - an organisation's budget (STORAGE_ORG_QUOTA_BYTES, 20 GiB by default;
  *     STORAGE_ORG_QUOTAS sets it apart for named organisations). What it
  *     holds is what is on disk under its directories (uploads, canonical
  *     copies, sealed files, attachments), plus, once an envelope is sent,
  *     what its sealed file will take (`pendingSealBytes`: its documents'
- *     recorded stream bytes and SEALED_FILE_OVERHEAD_BYTES), counted from
+ *     recorded stream bytes and a measured overhead), counted from
  *     the send until the file is written. An upload or an attachment that
  *     would take it past the budget is refused before anything is written,
  *     and so is a send (`admitEnvelopeSend`), from the dashboard, the API,
@@ -54,12 +54,24 @@ import { parseOrgQuotas } from './storage-settings';
 
 const log = childLogger({ module: 'storage-quota' });
 
-/** Default budget of one organisation, in bytes: 1 GiB. */
-export const DEFAULT_STORAGE_ORG_QUOTA_BYTES = 1024 * 1024 * 1024;
+/**
+ * Default budget of one organisation, in bytes: 20 GiB. Years of an active
+ * organisation's envelopes (a few MB each, sealed files kept for good); the
+ * volume's reserve, not this, is what keeps the disk from filling.
+ */
+export const DEFAULT_STORAGE_ORG_QUOTA_BYTES = 20 * 1024 * 1024 * 1024;
 /** Default free space kept on the data volume, in bytes: 2 GiB. */
 export const DEFAULT_STORAGE_FREE_RESERVE_BYTES = 2 * 1024 * 1024 * 1024;
-/** What an envelope's sealed file is counted at beyond its documents' stream bytes: the audit page, manifest and fonts. */
-export const SEALED_FILE_OVERHEAD_BYTES = 1024 * 1024;
+/**
+ * What an envelope's sealed file is counted at beyond its documents' stream
+ * bytes: the audit page, the manifest with its chain, fonts and signature
+ * images, plus SEALED_PAGE_OVERHEAD_BYTES a page (each page is copied into a
+ * Form XObject of its own). Measured on the seal tests' envelopes: 5.4 KiB
+ * over for one page, 8.7 KiB for five, 28 KiB for thirty; the figures here
+ * leave room for a long chain and a few signatures.
+ */
+export const SEALED_FILE_OVERHEAD_BYTES = 64 * 1024;
+export const SEALED_PAGE_OVERHEAD_BYTES = 2 * 1024;
 /** How long a measurement of an organisation's directories is used before they are walked again. */
 const USAGE_TTL_MS = 60_000;
 /** How long the volume-wide figure for envelopes awaiting their seal is used before it is read again. */
@@ -74,7 +86,11 @@ export const VOLUME_LOW_MESSAGE = 'DocuRidge is short of storage space. Try agai
 
 /** A write or a send refused before anything was written. The message is safe to show. */
 export class StorageFullError extends Error {
-  constructor(readonly reason: StorageRefusal) {
+  constructor(
+    readonly reason: StorageRefusal,
+    /** For a bulk send refused whole (`assertBulkSendFits`): what it needs, and what the budget has left. */
+    readonly sizes?: { needBytes: number; leftBytes: number },
+  ) {
     super(reason === 'org_quota' ? ORG_QUOTA_MESSAGE : VOLUME_LOW_MESSAGE);
     this.name = 'StorageFullError';
   }
@@ -202,24 +218,28 @@ export function noteRemoved(orgId: string, bytes: number): void {
 /**
  * What the sealed files of envelopes that are sent and not yet sealed will
  * take, by organisation: each document's recorded stream bytes (its upload's
- * size where none is recorded), plus SEALED_FILE_OVERHEAD_BYTES an envelope.
+ * size where none is recorded), plus SEALED_FILE_OVERHEAD_BYTES an envelope
+ * and SEALED_PAGE_OVERHEAD_BYTES a page.
  * Voided, declined, expired and deleted envelopes are never sealed and are
  * not counted.
  */
 export async function pendingSealBytesByOrg(orgId?: string): Promise<Map<string, number>> {
   const rows = await prisma.$queryRawUnsafe<Array<{ orgId: string; bytes: bigint | number | string }>>(
     `SELECT e."orgId" AS "orgId",
-            (SUM(COALESCE((df."canonicalSealCost"->>'bytes')::bigint, df."sizeBytes"::bigint)) + COUNT(DISTINCT e.id) * $1::bigint)::bigint AS bytes
+            (SUM(COALESCE((df."canonicalSealCost"->>'bytes')::bigint, df."sizeBytes"::bigint)
+                 + COALESCE(df."canonicalPageCount", i."pageCount", 1)::bigint * $3::bigint)
+               + COUNT(DISTINCT e.id) * $1::bigint)::bigint AS bytes
        FROM envelope e
        JOIN envelope_item i ON i."envelopeId" = e.id
        JOIN document_file df ON df.id = i."documentFileId"
       WHERE e.status IN ('SENT', 'IN_PROGRESS', 'COMPLETED')
         AND e."deletedAt" IS NULL
         AND NOT EXISTS (SELECT 1 FROM sealed_document sd WHERE sd."envelopeId" = e.id)
-        ${orgId ? 'AND e."orgId" = $2' : ''}
+        AND ($2::text IS NULL OR e."orgId" = $2)
       GROUP BY e."orgId"`,
     SEALED_FILE_OVERHEAD_BYTES,
-    ...(orgId ? [orgId] : []),
+    orgId ?? null,
+    SEALED_PAGE_OVERHEAD_BYTES,
   );
   return new Map(rows.map((r) => [r.orgId, Number(r.bytes)]));
 }
@@ -227,11 +247,13 @@ export async function pendingSealBytesByOrg(orgId?: string): Promise<Map<string,
 /** What one envelope's sealed file is counted at (`pendingSealBytesByOrg`'s terms), for its send. */
 export async function envelopeSealEstimate(envelopeId: string): Promise<number> {
   const rows = await prisma.$queryRawUnsafe<Array<{ bytes: bigint | number | string | null }>>(
-    `SELECT SUM(COALESCE((df."canonicalSealCost"->>'bytes')::bigint, df."sizeBytes"::bigint))::bigint AS bytes
+    `SELECT SUM(COALESCE((df."canonicalSealCost"->>'bytes')::bigint, df."sizeBytes"::bigint)
+                + COALESCE(df."canonicalPageCount", i."pageCount", 1)::bigint * $2::bigint)::bigint AS bytes
        FROM envelope_item i
        JOIN document_file df ON df.id = i."documentFileId"
       WHERE i."envelopeId" = $1`,
     envelopeId,
+    SEALED_PAGE_OVERHEAD_BYTES,
   );
   return Number(rows[0]?.bytes ?? 0) + SEALED_FILE_OVERHEAD_BYTES;
 }
@@ -383,6 +405,31 @@ export async function admitEnvelopeSend(orgId: string, envelopeId: string): Prom
     // Sent or not, the next check reads the envelopes awaiting a seal again.
     state.pending = null;
   };
+}
+
+/**
+ * Whether a bulk send of `rows` envelopes made from `templateEnvelopeId`
+ * fits, all of them sent: each is counted at the sealed file its template's
+ * documents will make (`envelopeSealEstimate`), beside what the organisation
+ * holds and has awaiting seals, and the volume's reserve. Asked when the job
+ * is made, so a job that cannot fit is refused before any row is sent,
+ * instead of stopping partway at the row that passes the budget. Each row's
+ * send is still admitted on its own (`admitEnvelopeSend`). Throws
+ * StorageFullError, with how much the job needs and how much is left.
+ */
+export async function assertBulkSendFits(orgId: string, templateEnvelopeId: string, rows: number): Promise<void> {
+  const total = (await envelopeSealEstimate(templateEnvelopeId)) * rows;
+  await assertVolumeRoom(total, 'send', true);
+  const [held, quota, pending] = await Promise.all([
+    orgStoredBytes(orgId),
+    orgQuotaBytes(orgId),
+    pendingSealBytesByOrg(orgId).then((m) => m.get(orgId) ?? 0),
+  ]);
+  const left = quota - held - pending - (state.inFlight.get(orgId) ?? 0);
+  if (total > left) {
+    log.warn({ orgId, templateEnvelopeId, rows, total, left }, 'bulk send refused: it would pass the storage budget');
+    throw new StorageFullError('org_quota', { needBytes: total, leftBytes: Math.max(0, left) });
+  }
 }
 
 /** Forget every measurement and admission (tests). */

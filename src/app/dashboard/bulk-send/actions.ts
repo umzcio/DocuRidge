@@ -20,6 +20,7 @@ import {
 } from '@/lib/bulk-send/runner';
 import { prisma } from '@/lib/prisma';
 import { childLogger } from '@/lib/logger';
+import { StorageFullError, assertBulkSendFits } from '@/lib/storage-quota';
 
 const log = childLogger({ action: 'bulk_send' });
 
@@ -118,6 +119,17 @@ export async function startBulkSendAction(
     if (error) return { ok: false, error };
   }
 
+  // Storage too, for every row at once (storage-quota.ts): a job whose
+  // envelopes would pass the organisation's budget, or the volume's reserve,
+  // is refused now rather than stopping at the row that passes it.
+  try {
+    await assertBulkSendFits(ctx.orgId, tpl.id, rows.length);
+  } catch (err) {
+    if (!(err instanceof StorageFullError)) throw err;
+    log.warn({ userId: ctx.userId, rows: rows.length, reason: err.reason }, 'bulk send refused: storage');
+    return { ok: false, error: bulkStorageMessage(err, rows.length) };
+  }
+
   // Jobs a restart left PENDING or RUNNING are ended first, so none of them
   // is mistaken for work in flight.
   await endInterruptedBulkSendsOnce();
@@ -183,6 +195,20 @@ export async function startBulkSendAction(
 
   log.info({ jobId, rowCount: rows.length, templateId: tpl.id, placed }, 'bulk send queued');
   redirect(`/dashboard/bulk-send/${jobId}`);
+}
+
+const MiB = 1024 * 1024;
+
+/** What a bulk send refused for storage tells the sender. */
+function bulkStorageMessage(err: StorageFullError, rows: number): string {
+  if (err.reason === 'volume_low' || !err.sizes) return err.message;
+  const need = Math.ceil(err.sizes.needBytes / MiB);
+  const left = Math.floor(err.sizes.leftBytes / MiB);
+  return (
+    `These ${rows} envelopes would need about ${need} MB of storage once signed, and your organisation has ${left} MB ` +
+    'of its storage allowance left. Nothing was sent. Send fewer rows at a time, delete drafts and templates you no ' +
+    'longer need, or ask your DocuRidge administrator for more.'
+  );
 }
 
 /**

@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   sendEnvelope: vi.fn(),
   mayMailRecipient: vi.fn(),
   checkRateLimit: vi.fn(),
+  bulkFits: vi.fn(),
 }));
 
 vi.mock('next/navigation', () => ({ redirect: (url: string) => { throw new Error(`REDIRECT:${url}`); } }));
@@ -26,6 +27,10 @@ vi.mock('@/lib/templates/service', () => ({ instantiateTemplate: mocks.instantia
 vi.mock('@/lib/envelopes/lifecycle', () => ({ sendEnvelope: mocks.sendEnvelope }));
 vi.mock('@/lib/mail', () => ({ mayMailRecipient: mocks.mayMailRecipient }));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: mocks.checkRateLimit }));
+vi.mock('@/lib/storage-quota', async (actual) => ({
+  ...(await actual<typeof import('@/lib/storage-quota')>()),
+  assertBulkSendFits: mocks.bulkFits,
+}));
 vi.mock('@/lib/prisma', async () => {
   const { fakeDb } = await import('@/lib/bulk-send/__fixtures__/fake-db');
   return {
@@ -37,6 +42,7 @@ vi.mock('@/lib/prisma', async () => {
 });
 
 import { cancelBulkSendAction, startBulkSendAction } from './actions';
+import { StorageFullError } from '@/lib/storage-quota';
 import { fakeDb as db } from '@/lib/bulk-send/__fixtures__/fake-db';
 import {
   BULK_SEND_MAX_RUNNING,
@@ -122,6 +128,7 @@ beforeEach(() => {
     recipients: [{ id: 'role_1', recipientRole: 'SIGNER', signingOrder: 1 }],
   });
   mocks.mayMailRecipient.mockReturnValue(true);
+  mocks.bulkFits.mockResolvedValue(undefined);
   let n = 0;
   mocks.instantiateTemplate.mockImplementation(async () => {
     const envelopeId = `env_${++n}`;
@@ -130,6 +137,24 @@ beforeEach(() => {
   });
   mocks.sendEnvelope.mockImplementation(async ({ envelopeId }: { envelopeId: string }) => {
     db.setEnvelope(envelopeId, 'IN_PROGRESS', 'SENT');
+  });
+});
+
+describe('startBulkSendAction — storage', () => {
+  it('asks whether every row fits once sent, and refuses a job that would not before writing or sending anything', async () => {
+    mocks.bulkFits.mockRejectedValue(new StorageFullError('org_quota', { needBytes: 900 * 1024 * 1024, leftBytes: 300 * 1024 * 1024 }));
+    const result = await start(upload('name,email\nAda,ada@example.com\nGrace,grace@example.com'));
+    expect(mocks.bulkFits).toHaveBeenCalledWith('org_1', 'tpl_1', 2);
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/^These 2 envelopes would need about 900 MB of storage once signed, and your organisation has 300 MB of its storage allowance left\. Nothing was sent\./);
+    expectNothingWrittenOrSent();
+  });
+
+  it('says a volume short of space as such', async () => {
+    mocks.bulkFits.mockRejectedValue(new StorageFullError('volume_low'));
+    const result = await start(upload(CSV));
+    expect(result.error).toMatch(/short of storage space/);
+    expectNothingWrittenOrSent();
   });
 });
 

@@ -1070,27 +1070,45 @@ completion, and a public form makes and sends one for every visitor. Nothing
 was ever removed either. Now (`src/lib/storage-quota.ts`,
 `src/lib/storage-reclaim.ts`):
 
-**An organisation's budget** (`STORAGE_ORG_QUOTA_BYTES`, 1 GiB by default).
+**An organisation's budget** (`STORAGE_ORG_QUOTA_BYTES`, 20 GiB by default).
 What it holds is what is on disk under its directories (uploads and canonical
 copies, sealed files, attachments) plus, from the moment an envelope is sent
-until its sealed file is written, what that file will take (its documents'
-recorded stream bytes and 1 MiB). An upload (the builder's Save and Send,
-adding a document, cloning), a recipient's attachment, and a send (from the
-dashboard, the API, bulk send or a public form) that would take it past the
-budget is refused before anything is written, with a message that says so.
-A seal is never refused for the budget: it was counted when its envelope was
-sent, so a signed envelope is never left unsealed for it. Give an
-organisation a budget of its own with `STORAGE_ORG_QUOTAS`
-(`<slug or id>=<bytes>`, comma-separated; `0` stores nothing more):
+until its sealed file is written, what that file will take: its documents'
+recorded stream bytes, 64 KiB, and 2 KiB a page (the measured overhead of a
+sealed file over its documents is 5 to 30 KiB). An upload (the builder's Save
+and Send, adding a document, cloning), a recipient's attachment, and a send
+(from the dashboard, the API, bulk send or a public form) that would take it
+past the budget is refused before anything is written, with a message that
+says so. A bulk send is judged whole when it is started: a job whose rows
+would not all fit, each counted at its template's sealed size, is refused
+before any row is sent, with how much it needs and how much is left. A seal
+is never refused for the budget: it was counted when its envelope was sent,
+so a signed envelope is never left unsealed for it.
+
+The default is sized so that an active organisation does not reach it for
+years: sealed files are kept for good (they are records), and an envelope of
+a few MB is a few MB more each time. It is not what protects the disk; the
+reserve below is. Production use at the time of writing is a few MiB per
+organisation.
+
+*Raising or lowering it.* Set `STORAGE_ORG_QUOTA_BYTES` for every
+organisation, or give named ones a budget of their own with
+`STORAGE_ORG_QUOTAS` (`<slug or id>=<bytes>`, comma-separated; `0` stores
+nothing more), then recreate the app container; `storage-admin.cjs usage`
+shows each organisation's use against its budget. A malformed value stops
+the container at boot.
 
 ```
-STORAGE_ORG_QUOTAS=finance=10737418240,abusive-org=0
+STORAGE_ORG_QUOTAS=finance=107374182400,abusive-org=0
 ```
 
-Production use at the time of writing is a few MiB per organisation. An
-envelope at the envelope-wide seal cap (256 MiB of canonical copies, and its
-sealed file) takes about half the default budget before its uploads: an
-organisation that works with documents that large needs a budget of its own.
+*When an organisation reaches it.* Its uploads, attachments, sends and bulk
+sends are refused with a message that names the allowance; everything
+already sent goes on being signed and sealed, and its documents stay
+readable. Lowering the budget below what an organisation holds removes
+nothing. It gets room back by deleting drafts and templates it no longer
+needs (their documents are removed at once), or from the operator: a larger
+budget, or a sweep (below).
 
 **The volume's reserve** (`STORAGE_FREE_RESERVE_BYTES`, 2 GiB by default).
 Uploads, attachments and sends must leave the reserve free plus the room

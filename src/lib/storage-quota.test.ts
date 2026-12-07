@@ -37,7 +37,7 @@ vi.mock('./prisma', () => ({
         const orgId = params[1] as string | undefined;
         return [...state.pending].filter(([id]) => !orgId || id === orgId).map(([id, bytes]) => ({ orgId: id, bytes: BigInt(bytes) }));
       }
-      return [{ bytes: BigInt(state.estimate - 1024 * 1024) }];
+      return [{ bytes: BigInt(state.estimate - 64 * 1024) }];
     },
     organisation: { findUnique: async ({ where }: { where: { id: string } }) => ({ slug: state.slugs.get(where.id) ?? 'none' }) },
   },
