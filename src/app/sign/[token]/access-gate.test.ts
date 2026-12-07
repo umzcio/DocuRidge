@@ -49,6 +49,7 @@ vi.mock('@/lib/auth/session', () => ({
 }));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: async () => ({ allowed: true, count: 1 }) }));
 vi.mock('@/lib/prisma', () => ({ prisma: {} }));
+vi.mock('@/lib/signing/field-meta', () => ({ loadOneSigningFieldMeta: async () => null }));
 vi.mock('@/lib/storage', () => ({
   stageRecipientAttachment: mocks.stageRecipientAttachment,
   AttachmentValidationError: class extends Error {},

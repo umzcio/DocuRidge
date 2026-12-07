@@ -272,7 +272,9 @@ describe('submitSigningAction and the images of a submission', () => {
 
   it('a value that only looks like a drawing, on a field that is not one, is not treated as an image', async () => {
     sessionWithDrawings(0);
-    expect(await submit({ text: dataUrl(maximalPng()) })).toMatchObject({ ok: true });
+    expect(await submit({ text: dataUrl(makePng({ width: 20, height: 20 })) })).toMatchObject({ ok: true });
+    // One longer than a text field takes is refused unread, as more than the fields can hold.
+    expect(await submit({ text: dataUrl(maximalPng()) })).toMatchObject({ ok: false });
     expect(runPdfJob).not.toHaveBeenCalled();
   });
 

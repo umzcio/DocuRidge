@@ -92,6 +92,7 @@ import { evaluateFieldPatterns, slowStoredPatternWarnings, type FieldPatternJob 
 import { fieldPlace } from './pattern-warnings';
 import { UNSUPPORTED_TEXT_MESSAGE, isSingleLineText, toDrawableText } from '../storable-text';
 import { VOID_REASON_MAX, VOID_REASON_TOO_LONG_MESSAGE } from './void-reason';
+import { EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE } from '../email-address';
 import { AttachmentValidationError, getAttachmentUploadCap, removeAttachmentFile } from '../storage';
 
 const log = childLogger({ module: 'envelope-lifecycle' });
@@ -2746,6 +2747,9 @@ export async function rebindRecipient(args: {
   event: RecordEnvelopeEventArgs;
   invite: Omit<DispatchArgs, 'recipientId' | 'recipientEmail' | 'recipientName'> | null;
 }): Promise<InviteOutcome | null> {
+  // Where a recipient's new address is written, so held here whoever the
+  // caller is: no row, event, mail or link for one longer than any address.
+  if (args.to.email.length > EMAIL_ADDRESS_MAX) throw new Error(EMAIL_ADDRESS_TOO_LONG_MESSAGE);
   const minted = args.invite
     ? await mintSigningToken({
         envelopeId: args.invite.envelopeId,
@@ -2854,6 +2858,8 @@ export async function reassignRecipient(args: {
   ipAddress: string;
   userAgent: string;
 }): Promise<{ token: string }> {
+  // By its length as given, before it is trimmed or anything is read.
+  if (args.newEmail.length > EMAIL_ADDRESS_MAX) throw new Error(EMAIL_ADDRESS_TOO_LONG_MESSAGE);
   const recipient = await prisma.recipient.findUnique({
     where: { id: args.recipientId },
     include: { envelope: { include: { createdBy: true, org: true, meta: true } } },
@@ -3059,14 +3065,28 @@ export async function voidEnvelope(args: {
   });
 }
 
-/** What a signing page, its document route and its actions use: the envelope with `recipientId`'s own fields only. */
+/**
+ * What a signing page, its document route and its actions use: the envelope with `recipientId`'s own fields only.
+ *
+ * Without the fields' `meta`: a field's stamp image is stored there (megabytes
+ * a field, and a sender sets how many), and every request a link makes loads
+ * this, HEAD and refused ones included. What needs a field's meta reads it
+ * afterwards, without the stamp's bytes (signing/field-meta.ts).
+ */
 async function loadSigningEnvelope(envelopeId: string, recipientId: string) {
   return prisma.envelope.findUnique({
     where: { id: envelopeId },
     include: {
       recipients: { orderBy: { signingOrder: 'asc' } },
       items: { include: { documentFile: true }, orderBy: { order: 'asc' } },
-      fields: { where: { recipientId }, include: { attachment: true } },
+      fields: {
+        where: { recipientId },
+        select: {
+          id: true, envelopeId: true, envelopeItemId: true, recipientId: true, type: true, page: true,
+          x: true, y: true, w: true, h: true, required: true, defaultValue: true, value: true,
+          filledAt: true, order: true, attachment: true,
+        },
+      },
       meta: true,
     },
   });
