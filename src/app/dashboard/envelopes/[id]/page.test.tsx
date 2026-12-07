@@ -268,18 +268,36 @@ describe('envelope page: share links, so one sent to the wrong person can be rev
     expect(html).not.toContain('[revoke s3]');
   });
 
-  it('SECURITY: offers Revoke to the member who forwarded it and the envelope\'s sender, not to another SENDER or a VIEWER', async () => {
+  it('shows the links, with their addresses and Revoke, to the member who forwarded them and to the envelope\'s sender', async () => {
     mocks.shares = [share({ id: 's1' })];
-    asUser('u_forwarder', 'SENDER');
-    expect(await render('COMPLETED')).toContain('[revoke s1]');
-    asUser('u1', 'SENDER'); // the envelope's creator
-    expect(await render('COMPLETED')).toContain('[revoke s1]');
+    for (const id of ['u_forwarder', 'u1' /* the envelope's creator */]) {
+      asUser(id, 'SENDER');
+      const html = await render('COMPLETED');
+      expect(html, id).toContain('To a@example.com, b@example.com');
+      expect(html, id).toContain('[revoke s1]');
+    }
+  });
+
+  it('SECURITY: shows a SENDER only the links they may revoke: none of a colleague\'s forward of a colleague\'s envelope', async () => {
+    mocks.shares = [share({ id: 's1' }), share({ id: 's2', createdById: 'u_other' })];
     asUser('u_other', 'SENDER');
     const html = await render('COMPLETED');
-    expect(html).toContain('Forwarded by Fran Forwarder');
+    expect(html).toContain('[revoke s2]');
     expect(html).not.toContain('[revoke s1]');
+    expect(html.match(/Forwarded by/g)).toHaveLength(1);
+    mocks.shares = [share({ id: 's1' })];
+    const none = await render('COMPLETED');
+    expect(none).not.toContain('Share links');
+    expect(none).not.toContain('a@example.com');
+  });
+
+  it('SECURITY: shows a VIEWER no share links and none of the addresses they went to', async () => {
+    mocks.shares = [share({ id: 's1' })];
     asUser('u_viewer', 'VIEWER');
-    expect(await render('COMPLETED')).not.toContain('[revoke s1]');
+    const html = await render('COMPLETED');
+    expect(html).not.toContain('Share links');
+    expect(html).not.toContain('a@example.com');
+    expect(html).not.toContain('[revoke s1]');
   });
 
   it('shows no panel for an envelope with no links', async () => {
