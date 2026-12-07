@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { parseSsoIssuerBindings } from './auth/sso-bindings';
+import { databaseUrlProblem } from './database-password';
 import { SECRET_SPECS } from './secret-check';
+import { orgQuotasProblem } from './storage-settings';
 import { describeProblem, effectiveSecret } from './secret-store';
 
 /**
@@ -23,7 +25,19 @@ const Schema = z.object({
 
   PUBLIC_URL: z.string().url(),
 
-  DATABASE_URL: z.string().min(1),
+  /**
+   * docker-compose.yml builds it from POSTGRES_USER, POSTGRES_PASSWORD and
+   * POSTGRES_DB. One whose password is empty text, or text a template in
+   * this repository ever shipped, is refused (./database-password): the
+   * container stops at boot and the line is named, never its value.
+   */
+  DATABASE_URL: z
+    .string()
+    .min(1)
+    .superRefine((url, ctx) => {
+      const problem = databaseUrlProblem(url);
+      if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+    }),
 
   MAIL_BACKEND: z.enum(['mailhog', 'smtp_relay']).default('mailhog'),
   MAILHOG_HOST: z.string().default('docuridge_mailhog'),
@@ -231,6 +245,24 @@ const Schema = z.object({
   UPLOADS_DIR: z.string().default('/data/uploads'),
   SEALED_DIR: z.string().default('/data/sealed'),
   ATTACHMENTS_DIR: z.string().default('/data/attachments'),
+  /**
+   * What one organisation may hold on the data volume, in bytes: its files
+   * plus what the sealed files of its sent envelopes will take
+   * (src/lib/storage-quota.ts). 1 GiB by default; STORAGE_ORG_QUOTAS sets it
+   * apart for named organisations (`<slug or id>=<bytes>`, comma-separated;
+   * 0 stores nothing more). STORAGE_FREE_RESERVE_BYTES is kept free on the
+   * volume: uploads, attachments and sends leave it, and the room the seals
+   * to come will take; seals leave half of it, for the database.
+   */
+  STORAGE_ORG_QUOTA_BYTES: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER).default(1024 * 1024 * 1024),
+  STORAGE_ORG_QUOTAS: z
+    .string()
+    .default('')
+    .superRefine((raw, ctx) => {
+      const problem = orgQuotasProblem(raw);
+      if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+    }),
+  STORAGE_FREE_RESERVE_BYTES: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(2 * 1024 * 1024 * 1024),
   KEYS_DIR: z.string().default('/data/keys'),
   MAX_UPLOAD_BYTES: z.coerce.number().int().positive().default(26214400),
   /**

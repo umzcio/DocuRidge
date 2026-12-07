@@ -38,6 +38,7 @@ const mocks = vi.hoisted(() => ({
   mayMailRecipient: vi.fn(),
   forwardTemplate: vi.fn(),
   revokeShare: vi.fn(),
+  reclaim: vi.fn(async (_orgId: string, _ids: readonly string[]) => ({ rows: 0, files: 0, bytes: 0, kept: 0 })),
 }));
 
 vi.mock('next/navigation', () => ({ redirect: (url: string) => { throw new Error(`REDIRECT:${url}`); } }));
@@ -47,6 +48,7 @@ vi.mock('@/lib/logger', () => ({
   childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
 vi.mock('@/lib/storage', () => ({ UploadValidationError: class UploadValidationError extends Error {} }));
+vi.mock('@/lib/storage-reclaim', () => ({ reclaimDeletedEnvelopes: mocks.reclaim }));
 vi.mock('@/lib/envelopes/service', () => ({
   createDraft: vi.fn(), addEnvelopeFile: vi.fn(), addRecipient: vi.fn(),
   addField: vi.fn(),
@@ -327,6 +329,17 @@ describe('bulkDeleteDraftsAction — per-item authorization', () => {
     await bulkDeleteDraftsAction(deleteForm(rows.map((r) => r.id)));
     expect(mocks.txEnvelopeUpdateMany).not.toHaveBeenCalled();
     expect(mocks.envelopeUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it('gives back the storage of what it deleted, in the caller\'s organisation, and a failure there fails nothing', async () => {
+    actAs('u_sender', 'SENDER');
+    mocks.reclaim.mockReset().mockResolvedValue({ rows: 0, files: 0, bytes: 0, kept: 0 });
+    await bulkDeleteDraftsAction(deleteForm(rows.map((r) => r.id)));
+    expect(mocks.reclaim).toHaveBeenCalledTimes(1);
+    expect(mocks.reclaim.mock.calls[0]![0]).toBe('org_1');
+    expect([...mocks.reclaim.mock.calls[0]![1]].sort()).toEqual(['d_own', 't_own']);
+    mocks.reclaim.mockRejectedValue(new Error('disk'));
+    await expect(bulkDeleteDraftsAction(deleteForm(['d_own']))).resolves.toBeUndefined();
   });
 
   it('an ADMIN can delete every draft and template in the org', async () => {

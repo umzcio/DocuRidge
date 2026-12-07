@@ -34,6 +34,7 @@ import {
   parseExpirationInput,
 } from './correction';
 import { readPdfFromStorage, UploadValidationError } from '@/lib/storage';
+import { reclaimDeletedEnvelopes } from '@/lib/storage-reclaim';
 import { prisma } from '@/lib/prisma';
 import { revalidatePath } from 'next/cache';
 import { childLogger } from '@/lib/logger';
@@ -726,6 +727,7 @@ export async function bulkDeleteDraftsAction(formData: FormData): Promise<void> 
   });
 
   const refused: string[] = [];
+  const deleted: string[] = [];
   for (const e of candidates) {
     const action = e.type === 'TEMPLATE' ? 'template:delete' : 'envelope:delete';
     if (!can(ctx, action, { orgId: e.orgId, createdById: e.createdById })) {
@@ -748,10 +750,17 @@ export async function bulkDeleteDraftsAction(formData: FormData): Promise<void> 
           data: { kind: e.type },
         });
       });
+      deleted.push(e.id);
     } catch (err) {
       log.error({ err: err instanceof Error ? err.message : String(err), envelopeId: e.id }, 'delete failed');
     }
   }
+  // The documents only these held are removed from storage, and from the
+  // organisation's storage count (storage-reclaim.ts). Best effort: the
+  // operator's sweep finds whatever is left.
+  await reclaimDeletedEnvelopes(session.orgId, deleted).catch((err: unknown) => {
+    log.error({ err: err instanceof Error ? err.name : 'unknown' }, 'reclaiming deleted documents failed');
+  });
   if (refused.length > 0) {
     log.warn({ userId: ctx.userId, role: ctx.role, refused }, 'bulk delete skipped rows the caller may not delete');
   }

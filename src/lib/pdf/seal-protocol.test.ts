@@ -23,7 +23,9 @@ vi.mock('../logger', () => ({
 vi.mock('../prisma', () => ({ prisma: { envelope: { findUnique: mocks.envelopeFind } } }));
 vi.mock('../storage', () => ({
   readCanonicalPdf: async () => Buffer.from('%PDF-1.7 canonical'),
+  canonicalPdfSize: async () => '%PDF-1.7 canonical'.length,
   CanonicalUnavailableError: class CanonicalUnavailableError extends Error {},
+  CanonicalIntegrityError: class CanonicalIntegrityError extends Error {},
   stageSealedPdf: vi.fn(),
 }));
 vi.mock('./canonical-source', () => ({
@@ -312,7 +314,12 @@ describe('buildSealedEnvelope as the parent of the seal job', () => {
       return { bytes: sealedWith(reply), warnings: [] };
     });
     await buildSealedEnvelope({ envelopeId: 'env', worker: { timeoutMs: 1234, queueMs: 567 } });
-    expect(mocks.run.mock.calls[0]![2]).toMatchObject({ timeoutMs: 1234, queueMs: 567, caller: 'org' });
+    const opts = mocks.run.mock.calls[0]![2] as { queueMs: number };
+    expect(opts).toMatchObject({ timeoutMs: 1234, caller: 'org' });
+    // The wait for a worker is what is left of the build's one wait, after
+    // the wait for room in memory (resident-bytes.ts).
+    expect(opts.queueMs).toBeGreaterThan(0);
+    expect(opts.queueMs).toBeLessThanOrEqual(567);
   });
 
   it('logs every manifest it signs, once per seal, with the envelope, manifest hash and key', async () => {

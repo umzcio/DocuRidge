@@ -103,6 +103,19 @@ export const ACCEPTED_FORMATS =
   'text, letters and digits only, or UUIDs). Not accepted: spaces, punctuation, words, or groups joined by separators';
 
 /**
+ * Every value a template in this repository has ever given POSTGRES_PASSWORD.
+ * Public: the database refuses to start with one (docker-compose.yml lists
+ * them too, and a test holds the two lists alike) and the app refuses a
+ * DATABASE_URL that carries one (database-password.ts). Never remove one.
+ */
+export const SHIPPED_DATABASE_PASSWORDS: readonly string[] = [
+  // .env.example up to 2026-12.
+  'change-me-in-real-deploy',
+  // .env.e2e.example up to 2026-12.
+  'e2e-only-not-a-real-secret',
+];
+
+/**
  * Every value a template in this repository has ever given one of the four
  * secrets (or a password), as the container received it. Public, so never a
  * secret. The general rules catch each of them too; the list stays so that a
@@ -120,9 +133,7 @@ export const SHIPPED_TEMPLATE_TEXT: readonly string[] = [
   'e2e-signing-secret-not-real-000000000',
   'e2e-reset-secret-not-real-00000000000',
   'e2e-bootstrap-token-not-real',
-  'e2e-only-not-a-real-secret',
-  // POSTGRES_PASSWORD in .env.example.
-  'change-me-in-real-deploy',
+  ...SHIPPED_DATABASE_PASSWORDS,
 ];
 
 function normalise(value: string): string {

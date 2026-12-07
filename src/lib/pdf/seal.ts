@@ -2,7 +2,14 @@ import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { PDFContext } from 'pdf-lib';
 import { prisma } from '../prisma';
-import { CanonicalIntegrityError, CanonicalUnavailableError, readCanonicalPdf, stageSealedPdf } from '../storage';
+import {
+  CanonicalIntegrityError,
+  CanonicalUnavailableError,
+  canonicalPdfSize,
+  readCanonicalPdf,
+  stageSealedPdf,
+  type StagedSealedPdf,
+} from '../storage';
 import { CanonicalCheckDeferredError, CanonicalCopyFaultSealError, CanonicalSealSourceError } from './seal-errors';
 import {
   canonicalJson,
@@ -18,7 +25,8 @@ import { attachmentUploader } from '../envelopes/attachment-holder';
 import { auditEventTime } from '../audit/canonical';
 import { childLogger } from '../logger';
 import { getOrCreateOrgKey, signHex } from '../crypto/org-key';
-import { PdfWorkerError, runPdfJob } from '../pdf-worker/runner';
+import { PdfWorkerError, pdfWorkerQueueMs, runPdfJob } from '../pdf-worker/runner';
+import { ResidentBytesBusyError, reserveResidentBytes, type ResidentBytesLease } from '../resident-bytes';
 import { COPY_CHECKS_VERSION, FIRST_FLATTENED_CANONICAL_VERSION } from './canonical-result';
 import {
   CanonicalCopyFaultError,
@@ -29,8 +37,8 @@ import {
 } from './canonical-source';
 import { CURRENT_SEALED_CONTENT_DIGEST_VERSION, type SealedContentDigest } from './content-digest';
 import { QpdfMissingError } from './decrypt';
-import { PdfComplexityError, assertEnvelopeItemCount, getEnvelopeSealLimits } from './seal-limits';
-import { getSealImagePixelLimit } from '../signing/signature-image';
+import { PdfComplexityError, assertEnvelopeItemCount, getEnvelopeSealLimits, type PdfSealCost } from './seal-limits';
+import { getSealImagePixelLimit, sealImageDeclaredPixels, sealImageSet } from '../signing/signature-image';
 import { legacySignerIds } from '../fields/visibility';
 import { undrawnFieldIds } from '../fields/sender-content';
 import type {
@@ -69,6 +77,14 @@ export interface SealedBuild {
    * with, which the completion claim must store exactly as is.
    */
   completionEvent?: PreparedEnvelopeEvent;
+  /**
+   * Give back the room `bytes` holds in the process-wide budget on PDF
+   * bytes in memory (resident-bytes.ts). `persistSealedEnvelope` calls it
+   * once it has written the file or failed to; a caller that drops a build
+   * without persisting it (a claim lost or gone stale) calls it then.
+   * Idempotent. Absent on a build that holds no room (a test's).
+   */
+  release?: () => void;
 }
 
 export interface SealedRecipient {
@@ -97,7 +113,7 @@ export interface SealWorkerLimits {
  *     order the user uploaded them, stamps fields onto each, then appends a
  *     human-readable audit page and embeds a signed JSON manifest as a PDF
  *     attachment. A document with no canonical copy yet is canonicalized
- *     first (see `canonicalSealSource`).
+ *     first (see `checkedSealSource`).
  *   - Document hashes (the SHA-256 of each uploaded file and of its
  *     canonical copy) are recorded in the manifest, plus the chain head, so
  *     a verifier can confirm the seal bound the exact inputs. The manifest
@@ -189,55 +205,88 @@ export async function buildSealedEnvelope(args: {
   // Refuse an envelope with too many documents before reading any of them
   // (the render checks again, with the per-document and envelope-wide caps).
   assertEnvelopeItemCount(env.items.length);
+  // Each document's canonical copy, made or checked first where it needs
+  // that (each in a job and a reservation of its own, before this build
+  // holds anything), and none of their bytes read yet.
+  const sources = await checkedSealSources(sealedEnv.items);
+  const documents = sources.map((source) => source.document);
   // And the documents to the ones `envelope.sent` lists (an item's list and
   // its sent event do not change after send, so this needs no second read).
-  const { input, documents } = await sealRenderInput(sealedEnv);
   try {
     assertDocumentsMatchChain(env, documents);
   } catch (err) {
     if (err instanceof SealBindingError) logSealRefusal(env.id, err);
     throw err;
   }
-  const signer = manifestSigner(sealedEnv, orgKey, documents);
-  let output: unknown;
+  // Admitted before a byte is read: the copies and the sealed file the
+  // build will hold count against the process-wide budget on PDF bytes in
+  // memory (resident-bytes.ts), and one that finds no room within its wait
+  // is a busy worker, having read nothing. The wait for room and the wait
+  // for a worker share the one wait the build is given.
+  const queueMs = args.worker?.queueMs ?? pdfWorkerQueueMs();
+  const waitUntil = Date.now() + queueMs;
+  const held = await admitSealBuild(env.orgId, sources, sealImageSet(env.recipients, env.fields), queueMs);
+  let built: SealedBuild;
   try {
-    output = await runPdfJob('seal', input, { ...args.worker, caller: env.orgId, onRequest: signer.onRequest });
-  } catch (err) {
-    throw signer.failure(err);
-  }
-  const signed = signer.result();
-  const result = signed ? parseSealJobOutput(output, input, env.id) : null;
-  if (!signed || !result) {
-    throw workerProtocolError(env.id, signed ? 'malformed seal job output' : 'the seal job finished without a signed manifest');
-  }
-  // The file must carry exactly the manifest this process signed, as the
-  // attachment stream pdf-lib writes for it. Checked on the bytes, without
-  // parsing them here.
-  if (!containsAttachedManifest(result.bytes, signed.manifestBytes)) {
-    log.error(
-      { envelopeId: env.id, manifestSha256: signed.manifest.manifestSha256, bytes: result.bytes.byteLength },
-      'sealed PDF from the worker does not carry the signed manifest',
-    );
-    throw new PdfWorkerError('crashed');
-  }
-  for (const warning of result.warnings) {
-    log.error({ envelopeId: env.id, recipientId: warning.recipientId, fieldType: warning.fieldType }, WARNING_MESSAGES[warning.kind]);
-  }
+    const input = await sealRenderInput(sealedEnv, sources);
+    const signer = manifestSigner(sealedEnv, orgKey, documents);
+    let output: unknown;
+    try {
+      output = await runPdfJob('seal', input, {
+        ...args.worker,
+        queueMs: Math.max(1, waitUntil - Date.now()),
+        caller: env.orgId,
+        onRequest: signer.onRequest,
+      });
+    } catch (err) {
+      throw signer.failure(err);
+    }
+    // What came back is held too, beside the copies until they are dropped
+    // with the input below: counted whatever its size, never waited for.
+    const sealed = output && typeof output === 'object' ? (output as { bytes?: unknown }).bytes : undefined;
+    if (sealed instanceof Uint8Array) held.resize(held.sources + sealed.byteLength);
+    const signed = signer.result();
+    const result = signed ? parseSealJobOutput(output, input, env.id) : null;
+    if (!signed || !result) {
+      throw workerProtocolError(env.id, signed ? 'malformed seal job output' : 'the seal job finished without a signed manifest');
+    }
+    // The file must carry exactly the manifest this process signed, as the
+    // attachment stream pdf-lib writes for it. Checked on the bytes, without
+    // parsing them here.
+    if (!containsAttachedManifest(result.bytes, signed.manifestBytes)) {
+      log.error(
+        { envelopeId: env.id, manifestSha256: signed.manifest.manifestSha256, bytes: result.bytes.byteLength },
+        'sealed PDF from the worker does not carry the signed manifest',
+      );
+      throw new PdfWorkerError('crashed');
+    }
+    for (const warning of result.warnings) {
+      log.error({ envelopeId: env.id, recipientId: warning.recipientId, fieldType: warning.fieldType }, WARNING_MESSAGES[warning.kind]);
+    }
 
-  const bytes = Buffer.from(result.bytes.buffer, result.bytes.byteOffset, result.bytes.byteLength);
-  return {
-    envelopeId: env.id,
-    orgId: env.orgId,
-    bytes,
-    sha256: createHash('sha256').update(bytes).digest('hex'),
-    manifest: signed.manifest,
-    manifestSignature: signed.manifestSignature,
-    chainHeadHash: auditEvents[auditEvents.length - 1]?.eventHash ?? '0'.repeat(64),
-    completionEvent,
-    signedByKeyId: orgKey.keyId,
-    sourceDocumentCount: env.items.length,
-    recipients: signed.recipients,
-  };
+    const bytes = Buffer.from(result.bytes.buffer, result.bytes.byteOffset, result.bytes.byteLength);
+    // From here on the build holds the sealed file alone, until the caller
+    // stores it or drops it (`release`).
+    held.resize(bytes.byteLength);
+    built = {
+      envelopeId: env.id,
+      orgId: env.orgId,
+      bytes,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+      manifest: signed.manifest,
+      manifestSignature: signed.manifestSignature,
+      chainHeadHash: auditEvents[auditEvents.length - 1]?.eventHash ?? '0'.repeat(64),
+      completionEvent,
+      signedByKeyId: orgKey.keyId,
+      sourceDocumentCount: env.items.length,
+      recipients: signed.recipients,
+      release: () => held.release(),
+    };
+  } catch (err) {
+    held.release();
+    throw err;
+  }
+  return built;
 }
 
 /** The envelope with every row the seal stamps or lists, and its audit chain. */
@@ -300,14 +349,15 @@ interface SealSource {
 }
 
 /**
- * One item's canonical copy, made now if its row has none, checked now in a
- * job of its own if an earlier canonicalizer wrote it
- * (`ensureCanonicalChecked`), and the copy's bytes, read from storage and
- * checked against the row. Checking each older copy apart, and recording
+ * One item's canonical copy, made now if its row has none, and checked now
+ * in a job of its own if an earlier canonicalizer wrote it
+ * (`ensureCanonicalChecked`). Checking each older copy apart, and recording
  * the ones that pass, is what keeps a sent envelope of several such
  * documents sealable: inside the one seal job their checks ran past its
  * time limit together, on every retry; apart, each has a limit of its own
- * and a retry takes up where the last attempt stopped.
+ * and a retry takes up where the last attempt stopped. The copy's bytes are
+ * not read here, only its size: `readSealSource` reads them once the build
+ * is admitted (`admitSealBuild`).
  *
  * A document the canonicalizer refuses, or whose copy is missing or is not
  * the bytes its row names, fails the seal as a document to replace:
@@ -319,9 +369,7 @@ interface SealSource {
  * (a legacy encrypted upload), as `unavailable`: the deployment's fault, not
  * the document's.
  */
-async function canonicalSealSource(
-  item: SealSource['items'][number],
-): Promise<{ document: CanonicalDocument; bytes: Buffer; rechecked: boolean }> {
+async function checkedSealSource(item: SealSource['items'][number]): Promise<SealSourceCopy> {
   try {
     // For the seal: the check (or the making of a missing copy) runs in the
     // worker slot and the room kept for seals, not behind uploads. A row with
@@ -330,29 +378,102 @@ async function canonicalSealSource(
     // upload, so its copy is made the version 6 way, never flattened here
     // (canonical-source.ts, `legacy`).
     const { document, rechecked } = await ensureCanonicalChecked(item.documentFileId, { forSeal: true, legacy: true });
-    return { document, bytes: await readCanonicalPdf(document), rechecked };
+    return { item, document, rechecked, sizeBytes: await canonicalPdfSize(document) };
   } catch (err) {
-    // A copy an earlier version wrote that this version's checks refuse:
-    // permanent, and the sender is told which document and what to do.
-    if (err instanceof CanonicalCopyFaultError) throw new CanonicalCopyFaultSealError(item.title, err.fault);
-    // Its check gave no verdict and is waiting to be run again: retryable as
-    // any worker failure is, and with the title, so the sender is told which
-    // document and when.
-    if (err instanceof CanonicalCheckDeferredError) throw err.withTitle(item.title);
-    // What is stored was judged: the canonicalizer's refusal of the document,
-    // or a copy that is not the bytes its row names.
-    if (err instanceof CanonicalIntegrityError) {
-      log.error({ documentFileId: item.documentFileId }, 'canonical copy does not match its record');
-      throw new CanonicalSealSourceError(item.title, 'judged');
-    }
-    if (err instanceof CanonicalRefusedError) throw new CanonicalSealSourceError(item.title, 'judged');
-    // Nothing was judged: the copy could not be read, or made and written,
-    // this time (a missing or unreadable file, an I/O error, a full disk).
-    // A retry once the fault has cleared can succeed, so it must stay on offer.
-    if (err instanceof CanonicalUnavailableError) throw new CanonicalSealSourceError(item.title, 'unavailable');
-    if (err instanceof QpdfMissingError) throw new PdfWorkerError('unavailable');
+    throw sealSourceError(item, err);
+  }
+}
+
+/** Every item's `checkedSealSource`, in item order, one after another. */
+async function checkedSealSources(items: SealSource['items']): Promise<SealSourceCopy[]> {
+  const sources: SealSourceCopy[] = [];
+  for (const item of items) sources.push(await checkedSealSource(item));
+  return sources;
+}
+
+/** A checked copy's bytes, read from storage and checked against its row (`readCanonicalPdf`). */
+async function readSealSource(source: SealSourceCopy): Promise<Buffer> {
+  try {
+    return await readCanonicalPdf(source.document);
+  } catch (err) {
+    throw sealSourceError(source.item, err);
+  }
+}
+
+/** What a failure to make, check or read one item's copy fails the seal with (see `checkedSealSource`). */
+function sealSourceError(item: SealSource['items'][number], err: unknown): unknown {
+  // A copy an earlier version wrote that this version's checks refuse:
+  // permanent, and the sender is told which document and what to do.
+  if (err instanceof CanonicalCopyFaultError) return new CanonicalCopyFaultSealError(item.title, err.fault);
+  // Its check gave no verdict and is waiting to be run again: retryable as
+  // any worker failure is, and with the title, so the sender is told which
+  // document and when.
+  if (err instanceof CanonicalCheckDeferredError) return err.withTitle(item.title);
+  // What is stored was judged: the canonicalizer's refusal of the document,
+  // or a copy that is not the bytes its row names.
+  if (err instanceof CanonicalIntegrityError) {
+    log.error({ documentFileId: item.documentFileId }, 'canonical copy does not match its record');
+    return new CanonicalSealSourceError(item.title, 'judged');
+  }
+  if (err instanceof CanonicalRefusedError) return new CanonicalSealSourceError(item.title, 'judged');
+  // Nothing was judged: the copy could not be read, or made and written,
+  // this time (a missing or unreadable file, an I/O error, a full disk).
+  // A retry once the fault has cleared can succeed, so it must stay on offer.
+  if (err instanceof CanonicalUnavailableError) return new CanonicalSealSourceError(item.title, 'unavailable');
+  if (err instanceof QpdfMissingError) return new PdfWorkerError('unavailable');
+  return err;
+}
+
+/** One item's checked canonical copy, its bytes not read yet. */
+interface SealSourceCopy {
+  item: SealSource['items'][number];
+  document: CanonicalDocument;
+  /** Checked just now in a job of its own (`ensureCanonicalChecked`). */
+  rechecked: boolean;
+  /** The size of its file, found before the build was admitted. */
+  sizeBytes: number;
+}
+
+/** The room a seal build holds in the process-wide budget on PDF bytes in memory. */
+interface SealBuildHolding {
+  /** Bytes of the source copies, as counted at admission. */
+  readonly sources: number;
+  resize(bytes: number): void;
+  release(): void;
+}
+
+/**
+ * Admit a seal build to the process-wide budget on PDF bytes held in memory
+ * (resident-bytes.ts) before any of its documents is read: the most it will
+ * hold at once, its source copies (each file's size) and the largest sealed
+ * file it may get back (`sealOutputBound`), counted for the envelope's
+ * organisation and as a seal's (`forSeal`): it may use the part of the
+ * budget kept for seals, which uploads never take, and while another
+ * organisation waits for room one organisation's seals are held to their
+ * share. Not admitted within `queueMs`: a busy worker
+ * (`PdfWorkerError('busy')`, which completion records as retryable), with
+ * nothing read.
+ */
+async function admitSealBuild(
+  orgId: string,
+  sources: readonly SealSourceCopy[],
+  images: Iterable<string>,
+  queueMs: number,
+): Promise<SealBuildHolding> {
+  const sourceBytes = sources.reduce((sum, source) => sum + source.sizeBytes, 0);
+  const outputBytes = sealOutputBound(sources.map((source) => source.document.sealCost), images);
+  let lease: ResidentBytesLease;
+  try {
+    lease = await reserveResidentBytes(sourceBytes + outputBytes, queueMs, { caller: orgId, forSeal: true });
+  } catch (err) {
+    if (err instanceof ResidentBytesBusyError) throw new PdfWorkerError('busy');
     throw err;
   }
+  return {
+    sources: sourceBytes,
+    resize: (bytes) => lease.resize(bytes),
+    release: () => lease.release(),
+  };
 }
 
 /**
@@ -362,15 +483,15 @@ async function canonicalSealSource(
  * The IPC clone drops prototypes, so Prisma `Decimal` coordinates become
  * numbers here; Dates survive it.
  */
-async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInput; documents: CanonicalDocument[] }> {
-  const documents: CanonicalDocument[] = [];
+async function sealRenderInput(env: SealSource, sources: readonly SealSourceCopy[]): Promise<SealRenderInput> {
+  const documents = sources.map((source) => source.document);
   const items: SealRenderInput['items'] = [];
   // Fields nobody signed for, and sender content a signer was not shown,
   // draw nothing (fields/sender-content.ts).
   const undrawn = undrawnFieldIds({ recipients: env.recipients, fields: env.fields, events: env.auditEvents });
-  for (const item of env.items) {
-    const { document, bytes, rechecked } = await canonicalSealSource(item);
-    documents.push(document);
+  for (const source of sources) {
+    const { item, document, rechecked } = source;
+    const bytes = await readSealSource(source);
     items.push({
       bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
       fields: env.fields.filter((f) => f.envelopeItemId === item.id).map((f) => renderField(f, undrawn.has(f.id))),
@@ -437,7 +558,7 @@ async function sealRenderInput(env: SealSource): Promise<{ input: SealRenderInpu
     ...(env.routingMode !== undefined ? { routingMode: env.routingMode } : {}),
     auditPage,
   };
-  return { input, documents };
+  return input;
 }
 
 /**
@@ -464,7 +585,7 @@ function signedWithOneMark(events: SealSource['auditEvents']): Set<string> {
  * records COPY_CHECKS_VERSION (the draw-alike checks of version 6, which
  * copies older than version 7 are held to) at the current revision of those
  * checks (`copyChecksCurrent`: COPY_CHECKS_REVISION beside its seal cost),
- * and the copy `canonicalSealSource` read is the one that row names. Its
+ * and the copy `readSealSource` read is the one that row names. Its
  * bytes were checked against that same sha256 when read (`readCanonicalPdf`),
  * so the current checks were run on these exact bytes: when the version 6
  * canonicalizer wrote them, or when `ensureCanonicalChecked` read a copy an
@@ -682,6 +803,25 @@ export function maxSealOutputBytes(): number {
 }
 
 /**
+ * The largest sealed file a build of these documents and images may get
+ * back, by the terms of `maxSealOutputBytes` taken from this envelope rather
+ * than from the limits: its documents' recorded stream bytes, the pixels its
+ * distinct images declare at 4 bytes a pixel, 64 bytes for each object its
+ * documents copy, and the same headroom. Never more than
+ * `maxSealOutputBytes()`, the most the parent accepts. What a seal build
+ * reserves for the file it gets back (`admitSealBuild`).
+ */
+export function sealOutputBound(costs: readonly PdfSealCost[], images: Iterable<string>): number {
+  const most = maxSealOutputBytes();
+  const pixels = sealImageDeclaredPixels(images, most / SEALED_FILE_BYTES_PER_PIXEL);
+  const bound =
+    costs.reduce((sum, cost) => sum + cost.bytes + cost.objects * SEALED_FILE_BYTES_PER_OBJECT, 0) +
+    pixels * SEALED_FILE_BYTES_PER_PIXEL +
+    SEALED_FILE_HEADROOM_BYTES;
+  return Math.min(bound, most);
+}
+
+/**
  * The child's job output, checked: a non-empty PDF no larger than
  * `maxSealOutputBytes()`, and warnings naming a known kind and a recipient
  * and field type that are in the input. Returns a fresh copy, or null for a
@@ -751,11 +891,17 @@ export async function persistSealedEnvelope(
   build: SealedBuild,
   options: { collect?: AppendedEnvelopeEvent[] } = {},
 ): Promise<SealPersistOutcome> {
-  const staged = await stageSealedPdf({
-    orgId: build.orgId,
-    envelopeId: build.envelopeId,
-    buffer: build.bytes,
-  });
+  let staged: StagedSealedPdf;
+  try {
+    staged = await stageSealedPdf({
+      orgId: build.orgId,
+      envelopeId: build.envelopeId,
+      buffer: build.bytes,
+    });
+  } finally {
+    // Written to disk, or not: either way the build's bytes are not held for it any longer.
+    build.release?.();
+  }
   try {
     const outcome = await commitWithEnvelopeEvents(build.envelopeId, async (tx, record) => {
       const { count } = await tx.envelope.updateMany({

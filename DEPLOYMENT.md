@@ -991,3 +991,156 @@ password. It rewrites no table and signs nobody out.
   skip whose condition differs from the recorded one is not taken and the
   envelope stays in progress. Signings and sends recorded before this release
   are drawn and routed as before.
+
+## 11. The database: its password and its port (2026-12)
+
+**The password.** `.env.example` used to ship a fixed `POSTGRES_PASSWORD`
+(and repeated it in `DATABASE_URL`), and `docker-compose.yml` published
+Postgres on the host's loopback interface, so on a deployment that kept
+that line any local user or process of the host could log in to the
+database as its superuser. Now:
+
+- `POSTGRES_PASSWORD` has no value in the template, and Compose refuses to
+  run any command on `docker-compose.yml` while it is empty
+  (`required variable POSTGRES_PASSWORD is missing a value`).
+- The postgres service refuses to start with a password a template in this
+  repository ever shipped (`SHIPPED_DATABASE_PASSWORDS` in
+  `src/lib/secret-check.ts`), and the app refuses a `DATABASE_URL` whose
+  password is one of them: the entrypoint stops the boot naming
+  `DATABASE_URL`, never its value. `boot-secrets.cjs --check-env-file .env`
+  reports both lines before you recreate anything.
+- A password that is not the output of a generator, or that has characters
+  a URL must escape (Compose puts it into `DATABASE_URL` as it is), is
+  reported as a WARNING at every boot and by `--check` and
+  `--check-env-file`, never refused: Postgres was created with it, and
+  refusing a password that works would only stop the app.
+
+Use `openssl rand -hex 32`. Postgres reads `POSTGRES_PASSWORD` only when it
+creates the database, so changing the line in `.env` later does not change
+the database's password. To change it on a running instance, inside a quiet
+window:
+
+```bash
+pw=$(openssl rand -hex 32)
+printf "ALTER USER CURRENT_USER PASSWORD '%s';\n" "$pw" | docker compose -p docuridge exec -T postgres \
+  sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+# Put the same value on the POSTGRES_PASSWORD line of .env (no quotes, no comment), then:
+docker compose -p docuridge exec -T app node boot-secrets.cjs --check-env-file - < .env
+docker compose -p docuridge up -d --no-deps --force-recreate app
+```
+
+(Inside its container Postgres trusts its own socket, so `psql` there needs
+no password.) The app connects with the new `DATABASE_URL` once it is
+recreated; between the `ALTER USER` and that, it cannot open new
+connections.
+
+**The port.** Postgres has no host port any more: the app reaches it over
+`docuridge_internal`, and nothing else needs to. Back it up and inspect it
+from inside its container:
+
+```bash
+docker compose -p docuridge exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"' > docuridge.dump
+docker compose -p docuridge exec postgres sh -c 'psql -U "$POSTGRES_USER" "$POSTGRES_DB"'
+```
+
+An operator who does need it on the host adds `docker-compose.db-port.yml`
+(`127.0.0.1:${POSTGRES_HOST_PORT:-54317}`, as before), on the command line or
+for every command with `COMPOSE_FILE=docker-compose.yml:docker-compose.db-port.yml`
+in `.env`. Every local user and process of the host can then try the
+password, so it must be a generated one.
+
+**Upgrading.** Recreating the postgres container is what removes the port:
+`docker compose up -d --no-deps app` (the usual app-only deploy) leaves the
+running postgres container, and its port, as they are. The next
+`docker compose up -d` that touches postgres recreates it without the port
+(its data volume is kept; the app is briefly without its database). If
+anything on the host connects to `127.0.0.1:54317` (a backup job, a
+monitoring probe, an inventory that lists the port), move it to
+`docker compose exec` first, or add `docker-compose.db-port.yml` before that
+recreate.
+
+## 12. Storage: budgets, the free-space reserve and reclaiming (2026-12)
+
+Every organisation's files share the data volume, which by default also
+holds the database, the signing keys and the generated secrets, and
+registration is open. Before this release nothing bounded what was stored:
+a template's canonical copies are up to 128 MiB each however small the
+upload, each envelope made from it gets a sealed file of its own on
+completion, and a public form makes and sends one for every visitor. Nothing
+was ever removed either. Now (`src/lib/storage-quota.ts`,
+`src/lib/storage-reclaim.ts`):
+
+**An organisation's budget** (`STORAGE_ORG_QUOTA_BYTES`, 1 GiB by default).
+What it holds is what is on disk under its directories (uploads and canonical
+copies, sealed files, attachments) plus, from the moment an envelope is sent
+until its sealed file is written, what that file will take (its documents'
+recorded stream bytes and 1 MiB). An upload (the builder's Save and Send,
+adding a document, cloning), a recipient's attachment, and a send (from the
+dashboard, the API, bulk send or a public form) that would take it past the
+budget is refused before anything is written, with a message that says so.
+A seal is never refused for the budget: it was counted when its envelope was
+sent, so a signed envelope is never left unsealed for it. Give an
+organisation a budget of its own with `STORAGE_ORG_QUOTAS`
+(`<slug or id>=<bytes>`, comma-separated; `0` stores nothing more):
+
+```
+STORAGE_ORG_QUOTAS=finance=10737418240,abusive-org=0
+```
+
+Production use at the time of writing is a few MiB per organisation. An
+envelope at the envelope-wide seal cap (256 MiB of canonical copies, and its
+sealed file) takes about half the default budget before its uploads: an
+organisation that works with documents that large needs a budget of its own.
+
+**The volume's reserve** (`STORAGE_FREE_RESERVE_BYTES`, 2 GiB by default).
+Uploads, attachments and sends must leave the reserve free plus the room
+every envelope awaiting its seal will take, so those envelopes can always be
+sealed; seals must leave half the reserve, which is the database's. Under it,
+those requests are refused (retryable: the API answers a send 503) and
+`/readyz` reports `"storage": "low"` while staying ready, since signing and
+sealing go on. Watch for it, and size the reserve to your volume: the default
+is for a small disk, and a large one may want more.
+
+**Reclaiming.** Deleting drafts and templates now removes the documents only
+they held, at once, and the organisation's count drops with them. A document
+another row still names (the same bytes uploaded again, a template's
+document that sent envelopes use) is kept, and nothing a sent envelope that
+is not closed holds, no sealed file and no audit event is ever removed.
+The rest is the operator's, with `storage-admin.cjs` in the app container:
+
+```bash
+# What each organisation holds and has awaiting seals, against its budget; the volume's state.
+docker exec -w /app <app-container> node storage-admin.cjs usage
+# What a sweep would give back; then do it.
+docker exec -w /app <app-container> node storage-admin.cjs sweep
+docker exec -w /app <app-container> node storage-admin.cjs sweep --apply
+# With a retention rule: also what only envelopes voided, declined or expired 365 days ago hold.
+docker exec -w /app <app-container> node storage-admin.cjs sweep --closed-older-than-days 365 --apply
+# Remove every stored file of an abusive organisation (and switch its public forms off).
+docker exec -w /app <app-container> node storage-admin.cjs purge-org <slug> --apply
+```
+
+A sweep removes: documents only deleted drafts and templates hold (any left
+behind, and those deleted before this release), leaving a file used in the
+last hour; files no row names, once a day old (a save that failed after
+writing, a seal whose row never committed), and staged `.partial` files once
+an hour old. There is no retention rule by default: the documents and
+attachments of voided, declined and expired envelopes are kept until a sweep
+is run with `--closed-older-than-days`. They can never be signed or sealed,
+but they are records; choose the period your organisation keeps such records
+for. Their rows and audit events stay, so the envelope's history is intact;
+its documents can no longer be opened. `purge-org` leaves the organisation's
+rows, members and audit events, marks its document rows deleted and removes
+its files: its envelopes can no longer be signed, sealed or read. Set its
+budget to 0 first, or it can store again.
+
+**Upgrading.** No migration and nothing to do: existing organisations get the
+default budget, and every one in production is far under it. The first sweep
+after the upgrade finds the documents of drafts and templates deleted before
+it. The deploy's `canonical-backfill.cjs` run skips document rows marked
+deleted, whose files reclaiming may have removed.
+
+What this does not do: count an organisation's database rows (bounded per
+organisation by the caps on envelopes, fields and audit events), or tell many
+organisations made by one person apart. The reserve keeps those from filling
+the volume, and `usage` shows who holds what.

@@ -61,6 +61,7 @@ production deployment and the `docker-compose.local.yml` dev stack:
 
 ```bash
 cp .env.e2e.example .env.e2e   # fabricated secrets — never copy real ones in
+# then set POSTGRES_PASSWORD in .env.e2e to the output of `openssl rand -hex 32`
 
 npm run e2e:up                 # docker compose -p docuridge_e2e -f docker-compose.yml -f docker-compose.e2e.yml up --build -d
 npm run test:e2e:isolated      # Playwright against the isolated stack

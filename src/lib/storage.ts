@@ -1,5 +1,5 @@
 import { createWriteStream, existsSync, mkdirSync } from 'node:fs';
-import { readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { getEnv } from './env';
@@ -15,6 +15,8 @@ import { getPdfSealLimits, type PdfSealCost } from './pdf/seal-limits';
 import { PdfWorkerError, pdfUploadJobTimeoutMs, pdfWorkerQueueMs, runPdfJob } from './pdf-worker/runner';
 import type { RequestDeadline } from './request-deadline';
 import { ResidentBytesBusyError, reserveResidentBytes, type PdfWorkFor, type ResidentBytesGroup } from './resident-bytes';
+import { StorageFullError, admitStorageWrite, noteRemoved } from './storage-quota';
+import { pinStoredPaths } from './storage-pins';
 
 /**
  * Local-FS storage for uploaded PDFs and sealed outputs. Phase 2 wires this
@@ -345,10 +347,36 @@ async function storePrepared(
   const dir = orgUploadDir(env.UPLOADS_DIR, orgId);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   const storagePath = join(dir, `${sha256}.pdf`);
-  if (!existsSync(storagePath)) {
-    await writeFile(storagePath, workingBuffer, { mode: 0o600 });
+  const canonicalPath = join(dir, 'canonical', `${prepared.canonical.sha256}.pdf`);
+  // The organisation's budget and the volume's reserve, for what is not
+  // stored yet, before anything is written (storage-quota.ts).
+  const newBytes =
+    (existsSync(storagePath) ? 0 : workingBuffer.length) + (existsSync(canonicalPath) ? 0 : prepared.canonical.bytes.byteLength);
+  let admission;
+  try {
+    admission = await admitStorageWrite(orgId, newBytes, 'upload');
+  } catch (err) {
+    if (err instanceof StorageFullError) throw new UploadValidationError('storage_full', err.message);
+    throw err;
   }
-  const canonical = await writeCanonicalPdf({ orgId, bytes: prepared.canonical.bytes });
+  // Both files are about to be named by a new row: the reclaiming of a
+  // deleted draft that held the same bytes leaves them alone meanwhile
+  // (storage-pins.ts), and a file already there is marked as just used, for
+  // the operator's sweep, which leaves recent files alone.
+  pinStoredPaths(orgId, [`${orgId}/${sha256}.pdf`, `${orgId}/canonical/${prepared.canonical.sha256}.pdf`]);
+  let canonical: Awaited<ReturnType<typeof writeCanonicalPdf>>;
+  try {
+    if (!existsSync(storagePath)) {
+      await writeFile(storagePath, workingBuffer, { mode: 0o600 });
+    } else {
+      await touch(storagePath);
+    }
+    canonical = await writeCanonicalPdf({ orgId, bytes: prepared.canonical.bytes, admitted: true });
+    admission.written(newBytes);
+  } catch (err) {
+    admission.release();
+    throw err;
+  }
   return {
     storagePath,
     relativePath: `${orgId}/${sha256}.pdf`,
@@ -380,6 +408,13 @@ export async function writeCanonicalPdf(args: {
    * the name's, as the sha256 in the name is computed here).
    */
   replace?: boolean;
+  /**
+   * The caller admitted these bytes already (`storePrepared`, under the
+   * organisation's budget). Otherwise a copy written here is for an envelope
+   * already sent (its seal, its signing page, the backfill) and is held only
+   * to the half of the volume's reserve that seals keep (storage-quota.ts).
+   */
+  admitted?: boolean;
 }): Promise<{ relativePath: string; sha256: string; sizeBytes: number }> {
   const env = getEnv();
   const sha256 = createHash('sha256').update(args.bytes).digest('hex');
@@ -387,17 +422,32 @@ export async function writeCanonicalPdf(args: {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   const finalPath = join(dir, `${sha256}.pdf`);
   if (args.replace || !existsSync(finalPath)) {
+    const admission = args.admitted ? null : await admitStorageWrite(args.orgId, args.bytes.byteLength, 'seal');
     const stagedPath = join(dir, `.${sha256}.${randomUUID()}.pdf.partial`);
-    await writeFile(stagedPath, args.bytes, { mode: 0o600, flag: 'wx' });
     try {
+      await writeFile(stagedPath, args.bytes, { mode: 0o600, flag: 'wx' });
       if (!args.replace && existsSync(finalPath)) await rm(stagedPath, { force: true });
       else await rename(stagedPath, finalPath);
+      admission?.written();
     } catch (err) {
+      admission?.release();
       await rm(stagedPath, { force: true });
       throw err;
     }
+  } else if (args.admitted) {
+    await touch(finalPath);
   }
   return { relativePath: `${args.orgId}/canonical/${sha256}.pdf`, sha256, sizeBytes: args.bytes.byteLength };
+}
+
+/**
+ * Mark a stored file as just used: the operator's sweep (storage-reclaim.ts)
+ * leaves a file whose time is recent, so a file a new row is about to name
+ * is not taken for one nobody names. Best effort.
+ */
+async function touch(path: string): Promise<void> {
+  const now = new Date();
+  await utimes(path, now, now).catch(() => undefined);
 }
 
 /** The canonical file is missing, unreadable, or not the bytes its row names. */
@@ -439,6 +489,21 @@ export async function readCanonicalPdf(doc: { storagePath: string; sha256: strin
     throw new CanonicalIntegrityError();
   }
   return bytes;
+}
+
+/**
+ * The size of a canonical file, found without reading it: what a seal
+ * reserves room in memory for before it reads the file (pdf/seal.ts). A
+ * missing or unreadable file, or a path outside the uploads root, is
+ * CanonicalUnavailableError, as for `readCanonicalPdf`.
+ */
+export async function canonicalPdfSize(doc: { storagePath: string }): Promise<number> {
+  const full = canonicalPdfPath(doc);
+  try {
+    return (await stat(full)).size;
+  } catch {
+    throw new CanonicalUnavailableError();
+  }
 }
 
 /** Bytes hashed between two turns of the event loop (a few milliseconds' work). */
@@ -525,7 +590,17 @@ export async function stageSealedPdf(args: {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   const finalPath = join(dir, `${args.envelopeId}.pdf`);
   const stagedPath = join(dir, `.${args.envelopeId}.${randomUUID()}.pdf.partial`);
-  await writeFile(stagedPath, args.buffer, { mode: 0o600, flag: 'wx' });
+  // Never refused for the organisation's budget (the send was), only to keep
+  // the half of the volume's reserve that is the database's (storage-quota.ts).
+  const admission = await admitStorageWrite(args.orgId, args.buffer.length, 'seal');
+  try {
+    await writeFile(stagedPath, args.buffer, { mode: 0o600, flag: 'wx' });
+    admission.written();
+  } catch (err) {
+    admission.release();
+    await rm(stagedPath, { force: true });
+    throw err;
+  }
   let staged = true;
   return {
     relativePath: `${args.orgId}/${args.envelopeId}.pdf`,
@@ -539,6 +614,7 @@ export async function stageSealedPdf(args: {
       if (!staged) return;
       staged = false;
       await rm(stagedPath, { force: true });
+      noteRemoved(args.orgId, args.buffer.length);
     },
   };
 }
@@ -595,7 +671,13 @@ export function getAttachmentUploadCap(): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_ATTACHMENT_MAX_UPLOADS_PER_FIELD;
 }
 
-export type AttachmentValidationCode = 'mime_not_allowed' | 'too_large' | 'empty' | 'too_many_uploads';
+export type AttachmentValidationCode =
+  | 'mime_not_allowed'
+  | 'too_large'
+  | 'empty'
+  | 'too_many_uploads'
+  /** The organisation is at its storage budget, or the volume under its reserve (storage-quota.ts). */
+  | 'storage_full';
 
 export class AttachmentValidationError extends Error {
   readonly code: AttachmentValidationCode;
@@ -667,12 +749,28 @@ export async function stageRecipientAttachment(args: {
   const safeExt = ext && ext.length <= 12 ? ext : 'bin';
   const storagePath = join(dir, `${sha256}.${safeExt}`);
   const stagedPath = join(dir, `.${sha256}.${randomUUID()}.partial`);
-  await writeFile(stagedPath, args.buffer, { mode: 0o600, flag: 'wx' });
+  // The organisation's budget and the volume's reserve, before anything is written (storage-quota.ts).
+  let admission;
+  try {
+    admission = await admitStorageWrite(args.orgId, args.buffer.length, 'attachment');
+  } catch (err) {
+    if (err instanceof StorageFullError) throw new AttachmentValidationError('storage_full', err.message);
+    throw err;
+  }
+  try {
+    await writeFile(stagedPath, args.buffer, { mode: 0o600, flag: 'wx' });
+    admission.written();
+  } catch (err) {
+    admission.release();
+    await rm(stagedPath, { force: true });
+    throw err;
+  }
   let staged = true;
   const discard = async () => {
     if (!staged) return;
     staged = false;
     await rm(stagedPath, { force: true });
+    noteRemoved(args.orgId, args.buffer.length);
   };
   return {
     relativePath: `${args.orgId}/${sha256}.${safeExt}`,
@@ -759,6 +857,8 @@ export type UploadValidationCode =
   | 'envelope_too_complex'
   /** The canonical copy stored is not the one the sender reviewed (by its sha256). */
   | 'changed_since_review'
+  /** The organisation is at its storage budget, or the volume under its reserve (storage-quota.ts). */
+  | 'storage_full'
   /** The document's name is longer than MAX_DOCUMENT_TITLE_LENGTH (envelopes/document-title.ts). */
   | 'title_too_long';
 

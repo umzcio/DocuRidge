@@ -532,6 +532,18 @@ export function getSealImagePixelLimit(): number {
  * data counts, though it will not be embedded.
  */
 export function assertSealImagePixels(images: Iterable<string>, max: number = getSealImagePixelLimit()): void {
+  if (sealImageDeclaredPixels(images, max) > max) {
+    throw new PdfComplexityError('seal_image_pixels', `The envelope's images together declare more than ${max} pixels`);
+  }
+}
+
+/**
+ * The pixels the distinct images of `images` declare together, counted as
+ * `assertSealImagePixels` counts them; it stops counting once past `stopAt`.
+ * The seal's build sizes its reservation of memory for the sealed file with
+ * it (pdf/seal.ts), before it reads any document.
+ */
+export function sealImageDeclaredPixels(images: Iterable<string>, stopAt: number = Infinity): number {
   const seen = new Set<string>();
   let pixels = 0;
   for (const base64 of images) {
@@ -544,10 +556,9 @@ export function assertSealImagePixels(images: Iterable<string>, max: number = ge
     const inspection = inspectEmbeddableImageHeader(read.bytes);
     if (!inspection.ok) continue;
     pixels += inspection.width * inspection.height;
-    if (pixels > max) {
-      throw new PdfComplexityError('seal_image_pixels', `The envelope's images together declare more than ${max} pixels`);
-    }
+    if (pixels > stopAt) return pixels;
   }
+  return pixels;
 }
 
 /** Stored-byte budget for every image one envelope holds for its seal. */

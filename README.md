@@ -218,7 +218,11 @@ cd DocuRidge
 
 # Configure environment
 cp .env.example .env
-# Edit .env — DATABASE_URL, PUBLIC_URL, MAIL_BACKEND, BOOTSTRAP_*
+# Edit .env — POSTGRES_PASSWORD, PUBLIC_URL, MAIL_BACKEND, BOOTSTRAP_*
+# POSTGRES_PASSWORD is required: set it to the output of `openssl rand -hex 32`
+# (the stack refuses to start without one, or with the old template's value).
+# Compose builds DATABASE_URL from it; Postgres gets no host port
+# (DEPLOYMENT.md §11).
 # The four secrets (SESSION_SECRET, JWS_SIGNING_TOKEN_SECRET,
 # JWS_RESET_TOKEN_SECRET, BOOTSTRAP_TOKEN) may stay empty: nothing after "=",
 # and no comment on the line. Or set each to the output of

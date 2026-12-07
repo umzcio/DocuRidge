@@ -8,7 +8,14 @@
 #   docuridge_proxy_net — app only; the existing `proxy` container is attached here
 #                         post-deploy (see DEPLOYMENT.md). The app has NO host port.
 #
-# Bind ports (only postgres + mailhog) are loopback-only.
+# Bind ports (only mailhog) are loopback-only. Postgres has no host port: the
+# app reaches it over docuridge_internal. An operator who needs to reach it from
+# the host adds docker-compose.db-port.yml (DEPLOYMENT.md §11).
+#
+# POSTGRES_PASSWORD is required, and never text this repository has shipped:
+# Compose refuses to run without it, the postgres service refuses a shipped
+# value before Postgres starts, and the app refuses a DATABASE_URL that
+# carries one (src/lib/database-password.ts).
 
 name: docuridge
 
@@ -29,7 +36,7 @@ services:
       - "host.docker.internal:host-gateway"
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@docuridge_postgres:5432/${POSTGRES_DB}?schema=public
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env to the output of openssl rand -hex 32 (DEPLOYMENT.md section 11)}@docuridge_postgres:5432/${POSTGRES_DB}?schema=public
       MAILHOG_HOST: docuridge_mailhog
       MAILHOG_PORT: 1025
       PORT: 3000
@@ -58,10 +65,28 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-    ports:
-      # 127.0.0.1 binding — never expose Postgres publicly.
-      - "127.0.0.1:${POSTGRES_HOST_PORT:-54317}:5432"
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env to the output of openssl rand -hex 32 (DEPLOYMENT.md section 11)}
+    # The image's own entrypoint, after refusing every password a template in
+    # this repository has shipped (SHIPPED_DATABASE_PASSWORDS in
+    # src/lib/secret-check.ts; a test keeps the two lists alike). Postgres
+    # reads the password only when it creates the database, so a database made
+    # earlier keeps its own whatever this line says; the app's check of
+    # DATABASE_URL, which must hold that password to connect, covers it.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        case "$$POSTGRES_PASSWORD" in
+          change-me-in-real-deploy|e2e-only-not-a-real-secret)
+            echo "refusing to start: POSTGRES_PASSWORD is example text shipped with DocuRidge, which is public (DEPLOYMENT.md section 11)" >&2
+            exit 1
+            ;;
+        esac
+        exec docker-entrypoint.sh "$$@"
+      - docuridge-postgres
+    command: ["postgres"]
+    # No host port: the app reaches Postgres over docuridge_internal. To reach
+    # it from the host, add docker-compose.db-port.yml (127.0.0.1 only).
     volumes:
       - docuridge_pgdata:/var/lib/postgresql/data
     networks:
