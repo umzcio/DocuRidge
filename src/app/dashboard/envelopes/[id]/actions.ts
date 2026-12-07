@@ -42,7 +42,7 @@ import { formulasProblem } from '@/lib/fields/rules';
 import { fieldDefaultsProblem, storedFieldDefaults } from '@/lib/fields/defaults';
 import { renameFormulaReferences } from '@/lib/formula/eval';
 import { checkRateLimit } from '@/lib/ratelimit';
-import { StampBudgetError, chargeOrgStampBytes, stampImageBytes } from '@/lib/envelopes/stamp-budget';
+import { StampBudgetError, assertOrgStampRoom, stampImageBytes } from '@/lib/envelopes/stamp-budget';
 import { chainRefusalMessage } from '@/lib/audit/chain-budget';
 import { claimForwardMails, forwardOutcome, queueForwardMails, retryableForward, settleForwardMail } from '@/lib/share/forward-retry';
 import { EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE, isEmailAddress } from '@/lib/email-address';
@@ -240,10 +240,11 @@ async function cloneEnvelope(
   // Likewise a default or read-only flag stored before they were checked (fields/defaults.ts).
   const defaultsProblem = fieldDefaultsProblem(storedFieldDefaults(source.fields));
   if (defaultsProblem) return { error: `This envelope cannot be copied. ${defaultsProblem}` };
-  // The copy keeps its own copy of every stamp image: counted against the
-  // organisation's budget before anything is created (stamp-budget.ts).
+  // The copy keeps its own copy of every stamp image: held to the
+  // organisation's budget before anything is created, and charged with each
+  // field's row (addField), so a clone refused later costs only what it stored.
   try {
-    await chargeOrgStampBytes(ctx.orgId, stampImageBytes(source.fields));
+    await assertOrgStampRoom(ctx.orgId, stampImageBytes(source.fields));
   } catch (err) {
     if (err instanceof StampBudgetError) return { error: `This envelope cannot be copied. ${err.message}` };
     throw err;
@@ -303,7 +304,9 @@ async function cloneEnvelope(
     const newItemId = itemMap.get(f.envelopeItemId);
     const newRecipientId = recipientMap.get(f.recipientId);
     if (!newItemId || !newRecipientId) continue;
-    const created = await addField({
+    let created: { id: string };
+    try {
+      created = await addField({
       ctx,
       envelopeItemId: newItemId,
       recipientId: newRecipientId,
@@ -316,7 +319,12 @@ async function cloneEnvelope(
       required: f.required,
       defaultValue: f.defaultValue ?? undefined,
       meta: (f.meta && typeof f.meta === 'object' ? f.meta : {}) as Record<string, unknown>,
-    });
+      });
+    } catch (err) {
+      // Another request took the organisation past its stamp budget since the check above.
+      if (!(err instanceof StampBudgetError)) throw err;
+      return { error: `${err.message} The new draft "Copy of ${source.title}" is incomplete; delete it from your drafts.` };
+    }
     fieldMap.set(f.id, created.id);
   }
 

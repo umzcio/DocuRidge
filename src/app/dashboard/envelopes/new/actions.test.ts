@@ -32,11 +32,13 @@ vi.mock('@/lib/storage', async (importOriginal) => ({
 }));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: auth.checkRateLimit }));
 vi.mock('@/lib/logger', () => ({ childLogger: () => ({ warn: vi.fn(), error: vi.fn() }) }));
-// The organisation's stamp budget: what is charged, and a refusal (stamp-budget.ts).
-const budget = vi.hoisted(() => ({ charge: vi.fn() }));
+// The organisation's stamp budget: the check before anything is written, and a
+// refusal (stamp-budget.ts). The charge itself is addField's, with each row.
+const budget = vi.hoisted(() => ({ charge: vi.fn(), room: vi.fn() }));
 vi.mock('@/lib/envelopes/stamp-budget', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/envelopes/stamp-budget')>()),
   chargeOrgStampBytes: budget.charge,
+  assertOrgStampRoom: budget.room,
 }));
 // The real timing, counted: a request refused for what it says should never get as far.
 const timing = vi.hoisted(() => ({ calls: 0 }));
@@ -925,15 +927,26 @@ describe('Save/Send: who may ask, how often, and what its stamp images may cost'
       stampMimeType: 'image/png',
     });
     expect(mocks.sendEnvelope).toHaveBeenCalledOnce();
-    // Every copy stored is charged to the organisation, once, before anything is written.
-    expect(budget.charge).toHaveBeenCalledOnce();
-    expect(budget.charge).toHaveBeenCalledWith(expect.any(String), 30 * seal.stampImageBase64.length);
-    expect(budget.charge.mock.invocationCallOrder[0]!).toBeLessThan(mocks.createDraft.mock.invocationCallOrder[0]!);
+    // Every copy it will store is held to the organisation's budget before
+    // anything is written; the action itself charges nothing (addField does, per row).
+    expect(budget.room).toHaveBeenCalledOnce();
+    expect(budget.room).toHaveBeenCalledWith(expect.any(String), 30 * seal.stampImageBase64.length);
+    expect(budget.room.mock.invocationCallOrder[0]!).toBeLessThan(mocks.createDraft.mock.invocationCallOrder[0]!);
+    expect(budget.charge).not.toHaveBeenCalled();
+  });
+
+  it('charges nothing for a Save whose document is refused after the draft exists', async () => {
+    mocks.addEnvelopeFile.mockRejectedValue(new UploadValidationError('unreadable_pdf', 'PDF unreadable'));
+    const seal = stamp(makePng({ width: 30, height: 30 }));
+    const result = await createAndSendEnvelopeAction({ ok: false }, submission({ fields: [field, { ...seal, id: 's1' }] }));
+    expect(result.ok).toBe(false);
+    expect(mocks.addField).not.toHaveBeenCalled();
+    expect(budget.charge).not.toHaveBeenCalled();
   });
 
   it('refuses stamps past the organisation\'s stamp budget before anything is written', async () => {
     const { StampBudgetError } = await import('@/lib/envelopes/stamp-budget');
-    budget.charge.mockRejectedValueOnce(new StampBudgetError(1024 ** 3));
+    budget.room.mockRejectedValueOnce(new StampBudgetError(1024 ** 3));
     const seal = stamp(makePng({ width: 30, height: 30 }));
     const result = await createAndSendEnvelopeAction({ ok: false }, submission({ fields: [field, { ...seal, id: 's1' }] }));
     expect(result).toEqual({ ok: false, error: expect.stringMatching(/^Your organisation has used its storage for stamp images \(1 GiB\)/) });
