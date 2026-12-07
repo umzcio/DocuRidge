@@ -1,11 +1,16 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
-import { getEnv } from '../env';
+import { getEnv, type Env } from '../env';
 
 export type LoginAttemptReservation =
   /** `series` names the run of failures the attempt was counted in, for `giveBackLoginAttempt`. */
   | { allowed: true; attempts: number; lockedUntil: Date | null; series: string }
   | { allowed: false };
+
+/** The account-wide lock: at most `max` attempts in `windowMinutes`, then locked for `durationMinutes`. */
+export function accountLockout(env: Pick<Env, 'LOCKOUT_MAX_ATTEMPTS' | 'LOCKOUT_WINDOW_MINUTES' | 'LOCKOUT_DURATION_MINUTES'>) {
+  return { max: env.LOCKOUT_MAX_ATTEMPTS, windowMinutes: env.LOCKOUT_WINDOW_MINUTES, durationMinutes: env.LOCKOUT_DURATION_MINUTES };
+}
 
 /**
  * How long a reservation (or a give-back) waits for another writer of the
@@ -69,6 +74,17 @@ async function withAccountRow<T>(work: (tx: Prisma.TransactionClient) => Promise
  * `updatedAt`, so unrelated writes to the row cannot extend it. An anchor in
  * the future (clock skew) starts a new series rather than suppressing counting.
  *
+ * The time the decision rests on is read while the row is held: the row is
+ * locked first (`FOR UPDATE`), and only then is the clock read
+ * (`clock_timestamp()`, in the UPDATE), so reservations see times in the
+ * order they write the row. Until 2026-12 it used `now()`, the time the
+ * transaction began, which is taken before the row lock is waited for:
+ * concurrent reservations write in the order they get the row, not the
+ * order they began, so one that began earlier and wrote later saw the
+ * anchor a later one had written as "in the future", took it for clock
+ * skew, restarted the count at 1 and moved the anchor back, and a burst sent
+ * as a series opened got more than the cap of password checks.
+ *
  * It is made before the caller asks for its Argon2 turn, never inside one
  * (argon.ts): until 2026-12 it ran inside the turn and waited without limit
  * for the row, so anyone who kept their own row locked (a signing that saved
@@ -80,8 +96,11 @@ async function withAccountRow<T>(work: (tx: Prisma.TransactionClient) => Promise
  * (`giveBackLoginAttempt`), so every attempt counted is one verify run.
  */
 export async function reserveLoginAttempt(userId: string): Promise<LoginAttemptReservation> {
-  const env = getEnv();
-  const rows = await withAccountRow((tx) => tx.$queryRaw<Array<{ attempts: number; lockedUntil: Date | null; series: string }>>`
+  const limits = accountLockout(getEnv());
+  const rows = await withAccountRow(async (tx) => {
+    // The row first: the clock below is read only once no other reservation can write it.
+    await tx.$executeRaw`SELECT 1 FROM "user" WHERE id = ${userId} FOR UPDATE`;
+    return tx.$queryRaw<Array<{ attempts: number; lockedUntil: Date | null; series: string }>>`
     UPDATE "user" AS u
     SET
       "failedAttempts" = CASE
@@ -105,15 +124,16 @@ export async function reserveLoginAttempt(userId: string): Promise<LoginAttemptR
       END
     FROM (
       SELECT
-        (now() AT TIME ZONE 'UTC')::timestamp(3) AS now,
-        make_interval(mins => ${env.LOCKOUT_WINDOW_MINUTES}::int) AS win,
-        make_interval(mins => ${env.LOCKOUT_DURATION_MINUTES}::int) AS dur,
-        ${env.LOCKOUT_MAX_ATTEMPTS}::int AS max
+        (clock_timestamp() AT TIME ZONE 'UTC')::timestamp(3) AS now,
+        make_interval(mins => ${limits.windowMinutes}::int) AS win,
+        make_interval(mins => ${limits.durationMinutes}::int) AS dur,
+        ${limits.max}::int AS max
     ) AS p
     WHERE u.id = ${userId}
       AND (u."lockedUntil" IS NULL OR u."lockedUntil" <= p.now)
     RETURNING u."failedAttempts" AS attempts, u."lockedUntil" AS "lockedUntil", u."firstFailedAttemptAt"::text AS series
-  `);
+  `;
+  });
   const row = rows[0];
   if (!row) return { allowed: false };
   return { allowed: true, attempts: row.attempts, lockedUntil: row.lockedUntil, series: row.series };

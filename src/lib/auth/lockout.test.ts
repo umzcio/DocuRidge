@@ -47,9 +47,19 @@ describe('reserveLoginAttempt', () => {
   it('waits for the account row no longer than LOGIN_ATTEMPT_LOCK_TIMEOUT_MS, set for its own transaction', async () => {
     mocks.queryRaw.mockResolvedValue([{ attempts: 1, lockedUntil: null, series: 's' }]);
     await reserveLoginAttempt('user-1');
-    expect(executed()).toEqual([{ text: "SELECT set_config('lock_timeout', ?, true)", values: [`${LOGIN_ATTEMPT_LOCK_TIMEOUT_MS}ms`] }]);
+    expect(executed()[0]).toEqual({ text: "SELECT set_config('lock_timeout', ?, true)", values: [`${LOGIN_ATTEMPT_LOCK_TIMEOUT_MS}ms`] });
     // Set before the UPDATE runs.
     expect(mocks.executeRaw.mock.invocationCallOrder[0]).toBeLessThan(mocks.queryRaw.mock.invocationCallOrder[0]!);
+  });
+
+  it('takes the row before it reads the clock, and decides on the time read then, not on when the transaction began', async () => {
+    mocks.queryRaw.mockResolvedValue([{ attempts: 1, lockedUntil: null, series: 's' }]);
+    await reserveLoginAttempt('user-1');
+    expect(executed()[1]).toEqual({ text: 'SELECT 1 FROM "user" WHERE id = ? FOR UPDATE', values: ['user-1'] });
+    expect(mocks.executeRaw.mock.invocationCallOrder[1]).toBeLessThan(mocks.queryRaw.mock.invocationCallOrder[0]!);
+    const { text } = capturedSql();
+    expect(text).toMatch(/\(clock_timestamp\(\) AT TIME ZONE 'UTC'\)::timestamp\(3\) AS now/);
+    expect(text).not.toMatch(/\bnow\(\)/);
   });
 
   it.each([

@@ -49,6 +49,7 @@ Authenticated user sessions vs. unauthenticated signing-token sessions are *diff
 **Credential stuffing / brute force**
 - Argon2id with appropriate memory/time/parallelism (`m=64MB, t=3, p=1` baseline; tuned per host)
 - Account lockout after N failed login attempts within a window (default `5 / 15min`); lockout audited
+  - Each attempt is reserved on the account row before its password check (`src/lib/auth/lockout.ts`), and the reservation decides on the time it reads while it holds the row (`FOR UPDATE`, then `clock_timestamp()`), so concurrent reservations see times in the order they write. Until 2026-12 it used the transaction's start time, taken before the row lock was waited for: a reservation that began earlier but wrote later took the series' anchor for clock skew, restarted the count at 1 and moved the anchor back, and a burst sent as a series opened got more than the cap of checks. A series' count never goes down, its anchor never moves back and a lock is never cleared while its window is open; only a genuine clock regression (an anchor in the future) starts a new series, which still counts
 - In-process token-bucket rate limit on `/login`, `/register`, `/password-reset`
 - Generic error messages on failed login (no account-existence oracle)
 
