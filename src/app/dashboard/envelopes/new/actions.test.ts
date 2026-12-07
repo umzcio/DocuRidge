@@ -928,3 +928,29 @@ describe('Save/Send: who may ask, how often, and what its stamp images may cost'
     expect(mocks.addField.mock.calls[1]![0].meta).toMatchObject({ stampImageBase64: b64, stampMimeType: 'image/png' });
   });
 });
+
+describe('document names', () => {
+  const withName = (filename: string) => {
+    const data = submission({ intent: 'save' });
+    data.set('documents', JSON.stringify([{ clientId: 'document', filename, order: 1, canonicalSha256: REVIEWED }]));
+    return data;
+  };
+
+  it('refuses a name over 255 characters before preparing any document or creating a draft', async () => {
+    const result = await createAndSendEnvelopeAction({ ok: false }, withName(`${'a'.repeat(252)}.pdf`));
+    expect(result).toEqual({
+      ok: false,
+      error: 'Documents 1 · filename: A document name can be at most 255 characters. Rename the file and add it again.',
+    });
+    expect(auth.prepareUploadedPdf).not.toHaveBeenCalled();
+    expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['255 characters', `${'a'.repeat(251)}.pdf`],
+    ['255 characters outside the BMP', `${'😀'.repeat(251)}.pdf`],
+  ])('stores a name of %s', async (_name, filename) => {
+    await expect(createAndSendEnvelopeAction({ ok: false }, withName(filename))).rejects.toThrow('REDIRECT:');
+    expect(mocks.addEnvelopeFile).toHaveBeenCalledWith(expect.objectContaining({ filename }));
+  });
+});

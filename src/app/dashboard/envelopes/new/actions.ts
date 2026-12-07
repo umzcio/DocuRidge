@@ -35,6 +35,7 @@ import { hashAccessCode } from '@/lib/access-code-server';
 import { checkFieldPattern, slowPatternMessage } from '@/lib/fields/pattern';
 import { checkFieldPatternSpeeds } from '@/lib/fields/pattern-server';
 import { FieldCapError, assertFieldCaps, assertFieldCount, assertPatternFieldCap } from '@/lib/envelopes/field-caps';
+import { DOCUMENT_TITLE_TOO_LONG_MESSAGE, documentTitleTooLong } from '@/lib/envelopes/document-title';
 import { checkStampImages } from '@/lib/envelopes/stamp-images';
 import {
   DOCUMENT_WORK_BUSY_MESSAGE,
@@ -119,7 +120,9 @@ const DocumentsSchema = z
   .array(
     z.object({
       clientId: clientIdSchema,
-      filename: z.string().min(1),
+      // Stored as the document's name (EnvelopeItem.title), which every
+      // page of the envelope reads: held to a file name's length.
+      filename: z.string().min(1).refine((name) => !documentTitleTooLong(name), DOCUMENT_TITLE_TOO_LONG_MESSAGE),
       // The client's pageCount is ignored (dropped here): fields are checked
       // against the count of the stored canonical file, after upload.
       order: z.coerce.number().int().min(1).max(50),
