@@ -7,8 +7,15 @@ import { childLogger } from '../logger';
 import { assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
 import { assertFieldCaps, assertPatternFieldCap, fieldMetaPattern } from '../envelopes/field-caps';
 import { assertFormulasReadable } from '../fields/rules';
+import { beginTemplateCopy } from './copy-gate';
 
 const log = childLogger({ module: 'templates' });
+
+/** The columns of a field a copy writes again: never its value, which a copy drops. */
+const COPIED_FIELD = {
+  id: true, envelopeItemId: true, recipientId: true, type: true, page: true,
+  x: true, y: true, w: true, h: true, required: true, defaultValue: true, meta: true,
+} as const;
 
 /**
  * Save an existing envelope as a reusable template.
@@ -145,15 +152,50 @@ export async function instantiateTemplate(args: {
    * (canonical-source.ts, `ensureCanonicalChecked`).
    */
   anonymous?: boolean;
+  /** Longest wait for a place in the copy gate (copy-gate.ts); a bulk-send row waits longer than a person. */
+  copyQueueMs?: number;
 }): Promise<{ envelopeId: string }> {
   authorize(args.ctx, 'template:instantiate', { orgId: args.ctx.orgId });
 
+  // A place in the copy gate before the template is read, whoever asks (the
+  // dashboard, the API, a public form, a bulk-send row): one copy at a time
+  // per organisation, a few across the process (copy-gate.ts). A public
+  // form's visitors are one caller of its organisation's, the form.
+  const place = await beginTemplateCopy({
+    orgId: args.ctx.orgId,
+    key: args.anonymous === true ? `form:${args.templateId}` : `user:${args.ctx.userId}`,
+    queueMs: args.copyQueueMs,
+  });
+  let created: { id: string };
+  let tpl: { id: string; title: string };
+  try {
+    ({ created, tpl } = await copyTemplateToEnvelope(args));
+  } finally {
+    place.release();
+  }
+
+  await recordEnvelopeEvent({
+    envelopeId: created.id,
+    type: 'envelope.created',
+    actorUserId: args.ctx.userId,
+    data: { fromTemplate: tpl.id, fromTemplateTitle: tpl.title },
+  });
+  log.info({ envelopeId: created.id, templateId: tpl.id, userId: args.ctx.userId }, 'template instantiated');
+  return { envelopeId: created.id };
+}
+
+async function copyTemplateToEnvelope(args: {
+  ctx: AuthnContext;
+  templateId: string;
+  roleMappings: Record<string, { name: string; email: string }>;
+  anonymous?: boolean;
+}) {
   const tpl = await prisma.envelope.findFirst({
     where: { id: args.templateId, orgId: args.ctx.orgId, deletedAt: null, type: 'TEMPLATE' },
     include: {
       items: { orderBy: { order: 'asc' } },
       recipients: { orderBy: { signingOrder: 'asc' } },
-      fields: true,
+      fields: { select: COPIED_FIELD },
     },
   });
   if (!tpl) throw new Error('Template not found');
@@ -239,39 +281,53 @@ export async function instantiateTemplate(args: {
       recipientIdMap.set(r.id, c.id);
     }
 
-    for (const f of tpl.fields) {
-      const itemId = itemIdMap.get(f.envelopeItemId);
-      const recipientId = recipientIdMap.get(f.recipientId);
-      if (!itemId || !recipientId) continue;
-      await tx.field.create({
-        data: {
-          envelopeId: env.id,
-          envelopeItemId: itemId,
-          recipientId,
-          type: f.type,
-          page: f.page,
-          x: f.x,
-          y: f.y,
-          w: f.w,
-          h: f.h,
-          required: f.required,
-          defaultValue: f.defaultValue,
-          meta: f.meta as Prisma.InputJsonValue | undefined,
-        },
-      });
-    }
+    await copyFields(tx, env.id, tpl.fields, itemIdMap, recipientIdMap);
 
     return env;
   });
 
-  await recordEnvelopeEvent({
-    envelopeId: created.id,
-    type: 'envelope.created',
-    actorUserId: args.ctx.userId,
-    data: { fromTemplate: tpl.id, fromTemplateTitle: tpl.title },
-  });
-  log.info({ envelopeId: created.id, templateId: tpl.id, userId: args.ctx.userId }, 'template instantiated');
-  return { envelopeId: created.id };
+  return { created, tpl };
+}
+
+/**
+ * Write copies of `fields` onto `envelopeId`, their document and recipient
+ * ids mapped, in one statement: the transaction holds its connection for one
+ * round trip, not one per field (a template may hold 2,000). Fields whose
+ * document or recipient was not copied are left out, as before.
+ */
+async function copyFields(
+  tx: Prisma.TransactionClient,
+  envelopeId: string,
+  fields: ReadonlyArray<{
+    envelopeItemId: string; recipientId: string; type: Prisma.FieldCreateManyInput['type']; page: number;
+    x: Prisma.Decimal; y: Prisma.Decimal; w: Prisma.Decimal; h: Prisma.Decimal;
+    required: boolean; defaultValue: string | null; meta: Prisma.JsonValue;
+  }>,
+  itemIdMap: ReadonlyMap<string, string>,
+  recipientIdMap: ReadonlyMap<string, string>,
+): Promise<void> {
+  const data: Prisma.FieldCreateManyInput[] = [];
+  for (const f of fields) {
+    const envelopeItemId = itemIdMap.get(f.envelopeItemId);
+    const recipientId = recipientIdMap.get(f.recipientId);
+    if (!envelopeItemId || !recipientId) continue;
+    data.push({
+      envelopeId,
+      envelopeItemId,
+      recipientId,
+      type: f.type,
+      page: f.page,
+      x: f.x,
+      y: f.y,
+      w: f.w,
+      h: f.h,
+      required: f.required,
+      defaultValue: f.defaultValue,
+      // A field without meta is stored with a JSON null, as addField stores it.
+      meta: f.meta === null ? Prisma.JsonNull : (f.meta as Prisma.InputJsonValue),
+    });
+  }
+  if (data.length > 0) await tx.field.createMany({ data });
 }
 
 export async function listTemplates(ctx: AuthnContext) {

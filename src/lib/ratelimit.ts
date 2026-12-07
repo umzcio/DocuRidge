@@ -48,7 +48,14 @@ export type Action =
   /** Saving a default signature or initials image from settings (an image inspection each), per user. */
   | 'default_signature'
   /** The same, per org: all its users together. */
-  | 'default_signature_org';
+  | 'default_signature_org'
+  /**
+   * Saving an envelope as a template, or making and sending an envelope from one, from the
+   * dashboard (a copy of up to 2,000 field rows each), per user.
+   */
+  | 'template_copy'
+  /** The same, per org: all its users together. */
+  | 'template_copy_org';
 
 /**
  * Actions counted per clock hour rather than per minute: the mail one address
@@ -89,6 +96,10 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   // A person saves a signature and initials, and perhaps corrects one: a few a minute at most.
   default_signature: () => 10,
   default_signature_org: () => 60,
+  // The builder's limit: a sender who sends several envelopes from templates in a row, or retries
+  // a refused one, fits; each also runs one at a time per user (document-work.ts).
+  template_copy: () => 20,
+  template_copy_org: () => 60,
 };
 
 export interface RateLimitResult {

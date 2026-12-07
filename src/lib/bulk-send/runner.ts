@@ -2,6 +2,7 @@ import type { BulkStatus, Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
 import type { AuthnContext } from '../authz/can';
 import { instantiateTemplate } from '../templates/service';
+import { TEMPLATE_COPY_BULK_QUEUE_MS } from '../templates/copy-gate';
 import { sendEnvelope } from '../envelopes/lifecycle';
 import { mayMailRecipient } from '../mail';
 import { childLogger } from '../logger';
@@ -513,6 +514,9 @@ export async function runBulkSendJob(args: {
             ctx,
             templateId: job.templateEnvelopeId,
             roleMappings: { [args.targetRoleRecipientId]: { name: m.name, email: m.email } },
+            // Its turn in the copy gate, behind its organisation's other copies:
+            // a row waits rather than fails while its senders use templates.
+            copyQueueMs: TEMPLATE_COPY_BULK_QUEUE_MS,
           }));
           // The durable "a send may follow" mark, before the send.
           const made = envelopeId;
