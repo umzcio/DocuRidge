@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   revokeAllSessionsForUser: vi.fn(),
   recordUserSecurityEvent: vi.fn(),
   checkRateLimit: vi.fn(),
+  trustBrowser: vi.fn(),
   Argon2BusyError: class Argon2BusyError extends Error {},
   /** The reset-token row, as the conditional UPDATEs see it. */
   row: { userId: 'user-1', consumedAt: null as Date | null, expiresAt: new Date() },
@@ -35,6 +36,7 @@ vi.mock('@/lib/auth/argon', () => ({
   ARGON2_BUSY_MESSAGE: 'DocuRidge is busy. Try again in a moment.',
 }));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: mocks.checkRateLimit }));
+vi.mock('@/lib/auth/trusted-browser', () => ({ trustBrowser: mocks.trustBrowser }));
 vi.mock('@/lib/auth/session', () => ({
   revokeAllSessionsForUser: mocks.revokeAllSessionsForUser,
   captureClientContext: () => ({ ipAddress: '203.0.113.1', userAgent: 'vitest' }),
@@ -102,6 +104,8 @@ describe('completeResetAction on an unverified account', () => {
     expect(ops[3]!.op).toBe(mocks.revokeAllSessionsForUser);
     // The link was claimed before the hash, and stays used.
     expect(mocks.row.consumedAt).toBeInstanceOf(Date);
+    // The mailbox proven: this browser is the owner's, under the new password.
+    expect(mocks.trustBrowser).toHaveBeenCalledWith('user-1', 'owner-hash');
   });
 
   it('revokes no session apart from the password write: a failed transaction changes neither', async () => {

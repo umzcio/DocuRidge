@@ -12,7 +12,9 @@ import {
   clearFailedAttempts,
   LoginAttemptBusyError,
   type LoginAttemptReservation,
+  type SignInSource,
 } from '@/lib/auth/lockout';
+import { trustBrowser, trustedBrowserId } from '@/lib/auth/trusted-browser';
 import { captureClientContext } from '@/lib/auth/session';
 import { recordUserSecurityEvent } from '@/lib/audit/user-security';
 import { checkRateLimit } from '@/lib/ratelimit';
@@ -75,10 +77,12 @@ export async function confirmEmailAction(
   // the server is busy costs the account nothing (the attempt is not written,
   // or is given back).
   const { passwordHash } = user;
+  const browserId = await trustedBrowserId(user.id, passwordHash);
+  const source: SignInSource = browserId ? { kind: 'browser', id: browserId } : { kind: 'client', key: clientLimitKey(ipAddress) };
   let outcome: 'locked' | 'mismatch' | 'ok';
   let reservation: LoginAttemptReservation | null = null;
   try {
-    reservation = await reserveLoginAttempt(user.id);
+    reservation = await reserveLoginAttempt(user.id, source);
     if (!reservation.allowed) outcome = 'locked';
     else {
       const caller = { entry: 'verify_email' as const, client: clientLimitKey(ipAddress) };
@@ -100,7 +104,7 @@ export async function confirmEmailAction(
         "That isn't the password this account was registered with. If you didn't create this account, reset its password instead.",
     };
   }
-  await clearFailedAttempts(user.id);
+  await clearFailedAttempts(user.id, source);
 
   const now = new Date();
   await prisma.$transaction([
@@ -114,6 +118,7 @@ export async function confirmEmailAction(
     }),
   ]);
 
+  await trustBrowser(user.id, passwordHash);
   await recordUserSecurityEvent({ userId: user.id, type: 'email_verified', ipAddress, userAgent });
   log.info({ userId: user.id }, 'email verified');
 

@@ -46,7 +46,8 @@ vi.mock('@/lib/ratelimit', () => ({
 
 import { prisma } from '../prisma';
 import { argon2InFlight, hashPassword } from './argon';
-import { LOGIN_ATTEMPT_LOCK_TIMEOUT_MS, giveBackLoginAttempt, reserveLoginAttempt } from './lockout';
+import { getEnv } from '../env';
+import { LOGIN_ATTEMPT_LOCK_TIMEOUT_MS, accountLockout, giveBackAccountAttempt, reserveAccountAttempt } from './lockout';
 import { mintToken } from './tokens';
 import { loginAction } from '@/app/(auth)/login/actions';
 import { confirmEmailAction } from '@/app/(auth)/verify/actions';
@@ -178,8 +179,10 @@ describe.skipIf(!TEST_DATABASE_URL)('giving back a lockout attempt, against Post
     await prisma.$disconnect();
   });
   const row = (id: string) => prisma.user.findUniqueOrThrow({ where: { id } });
+  /** The account-wide cap (the account row's lock). */
+  const CAP = TEST_DATABASE_URL ? accountLockout(getEnv()).max : 0;
   const reserved = async (id: string) => {
-    const r = await reserveLoginAttempt(id);
+    const r = await reserveAccountAttempt(id);
     if (!r.allowed) throw new Error('expected an attempt');
     return r;
   };
@@ -188,9 +191,9 @@ describe.skipIf(!TEST_DATABASE_URL)('giving back a lockout attempt, against Post
     const user = await makeUser('give-back');
     const first = await reserved(user.id);
     const second = await reserved(user.id);
-    await giveBackLoginAttempt(user.id, second);
+    await giveBackAccountAttempt(user.id, second);
     expect((await row(user.id)).failedAttempts).toBe(1);
-    await giveBackLoginAttempt(user.id, first);
+    await giveBackAccountAttempt(user.id, first);
     const after = await row(user.id);
     expect(after.failedAttempts).toBe(0);
     expect(after.firstFailedAttemptAt).toBeNull();
@@ -199,12 +202,12 @@ describe.skipIf(!TEST_DATABASE_URL)('giving back a lockout attempt, against Post
   it('lifts the lock the given-back reservation set', async () => {
     const user = await makeUser('give-back-lock');
     const all = [];
-    for (let i = 0; i < 5; i++) all.push(await reserved(user.id));
+    for (let i = 0; i < CAP; i++) all.push(await reserved(user.id));
     expect(all.at(-1)!.lockedUntil).not.toBeNull();
-    expect(await reserveLoginAttempt(user.id)).toEqual({ allowed: false });
-    await giveBackLoginAttempt(user.id, all.at(-1)!);
+    expect(await reserveAccountAttempt(user.id)).toEqual({ allowed: false });
+    await giveBackAccountAttempt(user.id, all.at(-1)!);
     const after = await row(user.id);
-    expect(after.failedAttempts).toBe(4);
+    expect(after.failedAttempts).toBe(CAP - 1);
     expect(after.lockedUntil).toBeNull();
     // The freed attempt is one more verify, and then the account is locked again.
     expect((await reserved(user.id)).lockedUntil).not.toBeNull();
@@ -213,42 +216,42 @@ describe.skipIf(!TEST_DATABASE_URL)('giving back a lockout attempt, against Post
   it('keeps a lock another attempt set, whose verify ran, when an earlier reservation is given back', async () => {
     const user = await makeUser('give-back-keeps');
     const all = [];
-    for (let i = 0; i < 5; i++) all.push(await reserved(user.id));
+    for (let i = 0; i < CAP; i++) all.push(await reserved(user.id));
     const lock = (await row(user.id)).lockedUntil;
     expect(lock).not.toBeNull();
-    await giveBackLoginAttempt(user.id, all[1]!);
+    await giveBackAccountAttempt(user.id, all[1]!);
     const after = await row(user.id);
-    expect(after.failedAttempts).toBe(4);
+    expect(after.failedAttempts).toBe(CAP - 1);
     expect(after.lockedUntil).toEqual(lock);
-    expect(await reserveLoginAttempt(user.id)).toEqual({ allowed: false });
+    expect(await reserveAccountAttempt(user.id)).toEqual({ allowed: false });
   });
 
   it('lifts the lock a reservation set after an earlier lock expired within the window (duration shorter than the window)', async () => {
     const user = await makeUser('give-back-relock');
-    for (let i = 0; i < 5; i++) await reserved(user.id);
+    for (let i = 0; i < CAP; i++) await reserved(user.id);
     // The first lock has run out while the series' window is still open, as
     // when LOCKOUT_DURATION_MINUTES is shorter than LOCKOUT_WINDOW_MINUTES.
     await prisma.$executeRaw`UPDATE "user" SET "lockedUntil" = (now() AT TIME ZONE 'UTC')::timestamp(3) - interval '1 second' WHERE id = ${user.id}`;
     const relock = await reserved(user.id);
-    expect(relock.attempts).toBe(6);
+    expect(relock.attempts).toBe(CAP + 1);
     expect(relock.lockedUntil).not.toBeNull();
     // Refused as busy: given back, it costs no lockout.
-    await giveBackLoginAttempt(user.id, relock);
+    await giveBackAccountAttempt(user.id, relock);
     const after = await row(user.id);
-    expect(after.failedAttempts).toBe(5);
+    expect(after.failedAttempts).toBe(CAP);
     expect(after.lockedUntil).toBeNull();
-    expect(await reserveLoginAttempt(user.id)).toMatchObject({ allowed: true, attempts: 6 });
+    expect(await reserveAccountAttempt(user.id)).toMatchObject({ allowed: true, attempts: CAP + 1 });
   });
 
   it('gives back nothing once a sign-in has cleared the count, or a new series has begun', async () => {
     const user = await makeUser('give-back-cleared');
     const stale = await reserved(user.id);
     await prisma.user.update({ where: { id: user.id }, data: { failedAttempts: 0, firstFailedAttemptAt: null } });
-    await giveBackLoginAttempt(user.id, stale);
+    await giveBackAccountAttempt(user.id, stale);
     expect((await row(user.id)).failedAttempts).toBe(0);
     await reserved(user.id);
     await reserved(user.id);
-    await giveBackLoginAttempt(user.id, stale);
+    await giveBackAccountAttempt(user.id, stale);
     expect((await row(user.id)).failedAttempts).toBe(2);
   });
 });

@@ -11,6 +11,12 @@ import { aiOrgPerHour, aiPerHour } from './ai/limits';
 export type Action =
   | 'login'
   | 'login_account'
+  /**
+   * Sign-ins per account and client address block: how many of one client's
+   * requests a minute count on the account's `login_account` allowance (half
+   * of it), so no one client can spend it all (login/actions.ts).
+   */
+  | 'login_account_client'
   | 'register'
   | 'password_reset'
   /** Completing a reset (setting the new password: an Argon2 hash each), per client. */
@@ -79,6 +85,7 @@ const HOURLY: ReadonlySet<Action> = new Set<Action>([
 const LIMITS_PER_MIN: Record<Action, () => number> = {
   login: () => getEnv().RL_LOGIN_PER_MIN,
   login_account: () => getEnv().RL_LOGIN_ACCOUNT_PER_MIN,
+  login_account_client: () => Math.max(1, Math.floor(getEnv().RL_LOGIN_ACCOUNT_PER_MIN / 2)),
   register: () => getEnv().RL_REGISTER_PER_MIN,
   password_reset: () => getEnv().RL_PASSWORD_RESET_PER_MIN,
   // The sign-in limit: like a sign-in, one hash each, and room for someone who mistypes the new password.
@@ -165,6 +172,18 @@ export async function checkRateLimit(
   maybeCleanup();
 
   return result;
+}
+
+/**
+ * Whether the current bucket of `action` for `key` still has room, without
+ * counting this request in it.
+ */
+export async function rateLimitHasRoom(key: string, action: Action): Promise<boolean> {
+  const row = await prisma.rateLimit.findUnique({
+    where: { key_action_bucket: { key, action, bucket: bucketStart(HOURLY.has(action)) } },
+    select: { count: true },
+  });
+  return (row?.count ?? 0) < LIMITS_PER_MIN[action]();
 }
 
 /**
