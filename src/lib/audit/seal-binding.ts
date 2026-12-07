@@ -12,7 +12,13 @@ import {
   type SigningBinding,
   type StampedSignature,
 } from './binding';
-import { legacySignerIds, resolveEnvelopeFieldStates, type FieldStates } from '../fields/visibility';
+import {
+  fieldCondition,
+  fieldsReadDifferentlyBeforeFormulaLimits,
+  legacySignerIds,
+  resolveEnvelopeFieldStates,
+  type FieldStates,
+} from '../fields/visibility';
 
 /**
  * The seal's reconciliation of the rows it is about to stamp with the audit
@@ -34,6 +40,16 @@ import { legacySignerIds, resolveEnvelopeFieldStates, type FieldStates } from '.
  *    ones it records: the render draws nothing else of theirs, and the
  *    rules read rows a later change could otherwise have moved (another
  *    recipient's name, a field taken away, a turn or the routing mode);
+ *  - where that event records no `shown` (a signing before 2026-12-02)
+ *    but does record the field rules (`visibility`), none of their fields
+ *    with a condition may rest on a formula the 2026-12-02 release reads
+ *    differently (fields/visibility.ts
+ *    `fieldsReadDifferentlyBeforeFormulaLimits`): the seal would work out
+ *    by today's reading what the signing showed by the earlier one, and
+ *    nothing records which it was, so it refuses
+ *    (`SealedUnderEarlierFormulaReadingError`) rather than draw a field the
+ *    signer was not shown or leave out one they filled. Every other such
+ *    signing reads alike under both, and is drawn as before;
  *  - likewise a SKIPPED recipient and its `recipient.skipped_by_condition`;
  *  - every recipient the chain records a signing of is still there as
  *    SIGNED, and every one it records a skip of as SKIPPED;
@@ -87,6 +103,25 @@ export class SealBindingError extends Error {
   }
 }
 
+/**
+ * The sender's text for `SealedUnderEarlierFormulaReadingError`: the seal is
+ * refused for good, but nothing stored was changed.
+ */
+export const SEALED_UNDER_EARLIER_FORMULA_READING_MESSAGE =
+  'a signer signed before 2026-12-02 under a condition that rests on a formula read differently since then (one nested more than 100 deep, longer than the formula limit, or in an envelope over the formula text limit), so which fields they were shown cannot be told';
+
+/**
+ * A signing recorded before 2026-12-02, without `shown`, whose conditions
+ * rest on a formula that release reads differently (`assertRecipientsMatchChain`).
+ */
+export class SealedUnderEarlierFormulaReadingError extends SealBindingError {
+  constructor(recipientId: string) {
+    super('recipient', { recipientId, event: 'recipient.signed', why: 'signed under the formula reading before 2026-12-02' });
+    this.message = `The seal was refused: ${SEALED_UNDER_EARLIER_FORMULA_READING_MESSAGE}`;
+    this.name = 'SealedUnderEarlierFormulaReadingError';
+  }
+}
+
 type FieldRow = Parameters<typeof stampedField>[0] & { recipientId: string; defaultValue?: string | null };
 
 export interface BindingSource {
@@ -129,6 +164,12 @@ export function assertRecipientsMatchChain(env: BindingSource): void {
   // Which fields are shown, worked out once, only if a signing recorded it.
   let states: FieldStates | null = null;
   const shownStates = () => (states ??= sealFieldStates(env));
+  // Which fields the formula reading before 2026-12-02 may have shown
+  // otherwise, worked out once, only if a signing from then needs it.
+  let readDifferently: Set<string> | null = null;
+  const readDifferentlyBefore = () => (readDifferently ??= fieldsReadDifferentlyBeforeFormulaLimits(sealedFields(env)));
+  let legacy: Set<string> | null = null;
+  const legacySigners = () => (legacy ??= legacySignerIds(env.recipients, env.auditEvents));
   for (const r of env.recipients) {
     const signed = r.signingStatus === 'SIGNED';
     if (!signed && r.signingStatus !== 'SKIPPED') continue;
@@ -138,6 +179,14 @@ export function assertRecipientsMatchChain(env: BindingSource): void {
     if (signed && !events.has(r.id)) throw new SealBindingError('recipient', { recipientId: r.id, why: `no ${event} event` });
     const bound = events.get(r.id) ?? null;
     if (bound === 'unreadable') throw new SealBindingError('chain', { recipientId: r.id, event, why: 'unreadable binding' });
+    // A signing under the field rules that did not record what it showed
+    // (before 2026-12-02): drawn by today's reading only where the earlier
+    // one reads alike. (One without the rules' marker keeps the earlier rule,
+    // which reads no formula: fields/visibility.ts.)
+    if (signed && (bound === null || bound.shown === undefined) && !legacySigners().has(r.id)
+        && sealedFields(env).some((f) => f.recipientId === r.id && fieldCondition(f.meta) && readDifferentlyBefore().has(f.id))) {
+      throw new SealedUnderEarlierFormulaReadingError(r.id);
+    }
     if (bound === null) {
       if (strict) throw new SealBindingError('recipient', { recipientId: r.id, why: `${event} carries no binding` });
       continue;
@@ -225,12 +274,10 @@ export function assertRecipientsMatchChain(env: BindingSource): void {
  */
 function sealFieldStates(env: BindingSource): FieldStates {
   const legacy = legacySignerIds(env.recipients, env.auditEvents);
-  // The render is handed the fields of the envelope's items only (pdf/seal.ts).
-  const items = new Set(env.items.map((i) => i.id));
   // The render's reading (`resolveEnvelopeFieldStates`), over the fields it
   // is handed: with them, whether the envelope's formulas are read at all.
   return resolveEnvelopeFieldStates({
-    fields: env.fields.filter((f) => items.has(f.envelopeItemId)).map((f) => ({
+    fields: sealedFields(env).map((f) => ({
       id: f.id, type: f.type, recipientId: f.recipientId, meta: f.meta, value: f.value, defaultValue: f.defaultValue,
     })),
     recipients: env.recipients.map((r) => ({
@@ -239,6 +286,12 @@ function sealFieldStates(env: BindingSource): FieldStates {
     })),
     routingMode: env.routingMode ?? 'SEQUENTIAL',
   });
+}
+
+/** The fields the render is handed: those of the envelope's items (pdf/seal.ts). */
+function sealedFields(env: BindingSource): FieldRow[] {
+  const items = new Set(env.items.map((i) => i.id));
+  return env.fields.filter((f) => items.has(f.envelopeItemId));
 }
 
 /**

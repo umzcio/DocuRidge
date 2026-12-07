@@ -185,6 +185,17 @@ describe('create-and-send validation before persistence', () => {
       expect(mocks.createDraft).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['a text default on an ATTACHMENT', { type: 'ATTACHMENT', defaultValue: 'Clause 5 is void' }, /cannot have a default value or be read-only/],
+      ['a read-only DATE whose default is not a date', { type: 'DATE', defaultValue: 'Clause 5 is void', readOnly: true }, /YYYY-MM-DD/],
+    ])('SECURITY: refuses %s before creating a draft, on save too', async (_what, over, message) => {
+      const result = await createAndSendEnvelopeAction({ ok: false }, submission({
+        intent: 'save', fields: [field, at({ id: 'x', y: 0.4, ...over })],
+      }));
+      expect(result.error).toMatch(message);
+      expect(mocks.createDraft).not.toHaveBeenCalled();
+    });
+
     it("refuses a formula reading a later signer's field by its data label, on save too", async () => {
       const result = await createAndSendEnvelopeAction({ ok: false }, submission({
         intent: 'save',

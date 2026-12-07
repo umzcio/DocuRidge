@@ -14,7 +14,7 @@ import {
 import { childLogger } from '../logger';
 import type { RequestDeadline } from '../request-deadline';
 import { assertCanAddField } from './field-caps';
-import { assertFormulasReadable } from '../fields/rules';
+import { assertFieldDefaultsAllowed, assertFormulasReadable } from '../fields/rules';
 import { getEnvelopeSealLimits, type PdfSealCost } from '../pdf/seal-limits';
 import { EnvelopeNotSealableError, assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
 import { CURRENT_CANONICAL_VERSION } from '../pdf/canonical-source';
@@ -308,6 +308,8 @@ export async function addField(args: AddFieldArgs) {
   // Every caller checks the envelope's formulas as a whole first; this one
   // field's formula is checked again here, for any other caller.
   assertFormulasReadable([{ type: args.type, meta: args.meta }]);
+  // Its default and read-only flag, only where the signing page shows the value as text (fields/defaults.ts).
+  assertFieldDefaultsAllowed([{ type: args.type, defaultValue: args.defaultValue ?? null, meta: args.meta ?? null }]);
 
   const page = Math.max(1, args.page | 0);
   assertCanAddField({

@@ -25,14 +25,21 @@ import {
   AUDIT_ACTOR_TEXT_MAX_BYTES,
 } from '../audit/chain-budget';
 import { ENVELOPE_BINDING_VERSION, routingCondition, titleDigest } from '../audit/binding';
-import { SEAL_BINDING_MESSAGE, SealBindingError } from '../audit/seal-binding';
+import {
+  SEAL_BINDING_MESSAGE,
+  SEALED_UNDER_EARLIER_FORMULA_READING_MESSAGE,
+  SealBindingError,
+  SealedUnderEarlierFormulaReadingError,
+} from '../audit/seal-binding';
 import {
   LayoutBindingError, assertNotASettledRuleInputInTx, assertRowsMatchLayoutInTx, assertSkipMatchesLayoutInTx,
   envelopeLayoutInTx, layoutAfterChange, recipientBindingInTx, type LayoutChange, type LayoutChecked,
 } from './signing-binding';
 import { inheritedAttachmentFields, lastChangeOfHands } from './attachment-holder';
 import { FIELD_VISIBILITY_VERSION, conditionMet, isSigningRole, resolveFieldStates, type RuleField, type RuleRecipient } from '../fields/visibility';
-import { assertFieldRulesEnforceable, storedFieldRules } from '../fields/rules';
+import { assertFieldDefaultsAllowed, assertFieldRulesEnforceable, storedFieldRules } from '../fields/rules';
+import { fieldDefault, fieldReadOnly } from '../fields/defaults';
+import { SENDER_CONTENT_VERSION } from '../fields/sender-content';
 import { fieldStatesFromStoredSources, loadOutsideSources, loadReferencedFields, withLegacySigners } from './field-sources';
 import { sendMail } from '../mail';
 import { envelopeSentTemplate, envelopeCompletedTemplate, envelopeReminderTemplate } from '../email/templates';
@@ -243,6 +250,10 @@ export async function sendEnvelope(args: {
   // settles itself (fields/rules.ts). The builder refuses the rest when it
   // saves; clones, templates and API instances arrive here unchecked.
   assertFieldRulesEnforceable(storedFieldRules({ fields: env.fields, recipients: env.recipients, routingMode: env.routingMode }));
+  // Defaults and the read-only flag only where the signing page shows the
+  // value as the text it submits (fields/defaults.ts); likewise unchecked
+  // when a clone, template or API instance arrives here.
+  assertFieldDefaultsAllowed(env.fields);
   // Time the envelope's patterns now (off this thread, in the senders' lane),
   // so that its first signer does not wait for it. Nothing is refused here
   // for a slow one: a sender saving a pattern is told then, and these may be
@@ -1236,6 +1247,14 @@ function calendarDateIn(at: Date, timeZone: string | undefined): string {
  * captures the Signature, marks the Recipient as SIGNED, and either
  * advances to the next recipient or completes (sealing) the envelope.
  */
+/**
+ * Field types that store no value from a submission: marks kept apart from
+ * field values (SIGNATURE, INITIALS, stored as signature rows), a file
+ * (ATTACHMENT, stored as an attachment row) and the sender's own STAMP and
+ * LINE. NOTE and DECLINE are dropped from a submission outright.
+ */
+const STORES_NO_VALUE: ReadonlySet<string> = new Set(['SIGNATURE', 'INITIALS', 'ATTACHMENT', 'STAMP', 'LINE']);
+
 export async function completeRecipientSigning(args: {
   envelopeId: string;
   recipientId: string;
@@ -1328,24 +1347,27 @@ export async function completeRecipientSigning(args: {
   const inheritedAttachments = await inheritedAttachmentFields(prisma, args.envelopeId, recipient.id, attachmentRows);
   const attachmentByFieldId = new Set(attachmentRows.filter((a) => !inheritedAttachments.has(a.fieldId)).map((a) => a.fieldId));
 
-  function getMeta(f: { meta: unknown }) {
-    return (f.meta && typeof f.meta === 'object' ? f.meta : {}) as { readOnly?: boolean };
-  }
-
   // The values below are settled before visibility is worked out, since they
   // can decide a condition.
   //
   // A read-only field carries the sender's text whatever is posted. The seal
   // draws `value` only and the default lives apart from it, so a missing or
   // empty submission would seal the field blank: the default takes its place.
+  // Only on a type whose value the signing page shows as that text, and a
+  // DATE's only if it is a date (fields/defaults.ts): elsewhere the flag and
+  // the default (stored before they were refused at send) are not read, as
+  // the signing page does not read them.
+  const lockedDefault = (f: (typeof fields)[number]) =>
+    fieldReadOnly(f.type, f.meta, f.defaultValue) ? fieldDefault(f.type, f.defaultValue) : undefined;
   for (const f of fields) {
-    if (!getMeta(f).readOnly) continue;
+    if (!fieldReadOnly(f.type, f.meta, f.defaultValue)) continue;
     const posted = args.fieldValues[f.id];
-    if (!f.defaultValue) {
+    const given = lockedDefault(f);
+    if (!given) {
       if (posted) throw new Error(`Field "${f.type}" is read-only and cannot be modified`);
       continue;
     }
-    const locked = toDrawableText(f.defaultValue, { multiline: f.type === 'ADDRESS' });
+    const locked = toDrawableText(given, { multiline: f.type === 'ADDRESS' });
     if (locked === null) throw new Error(UNSUPPORTED_TEXT_MESSAGE);
     if (posted && posted !== locked) {
       throw new Error(`Field "${f.type}" is read-only and cannot be modified`);
@@ -1370,7 +1392,7 @@ export async function completeRecipientSigning(args: {
   const today = calendarDateIn(now, args.timeZone);
   for (const f of fields) {
     if (f.type !== 'DATE') continue;
-    if (getMeta(f).readOnly && f.defaultValue) continue;
+    if (lockedDefault(f)) continue;
     if (f.required || args.fieldValues[f.id]) args.fieldValues[f.id] = today;
   }
 
@@ -1397,6 +1419,11 @@ export async function completeRecipientSigning(args: {
       // a recipient is submitting (not declining), they didn't click it —
       // strip any stale value.
       delete args.fieldValues[f.id];
+    } else if (STORES_NO_VALUE.has(f.type) && args.fieldValues[f.id] !== undefined) {
+      // Their value is not a string the signing page shows (a mark, a file,
+      // the sender's stamp or line): nothing posted for one is stored, so
+      // none is drawn or recorded as the signer's.
+      args.fieldValues[f.id] = '';
     } else if ((f.type === 'NAME' || f.type === 'EMAIL') && args.fieldValues[f.id] !== undefined) {
       // The seal draws the recipient row; what is stored says the same.
       args.fieldValues[f.id] = f.type === 'NAME' ? recipient.name : recipient.email;
@@ -1513,7 +1540,7 @@ export async function completeRecipientSigning(args: {
         throw new Error(`Field "${f.type}" value is not in the allowed options`);
       }
     }
-    if (meta.readOnly && v !== asSubmitted(f.defaultValue ?? '', f.type)) {
+    if (fieldReadOnly(f.type, f.meta, f.defaultValue) && v !== asSubmitted(lockedDefault(f) ?? '', f.type)) {
       throw new Error(`Field "${f.type}" is read-only and cannot be modified`);
     }
     if (meta.charLimit && v.length > meta.charLimit) {
@@ -1805,6 +1832,10 @@ export async function completeRecipientSigning(args: {
         // The field rules this submission was checked under: the seal draws
         // its fields by the same ones (fields/visibility.ts).
         visibility: FIELD_VISIBILITY_VERSION,
+        // Its signing page showed the sender's content placed for every
+        // other recipient who signs (fields/sender-content.ts): the seal
+        // draws that content only where every signer's page showed it.
+        senderContent: SENDER_CONTENT_VERSION,
       },
     });
     return storedAttachments.filter((a) => notTheirs.has(a.fieldId)).map((a) => a.storagePath);
@@ -2298,7 +2329,8 @@ function sealFailureData(stage: 'build' | 'claim' | 'persist', err: unknown): Re
   // The rows the seal would stamp are not the ones the chain recorded: fixed
   // text (the log has the ids), and a verdict on what is stored.
   if (err instanceof SealBindingError) {
-    return { stage, reason: 'binding', subject: err.subject, message: SEAL_BINDING_MESSAGE, verdict: 'stored' };
+    const message = err instanceof SealedUnderEarlierFormulaReadingError ? SEALED_UNDER_EARLIER_FORMULA_READING_MESSAGE : SEAL_BINDING_MESSAGE;
+    return { stage, reason: 'binding', subject: err.subject, message, verdict: 'stored' };
   }
   // The chain itself is too large to copy into a manifest: fixed text, from
   // this process's own ceiling.
@@ -2365,6 +2397,13 @@ function sealFailureMessage(err: unknown, completed = false): string {
   }
   // Not a fault a retry, a setting or another upload cures, and not one to
   // route around: what is stored was changed after it was recorded.
+  // Nothing stored was changed, but no retry or setting changes the answer.
+  if (err instanceof SealedUnderEarlierFormulaReadingError) {
+    const cause = `The final document could not be sealed: ${SEALED_UNDER_EARLIER_FORMULA_READING_MESSAGE}. Nothing was signed, and retrying will not help.`;
+    return completed
+      ? `${cause} ${COMPLETED_REMEDY}`
+      : `${cause} Void the envelope, clone it and send the copy.`;
+  }
   if (err instanceof SealBindingError) {
     return `The final document could not be sealed: ${SEAL_BINDING_MESSAGE}. Nothing was signed, and retrying will not help. Contact your administrator: the stored record has to be examined before this envelope is used.`;
   }

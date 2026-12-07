@@ -14,6 +14,8 @@ import {
 } from './actions';
 import { DocumentView } from './document-view';
 import { resolveFieldStates, type OutsideSources } from '@/lib/fields/visibility';
+import { initialFieldValues } from '@/lib/signing/initial-values';
+import type { OtherSenderContent } from '@/lib/signing/others-content';
 import { Select } from '@/components/ui/select';
 import {
   Dialog,
@@ -48,7 +50,11 @@ interface FieldDef {
   max?: number;
   options?: string[];
   formula?: string;
-  noteText?: string;
+  /**
+   * NOTE: its text as the seal will draw it, line for line (worked out on
+   * the server, signing/note-lines.ts): shown in full beside the document.
+   */
+  noteLines?: string[];
   /** STAMP: the sender's image as a data URL, made on the server from the stored value. */
   stampSrc?: string;
   condition?: { whenFieldId: string; equals: string };
@@ -83,6 +89,12 @@ interface Props {
    * as the submission will work it out again.
    */
   outsideSources?: OutsideSources;
+  /**
+   * The sender's content placed for the other recipients who sign (notes,
+   * stamps, lines, locked text; signing/others-content.ts): the seal draws
+   * it on these pages, so the signer is shown it, read-only.
+   */
+  othersContent?: OtherSenderContent[];
   consentAlreadyGiven: boolean;
   isSignedIn: boolean;
   /** Pre-loaded saved signature (drawn or typed) from the recipient's User row, if any. */
@@ -186,6 +198,7 @@ export function SigningCeremony(props: Props) {
           documents={props.documents}
           fields={props.fields}
           outsideSources={props.outsideSources ?? {}}
+          othersContent={props.othersContent ?? []}
           defaultSignature={props.defaultSignature ?? null}
           defaultInitials={props.defaultInitials ?? null}
           isSignedIn={props.isSignedIn}
@@ -332,6 +345,7 @@ function SignStage(props: {
   documents: Array<{ id: string; title: string }>;
   fields: FieldDef[];
   outsideSources: OutsideSources;
+  othersContent: OtherSenderContent[];
   onDone: (msg: string) => void;
   defaultSignature: SavedMark | null;
   defaultInitials: SavedMark | null;
@@ -340,22 +354,9 @@ function SignStage(props: {
   onDeclineClick: () => void;
   onReassignClick: () => void;
 }) {
-  // Field values
-  const [values, setValues] = useState<Record<string, string>>(() => {
-    const init: Record<string, string> = {};
-    for (const f of props.fields) {
-      if (f.defaultValue) init[f.id] = f.defaultValue;
-      if (f.type === 'NAME') init[f.id] = props.recipient.name;
-      if (f.type === 'EMAIL') init[f.id] = props.recipient.email;
-      // A read-only field keeps the sender's text; the server refuses any other.
-      if (f.readOnly) continue;
-      if (f.type === 'JOB_TITLE' && props.recipient.jobTitle) init[f.id] = props.recipient.jobTitle;
-      if (f.type === 'PHONE' && props.recipient.phone) init[f.id] = props.recipient.phone;
-      if (f.type === 'ADDRESS' && props.recipient.address) init[f.id] = props.recipient.address;
-      if (f.type === 'COMPANY' && props.recipient.company) init[f.id] = props.recipient.company;
-    }
-    return init;
-  });
+  // Field values: each shown on the page as the text it submits
+  // (signing/initial-values.ts).
+  const [values, setValues] = useState<Record<string, string>>(() => initialFieldValues(props.fields, props.recipient));
   // Signature and initials are independent marks — the user is asked to draw
   // them separately because they LOOK different (full signature vs initials).
   // Tracking them as distinct slots keeps each adoption isolated.
@@ -654,6 +655,9 @@ function SignStage(props: {
               onUnavailable={() => markUnavailable(doc.id)}
               renderPageOverlay={(pageNum) => (
                 <>
+                  {props.othersContent
+                    .filter((c) => c.itemId === doc.id && c.page === pageNum)
+                    .map((c) => <OtherContentOverlay key={c.id} content={c} />)}
                   {visibleFields
                     .filter((f) => f.itemId === doc.id && f.page === pageNum)
                     .map((f) => {
@@ -699,11 +703,14 @@ function SignStage(props: {
                           </div>
                         );
                       }
+                      // NOTE is the sender's text, every line of it as sealed
+                      // (the full text is also listed beside the document).
+                      if (f.type === 'NOTE') {
+                        return <NoteOverlay key={f.id} field={f} lines={f.noteLines ?? []} />;
+                      }
                       const completed = isFieldComplete(f);
-                      const isAuto = f.type === 'NAME' || f.type === 'EMAIL' || f.type === 'FORMULA' || f.type === 'NOTE';
-                      const preview = f.type === 'NOTE'
-                        ? (f.noteText ?? '')
-                        : completed
+                      const isAuto = f.type === 'NAME' || f.type === 'EMAIL' || f.type === 'FORMULA';
+                      const preview = completed
                         ? renderCompletedPreview(f, values, signaturePng, typedSignature, initialsPng, typedInitials, formulaValues, attachments)
                         : null;
                       return (
@@ -833,6 +840,20 @@ function SignStage(props: {
                 );
               })}
             </ul>
+
+            <NotesList
+              notes={[
+                ...visibleFields
+                  .filter((f) => f.type === 'NOTE')
+                  .map((f) => ({ id: f.id, itemId: f.itemId, page: f.page, lines: f.noteLines ?? [] })),
+                ...props.othersContent
+                  .filter((c) => c.type === 'NOTE')
+                  .map((c) => ({
+                    id: c.id, itemId: c.itemId, page: c.page, lines: c.lines ?? [],
+                    caveat: c.conditional ? 'for another recipient, may not appear' : 'for another recipient',
+                  })),
+              ].map((n) => ({ ...n, where: `${multiDoc ? `${documentTitle(n.itemId)} · ` : ''}Page ${n.page}` }))}
+            />
 
             {state.error && (
               <div role="alert" className="mx-3 mb-3 rounded-md border border-destructive-border bg-destructive-bg px-3 py-2 text-[12.5px] text-destructive">
@@ -1042,12 +1063,114 @@ function renderCompletedPreview(
   if (f.type === 'NOTE') return ''; // rendered separately as static text
   if (f.type === 'DECLINE') return values[f.id] ?? '';
   if (f.type === 'DATE') {
-    const v = values[f.id];
-    // 'YYYY-MM-DD' parses as UTC midnight: format it in UTC, or signers west
-    // of UTC would see the day before the one stored.
-    return v ? new Date(v).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : 'Today';
+    // As stored and sealed (YYYY-MM-DD), not reworded: what is shown is
+    // exactly what is submitted and drawn.
+    return values[f.id] || 'Today';
   }
   return values[f.id] ?? '';
+}
+
+/**
+ * A NOTE on the page: the sender's text, line for line as the seal draws it.
+ * The box may be too small to show it all at a readable size; `NotesList`
+ * shows every line of it in full.
+ */
+function NoteOverlay({ field, lines, label = 'Note from the sender' }: {
+  field: { x: number; y: number; w: number; h: number };
+  lines: string[];
+  label?: string;
+}) {
+  return (
+    <div
+      role="note"
+      aria-label={label}
+      className="absolute pointer-events-none overflow-hidden rounded-sm border border-dashed border-input bg-card/80 px-1 py-px text-[9px] sm:text-[10px] leading-tight text-foreground"
+      style={{
+        left: `${field.x * 100}%`,
+        top: `${field.y * 100}%`,
+        width: `${field.w * 100}%`,
+        height: `${field.h * 100}%`,
+      }}
+    >
+      {lines.map((line, i) => (
+        <span key={i} className="block whitespace-pre">{line}</span>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * The sender's content placed for another recipient who signs, read-only
+ * where the seal will draw it: a note's lines, a stamp, a line, a locked
+ * text. Dashed, and said to be so, where it may not appear (it rests on that
+ * recipient's entries or routing).
+ */
+function OtherContentOverlay({ content: c }: { content: OtherSenderContent }) {
+  const label = `Added by the sender for another recipient${c.conditional ? ', may not appear' : ''}`;
+  const box = { left: `${c.x * 100}%`, top: `${c.y * 100}%`, width: `${c.w * 100}%`, height: `${c.h * 100}%` };
+  const dashed = c.conditional ? 'outline outline-1 outline-dashed outline-status-progress' : '';
+  if (c.type === 'NOTE') return <NoteOverlay field={c} lines={c.lines ?? []} label={label} />;
+  if (c.type === 'LINE') {
+    return (
+      <span
+        role="img"
+        aria-label={`${label}: a line`}
+        className={`absolute pointer-events-none ${dashed}`}
+        style={box}
+      >
+        <span
+          className="absolute left-0 right-0 bg-foreground"
+          style={{ top: '50%', height: '2px', transform: 'translateY(-1px)' }}
+        />
+      </span>
+    );
+  }
+  if (c.type === 'STAMP') {
+    return (
+      <div role="img" aria-label={`${label}: a stamp`} className={`absolute pointer-events-none flex items-center justify-center ${dashed}`} style={box}>
+        {c.stampSrc ? <img src={c.stampSrc} alt="" className="max-h-full max-w-full object-contain" /> : null}
+      </div>
+    );
+  }
+  return (
+    <div
+      role="note"
+      aria-label={label}
+      className={`absolute pointer-events-none overflow-hidden rounded-sm border border-dashed border-input bg-card/80 px-1 text-[9px] sm:text-[10px] leading-tight text-foreground ${dashed}`}
+      style={box}
+    >
+      {(c.lines ?? []).map((line, i) => (
+        <span key={i} className="block whitespace-pre">{line}</span>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * Every NOTE on the document in full, line for line as the seal draws it:
+ * the signer reads, before submitting, exactly the text that is sealed,
+ * however small its box (and so does a screen reader, as plain text).
+ */
+function NotesList({ notes }: { notes: Array<{ id: string; where: string; lines: string[]; caveat?: string }> }) {
+  if (notes.length === 0) return null;
+  return (
+    <section aria-labelledby="sender-notes-heading" className="border-t border-border px-5 py-3 max-h-[40vh] overflow-y-auto">
+      <h3 id="sender-notes-heading" className="text-[13px] font-semibold text-foreground">Notes on the document</h3>
+      <p className="mt-0.5 text-[11.5px] text-faint">Sealed into the document exactly as shown here.</p>
+      <ul className="mt-2 space-y-2">
+        {notes.map((n) => (
+          <li key={n.id} className="rounded-md border border-border bg-muted/40 px-3 py-2">
+            <span className="block text-[11px] text-faint">{n.where}{n.caveat ? ` · ${n.caveat}` : ''}</span>
+            <span className="mt-0.5 block text-[12.5px] text-foreground">
+              {n.lines.map((line, i) => (
+                <span key={i} className="block whitespace-pre-wrap break-words">{line}</span>
+              ))}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
 }
 
 /** `d` as YYYY-MM-DD on this browser's calendar (DATE fields' stored form). */
