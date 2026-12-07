@@ -2,6 +2,7 @@ import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { getSession } from '@/lib/auth/session';
 import { authorize } from '@/lib/authz/can';
+import { getBasePath } from '@/lib/env';
 import { StatusBadge } from '@/components/ui/badge';
 import { PIPELINE_PAGE_SIZE, pipelineQuery } from './query';
 import { PipelineStatusSelect } from './pipeline-table';
@@ -65,12 +66,17 @@ export default async function PipelinePage({
             In-progress contracts, aging and outstanding signers
           </p>
         </div>
-        <Link
-          href={`/dashboard/pipeline/export${filterQuery(sp)}`}
+        {/* A plain download link, not <Link>: Next prefetches a <Link> and
+            fetches it once more on click before navigating, and each fetch of
+            this route starts an export, which holds one of the user's export
+            places (export-slots.ts) and counts against pipeline_export. */}
+        <a
+          href={`${getBasePath()}/dashboard/pipeline/export${filterQuery(sp)}`}
+          download
           className="inline-flex h-9 items-center gap-2 rounded-md bg-canvas px-3.5 text-[13px] font-medium text-white border border-canvas hover:bg-canvas-edge transition-colors"
         >
           <DownloadIcon /> Export CSV
-        </Link>
+        </a>
       </div>
 
       <div className="mt-6 rounded-lg border border-border bg-card overflow-hidden">
