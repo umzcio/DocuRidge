@@ -7,12 +7,21 @@ import { instantiateTemplate } from '@/lib/templates/service';
 import { sendEnvelope } from '@/lib/envelopes/lifecycle';
 import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { beginDocumentWork, DOCUMENT_WORK_BUSY_MESSAGE } from '@/lib/envelopes/document-work';
 
 export interface InstantiateState {
   ok: boolean;
   error?: string;
 }
 
+/**
+ * Before anything of the request is read: the user's and the organisation's
+ * rate (each call copies up to 2,000 field rows and the source's stamp
+ * images), then the user's one slot for document work (the send that
+ * follows runs the documents' seal checks), so a user's concurrent calls
+ * are refused rather than run side by side. The copy itself then waits for
+ * a place in the process-wide copy gate (copy-gate.ts).
+ */
 export async function instantiateTemplateAction(
   _prev: InstantiateState,
   formData: FormData,
@@ -22,14 +31,28 @@ export async function instantiateTemplateAction(
   if (!session) return { ok: false, error: 'Sign in required.' };
   const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
 
-  // The builder's Save/Send limit, in the same bucket: an envelope made from
-  // a template is a new envelope like any other. Counted before the request
-  // is parsed, so a refused one counts too.
-  const limit = await checkRateLimit(`create:${ctx.orgId}:${ctx.userId}`, 'envelope_create');
-  if (!limit.allowed) {
-    return { ok: false, error: 'Too many envelopes saved or sent in a short time. Wait a minute, then try again.' };
+  if (!(await checkRateLimit(`template:${ctx.orgId}:${ctx.userId}`, 'template_copy')).allowed
+    || !(await checkRateLimit(`org:${ctx.orgId}`, 'template_copy_org')).allowed) {
+    return { ok: false, error: 'Too many templates saved or used in the last minute. Try again in a moment.' };
   }
+  const endWork = beginDocumentWork(ctx.userId);
+  if (!endWork) return { ok: false, error: DOCUMENT_WORK_BUSY_MESSAGE };
+  let envelopeId: string;
+  try {
+    const made = await instantiateAndSend(ctx, formData, log);
+    if (!made.ok) return made;
+    envelopeId = made.envelopeId;
+  } finally {
+    endWork();
+  }
+  redirect(`/dashboard/envelopes/${envelopeId}`);
+}
 
+async function instantiateAndSend(
+  ctx: { userId: string; orgId: string; role: NonNullable<Awaited<ReturnType<typeof getSession>>>['role'] },
+  formData: FormData,
+  log: ReturnType<typeof childLogger>,
+): Promise<{ ok: true; envelopeId: string } | { ok: false; error: string }> {
   const RolesSchema = z.record(
     z.string().min(1),
     z.object({
@@ -54,19 +77,17 @@ export async function instantiateTemplateAction(
     return { ok: false, error: msg };
   }
 
-  let envelopeId: string;
   try {
     const result = await instantiateTemplate({
       ctx,
       templateId: parsed.templateId,
       roleMappings: parsed.roleMappings,
     });
-    envelopeId = result.envelopeId;
-    await sendEnvelope({ ctx, envelopeId });
+    await sendEnvelope({ ctx, envelopeId: result.envelopeId });
+    return { ok: true, envelopeId: result.envelopeId };
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to instantiate template';
     log.error({ err: message, templateId: parsed.templateId }, 'instantiate failed');
     return { ok: false, error: message };
   }
-  redirect(`/dashboard/envelopes/${envelopeId}`);
 }

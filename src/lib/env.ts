@@ -294,6 +294,18 @@ const Schema = z.object({
    * `src/lib/signing/signature-image.ts`.
    */
   SEAL_MAX_IMAGE_BYTES: z.coerce.number().int().positive().default(33554432),
+  /**
+   * Stored (base64) STAMP image bytes one organisation may write in all,
+   * every copy counted (builder Save, clone, save as template, template use
+   * from the dashboard, API, public form and bulk send). Default 1 GiB.
+   * Read by `src/lib/envelopes/stamp-budget.ts`.
+   */
+  ORG_STAMP_IMAGE_MAX_BYTES: z.coerce.number().int().positive().default(1073741824),
+  /**
+   * Templates one organisation may hold, deleted ones included (their rows
+   * are kept). Read by `src/lib/templates/service.ts`.
+   */
+  ORG_MAX_TEMPLATES: z.coerce.number().int().positive().default(500),
   ENVELOPE_MAX_FIELDS: z.coerce.number().int().positive().default(2000),
   /**
    * The seal ceiling on an envelope's audit chain, in events and in measured

@@ -1,12 +1,19 @@
 import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from 'vitest';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
+import tls from 'node:tls';
+import { execFileSync } from 'node:child_process';
+import { generateKeyPairSync } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   checkOutboundUrl,
   vetOutboundUrl,
   guardedFetch,
   pinnedLookup,
   OutboundRefusedError,
+  type GuardedFetchOptions,
   type Resolver,
 } from './outbound';
 
@@ -264,5 +271,144 @@ describe('guardedFetch — connects only to the vetted address', () => {
       guardedFetch(`http://evil.example.com:${port}/x`, {}, { resolve, discardResponseBody: true }),
     ).rejects.toMatchObject({ reason: 'loopback' });
     expect(hits).toHaveLength(0);
+  });
+});
+
+/**
+ * A receiver can answer with anything at all, including a protocol switch.
+ * Node's client destroys a socket answered `101` with upgrade headers when
+ * nothing listens for 'upgrade', and then emits only 'close': no
+ * 'response', no 'error', and aborting the request's signal does nothing
+ * any more. Was: the Promise never settled, so a webhook delivery held its
+ * process-wide slot for good.
+ */
+describe('guardedFetch — settles however the request ends', () => {
+  const SWITCH = 'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n';
+  const opened: net.Socket[] = [];
+  const closed: net.Socket[] = [];
+  const servers: net.Server[] = [];
+  let cert: string | null = null;
+  let certKey: string | null = null;
+  let defaultCas: string[] = [];
+
+  /** A raw peer: reads the request head, then does `answer` with the socket. */
+  async function peer(scheme: 'http' | 'https', answer: (socket: net.Socket) => void): Promise<string> {
+    const handler = (socket: net.Socket) => {
+      opened.push(socket);
+      socket.on('close', () => closed.push(socket));
+      socket.on('error', () => undefined);
+      let head = '';
+      socket.on('data', function onData(chunk: Buffer) {
+        head += chunk.toString('latin1');
+        if (!head.includes('\r\n\r\n')) return;
+        socket.off('data', onData);
+        answer(socket);
+      });
+    };
+    const server = scheme === 'https' ? tls.createServer({ key: certKey!, cert: cert! }, handler) : net.createServer(handler);
+    servers.push(server);
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    return `${scheme}://pinned.invalid:${(server.address() as AddressInfo).port}/hook`;
+  }
+
+  const opts = (extra: Partial<GuardedFetchOptions> = {}): GuardedFetchOptions => ({
+    resolve: resolverFor({ 'pinned.invalid': ['127.0.0.1'] }),
+    allowedInternalHosts: new Set(['pinned.invalid']),
+    timeoutMs: 10_000,
+    ...extra,
+  });
+
+  beforeAll(() => {
+    // A throwaway certificate for `pinned.invalid`, trusted by this file only.
+    // Without openssl on the machine the https cases are skipped, and say so.
+    const dir = mkdtempSync(join(tmpdir(), 'outbound-test-'));
+    try {
+      const key = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+        .privateKey.export({ type: 'pkcs8', format: 'pem' })
+        .toString();
+      writeFileSync(join(dir, 'key.pem'), key, { mode: 0o600 });
+      cert = execFileSync(
+        'openssl',
+        [
+          'req', '-x509', '-key', join(dir, 'key.pem'), '-days', '1',
+          '-subj', '/CN=pinned.invalid', '-addext', 'subjectAltName=DNS:pinned.invalid',
+        ],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+      );
+      certKey = key;
+      defaultCas = tls.getCACertificates('default');
+      tls.setDefaultCACertificates([...defaultCas, cert]);
+    } catch {
+      cert = null;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  afterAll(async () => {
+    if (cert) tls.setDefaultCACertificates(defaultCas);
+    for (const socket of opened) socket.destroy();
+    await Promise.all(servers.map((s) => new Promise<void>((r) => s.close(() => r()))));
+  });
+
+  afterEach(() => {
+    for (const socket of opened) socket.destroy();
+    opened.length = 0;
+    closed.length = 0;
+  });
+
+  /** Every socket the peer saw has been closed, without the peer closing it. */
+  const allClosed = () => vi.waitFor(() => expect(closed).toHaveLength(opened.length), { timeout: 2000 });
+
+  for (const scheme of ['http', 'https'] as const) {
+    for (const [name, discardResponseBody] of [['buffered', false], ['discardResponseBody', true]] as const) {
+      it(`${scheme}, ${name}: a 101 with upgrade headers is refused at once, and the socket is closed`, async (ctx) => {
+        if (scheme === 'https' && !cert) ctx.skip();
+        const url = await peer(scheme, (socket) => socket.write(SWITCH)); // and then holds the socket open
+        const started = Date.now();
+        await expect(guardedFetch(url, { method: 'POST', body: '{}' }, opts({ discardResponseBody }))).rejects.toThrow(
+          /101/,
+        );
+        expect(Date.now() - started).toBeLessThan(2000);
+        expect(opened).toHaveLength(1);
+        await allClosed();
+      });
+
+      it(`${scheme}, ${name}: a 101 without upgrade headers is refused too`, async (ctx) => {
+        if (scheme === 'https' && !cert) ctx.skip();
+        const url = await peer(scheme, (socket) => socket.write('HTTP/1.1 101 Switching Protocols\r\n\r\n'));
+        const started = Date.now();
+        await expect(guardedFetch(url, { method: 'POST', body: '{}' }, opts({ discardResponseBody }))).rejects.toThrow();
+        expect(Date.now() - started).toBeLessThan(2000);
+        await allClosed();
+      });
+
+      it(`${scheme}, ${name}: a peer that closes before answering is a rejection`, async (ctx) => {
+        if (scheme === 'https' && !cert) ctx.skip();
+        const url = await peer(scheme, (socket) => socket.end());
+        await expect(guardedFetch(url, { method: 'POST', body: '{}' }, opts({ discardResponseBody }))).rejects.toThrow();
+      });
+
+      it(`${scheme}, ${name}: a peer that never answers is rejected by the overall timeout`, async (ctx) => {
+        if (scheme === 'https' && !cert) ctx.skip();
+        const url = await peer(scheme, () => undefined);
+        const started = Date.now();
+        await expect(
+          guardedFetch(url, { method: 'POST', body: '{}' }, opts({ discardResponseBody, timeoutMs: 300 })),
+        ).rejects.toThrow();
+        expect(Date.now() - started).toBeLessThan(3000);
+        await allClosed();
+      });
+    }
+  }
+
+  it('the control: ordinary answers from the same kind of peer still come back, over http and https', async () => {
+    const plain = await peer('http', (socket) => socket.end('HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n'));
+    expect((await guardedFetch(plain, { method: 'POST', body: '{}' }, opts({ discardResponseBody: true }))).status).toBe(204);
+    const ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok';
+    expect(await (await guardedFetch(await peer('http', (socket) => socket.end(ok)), {}, opts())).text()).toBe('ok');
+    if (cert) {
+      expect(await (await guardedFetch(await peer('https', (socket) => socket.end(ok)), {}, opts())).text()).toBe('ok');
+    }
   });
 });

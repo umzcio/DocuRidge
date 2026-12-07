@@ -1,5 +1,6 @@
 import { prisma } from './prisma';
 import { getEnv } from './env';
+import { aiOrgPerHour, aiPerHour } from './ai/limits';
 
 /**
  * In-DB token bucket. Composite PK on (key, action, bucket) where bucket is
@@ -17,6 +18,10 @@ export type Action =
   | 'signing_token'
   | 'bulk_send_create'
   | 'ai_field_suggestions'
+  /** AI provider calls per org, all its users together: hourly (`DOCURIDGE_AI_ORG_PER_HOUR`). */
+  | 'ai_field_suggestions_org'
+  /** AI provider calls for the whole deployment, one key: hourly (`DOCURIDGE_AI_PER_HOUR`). */
+  | 'ai_field_suggestions_all'
   /** A sender's look at the canonical copy of a PDF before saving it (one worker job each), per user. */
   | 'document_preview'
   /**
@@ -49,6 +54,13 @@ export type Action =
   | 'default_signature'
   /** The same, per org: all its users together. */
   | 'default_signature_org'
+  /**
+   * Saving an envelope as a template, or making and sending an envelope from one, from the
+   * dashboard (a copy of up to 2,000 field rows each), per user.
+   */
+  | 'template_copy'
+  /** The same, per org: all its users together. */
+  | 'template_copy_org'
   /** A contract-pipeline CSV export (up to 5,000 rows read in batches), per user. */
   | 'pipeline_export'
   /** Creating a folder, per user (an org's live folders are also capped: FOLDER_MAX_PER_ORG). */
@@ -61,7 +73,13 @@ export type Action =
  * receives, which a requester who changes address (or a botnet) must not be
  * able to multiply. Their limit is per hour.
  */
-const HOURLY: ReadonlySet<Action> = new Set<Action>(['password_reset_mail', 'registration_mail']);
+const HOURLY: ReadonlySet<Action> = new Set<Action>([
+  'password_reset_mail',
+  'registration_mail',
+  // A resource billed to the operator: accounts are free, so the bound that matters is not per user.
+  'ai_field_suggestions_org',
+  'ai_field_suggestions_all',
+]);
 
 /** Requests allowed per minute (per hour for the HOURLY actions). */
 const LIMITS_PER_MIN: Record<Action, () => number> = {
@@ -74,6 +92,8 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   signing_token: () => getEnv().RL_SIGNING_TOKEN_PER_MIN,
   bulk_send_create: () => 5,
   ai_field_suggestions: () => 20,
+  ai_field_suggestions_org: aiOrgPerHour,
+  ai_field_suggestions_all: aiPerHour,
   // Above an envelope's document cap (PDF_MAX_ENVELOPE_ITEMS, 25 by default), so one full envelope fits in a minute.
   document_preview: () => 30,
   // Each request may prepare a full envelope (PDF_MAX_ENVELOPE_ITEMS documents), but a user runs one
@@ -95,6 +115,10 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   // A person saves a signature and initials, and perhaps corrects one: a few a minute at most.
   default_signature: () => 10,
   default_signature_org: () => 60,
+  // The builder's limit: a sender who sends several envelopes from templates in a row, or retries
+  // a refused one, fits; each also runs one at a time per user (document-work.ts).
+  template_copy: () => 20,
+  template_copy_org: () => 60,
   // Someone downloads the report, changes a filter and downloads it again: a few a minute.
   pipeline_export: () => 6,
   // Someone setting up a filing scheme names a folder every few seconds at most.

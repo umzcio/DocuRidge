@@ -543,7 +543,8 @@ What the button does:
 **Send reminder** is not a substitute for a whole envelope: it mails one
 recipient per click, the first whose email failed and otherwise the first who
 has not signed, so on an envelope sent to everyone at once it keeps choosing
-the same one.
+the same one. Like this button, it is offered only to the envelope's sender
+and its organisation's admins, and refused to anyone else.
 
 ### 6.5 Rolling back
 

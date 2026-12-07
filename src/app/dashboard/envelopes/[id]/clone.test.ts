@@ -31,12 +31,19 @@ vi.mock('@/lib/storage', async (importOriginal) => ({
 }));
 vi.mock('@/lib/envelopes/lifecycle', () => ({}));
 vi.mock('@/lib/audit/envelope', () => ({ commitWithEnvelopeEvents: vi.fn(), recordEnvelopeEvent: mocks.recordEnvelopeEvent }));
+// The organisation's stamp budget: what is charged, and a refusal (stamp-budget.ts).
+const budget = vi.hoisted(() => ({ charge: vi.fn() }));
+vi.mock('@/lib/envelopes/stamp-budget', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/envelopes/stamp-budget')>()),
+  chargeOrgStampBytes: budget.charge,
+}));
 vi.mock('@/lib/prisma', () => ({
   prisma: { envelope: { findFirst: mocks.findFirst }, field: { update: vi.fn() }, recipient: { update: vi.fn() } },
 }));
 
 import { cloneEnvelopeAction } from './actions';
 import { UploadValidationError } from '@/lib/storage';
+import { StampBudgetError } from '@/lib/envelopes/stamp-budget';
 
 const source = {
   id: 'env_1', orgId: 'org_1', title: 'Contract', message: null, meta: null,
@@ -174,5 +181,25 @@ describe('cloneEnvelopeAction', () => {
     mocks.addEnvelopeFile.mockRejectedValueOnce(new Error('Storage unavailable'));
     await expect(clone()).rejects.toThrow('Storage unavailable');
     await expect(clone()).rejects.toThrow('REDIRECT:/dashboard/envelopes/env_2');
+  });
+
+  it('charges the copy\'s stamp images to the organisation before anything is created, and is refused past its budget', async () => {
+    const stamped = {
+      ...source,
+      fields: [...source.fields, {
+        ...source.fields[0]!, id: 'f2', type: 'STAMP', meta: { stampImageBase64: 'QUJD'.repeat(10), stampMimeType: 'image/png' },
+      }],
+    };
+    mocks.findFirst.mockResolvedValue(stamped);
+    await expect(clone()).rejects.toThrow('REDIRECT:/dashboard/envelopes/env_2');
+    expect(budget.charge).toHaveBeenCalledWith('org_1', 40);
+    expect(budget.charge.mock.invocationCallOrder[0]!).toBeLessThan(mocks.createDraft.mock.invocationCallOrder[0]!);
+
+    vi.clearAllMocks();
+    mocks.findFirst.mockResolvedValue(stamped);
+    budget.charge.mockRejectedValueOnce(new StampBudgetError(1024 ** 3));
+    const result = await clone();
+    expect(result.error).toMatch(/^This envelope cannot be copied\. Your organisation has used its storage for stamp images/);
+    expect(mocks.createDraft).not.toHaveBeenCalled();
   });
 });

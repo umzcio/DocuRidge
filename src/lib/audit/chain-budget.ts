@@ -563,6 +563,12 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     undoes: (args) => args.data?.enabled === false,
     bound: `publishing, rotating or withdrawing a template's public form, recorded in the transaction that makes the change: ${PUBLIC_FORM_CHANGES_PER_DAY} in any 24 hours and ${PUBLIC_FORM_CHANGES_MAX} in all, counted under the chain lock, withdrawals of a live form past both (one per publication at most), and the append ceiling`,
   },
+  // Never refused: turning a leaked link off must not depend on the chain's
+  // room. Shares exist only on COMPLETED envelopes, whose signers are done.
+  'envelope.share_revoked': {
+    kind: 'always',
+    bound: `once per share link: written in the transaction that sets its revokedAt, only while it has none; ${FORWARDS_MAX} links per envelope at most (share/revoke.ts)`,
+  },
 
   // What a signer does to finish. Never refused, never thinned.
   'recipient.consent_given': { kind: 'always', reserve: true, bound: 'once per holder: written only while the row has no consent' },

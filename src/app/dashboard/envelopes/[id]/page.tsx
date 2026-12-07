@@ -27,6 +27,9 @@ import { FolderPicker } from './folder-picker';
 import { CommentsPanel } from './comments-panel';
 import { DocumentPreview } from './document-preview';
 import { LocalTime } from '@/components/ui/local-time';
+import { FORWARDS_MAX } from '@/lib/audit/chain-budget';
+import { mayRevokeShare } from '@/lib/share/revoke';
+import { RevokeShareButton } from './revoke-share-button';
 
 export const dynamic = 'force-dynamic';
 
@@ -153,6 +156,29 @@ export default async function EnvelopeDetailPage({
   const signersDue = env.routingMode === 'PARALLEL' ? signersPending : Math.min(signersPending, 1);
   // The same check the action makes, so the button is not offered to someone it would refuse.
   const mayResendLinks = can(ctx, 'envelope:resend_links', ownerScope);
+  // Likewise for a reminder, which replaces one signer's link: the creator or an ADMIN.
+  const mayRemind = can(ctx, 'envelope:remind', ownerScope);
+
+  // The envelope's share links (forwards of the sealed PDF), so that one sent
+  // to the wrong person can be turned off. Only a COMPLETED envelope is
+  // forwarded; FORWARDS_MAX bounds how many it has.
+  const shares = env.status === 'COMPLETED'
+    ? await prisma.envelopeShare.findMany({
+        where: { envelopeId: env.id },
+        orderBy: { createdAt: 'desc' },
+        take: FORWARDS_MAX,
+        select: {
+          id: true, recipientEmails: true, createdAt: true, expiresAt: true, revokedAt: true,
+          lastViewedAt: true, viewCount: true, createdById: true,
+          createdBy: { select: { name: true, email: true } },
+        },
+      })
+    : [];
+  const shareRows = shares.map((s) => ({
+    ...s,
+    state: s.revokedAt ? 'revoked' as const : s.expiresAt.getTime() <= Date.now() ? 'expired' as const : 'active' as const,
+    mayRevoke: mayRevokeShare(ctx, s, env),
+  }));
   // The outcome of the last "Resend signing links", from the audit trail: it
   // is here after a reload even when the request that ran it timed out.
   const resent = env.status === 'SENT' || env.status === 'IN_PROGRESS' ? await loadLastResend(env.id) : null;
@@ -201,7 +227,7 @@ export default async function EnvelopeDetailPage({
         </div>
         <div className="flex items-center gap-2">
           {canSignNow && <SignNowButton envelopeId={env.id} />}
-          {(env.status === 'SENT' || env.status === 'IN_PROGRESS') && (!canSignNow || failedDeliveries.length > 0) && (
+          {(env.status === 'SENT' || env.status === 'IN_PROGRESS') && mayRemind && (!canSignNow || failedDeliveries.length > 0) && (
             <SendReminderButton envelopeId={env.id} />
           )}
           {(env.status === 'SENT' || env.status === 'IN_PROGRESS') && signersDue > 0 && mayResendLinks && (
@@ -259,7 +285,12 @@ export default async function EnvelopeDetailPage({
         <Banner tone="error" role="alert" className="mt-3">
           <div>
             <p className="font-medium">Your document is saved, but an invitation email was not delivered.</p>
-            <p>{failedDeliveries.map((r) => r.name || r.email).join(', ')}: use Send reminder to retry delivery. If it fails again, contact your administrator.</p>
+            <p>
+              {failedDeliveries.map((r) => r.name || r.email).join(', ')}:{' '}
+              {mayRemind
+                ? 'use Send reminder to retry delivery. If it fails again, contact your administrator.'
+                : 'Ask the sender or an administrator to send a reminder.'}
+            </p>
           </div>
         </Banner>
       )}
@@ -421,6 +452,48 @@ export default async function EnvelopeDetailPage({
                 )}
                 {canVoid && <VoidEnvelopeButton envelopeId={env.id} />}
               </div>
+            </div>
+          )}
+
+          {/* Share links */}
+          {shareRows.length > 0 && (
+            <div className="rounded-lg border border-border bg-card">
+              <div className="px-4 py-3 border-b border-border flex items-center justify-between">
+                <h2 className="text-[12px] font-semibold uppercase tracking-[0.08em] text-faint">Share links</h2>
+                <span className="text-[11px] text-faint tabular-nums">
+                  {shareRows.filter((s) => s.state === 'active').length} active
+                </span>
+              </div>
+              <ul className="px-4 py-3 flex flex-col gap-3.5">
+                {shareRows.map((s) => (
+                  <li key={s.id} className="flex flex-col gap-1 text-[12px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-foreground font-medium truncate">
+                        Forwarded by {s.createdBy.name || s.createdBy.email}
+                      </p>
+                      <ShareStatePill state={s.state} />
+                    </div>
+                    <p className="text-faint break-all">To {s.recipientEmails}</p>
+                    <p className="text-faint">
+                      Sent {fmtDate(s.createdAt)}
+                      <span className="mx-1.5">·</span>
+                      {s.state === 'revoked' && s.revokedAt
+                        ? <>Revoked {fmtDate(s.revokedAt)}</>
+                        : <>{s.state === 'expired' ? 'Expired' : 'Expires'} {fmtDate(s.expiresAt)}</>}
+                    </p>
+                    <p className="text-faint">
+                      {s.lastViewedAt
+                        ? <>Last used {fmtDate(s.lastViewedAt)} · {s.viewCount} use{s.viewCount === 1 ? '' : 's'}</>
+                        : 'Not opened yet'}
+                    </p>
+                    {s.state === 'active' && s.mayRevoke && (
+                      <div className="mt-1">
+                        <RevokeShareButton envelopeId={env.id} shareId={s.id} />
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
 
@@ -740,6 +813,12 @@ function RecipientPill({
   return <Pill tone="muted"><ClockIcon /> Pending</Pill>;
 }
 
+function ShareStatePill({ state }: { state: 'active' | 'expired' | 'revoked' }) {
+  if (state === 'revoked') return <Pill tone="declined"><X /> Revoked</Pill>;
+  if (state === 'expired') return <Pill tone="muted"><ClockIcon /> Expired</Pill>;
+  return <Pill tone="completed"><Check /> Active</Pill>;
+}
+
 function Pill({ tone, children }: { tone: 'completed' | 'sent' | 'progress' | 'declined' | 'muted'; children: React.ReactNode }) {
   const klass = {
     completed: 'bg-success-bg text-success border-success-border',
@@ -862,6 +941,7 @@ function activityMeta(type: string): { verb: string; icon: React.ReactNode; tone
     case 'envelope.forwarded':         return { verb: 'forwarded the sealed PDF', icon: <SendIconSm />, tone: 'bg-status-sent-bg text-status-sent' };
     case 'envelope.share_viewed':      return { verb: 'opened the forwarded link', icon: <EyeIcon />, tone: 'bg-status-progress-bg text-status-progress' };
     case 'envelope.share_downloaded':  return { verb: 'downloaded the sealed PDF through the forwarded link', icon: <EyeIcon />, tone: 'bg-status-progress-bg text-status-progress' };
+    case 'envelope.share_revoked':     return { verb: 'revoked a forwarded link', icon: <X />, tone: 'bg-destructive-bg text-destructive' };
     case 'recipient.reassigned':       return { verb: 'reassigned to a new recipient', icon: <ArrowRightIcon />, tone: 'bg-status-sent-bg text-status-sent' };
     case 'envelope.completed':         return { verb: 'document completed', icon: <Check />, tone: 'bg-success-bg text-success' };
     case 'envelope.voided_by_sender':  return { verb: 'voided the document', icon: <X />, tone: 'bg-destructive-bg text-destructive' };
@@ -922,6 +1002,7 @@ function certEventLabel(type: string): string {
     case 'envelope.forwarded':      return 'FORWARDED';
     case 'envelope.share_viewed':   return 'SHARE OPENED';
     case 'envelope.share_downloaded': return 'SHARE DOWNLOADED';
+    case 'envelope.share_revoked':  return 'SHARE REVOKED';
     case 'recipient.reassigned':    return 'REASSIGNED';
     case 'recipient.skipped_by_condition': return 'SKIPPED';
     default:                        return type.replace(/[._]/g, ' ').toUpperCase();

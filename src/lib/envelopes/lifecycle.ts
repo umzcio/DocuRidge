@@ -352,9 +352,16 @@ export async function sendEnvelope(args: {
   return { warnings };
 }
 
+/** A recipient sent a reminder more recently than this is not sent another. */
+const REMINDER_THROTTLE_MS = 60_000;
+
 /**
- * Re-dispatch the signing email to whoever is up next. Throttled to once per
- * minute per envelope to prevent abuse.
+ * Re-dispatch the signing email to whoever is up next, with a new link that
+ * turns off the one they hold. Owner-scoped like resending every link
+ * (`envelope:remind`): the envelope's creator, or an ADMIN of its org.
+ * Throttled to once per minute per recipient, and the throttle is claimed
+ * with one conditional update before anything is minted or mailed, so
+ * requests at the same moment cannot each pass it.
  */
 export async function sendReminderToNextSigner(args: {
   ctx: AuthnContext;
@@ -368,7 +375,10 @@ export async function sendReminderToNextSigner(args: {
     },
   });
   if (!env) throw new Error('Envelope not found');
-  authorize(args.ctx, 'envelope:send', { orgId: env.orgId, createdById: env.createdById });
+  // Before anything is read further, written or mailed: a SENDER who did not
+  // create the envelope may not replace its signers' links, as for resend,
+  // void and correct.
+  authorize(args.ctx, 'envelope:remind', { orgId: env.orgId, createdById: env.createdById });
 
   if (env.status !== 'SENT' && env.status !== 'IN_PROGRESS') {
     throw new Error('Reminders are only available while the envelope is awaiting signature.');
@@ -401,11 +411,33 @@ export async function sendReminderToNextSigner(args: {
   // invite failed or whose link expired can still be sent a new link.
   await assertReinviteAllowed(env.id, nextSigner.id);
 
-  // 1-minute throttle.
-  const last = nextSigner.lastReminderSentAt;
-  if (last && Date.now() - last.getTime() < 60_000) {
-    throw new Error('A reminder was just sent. Try again in a minute.');
+  // The 1-minute throttle, claimed: one statement moves lastReminderSentAt
+  // only if it is older than the throttle, so of requests at the same moment
+  // exactly one goes on, and the rest are told a reminder was just sent.
+  const pendingRow = { id: nextSigner.id, envelopeId: env.id, signingStatus: 'NOT_SIGNED' } as const;
+  const claimedAt = new Date();
+  const claim = await prisma.recipient.updateMany({
+    where: {
+      ...pendingRow,
+      OR: [{ lastReminderSentAt: null }, { lastReminderSentAt: { lt: new Date(claimedAt.getTime() - REMINDER_THROTTLE_MS) } }],
+    },
+    data: { lastReminderSentAt: claimedAt },
+  });
+  if (claim.count === 0) {
+    if (await prisma.recipient.findFirst({ where: pendingRow, select: { id: true } })) {
+      throw new Error('A reminder was just sent. Try again in a minute.');
+    }
+    throw new RecipientChangedError(RECIPIENT_CHANGED_MESSAGE);
   }
+  // Who the row is addressed to and which link it holds as of the claim: the
+  // pin below is conditional on exactly these, so a replacement, a
+  // reassignment or a resend in between makes it fail instead of being
+  // overwritten. A row that changed hands since the claim is not found.
+  const holder = await prisma.recipient.findFirst({
+    where: { ...pendingRow, lastReminderSentAt: claimedAt },
+    select: { email: true, name: true, tokenJti: true },
+  });
+  if (!holder) throw new RecipientChangedError(RECIPIENT_CHANGED_MESSAGE);
 
   const sender = await prisma.user.findUnique({ where: { id: env.createdById } });
   const senderName = sender?.name ?? 'A DocuRidge sender';
@@ -420,16 +452,23 @@ export async function sendReminderToNextSigner(args: {
   const pinned = await pinSigningToken({
     envelopeId: env.id,
     recipientId: nextSigner.id,
-    expect: { email: nextSigner.email, tokenJti: nextSigner.tokenJti },
+    expect: { email: holder.email, tokenJti: holder.tokenJti },
     minted,
-    data: { lastReminderSentAt: new Date() },
   });
-  if (!pinned) throw new RecipientChangedError(RECIPIENT_CHANGED_MESSAGE);
+  if (!pinned) {
+    // Nothing was mailed: the throttle this claim took is put back, only on
+    // the row as the claim left it.
+    await prisma.recipient.updateMany({
+      where: { id: nextSigner.id, lastReminderSentAt: claimedAt, email: holder.email },
+      data: { lastReminderSentAt: nextSigner.lastReminderSentAt },
+    });
+    throw new RecipientChangedError(RECIPIENT_CHANGED_MESSAGE);
+  }
 
   const org = await prisma.organisation.findUnique({ where: { id: env.orgId } });
   const url = `${getEnv().PUBLIC_URL}/sign/${encodeURIComponent(minted.token)}`;
   const tmpl = envelopeReminderTemplate({
-    recipientName: nextSigner.name,
+    recipientName: holder.name,
     senderName,
     documentTitle: env.title,
     signingUrl: url,
@@ -440,7 +479,7 @@ export async function sendReminderToNextSigner(args: {
     brandColor: org?.brandColor ?? undefined,
   });
   const result = await sendMail({
-    to: nextSigner.email,
+    to: holder.email,
     subject: tmpl.subject,
     text: tmpl.text,
     html: tmpl.html,
@@ -461,7 +500,7 @@ export async function sendReminderToNextSigner(args: {
     type: result.delivered ? 'email.sent' : 'email.failed',
     actorUserId: args.ctx.userId,
     actorRecipientId: nextSigner.id,
-    actorEmail: nextSigner.email,
+    actorEmail: holder.email,
     data: { reminder: true, messageId: result.messageId },
   });
 
@@ -471,7 +510,7 @@ export async function sendReminderToNextSigner(args: {
       : 'The email was not delivered. Your document is saved; try Send reminder again in a minute.');
   }
 
-  return { recipientId: nextSigner.id, recipientName: nextSigner.name };
+  return { recipientId: nextSigner.id, recipientName: holder.name };
 }
 
 interface DispatchArgs {

@@ -18,6 +18,7 @@ import { assertFormulasReadable } from '../fields/rules';
 import { getEnvelopeSealLimits, type PdfSealCost } from '../pdf/seal-limits';
 import { EnvelopeNotSealableError, assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
 import { CURRENT_CANONICAL_VERSION } from '../pdf/canonical-source';
+import { DOCUMENT_TITLE_TOO_LONG_MESSAGE, documentTitleTooLong } from './document-title';
 
 const log = childLogger({ module: 'envelope-service' });
 
@@ -111,6 +112,11 @@ export async function addEnvelopeFile(args: {
    */
   prepared?: PreparedUpload;
 }) {
+  // The name every request for the envelope reads, held to a file name's
+  // length before anything is stored (the column's CHECK holds it too).
+  if (documentTitleTooLong(args.filename)) {
+    throw new UploadValidationError('title_too_long', DOCUMENT_TITLE_TOO_LONG_MESSAGE);
+  }
   const env = await loadEnvelopeForMutation(args.ctx, args.envelopeId);
 
   // Envelope-wide seal caps (seal-limits.ts): the number of documents, and

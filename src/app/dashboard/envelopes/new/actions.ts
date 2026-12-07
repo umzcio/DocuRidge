@@ -34,7 +34,26 @@ import { ACCESS_CODE_PATTERN } from '@/lib/access-code';
 import { hashAccessCode } from '@/lib/access-code-server';
 import { checkFieldPattern, slowPatternMessage } from '@/lib/fields/pattern';
 import { checkFieldPatternSpeeds } from '@/lib/fields/pattern-server';
-import { FieldCapError, assertFieldCaps, assertFieldCount, assertPatternFieldCap } from '@/lib/envelopes/field-caps';
+import {
+  FieldCapError,
+  assertFieldCaps,
+  assertFieldCount,
+  assertPatternFieldCap,
+  getFieldCaps,
+} from '@/lib/envelopes/field-caps';
+import {
+  BUILDER_MAX_RECIPIENTS,
+  BuilderSectionTooLargeError,
+  MAX_FIELD_OPTIONS,
+  TOO_MANY_BUILDER_RECIPIENTS_MESSAGE,
+  TOO_MANY_OPTIONS_MESSAGE,
+  documentsBudget,
+  fieldWithTooManyOptions,
+  fieldsBudget,
+  parseBoundedJson,
+  recipientsBudget,
+} from '@/lib/envelopes/builder-input';
+import { DOCUMENT_TITLE_TOO_LONG_MESSAGE, documentTitleTooLong } from '@/lib/envelopes/document-title';
 import { checkStampImages } from '@/lib/envelopes/stamp-images';
 import {
   DOCUMENT_WORK_BUSY_MESSAGE,
@@ -48,6 +67,7 @@ import { formulaRefs } from '@/lib/fields/visibility';
 import { MAX_TYPED_FORMULA_LENGTH, STORED_FIELD_ID_LENGTH, renameFormulaReferences } from '@/lib/formula/eval';
 import { EnvelopeNotSealableError, assertEnvelopeCostsSealable } from '@/lib/pdf/envelope-seal-check';
 import type { PdfSealCost } from '@/lib/pdf/seal-limits';
+import { StampBudgetError, chargeOrgStampBytes, stampImageBytes } from '@/lib/envelopes/stamp-budget';
 
 export interface CreateEnvelopeState {
   ok: boolean;
@@ -91,7 +111,8 @@ const FieldItemSchema = z.object({
   min:             z.coerce.number().optional(),
   max:             z.coerce.number().optional(),
   dataLabel:       z.string().max(120).optional(),
-  options:         z.array(z.string().min(1).max(120)).max(50).optional(),
+  // Its length is checked before this parse (fieldWithTooManyOptions).
+  options:         z.array(z.string().min(1).max(120)).max(MAX_FIELD_OPTIONS, TOO_MANY_OPTIONS_MESSAGE).optional(),
   // As typed; stored with its references rewritten, which can lengthen it (MAX_FORMULA_LENGTH).
   formula:         z.string().max(MAX_TYPED_FORMULA_LENGTH).optional(),
   noteText:        z.string().max(2000).optional(),
@@ -119,7 +140,9 @@ const DocumentsSchema = z
   .array(
     z.object({
       clientId: clientIdSchema,
-      filename: z.string().min(1),
+      // Stored as the document's name (EnvelopeItem.title), which every
+      // page of the envelope reads: held to a file name's length.
+      filename: z.string().min(1).refine((name) => !documentTitleTooLong(name), DOCUMENT_TITLE_TOO_LONG_MESSAGE),
       // The client's pageCount is ignored (dropped here): fields are checked
       // against the count of the stored canonical file, after upload.
       order: z.coerce.number().int().min(1).max(50),
@@ -145,8 +168,11 @@ const RecipientItemSchema = z.object({
     equals: z.string().max(2000),
   }).optional(),
 });
-const RecipientsSchemaSend = z.array(RecipientItemSchema).min(1, 'Add at least one recipient').max(50);
-const RecipientsSchemaSave = z.array(RecipientItemSchema).max(50);
+// The count is checked before this parse, by the array's length.
+const RecipientsSchemaSend = z.array(RecipientItemSchema)
+  .min(1, 'Add at least one recipient')
+  .max(BUILDER_MAX_RECIPIENTS, TOO_MANY_BUILDER_RECIPIENTS_MESSAGE);
+const RecipientsSchemaSave = z.array(RecipientItemSchema).max(BUILDER_MAX_RECIPIENTS, TOO_MANY_BUILDER_RECIPIENTS_MESSAGE);
 
 const Schema = z.object({
   title: z.string().trim().min(1, 'Title is required').max(200),
@@ -319,18 +345,42 @@ async function createAndSend(
 
   const intent = (formData.get('intent') ?? 'send') === 'save' ? 'save' : 'send';
 
+  // All three JSON sections are read, each held to what an envelope can
+  // carry (by its size, then by the length of every array the schemas cap),
+  // before zod looks at any element of one: a zod `.max()` still validates
+  // every element (builder-input.ts). And before the stamp check's job.
+  const section = (name: string) => String(formData.get(name) ?? '[]');
   let parsedDocs: z.infer<typeof DocumentsSchema>;
   let parsedFields: z.infer<typeof FieldsSchemaSend>;
   let parsedRecipients: z.infer<typeof RecipientsSchemaSend>;
   let validationSection = 'Documents';
   try {
-    parsedDocs = DocumentsSchema.parse(JSON.parse(String(formData.get('documents') ?? '[]')));
+    const rawDocs = parseBoundedJson('Documents', section('documents'), documentsBudget(files.length));
+    if (Array.isArray(rawDocs) && rawDocs.length !== files.length) {
+      return {
+        ok: false,
+        error: `Document mismatch: got ${files.length} files but ${rawDocs.length} document descriptors.`,
+      };
+    }
+    validationSection = 'Fields';
+    const fieldCaps = getFieldCaps();
+    const rawFields = parseBoundedJson('Fields', section('fields'), fieldsBudget(fieldCaps.perEnvelope));
+    if (Array.isArray(rawFields)) {
+      assertFieldCount(rawFields.length, fieldCaps);
+      const over = fieldWithTooManyOptions(rawFields);
+      if (over >= 0) return { ok: false, error: `Fields ${over + 1} · options: ${TOO_MANY_OPTIONS_MESSAGE}` };
+    }
+    validationSection = 'Recipients';
+    const rawRecipients = parseBoundedJson('Recipients', section('recipients'), recipientsBudget());
+    if (Array.isArray(rawRecipients) && rawRecipients.length > BUILDER_MAX_RECIPIENTS) {
+      return { ok: false, error: `Recipients: ${TOO_MANY_BUILDER_RECIPIENTS_MESSAGE}` };
+    }
+
+    validationSection = 'Documents';
+    parsedDocs = DocumentsSchema.parse(rawDocs);
     const fieldsSchema = intent === 'save' ? FieldsSchemaSave : FieldsSchemaSend;
     const recipientsSchema = intent === 'save' ? RecipientsSchemaSave : RecipientsSchemaSend;
     validationSection = 'Fields';
-    const rawFields: unknown = JSON.parse(String(formData.get('fields') ?? '[]'));
-    // The cap on the array as it arrived, before any element is parsed.
-    if (Array.isArray(rawFields)) assertFieldCount(rawFields.length);
     parsedFields = fieldsSchema.parse(rawFields);
     // Stamp images: bounded together (count, stored bytes, declared pixels),
     // then decoded in the worker, never here.
@@ -344,9 +394,9 @@ async function createAndSend(
     // strings as they arrived.
     parsedFields = parsedFields.map((f, i) => (stamps.stamps[i] ? { ...f, ...stamps.stamps[i] } : f));
     validationSection = 'Recipients';
-    parsedRecipients = recipientsSchema.parse(JSON.parse(String(formData.get('recipients') ?? '[]')));
+    parsedRecipients = recipientsSchema.parse(rawRecipients);
   } catch (err) {
-    if (err instanceof FieldCapError) return { ok: false, error: err.message };
+    if (err instanceof FieldCapError || err instanceof BuilderSectionTooLargeError) return { ok: false, error: err.message };
     if (err instanceof z.ZodError && err.issues[0]) {
       const issue = err.issues[0];
       const path = issue.path.map((part) => typeof part === 'number' ? part + 1 : part).join(' · ');
@@ -358,13 +408,6 @@ async function createAndSend(
       return { ok: false, error: `${validationSection}${path ? ` ${path}` : ''}: ${message}` };
     }
     return { ok: false, error: `${validationSection} could not be read. Review this section before trying again.` };
-  }
-
-  if (files.length !== parsedDocs.length) {
-    return {
-      ok: false,
-      error: `Document mismatch: got ${files.length} files but ${parsedDocs.length} document descriptors.`,
-    };
   }
 
   // Recipient emails must be unique within an envelope.
@@ -558,6 +601,16 @@ async function createAndSend(
   }
   // Nothing more will be prepared: only the copies still held count from here.
   holding.group.reserve(0);
+
+  // The stamps this envelope will store, counted against the organisation's
+  // budget before anything is written (stamp-budget.ts). Not given back if a
+  // later step fails: the draft keeps what it wrote.
+  try {
+    await chargeOrgStampBytes(ctx.orgId, stampImageBytes(parsedFields.map((f) => ({ meta: { stampImageBase64: f.stampImageBase64 } }))));
+  } catch (err) {
+    if (err instanceof StampBudgetError) return { ok: false, error: err.message };
+    throw err;
+  }
 
   let envelopeId: string | undefined;
   try {

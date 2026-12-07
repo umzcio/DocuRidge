@@ -27,6 +27,7 @@ vi.mock('@/lib/logger', () => ({ childLogger: () => ({ info: vi.fn(), warn: vi.f
 
 import { POST } from './route';
 import { EnvelopeNotSealableError } from '@/lib/pdf/envelope-seal-check';
+import { TemplateCopyBusyError, TEMPLATE_COPY_BUSY_MESSAGE } from '@/lib/templates/copy-gate';
 
 function create(): Promise<Response> {
   return POST(new NextRequest('https://docs.example.edu/api/v1/envelopes', {
@@ -71,6 +72,15 @@ describe('POST /api/v1/envelopes', () => {
   it('answers 503 when template use hits a busy PDF worker', async () => {
     mocks.instantiateTemplate.mockRejectedValue(new EnvelopeNotSealableError('busy', { retryable: true }));
     expect((await create()).status).toBe(503);
+  });
+
+  it('answers 503 with Retry-After when the organisation\'s template copies are all in use', async () => {
+    mocks.instantiateTemplate.mockRejectedValue(new TemplateCopyBusyError());
+    const res = await create();
+    expect(res.status).toBe(503);
+    expect(res.headers.get('Retry-After')).toBe('10');
+    expect(await res.json()).toEqual({ error: TEMPLATE_COPY_BUSY_MESSAGE });
+    expect(mocks.sendEnvelope).not.toHaveBeenCalled();
   });
 
   it('still answers 400 for a document that cannot be sealed', async () => {
