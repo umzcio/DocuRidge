@@ -131,7 +131,8 @@ async function twoDocuments(): Promise<number> {
 function reservationOf(sourceBytes: number): number {
   const items = (state.envelope.items as Array<{ documentFileId: string }>).map((it) => state.rows.get(it.documentFileId)!);
   const costs = items.map((row) => row.canonicalSealCost as { pages: number; objects: number; bytes: number });
-  return sourceBytes + sealOutputBound(costs, [SIGNATURE_PNG]);
+  const chainBytes = Buffer.byteLength(JSON.stringify(state.envelope.auditEvents));
+  return sourceBytes + sealOutputBound(costs, [SIGNATURE_PNG], chainBytes);
 }
 
 const sealJobs = () => vi.mocked(runPdfJob).mock.calls.filter(([kind]) => kind === 'seal');
@@ -249,8 +250,49 @@ describe('a seal build is admitted before it reads a document', () => {
 
   it('reserves for the sealed file by the envelope, not the most any envelope may have', async () => {
     const sourceBytes = await twoDocuments();
-    // Two small text documents and one small image: their copies, plus the
-    // 64 MiB of headroom every sealed file is given, and a little.
-    expect(reservationOf(sourceBytes)).toBeLessThan(sourceBytes + 65 * MiB);
+    // Two small text documents and one small image: their copies, and the
+    // least headroom (2 MiB) and a little.
+    expect(reservationOf(sourceBytes)).toBeLessThan(sourceBytes + 3 * MiB);
+  });
+
+  it('reserves a few MiB for a typical 1 MB envelope, and scales the headroom up to 64 MiB with it', () => {
+    const doc = (bytes: number) => ({ pages: 10, objects: 600, bytes });
+    const signature = [SIGNATURE_PNG];
+    // A 1 MB document: its copy (about 1 MB) plus the bound on the sealed file.
+    expect(1 * MiB + sealOutputBound([doc(1 * MiB)], signature)).toBeLessThan(5 * MiB);
+    // A long chain is carried twice (the manifest and the Events page).
+    expect(sealOutputBound([doc(1 * MiB)], signature, 4 * MiB) - sealOutputBound([doc(1 * MiB)], signature)).toBe(8 * MiB);
+    // The headroom stops at 64 MiB however large the envelope.
+    const big = sealOutputBound([doc(240 * MiB)], signature);
+    expect(big - 240 * MiB - 600 * 64).toBeLessThanOrEqual(64 * MiB + 1024 * 1024);
+  });
+
+  it('runs several small seals at once while uploads hold all the room outside the seals\' part', async () => {
+    const sourceBytes = await twoDocuments();
+    // The default budget: uploads hold five sixths of it.
+    const uploads = await reserveResidentBytes(Number.MAX_SAFE_INTEGER, 1000, { caller: 'org2' });
+    let running = 0;
+    let most = 0;
+    vi.mocked(runPdfJob).mockImplementation(async (kind, input, opts) => {
+      if (kind !== 'seal') return realRun(kind, input, opts);
+      running++;
+      most = Math.max(most, running);
+      try {
+        await new Promise((r) => setTimeout(r, 30));
+        return await realRun(kind, input, opts);
+      } finally {
+        running--;
+      }
+    });
+    try {
+      expect(reservationOf(sourceBytes)).toBeLessThan(3 * MiB);
+      const builds = await Promise.all(
+        Array.from({ length: 8 }, () => buildSealedEnvelope({ envelopeId: 'env1', worker: { queueMs: 100 } })),
+      );
+      for (const build of builds) build.release!();
+      expect(most).toBeGreaterThanOrEqual(8);
+    } finally {
+      uploads.release();
+    }
   });
 });

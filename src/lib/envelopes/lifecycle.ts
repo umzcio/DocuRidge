@@ -73,6 +73,7 @@ import {
   sealImageSet,
 } from '../signing/signature-image';
 import { PdfWorkerError, pdfSealJobTimeoutMs, pdfWorkerQueueMs } from '../pdf-worker/runner';
+import { isBusySealFailure, scheduleBusySealRetry } from './seal-retry';
 import { EnvelopeNotSealableError, assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
 import { StorageFullError, admitEnvelopeSend } from '../storage-quota';
 import {
@@ -2236,6 +2237,9 @@ async function completeEnvelope(
       } catch (err) {
         await liftFence();
         await recordSealFailure(envelopeId, 'build', err, events, ownFence);
+        // No room or worker within the wait: tried again by itself, later
+        // (seal-retry.ts), not left for the sender's "Retry sealing".
+        if (isBusySealFailure(err)) scheduleBusySealRetry(envelopeId, () => retryBusyCompletion(envelopeId));
         return { result: { envelopeStatus: 'IN_PROGRESS', sealFailed: true }, error: err };
       }
       let claim: Awaited<ReturnType<typeof claimCompletion>>;
@@ -2267,6 +2271,20 @@ async function completeEnvelope(
   } finally {
     await publishEnvelopeEvents(events);
   }
+}
+
+/**
+ * The later try of a completion whose build was busy (seal-retry.ts): the
+ * completion itself, if the envelope still waits for it (every routing
+ * recipient done, not declined, voided or expired meanwhile). Recorded as
+ * the system's, with no person as its actor.
+ */
+async function retryBusyCompletion(envelopeId: string): Promise<void> {
+  const env = await prisma.envelope.findUnique({ where: { id: envelopeId }, include: { recipients: true } });
+  if (!env || env.deletedAt || !AWAITING_SIGNATURE.includes(env.status)) return;
+  const routing = env.recipients.filter((r) => (ACTIONABLE_ROLES as readonly string[]).includes(r.recipientRole));
+  if (!routing.every((r) => isSatisfied(r.signingStatus))) return;
+  await completeEnvelope(env.id, { actorUserId: null });
 }
 
 /** Store a build; on success, send the completion emails it links to. */

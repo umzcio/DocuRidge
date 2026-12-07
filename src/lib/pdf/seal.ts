@@ -225,7 +225,7 @@ export async function buildSealedEnvelope(args: {
   // for a worker share the one wait the build is given.
   const queueMs = args.worker?.queueMs ?? pdfWorkerQueueMs();
   const waitUntil = Date.now() + queueMs;
-  const held = await admitSealBuild(env.orgId, sources, sealImageSet(env.recipients, env.fields), queueMs);
+  const held = await admitSealBuild(env.orgId, sources, sealImageSet(env.recipients, env.fields), auditChainBytes(auditEvents), queueMs);
   let built: SealedBuild;
   try {
     const input = await sealRenderInput(sealedEnv, sources);
@@ -434,6 +434,11 @@ interface SealSourceCopy {
   sizeBytes: number;
 }
 
+/** About what the seal's manifest and Events page carry of the audit chain: its events as JSON. */
+function auditChainBytes(events: readonly unknown[]): number {
+  return Buffer.byteLength(JSON.stringify(events));
+}
+
 /** The room a seal build holds in the process-wide budget on PDF bytes in memory. */
 interface SealBuildHolding {
   /** Bytes of the source copies, as counted at admission. */
@@ -458,10 +463,11 @@ async function admitSealBuild(
   orgId: string,
   sources: readonly SealSourceCopy[],
   images: Iterable<string>,
+  chainBytes: number,
   queueMs: number,
 ): Promise<SealBuildHolding> {
   const sourceBytes = sources.reduce((sum, source) => sum + source.sizeBytes, 0);
-  const outputBytes = sealOutputBound(sources.map((source) => source.document.sealCost), images);
+  const outputBytes = sealOutputBound(sources.map((source) => source.document.sealCost), images, chainBytes);
   let lease: ResidentBytesLease;
   try {
     lease = await reserveResidentBytes(sourceBytes + outputBytes, queueMs, { caller: orgId, forSeal: true });
@@ -802,22 +808,36 @@ export function maxSealOutputBytes(): number {
   );
 }
 
+/** The least headroom a seal build reserves for what the sealed file adds: fonts, the audit page, xref. */
+const SEAL_BUILD_BASE_HEADROOM_BYTES = 2 * 1024 * 1024;
+
 /**
  * The largest sealed file a build of these documents and images may get
  * back, by the terms of `maxSealOutputBytes` taken from this envelope rather
  * than from the limits: its documents' recorded stream bytes, the pixels its
  * distinct images declare at 4 bytes a pixel, 64 bytes for each object its
- * documents copy, and the same headroom. Never more than
- * `maxSealOutputBytes()`, the most the parent accepts. What a seal build
- * reserves for the file it gets back (`admitSealBuild`).
+ * documents copy, and headroom for what the seal adds, scaled with the
+ * envelope: 2 MiB, a quarter of its stream bytes, and twice its audit chain
+ * (`chainBytes`, which the manifest and the Events page carry), never more
+ * than the 64 MiB `maxSealOutputBytes` allows (a sealed file adds 5 to 30
+ * KiB to small documents, measured). Never more than `maxSealOutputBytes()`,
+ * the most the parent accepts. What a seal build reserves for the file it
+ * gets back (`admitSealBuild`); a file larger than this is still counted
+ * when it arrives (the lease grows), it only delays later reservations.
  */
-export function sealOutputBound(costs: readonly PdfSealCost[], images: Iterable<string>): number {
+export function sealOutputBound(costs: readonly PdfSealCost[], images: Iterable<string>, chainBytes = 0): number {
   const most = maxSealOutputBytes();
   const pixels = sealImageDeclaredPixels(images, most / SEALED_FILE_BYTES_PER_PIXEL);
+  const streamBytes = costs.reduce((sum, cost) => sum + cost.bytes, 0);
+  const headroom = Math.min(
+    SEALED_FILE_HEADROOM_BYTES,
+    SEAL_BUILD_BASE_HEADROOM_BYTES + Math.ceil(streamBytes / 4) + 2 * chainBytes,
+  );
   const bound =
-    costs.reduce((sum, cost) => sum + cost.bytes + cost.objects * SEALED_FILE_BYTES_PER_OBJECT, 0) +
+    streamBytes +
+    costs.reduce((sum, cost) => sum + cost.objects * SEALED_FILE_BYTES_PER_OBJECT, 0) +
     pixels * SEALED_FILE_BYTES_PER_PIXEL +
-    SEALED_FILE_HEADROOM_BYTES;
+    headroom;
   return Math.min(bound, most);
 }
 
