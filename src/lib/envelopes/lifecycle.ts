@@ -2959,14 +2959,28 @@ export async function voidEnvelope(args: {
   });
 }
 
-/** What a signing page, its document route and its actions use: the envelope with `recipientId`'s own fields only. */
+/**
+ * What a signing page, its document route and its actions use: the envelope with `recipientId`'s own fields only.
+ *
+ * Without the fields' `meta`: a field's stamp image is stored there (megabytes
+ * a field, and a sender sets how many), and every request a link makes loads
+ * this, HEAD and refused ones included. What needs a field's meta reads it
+ * afterwards, without the stamp's bytes (signing/field-meta.ts).
+ */
 async function loadSigningEnvelope(envelopeId: string, recipientId: string) {
   return prisma.envelope.findUnique({
     where: { id: envelopeId },
     include: {
       recipients: { orderBy: { signingOrder: 'asc' } },
       items: { include: { documentFile: true }, orderBy: { order: 'asc' } },
-      fields: { where: { recipientId }, include: { attachment: true } },
+      fields: {
+        where: { recipientId },
+        select: {
+          id: true, envelopeId: true, envelopeItemId: true, recipientId: true, type: true, page: true,
+          x: true, y: true, w: true, h: true, required: true, defaultValue: true, value: true,
+          filledAt: true, order: true, attachment: true,
+        },
+      },
       meta: true,
     },
   });

@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   completeRecipientSigning: vi.fn(),
   attachRecipientFile: vi.fn(),
   stageRecipientAttachment: vi.fn(),
+  loadOneSigningFieldMeta: vi.fn(),
   loadSigningSession: vi.fn(),
   RecipientChangedError: class RecipientChangedError extends Error {},
   ensureCanonicalDocument: vi.fn(),
@@ -35,6 +36,7 @@ vi.mock('@/lib/auth/session', () => ({
 }));
 vi.mock('@/lib/ratelimit', () => ({ checkRateLimit: async () => ({ allowed: true, count: 1 }) }));
 vi.mock('@/lib/prisma', () => ({ prisma: {} }));
+vi.mock('@/lib/signing/field-meta', () => ({ loadOneSigningFieldMeta: mocks.loadOneSigningFieldMeta }));
 vi.mock('@/lib/storage', () => ({
   stageRecipientAttachment: mocks.stageRecipientAttachment,
   AttachmentValidationError: mocks.AttachmentValidationError,
@@ -210,6 +212,20 @@ describe('uploadAttachmentAction records only for a link that is still current',
     expect(res.ok).toBe(false);
     expect(res.error).toMatch(/no longer valid/i);
     expect(file.discard).toHaveBeenCalled();
+  });
+
+  it("holds the upload to the field's own MIME and size rules, read for that field alone", async () => {
+    const file = staged();
+    mocks.stageRecipientAttachment.mockResolvedValue(file);
+    mocks.attachRecipientFile.mockResolvedValue(true);
+    mocks.loadOneSigningFieldMeta.mockResolvedValue({ allowedMimes: ['application/pdf'], maxAttachmentBytes: 1024 });
+
+    await upload();
+
+    expect(mocks.loadOneSigningFieldMeta).toHaveBeenCalledWith('env1', 'r1', 'fa');
+    expect(mocks.stageRecipientAttachment).toHaveBeenCalledWith(
+      expect.objectContaining({ allowedMimes: ['application/pdf'], maxBytes: 1024 }),
+    );
   });
 
   it('reports the attachment when it was recorded', async () => {

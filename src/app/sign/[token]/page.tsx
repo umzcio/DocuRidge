@@ -1,4 +1,3 @@
-import { imageDataUrl } from '@/lib/signing/stored-image';
 import Link from 'next/link';
 import { headers } from 'next/headers';
 import { recordRecipientOpened } from '@/lib/envelopes/lifecycle';
@@ -9,6 +8,7 @@ import { prisma } from '@/lib/prisma';
 import { accountDefaultsForRecipient } from '@/lib/signing/account-defaults';
 import { loadOutsideSources } from '@/lib/envelopes/field-sources';
 import { checkRateLimit } from '@/lib/ratelimit';
+import { FieldReadBusyError, loadSigningFieldMetaForPage, type SigningFieldMeta } from '@/lib/signing/field-meta';
 import { SigningCeremony } from './ceremony';
 import { AccessCodeGate } from './access-code-gate';
 
@@ -38,6 +38,23 @@ export default async function SignPage({
   const rl = await checkRateLimit(`sign:${session.recipient.id}`, 'signing_page');
   if (!rl.allowed) return <ErrorState reason="rate_limited" />;
 
+  // The fields' meta, which the session does not load: without their stamp
+  // images, which the page shows by URL (./stamp), one per distinct image.
+  // Postgres still reads each stored meta whole, so when they are large
+  // (stamps) this holds a slot of the limit on reads in flight, shared out
+  // per organisation (field-meta.ts).
+  let fieldMeta: Map<string, SigningFieldMeta>;
+  try {
+    fieldMeta = await loadSigningFieldMetaForPage(
+      { key: `sign:${session.recipient.id}`, org: session.envelope.orgId },
+      session.envelope.id,
+      session.recipient.id,
+    );
+  } catch (err) {
+    if (err instanceof FieldReadBusyError) return <ErrorState reason="busy" />;
+    throw err;
+  }
+
   // Mark opened. Refused when the link was superseded (reassigned, replaced,
   // re-sent) after loadSigningSession checked it: treat it as used.
   const opened = await recordRecipientOpened({
@@ -62,9 +79,20 @@ export default async function SignPage({
   // PHONE / ADDRESS / COMPANY and their saved marks. The recipient can still
   // edit any of these before signing.
   const accountDefaults = accountDefaultsForRecipient(dashSession, session.recipient.email);
-  const recipientFields = session.envelope.fields.filter(
-    (f) => f.recipientId === session.recipient.id,
-  );
+  const recipientFields = session.envelope.fields
+    .filter((f) => f.recipientId === session.recipient.id)
+    .map((f) => ({ ...f, meta: fieldMeta.get(f.id)?.meta ?? null }));
+  // One URL per distinct stamp image (the first field that shows it), so the
+  // browser fetches each once however many fields show it.
+  const stampUrlByDigest = new Map<string, string>();
+  for (const f of recipientFields) {
+    const digest = fieldMeta.get(f.id)?.stampDigest;
+    if (!digest || stampUrlByDigest.has(digest)) continue;
+    stampUrlByDigest.set(
+      digest,
+      `/DocuRidge/sign/${encodeURIComponent(token)}/stamp?field=${encodeURIComponent(f.id)}&v=${digest}`,
+    );
+  }
   // Conditions and formulas naming other recipients' fields: worked out here,
   // as the submission works them out (field-sources.ts). The page is handed
   // whether each such condition is met and the values its formulas read.
@@ -83,6 +111,11 @@ export default async function SignPage({
     session.recipient.id,
     recipientFields.flatMap((f) => (f.attachment ? [{ fieldId: f.id, sha256: f.attachment.sha256 }] : [])),
   );
+
+  const stampUrlFor = (fieldId: string): string | undefined => {
+    const digest = fieldMeta.get(fieldId)?.stampDigest;
+    return digest ? stampUrlByDigest.get(digest) : undefined;
+  };
 
   return (
     <div className="min-h-screen bg-background">
@@ -112,7 +145,6 @@ export default async function SignPage({
             options?: string[];
             formula?: string;
             noteText?: string;
-            stampImageBase64?: string; stampMimeType?: string;
             condition?: { whenFieldId: string; equals: string };
           };
           return {
@@ -136,8 +168,9 @@ export default async function SignPage({
             formula: m.formula,
             noteText: m.noteText,
             // What the signer is shown is the stored value read by the one
-            // reader of image values, the bytes the seal will draw.
-            stampSrc: imageDataUrl(m.stampImageBase64) ?? undefined,
+            // reader of image values, the bytes the seal will draw: served
+            // by ./stamp, by URL, never inline.
+            stampSrc: stampUrlFor(f.id),
             condition: m.condition,
             attachment: f.attachment && !inherited.has(f.id)
               ? { filename: f.attachment.filename, sizeBytes: f.attachment.sizeBytes, sha256: f.attachment.sha256 }
@@ -169,6 +202,7 @@ async function ErrorState({ reason }: { reason: string }) {
     recipient_done: 'You have already signed or declined this document.',
     wrong_turn: 'It is not yet your turn to sign. You will be notified when the prior signers complete.',
     rate_limited: 'This signing link has been opened too many times in a short period. Try again in a minute.',
+    busy: 'DocuRidge is busy right now. Try again in a minute.',
   };
   const message = messages[reason] ?? 'This signing link cannot be used.';
   // If the visitor is signed into the dashboard, give them a way back to

@@ -33,6 +33,7 @@ import { documentsUnavailableMessage } from '@/lib/documents/serve';
 import { CANONICAL_BUSY_MESSAGE, CANONICAL_UNAVAILABLE_MESSAGE } from '@/lib/documents/messages';
 import { FOREIGN_FIELD_VALUES_MESSAGE } from '@/lib/envelopes/field-caps';
 import { chainRefusalMessage } from '@/lib/audit/chain-budget';
+import { loadOneSigningFieldMeta } from '@/lib/signing/field-meta';
 import {
   SIGNING_TOKEN_MAX_LENGTH,
   boundedFormTexts,
@@ -459,8 +460,11 @@ export async function uploadAttachmentAction(
     return { ok: false, error: 'Field does not accept uploads.' };
   }
 
-  // Per-field MIME / size override (sender-configured in the builder).
-  const meta = (field.meta && typeof field.meta === 'object' ? field.meta : {}) as {
+  // Per-field MIME / size override (sender-configured in the builder). The
+  // session holds no field's meta (it can hold stamp images): read here for
+  // this one field, without them.
+  const fieldMeta = await loadOneSigningFieldMeta(session.envelope.id, session.recipient.id, field.id);
+  const meta = (fieldMeta && typeof fieldMeta === 'object' ? fieldMeta : {}) as {
     allowedMimes?: string[];
     maxAttachmentBytes?: number;
   };
