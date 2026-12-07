@@ -1162,3 +1162,105 @@ What this does not do: count an organisation's database rows (bounded per
 organisation by the caps on envelopes, fields and audit events), or tell many
 organisations made by one person apart. The reserve keeps those from filling
 the volume, and `usage` shows who holds what.
+
+## 13. Release notes (2026-12-06)
+
+What users and operators will notice when an instance moves to this release
+from the one of 2026-12-02 (§10). Every new setting is optional and has a
+default. Two database migrations are applied by the entrypoint as usual:
+`20261206000000_envelope_item_title_length` cuts any document name longer
+than 255 characters and adds a CHECK for it, and
+`20261206000000_org_stamp_image_bytes` adds the `org_stamp_usage` table and
+fills it from the stamps already stored. Neither rewrites an existing table.
+
+**Before you start the new release**
+
+- [ ] **Database password.** The app refuses to start when `DATABASE_URL`
+  carries a password an env template once shipped, and the postgres service
+  refuses one when it is next created (§11). Check first:
+  `node boot-secrets.cjs --check-env-file - < .env` in the new image. A weak
+  but unshipped password only logs a warning.
+- [ ] **Postgres host port.** `docker-compose.yml` no longer publishes the
+  database port. A deploy that recreates only the app (`up -d --no-deps app`)
+  leaves the running database and its port as they are; the next time the
+  postgres service is recreated, the port goes away unless you opt in with
+  `docker-compose.db-port.yml` (§11).
+
+**Sign-in**
+
+- [ ] Wrong passwords lock out only the client that sent them (its address
+  block, or a browser the account has signed in from before), after
+  `LOCKOUT_MAX_ATTEMPTS` checks in two consecutive windows. Every unknown
+  client together has an account-wide limit: 10 checks in 15 minutes, then a
+  30-minute lock. A stranger with many addresses can still hold that lock
+  for browsers the owner has never used; a password reset gets the owner in.
+- [ ] A new httpOnly cookie, `docuridge_trusted_browser` (90 days), marks a
+  browser that signed in, verified an email or completed a reset. It is tied
+  to the account's current password.
+
+**Limits users may meet** (each refused with a message saying what to do)
+
+- [ ] A document name is at most 255 characters; an envelope at most 50
+  recipients; a field at most 50 options. A signer's or public-form email at
+  most 320 characters.
+- [ ] Saving or using templates: 20 a minute per user and 60 per
+  organisation, one at a time per user, at most 3 copies at once in the
+  process and 1 per organisation (an API call may get 503 with
+  `Retry-After`). An organisation keeps at most `ORG_MAX_TEMPLATES` (500)
+  templates and `ORG_STAMP_IMAGE_MAX_BYTES` (1 GiB) of stamp images.
+- [ ] Folders: at most `FOLDER_MAX_PER_ORG` (500) per organisation, 20 new a
+  minute per user. Past 50, the sidebar links to a new Folders page and the
+  folder picker searches.
+- [ ] Pipeline CSV export: 6 a minute per user, one running per user and
+  two per organisation (429 past that). The CSV is unchanged.
+- [ ] The envelope Activity tab shows 50 events a page.
+- [ ] Public-form changes on a template: 20 a day and 500 in all.
+- [ ] AI field suggestions: one call at a time per user,
+  `DOCURIDGE_AI_ORG_PER_HOUR` (300) an hour per organisation and
+  `DOCURIDGE_AI_PER_HOUR` (1500) for the deployment;
+  `DOCURIDGE_AI_CONCURRENCY` (2) calls at once.
+- [ ] **Storage.** Each organisation may hold `STORAGE_ORG_QUOTA_BYTES`
+  (20 GiB; per organisation with `STORAGE_ORG_QUOTAS`), counting what is
+  stored plus what each sent envelope will add when sealed, and every upload,
+  attachment and send must leave `STORAGE_FREE_RESERVE_BYTES` (2 GiB) free on
+  the volume. A send over the quota is refused (400), one on a nearly full
+  volume answered 503; a bulk send is checked whole before its first row.
+  Seals are never refused for storage. Deleting a draft or template now
+  removes its files. `storage-admin.cjs` reports usage, sweeps unreferenced
+  files and recounts stamp usage (§12).
+
+**Signing and the sealed file**
+
+- [ ] Field defaults and read-only are allowed only on TEXT, NUMBER,
+  JOB_TITLE, PHONE, COMPANY, ADDRESS, DROPDOWN, RADIO and DATE (a DATE
+  default must be `YYYY-MM-DD`); anything else is refused at save, send,
+  clone and template use. DATE fields show as `YYYY-MM-DD` on the signing
+  page.
+- [ ] A NOTE is shown on the signing page in the lines the seal will draw,
+  and listed in full; the seal shrinks a long note to fit instead of cutting
+  it.
+- [ ] The seal draws nothing from a recipient who did not sign (CC, viewer,
+  skipped), and a signer's sender-placed NOTE, STAMP, LINE or read-only text
+  only where every other signer's page showed it; signers now see other
+  signers' sender content, read-only. On an envelope where someone signed
+  before this release, other signers' sender content is not drawn. A re-seal
+  of a completed envelope follows the new rule; files already sealed are
+  unchanged.
+- [ ] A few signings made before 2026-12-02 whose conditions rest on a
+  formula the 2026-12-02 limits read differently now refuse the seal
+  (`binding`), with a message to void and send a copy.
+- [ ] Stamp images on the signing page load as separate image requests
+  (counted against `document_read`). A seal that cannot get memory at once is
+  retried automatically for about 16 minutes before it needs "Retry sealing".
+
+**Sharing**
+
+- [ ] Share links to sealed documents are listed on the envelope page for
+  those who may revoke them (an admin, the envelope's sender, the member who
+  forwarded the link) and can be revoked (`envelope.share_revoked`).
+- [ ] "Send reminder" is owner-scoped like "Resend signing links": a SENDER
+  may remind only on envelopes they sent.
+- [ ] The forward email names the member who forwarded it (or "A DocuRidge
+  user"), not the envelope's creator.
+- [ ] A webhook receiver that answers `101 Switching Protocols` now fails
+  the delivery (and counts toward suspension).
