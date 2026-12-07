@@ -4,7 +4,8 @@ const mocks = vi.hoisted(() => ({
   recipientUpdate: vi.fn(), recipientUpdateMany: vi.fn(), envelopeFind: vi.fn(), sendMail: vi.fn(), event: vi.fn(),
 }));
 vi.mock('../prisma', () => ({ prisma: {
-  recipient: { update: mocks.recipientUpdate, updateMany: mocks.recipientUpdateMany },
+  // A reminder claims its throttle (updateMany), then reads the row it claimed.
+  recipient: { update: mocks.recipientUpdate, updateMany: mocks.recipientUpdateMany, findFirst: async ({ where }: { where: { id: string } }) => ({ id: where.id, email: where.id === 'failed' ? 'failed@example.com' : 'signer@example.com', name: 'Signer', tokenJti: null }) },
   envelope: { findFirst: mocks.envelopeFind },
   user: { findUnique: async () => ({ name: 'Sender' }) },
   organisation: { findUnique: async () => null },

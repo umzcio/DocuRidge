@@ -26,7 +26,10 @@ function brandPalette(brand?: string | null) {
 
 export interface ForwardArgs {
   recipientEmail: string;
+  /** The member who forwarded it: named as the sharer and as the note's author. */
   forwarderName: string;
+  /** The envelope's creator, when that is someone else: named only as the original sender. */
+  originalSenderName?: string;
   documentTitle: string;
   viewUrl: string;
   note?: string;
@@ -44,7 +47,7 @@ export function envelopeForwardTemplate(args: ForwardArgs) {
 ${args.forwarderName} has shared a signed and sealed document with you:
 
   ${args.documentTitle}
-
+${args.originalSenderName ? `\nOriginally sent by ${args.originalSenderName}.\n` : ''}
 Open the link below to view and download the sealed PDF:
 ${args.viewUrl}
 
@@ -57,6 +60,7 @@ If you weren't expecting this, you can safely ignore the email.`;
 <h1 style="font-size:18px;margin:0 0 8px;">A signed document was shared with you</h1>
 <p style="margin:0 0 12px;color:#374151;"><strong>${escapeHtml(args.forwarderName)}</strong> shared a sealed document:</p>
 <p style="font-weight:600;margin:0 0 16px;">${escapeHtml(args.documentTitle)}</p>
+${args.originalSenderName ? `<p style="margin:0 0 16px;color:#6b7280;font-size:13px;">Originally sent by ${escapeHtml(args.originalSenderName)}.</p>` : ''}
 <p style="margin:0 0 24px;"><a href="${escapeAttr(args.viewUrl)}" style="display:inline-block;background:${palette.brand};color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none;font-weight:500;border:1px solid ${palette.deep};">View signed PDF →</a></p>
 ${args.note ? `<p style="margin:0 0 16px;"><em>Note from ${escapeHtml(args.forwarderName)}:</em><br/>${escapeHtml(args.note)}</p>` : ''}
 <p style="margin:0 0 8px;color:#6b7280;font-size:13px;">This link expires ${escapeHtml(args.expiresAt.toUTCString())}.</p>
