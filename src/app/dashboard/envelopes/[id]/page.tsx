@@ -3,6 +3,7 @@ import { notFound, redirect } from 'next/navigation';
 import { getSession } from '@/lib/auth/session';
 import { can } from '@/lib/authz/can';
 import { prisma } from '@/lib/prisma';
+import { pickerFolders } from '@/lib/folders/service';
 import { getOrgKeyOnVolume } from '@/lib/crypto/org-key';
 import { getEnvelopeForOwner } from '@/lib/envelopes/service';
 import { expireEnvelope } from '@/lib/envelopes/lifecycle';
@@ -60,7 +61,7 @@ export default async function EnvelopeDetailPage({
       ? await storedPatternWarnings({ envelopeId: env.id, orgId: env.orgId, context: env.status === 'DRAFT' ? 'draft' : 'sent' })
       : [];
 
-  const [auditEvents, sealed, createdBy, allFolders, comments] = await Promise.all([
+  const [auditEvents, sealed, createdBy, pickable, comments] = await Promise.all([
     prisma.auditEvent.findMany({
       where: { envelopeId: env.id },
       orderBy: { seq: 'asc' },
@@ -73,11 +74,8 @@ export default async function EnvelopeDetailPage({
       where: { id: env.createdById },
       select: { name: true, email: true },
     }),
-    prisma.folder.findMany({
-      where: { orgId: session.orgId, deletedAt: null, type: 'DOCUMENT' },
-      orderBy: { name: 'asc' },
-      select: { id: true, name: true },
-    }),
+    // A fixed number of folders, with the envelope's own, whatever the org holds; the picker searches for the rest.
+    pickerFolders(session.orgId, { currentFolderId: env.folderId }),
     prisma.envelopeComment.findMany({
       where: { envelopeId: env.id },
       orderBy: { createdAt: 'asc' },
@@ -211,7 +209,8 @@ export default async function EnvelopeDetailPage({
           <FolderPicker
             envelopeId={env.id}
             currentFolderId={env.folderId}
-            folders={allFolders}
+            folders={pickable.folders}
+            moreFolders={pickable.more}
           />
           <CloneButton envelopeId={env.id} />
           {sealed ? (

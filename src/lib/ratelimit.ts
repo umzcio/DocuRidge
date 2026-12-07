@@ -50,7 +50,9 @@ export type Action =
   /** The same, per org: all its users together. */
   | 'default_signature_org'
   /** A contract-pipeline CSV export (up to 5,000 rows read in batches), per user. */
-  | 'pipeline_export';
+  | 'pipeline_export'
+  /** Creating a folder, per user (an org's live folders are also capped: FOLDER_MAX_PER_ORG). */
+  | 'folder_create';
 
 /**
  * Actions counted per clock hour rather than per minute: the mail one address
@@ -93,6 +95,8 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   default_signature_org: () => 60,
   // Someone downloads the report, changes a filter and downloads it again: a few a minute.
   pipeline_export: () => 6,
+  // Someone setting up a filing scheme names a folder every few seconds at most.
+  folder_create: () => 20,
 };
 
 export interface RateLimitResult {

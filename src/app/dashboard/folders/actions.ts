@@ -7,6 +7,9 @@ import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { childLogger } from '@/lib/logger';
 import { can } from '@/lib/authz/can';
+import { checkRateLimit } from '@/lib/ratelimit';
+import { folderMaxPerOrg } from '@/lib/folders/limits';
+import { createFolderWithinLimit, pickerFolders } from '@/lib/folders/service';
 
 export interface FolderActionState {
   ok: boolean;
@@ -21,6 +24,10 @@ const NameSchema = z.string().trim().min(1, 'Folder name is required').max(80);
  * Create a folder scoped to the caller's org. Returns the new folder id so
  * the UI can redirect into it. Folders have a `type` (DOCUMENT vs TEMPLATE)
  * so the same name can coexist across both spaces; v1 only uses DOCUMENT.
+ *
+ * Limited per user (`folder_create`) and per org (`FOLDER_MAX_PER_ORG` live
+ * folders, counted under a per-org lock with the insert): every dashboard
+ * page lists folders, so their number is held where they are made.
  */
 export async function createFolderAction(
   _prev: FolderActionState,
@@ -31,6 +38,12 @@ export async function createFolderAction(
   if (!session) return { ok: false, error: 'Sign in required.' };
   if (!can({ userId: session.user.id, orgId: session.orgId, role: session.role }, 'folder:create', { orgId: session.orgId })) {
     return { ok: false, error: 'You do not have permission to manage folders.' };
+  }
+
+  // Counted before anything is read or written, so a refused request counts too.
+  const limit = await checkRateLimit(`folder:${session.orgId}:${session.user.id}`, 'folder_create');
+  if (!limit.allowed) {
+    return { ok: false, error: 'Too many folders created in a short time. Wait a minute, then try again.' };
   }
 
   const parsed = NameSchema.safeParse(formData.get('name'));
@@ -49,15 +62,18 @@ export async function createFolderAction(
     if (!parent) return { ok: false, error: 'Parent folder not found.' };
   }
 
-  const folder = await prisma.folder.create({
-    data: {
-      orgId: session.orgId,
-      parentId,
-      name: parsed.data,
-      type: 'DOCUMENT',
-      createdById: session.user.id,
-    },
+  const folder = await createFolderWithinLimit({
+    orgId: session.orgId,
+    parentId,
+    name: parsed.data,
+    createdById: session.user.id,
   });
+  if (!folder) {
+    return {
+      ok: false,
+      error: `Your organisation has ${folderMaxPerOrg()} folders, as many as it can have. Delete one you no longer use, then try again.`,
+    };
+  }
   log.info({ folderId: folder.id }, 'folder created');
   revalidatePath('/dashboard');
   return { ok: true, folderId: folder.id, success: `"${folder.name}" created.` };
@@ -171,4 +187,18 @@ export async function moveEnvelopeToFolderAction(
   revalidatePath(`/dashboard/envelopes/${parsed.data.envelopeId}`);
   revalidatePath('/dashboard');
   return { ok: true, success: parsed.data.folderId ? 'Moved to folder.' : 'Removed from folder.' };
+}
+
+/**
+ * The folder picker's search, for an org with more folders than the picker
+ * lists: up to FOLDER_LIST_MAX folders whose names contain `search`. A read
+ * of a fixed number of rows, open to whoever may move envelopes.
+ */
+export async function searchFoldersAction(search: string): Promise<{ folders: Array<{ id: string; name: string }>; more: boolean }> {
+  const session = await getSession();
+  if (!session) return { folders: [], more: false };
+  if (!can({ userId: session.user.id, orgId: session.orgId, role: session.role }, 'folder:assign_envelope', { orgId: session.orgId })) {
+    return { folders: [], more: false };
+  }
+  return pickerFolders(session.orgId, { search: typeof search === 'string' ? search : '' });
 }

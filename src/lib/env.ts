@@ -64,6 +64,12 @@ const Schema = z.object({
    * keep receiving events. Read by `src/lib/webhooks/limits.ts`.
    */
   WEBHOOK_MAX_SUBSCRIPTIONS_PER_ORG: z.coerce.number().int().positive().default(10),
+  /**
+   * Live folders one org may hold. Lowering it deletes nothing: an org
+   * holding more keeps them and cannot create another until it is under the
+   * limit. Read by `src/lib/folders/limits.ts`.
+   */
+  FOLDER_MAX_PER_ORG: z.coerce.number().int().positive().default(500),
 
   /**
    * Operator-set SSO bindings: comma-separated `<org-slug>=<issuer-url>`

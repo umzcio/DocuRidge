@@ -27,10 +27,14 @@ type Counts = {
 export function Sidebar({
   counts,
   folders,
+  moreFolders = false,
   user,
 }: {
   counts: Counts;
+  /** At most FOLDER_LIST_MAX (src/lib/folders/limits.ts): the layout reads no more. */
   folders: Array<{ id: string; name: string; count: number }>;
+  /** The org has folders the list leaves out: link to the folders page, which searches and pages them. */
+  moreFolders?: boolean;
   user: { name: string; email: string; role: string; avatarSrc?: string | null };
 }) {
   const pathname = usePathname() ?? '/dashboard';
@@ -191,7 +195,7 @@ export function Sidebar({
               </Link>
             );
           })}
-          <div className="mt-3 mb-1 px-2.5 flex items-center justify-between text-[10px] font-mono uppercase tracking-[0.08em] text-white/40">
+          <div className="mt-3 mb-1 px-2.5 flex flex-wrap items-center justify-between text-[10px] font-mono uppercase tracking-[0.08em] text-white/40">
             <span>Folders</span>
             <NewFolderInline />
           </div>
@@ -231,6 +235,16 @@ export function Sidebar({
                 );
               })}
             </>
+          )}
+          {moreFolders && (
+            <Link
+              href="/dashboard/folders"
+              onClick={() => setMobileOpen(false)}
+              aria-current={pathname === '/dashboard/folders' ? 'page' : undefined}
+              className="flex items-center gap-2.5 px-2.5 h-8 rounded-md text-[12.5px] font-medium text-white/55 hover:bg-white/5 hover:text-white transition-colors"
+            >
+              All folders…
+            </Link>
           )}
         </nav>
 
@@ -472,16 +486,23 @@ function NewFolderInline() {
     );
   }
   return (
-    <form action={action} className="contents">
-      <input
-        autoFocus
-        type="text"
-        name="name"
-        placeholder="Folder name"
-        maxLength={80}
-        onBlur={(e) => { if (!e.currentTarget.value) setOpen(false); }}
-        className="h-6 w-32 px-1.5 rounded bg-white/10 border border-white/15 text-white text-[11px] placeholder:text-white/40 outline-none focus:border-white/40"
-      />
-    </form>
+    <>
+      <form action={action} className="contents">
+        <input
+          autoFocus
+          type="text"
+          name="name"
+          placeholder="Folder name"
+          maxLength={80}
+          onBlur={(e) => { if (!e.currentTarget.value) setOpen(false); }}
+          className="h-6 w-32 px-1.5 rounded bg-white/10 border border-white/15 text-white text-[11px] placeholder:text-white/40 outline-none focus:border-white/40"
+        />
+      </form>
+      {state.error && (
+        <p role="alert" className="basis-full mt-1 font-sans normal-case tracking-normal text-[11px] leading-snug text-red-300">
+          {state.error}
+        </p>
+      )}
+    </>
   );
 }
