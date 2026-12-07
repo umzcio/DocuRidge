@@ -7,6 +7,15 @@ import { childLogger } from '../logger';
 import { assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
 import { assertFieldCaps, assertPatternFieldCap, fieldMetaPattern } from '../envelopes/field-caps';
 import { assertFormulasReadable } from '../fields/rules';
+import { EMAIL_ADDRESS_MAX } from '../email-address';
+import { isSingleLineText } from '../storable-text';
+
+/** The longest recipient name a template's role takes: what the builder, the public form, bulk send and the API accept. */
+const RECIPIENT_NAME_MAX = 120;
+
+/** Refused, with nothing read or written, when a role's name or address is over its length or not one line. */
+export const RECIPIENT_DETAILS_INVALID_MESSAGE =
+  `A recipient's name can be at most ${RECIPIENT_NAME_MAX} characters and an email address at most ${EMAIL_ADDRESS_MAX}, each on one line.`;
 
 const log = childLogger({ module: 'templates' });
 
@@ -147,6 +156,21 @@ export async function instantiateTemplate(args: {
   anonymous?: boolean;
 }): Promise<{ envelopeId: string }> {
   authorize(args.ctx, 'template:instantiate', { orgId: args.ctx.orgId });
+
+  // Where the names and addresses are stored, so held here whoever the
+  // caller is (each bounds them too), before anything is read: by length
+  // first, so a value of any size costs nothing, then to one line. The
+  // error does not repeat the value.
+  for (const m of Object.values(args.roleMappings)) {
+    if (!m) continue;
+    const { name, email } = m;
+    if (typeof name === 'string' && (name.length > RECIPIENT_NAME_MAX || !isSingleLineText(name))) {
+      throw new Error(RECIPIENT_DETAILS_INVALID_MESSAGE);
+    }
+    if (typeof email === 'string' && (email.length > EMAIL_ADDRESS_MAX || !isSingleLineText(email))) {
+      throw new Error(RECIPIENT_DETAILS_INVALID_MESSAGE);
+    }
+  }
 
   const tpl = await prisma.envelope.findFirst({
     where: { id: args.templateId, orgId: args.ctx.orgId, deletedAt: null, type: 'TEMPLATE' },

@@ -10,11 +10,12 @@ const mocks = vi.hoisted(() => ({
   template: null as unknown as Record<string, unknown>,
   rows: new Map<string, Record<string, unknown>>(),
   transaction: vi.fn(),
+  findTemplate: vi.fn(),
 }));
 
 vi.mock('../prisma', () => ({
   prisma: {
-    envelope: { findFirst: async () => mocks.template },
+    envelope: { findFirst: async () => { mocks.findTemplate(); return mocks.template; } },
     documentFile: {
       findUnique: async ({ where }: { where: { id: string } }) => structuredClone(mocks.rows.get(where.id) ?? null),
       updateMany: async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
@@ -69,5 +70,36 @@ describe('instantiateTemplate', () => {
     expect((err as Error).message).toMatch(/^"Contract\.pdf" can't be sent: This PDF uses a font it does not include/);
     expect(mocks.rows.get('df1')!.canonicalRefusal).toBe('unembedded_font');
     expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+});
+
+describe('instantiateTemplate holds the names and addresses it stores, whoever calls it', () => {
+  const role = (name: string, email: string) => ({ ctx, templateId: 'tpl1', roleMappings: { r1: { name, email } } });
+
+  it('refuses an over-long or multi-line name or address before reading the template', async () => {
+    mocks.template = { id: 'tpl1', orgId: 'org1', type: 'TEMPLATE', title: 'T', items: [], recipients: [], fields: [] };
+    const cases = [
+      role('Bob', `${'b'.repeat(309)}@example.com`),
+      role('Bob', `${'b'.repeat(4 * 1024 * 1024)}@example.com`),
+      role('B'.repeat(121), 'bob@example.com'),
+      role('Bob\nSmith', 'bob@example.com'),
+      role('Bob', 'bob@example.com\nbcc@example.com'),
+    ];
+    for (const args of cases) {
+      const err = await instantiateTemplate(args).catch((e: unknown) => e);
+      expect((err as Error).message).toMatch(/at most 120 characters and an email address at most 320/);
+      expect((err as Error).message).not.toContain('example.com');
+    }
+    expect(mocks.findTemplate).not.toHaveBeenCalled();
+    expect(mocks.transaction).not.toHaveBeenCalled();
+  });
+
+  it('takes the longest name and address allowed', async () => {
+    mocks.template = { id: 'tpl1', orgId: 'org1', type: 'TEMPLATE', title: 'T', items: [], recipients: [], fields: [] };
+    mocks.transaction.mockResolvedValue({ id: 'env1' });
+    const email = `${'b'.repeat(308)}@example.com`;
+    expect(email).toHaveLength(320);
+    await expect(instantiateTemplate(role('B'.repeat(120), email))).resolves.toEqual({ envelopeId: 'env1' });
+    expect(mocks.findTemplate).toHaveBeenCalledOnce();
   });
 });
