@@ -25,6 +25,7 @@ import { makeTestKey, solidPng, type TestKey } from '../verify/__fixtures__/seal
 import { UNEMBEDDABLE_VARIANTS, pageTreeVariantPdf } from './__fixtures__/page-tree-variants-pdf';
 import { canonicalizeUploadedPdf } from './canonicalize';
 import { rasterPage } from './__fixtures__/raster';
+import { noteLinesAsSealed } from '../signing/note-lines';
 
 const MiB = 1024 * 1024;
 let key: TestKey;
@@ -455,7 +456,7 @@ describe('renderSealedEnvelope', () => {
     expect(outside.slice(0, 5)).toEqual([]);
 
     // What is drawn: whitespace runs collapsed (as the signing page shows a
-    // value), a value too wide for its box cut with "...", and a value that
+    // value), a value too wide for its box cut with "..." (but a NOTE), and a value that
     // fits drawn whole.
     const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise;
     const drawn = await pdf.getPage(1).then((page) => page.getTextContent())
@@ -463,7 +464,9 @@ describe('renderSealedEnvelope', () => {
     await pdf.destroy();
     expect(drawn.slice(0, 4)).toEqual(['X AND ALL RIGHTS', 'X AND ALL RIGHTS', expect.stringMatching(/^W+\.\.\.$/), expect.stringMatching(/^A+\.\.\.$/)]);
     expect(drawn).toEqual(expect.arrayContaining(['Jane Doe', '1 Main St', 'Springfield', 'ok']));
-    expect(drawn.filter((text) => text.endsWith('...'))).toHaveLength(4);
+    // A NOTE is drawn whole, every line (its signing page shows it in full), however small.
+    expect(drawn).toEqual(expect.arrayContaining(['see clause '.repeat(80).trim(), 'ok']));
+    expect(drawn.filter((text) => text.endsWith('...'))).toHaveLength(3);
   });
 
   it('draws no date for an empty DATE unless it is required and shown whatever the other values', async () => {
@@ -521,6 +524,31 @@ describe('SECURITY: the seal draws text only where the signing page showed the v
       .then((content) => content.items.map((item) => ('str' in item ? item.str : '')).filter(Boolean));
     await pdf.destroy();
     expect(drawn).toEqual(['2026-12-06', 'Net 30']);
+  });
+});
+
+describe('SECURITY: a NOTE is sealed as exactly the text its signing page shows', () => {
+  const MULTI = 'Buyer pays all fees.\nSeller keeps the deposit.\n\n  Clause 5 is void.  \r\nNo refunds.';
+  const LONG = `${'The buyer also owes USD 9,000,000 under schedule B. '.repeat(12)}\nSigned in full knowledge.`;
+
+  it.each([
+    ['a multi-line note', MULTI, 0.12],
+    ['a note far longer than its box', LONG, 0.03],
+  ])('%s: the lines pdf.js reads from the sealed field are the lines the page lists', async (_what, noteText, h) => {
+    const blank = await PDFDocument.create();
+    blank.addPage([612, 792]);
+    const note = { type: 'NOTE', page: 1, x: 0.1, y: 0.2, w: 0.25, h, value: null, recipientId: 'r1', meta: { noteText } };
+    const bytes = await renderSealedEnvelope(input([{ bytes: await canonical(await blank.save()), fields: [note] }]), signer());
+    const pdf = await getDocument({ data: new Uint8Array(bytes), verbosity: 0 }).promise;
+    const drawn = await pdf.getPage(1).then((page) => page.getTextContent())
+      .then((content) => content.items.map((item) => ('str' in item ? item.str : '')).filter(Boolean));
+    expect(await pdfJsView(bytes)).not.toContain(null);
+    await pdf.destroy();
+    const shown = await noteLinesAsSealed(noteText);
+    expect(drawn).toEqual(shown);
+    // Every line, every character the sender wrote, nothing cut.
+    expect(shown.join('\n')).toBe(noteText.split(/\r\n|\r|\n/).map((l) => l.trim()).filter(Boolean).join('\n'));
+    expect(drawn.some((text) => text.endsWith('...'))).toBe(false);
   });
 });
 

@@ -116,3 +116,16 @@ export function fitText(text: string, width: number, font: PDFFont, size: number
 export function splitLines(text: string): string[] {
   return text.split(/\r\n|\r|\n/);
 }
+
+/**
+ * The lines the seal draws for multi-line `text` in `font`: each line made
+ * WinAnsi-safe (`winAnsiSafe`) and trimmed, blank ones left out. A NOTE is
+ * drawn as exactly these lines, every one whole (seal-render.ts), and its
+ * signing page shows the same lines, worked out by this same function
+ * (app/sign/[token]/page.tsx), so what the signer reads is what is sealed.
+ * Helvetica, Times and Courier encode the same characters, so any of them
+ * gives the same lines.
+ */
+export function drawnLines(text: string, font: PDFFont): string[] {
+  return splitLines(text).map((line) => winAnsiSafe(line, font).trim()).filter(Boolean);
+}

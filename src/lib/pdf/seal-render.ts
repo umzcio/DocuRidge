@@ -44,7 +44,7 @@ import {
   type PdfSealCost,
 } from './seal-limits';
 import { readFlattenedCopy } from '../flatten/writer';
-import { drawnWidth, fitText, splitLines, winAnsiSafe } from './winansi';
+import { drawnLines, drawnWidth, fitText, winAnsiSafe } from './winansi';
 import { resolveEnvelopeFieldStates } from '../fields/visibility';
 import { isStoredDate } from '../fields/defaults';
 
@@ -732,10 +732,11 @@ async function stampField(args: {
       drawCenteredText(page, field.value ?? '', box, font);
       return;
     case 'NOTE': {
-      // Sender-authored static annotation; pull text from meta.
-      const meta = field.meta as { noteText?: string } | null | undefined;
-      const note = meta?.noteText ?? '';
-      drawWrappedLines(page, note, box, font);
+      // Sender-authored static annotation; pull text from meta. Drawn as the
+      // signing page shows it: every line, whole (`drawWholeLines`).
+      const meta = field.meta as { noteText?: unknown } | null | undefined;
+      const note = typeof meta?.noteText === 'string' ? meta.noteText : '';
+      drawWholeLines(page, drawnLines(note, font), box, font);
       return;
     }
     case 'DECLINE':
@@ -869,7 +870,7 @@ function drawWrappedLines(
   font: PDFFont,
 ) {
   if (!text) return;
-  const rawLines = splitLines(text).map((l) => winAnsiSafe(l, font).trim()).filter(Boolean);
+  const rawLines = drawnLines(text, font);
   if (rawLines.length === 0) return;
   const lineHeightFactor = 1.25;
   let size = Math.min(box.height / (rawLines.length * lineHeightFactor), 12);
@@ -892,6 +893,34 @@ function drawWrappedLines(
       font,
       color: rgb(0, 0, 0),
     });
+  }
+}
+
+/**
+ * `lines` top-down inside the box, each one whole: the type is made as
+ * small as it takes for the widest line to fit the box's width and every
+ * line its height, never cut. For a NOTE, whose signing page shows every
+ * line of it in full (app/sign/[token]/ceremony.tsx): the sealed file holds
+ * exactly that text, however small a long note in a small box comes out.
+ */
+function drawWholeLines(
+  page: PDFPage,
+  lines: readonly string[],
+  box: { x: number; y: number; width: number; height: number },
+  font: PDFFont,
+) {
+  if (lines.length === 0) return;
+  const lineHeightFactor = 1.25;
+  const inset = Math.min(4, box.width / 4);
+  const room = box.width - 2 * inset;
+  let widest = 0;
+  for (const line of lines) widest = Math.max(widest, drawnWidth(line, font, 1));
+  const size = Math.min(12, box.height / (lines.length * lineHeightFactor), widest > 0 ? room / widest : 12);
+  if (!(size > 0)) return;
+  const lineH = size * lineHeightFactor;
+  const startY = box.y + (box.height + lines.length * lineH) / 2 - size;
+  for (let i = 0; i < lines.length; i++) {
+    page.drawText(lines[i]!, { x: box.x + inset, y: startY - i * lineH, size, font, color: rgb(0, 0, 0) });
   }
 }
 

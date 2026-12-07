@@ -10,6 +10,7 @@ import { accountDefaultsForRecipient } from '@/lib/signing/account-defaults';
 import { loadOutsideSources } from '@/lib/envelopes/field-sources';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { fieldDefault, fieldReadOnly } from '@/lib/fields/defaults';
+import { noteLinesAsSealed } from '@/lib/signing/note-lines';
 import { SigningCeremony } from './ceremony';
 import { AccessCodeGate } from './access-code-gate';
 
@@ -85,6 +86,15 @@ export default async function SignPage({
     recipientFields.flatMap((f) => (f.attachment ? [{ fieldId: f.id, sha256: f.attachment.sha256 }] : [])),
   );
 
+  // Each NOTE as the seal will draw it, line for line (signing/note-lines.ts):
+  // the page shows the signer exactly the text that is sealed.
+  const noteLines = new Map<string, string[]>();
+  for (const f of recipientFields) {
+    if (f.type !== 'NOTE') continue;
+    const meta = f.meta && typeof f.meta === 'object' ? (f.meta as { noteText?: unknown }) : {};
+    noteLines.set(f.id, await noteLinesAsSealed(meta.noteText));
+  }
+
   return (
     <div className="min-h-screen bg-background">
       <SigningCeremony
@@ -112,7 +122,6 @@ export default async function SignPage({
             patternMessage?: string; min?: number; max?: number;
             options?: string[];
             formula?: string;
-            noteText?: string;
             stampImageBase64?: string; stampMimeType?: string;
             condition?: { whenFieldId: string; equals: string };
           };
@@ -138,7 +147,7 @@ export default async function SignPage({
             max: m.max,
             options: Array.isArray(m.options) ? m.options : undefined,
             formula: m.formula,
-            noteText: m.noteText,
+            noteLines: noteLines.get(f.id),
             // What the signer is shown is the stored value read by the one
             // reader of image values, the bytes the seal will draw.
             stampSrc: imageDataUrl(m.stampImageBase64) ?? undefined,
