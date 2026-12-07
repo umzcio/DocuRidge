@@ -8,11 +8,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 const mocks = vi.hoisted(() => ({
   envelope: null as unknown as Record<string, unknown>,
   findFields: vi.fn(),
+  session: { user: { id: 'u1', email: 'sender@example.com' }, orgId: 'org1', role: 'ADMIN' as 'ADMIN' | 'SENDER' | 'VIEWER' },
 }));
 
 vi.mock('next/navigation', () => ({ notFound: vi.fn(), redirect: vi.fn() }));
 vi.mock('next/link', () => ({ default: ({ children }: { children: React.ReactNode }) => <a>{children}</a> }));
-vi.mock('@/lib/auth/session', () => ({ getSession: async () => ({ user: { id: 'u1', email: 'sender@example.com' }, orgId: 'org1', role: 'ADMIN' }) }));
+vi.mock('@/lib/auth/session', () => ({ getSession: async () => mocks.session }));
 vi.mock('@/lib/envelopes/service', () => ({ getEnvelopeForOwner: async () => mocks.envelope }));
 vi.mock('@/lib/envelopes/lifecycle', () => ({ expireEnvelope: vi.fn() }));
 vi.mock('@/lib/envelopes/resend-links', () => ({ lastResend: () => null }));
@@ -36,7 +37,7 @@ vi.mock('./certificate-button', () => ({ CertificateButton: () => null }));
 vi.mock('./correction', () => ({ canCorrectEnvelope: () => false, needsSealRetry: () => false, sealRecovery: () => null }));
 vi.mock('./retry-seal-button', () => ({ RetrySealButton: () => null }));
 vi.mock('./save-template-button', () => ({ SaveAsTemplateButton: () => null }));
-vi.mock('./send-reminder-button', () => ({ SendReminderButton: () => null }));
+vi.mock('./send-reminder-button', () => ({ SendReminderButton: () => <i>[send reminder]</i> }));
 vi.mock('./resend-links-button', () => ({ ResendLinksButton: () => null }));
 vi.mock('../sign-now-button', () => ({ SignNowButton: () => null }));
 vi.mock('./clone-button', () => ({ CloneButton: () => null }));
@@ -51,7 +52,7 @@ import EnvelopeDetailPage from './page';
 const P = String.raw;
 const SLOW_PHONE = P`^\d+[ -]?\d+[ -]?\d+[ -]?\d+$`;
 
-async function render(status: string): Promise<string> {
+async function render(status: string, overrides: Record<string, unknown> = {}): Promise<string> {
   mocks.envelope = {
     id: 'env1', orgId: 'org1', createdById: 'u1', title: 'Lease', status, type: 'DOCUMENT',
     routingMode: 'PARALLEL', expiresAt: null, voidReason: null, folderId: null, message: null,
@@ -59,6 +60,7 @@ async function render(status: string): Promise<string> {
     items: [{ id: 'item1', title: 'Lease', pageCount: 3, documentFile: { canonicalRefusal: null } }],
     recipients: [],
     meta: null,
+    ...overrides,
   };
   return renderToStaticMarkup(
     await EnvelopeDetailPage({ params: Promise.resolve({ id: 'env1' }), searchParams: Promise.resolve({}) }),
@@ -68,6 +70,8 @@ async function render(status: string): Promise<string> {
 beforeEach(() => {
   vi.clearAllMocks();
   _resetFieldPatternLimits();
+  mocks.session = { user: { id: 'u1', email: 'sender@example.com' }, orgId: 'org1', role: 'ADMIN' };
+  mocks.findFields.mockResolvedValue([]);
 });
 
 // Where the builder's Save/Send, a clone and template use all bring the
@@ -100,5 +104,33 @@ describe('envelope page: fields whose stored format rule is slow to check', () =
     expect(await render('COMPLETED')).not.toContain('slow to check');
     expect(await render('VOIDED')).not.toContain('slow to check');
     expect(mocks.findFields).not.toHaveBeenCalled();
+  });
+});
+
+describe('envelope page: Send reminder is offered only to those the action allows', () => {
+  const pendingSigner = {
+    id: 'r1', name: 'Ada', email: 'ada@example.com', recipientRole: 'SIGNER', signingStatus: 'NOT_SIGNED',
+    signingOrder: 1, sendStatus: 'SENT', signedAt: null, declineReason: null,
+  };
+  const asUser = (id: string, role: 'ADMIN' | 'SENDER' | 'VIEWER') => {
+    mocks.session = { user: { id, email: `${id}@example.com` }, orgId: 'org1', role };
+  };
+
+  it('offers it to the envelope\'s creator and to an ADMIN of its org', async () => {
+    asUser('u1', 'SENDER');
+    expect(await render('IN_PROGRESS', { recipients: [pendingSigner] })).toContain('[send reminder]');
+    asUser('u_admin', 'ADMIN');
+    expect(await render('IN_PROGRESS', { recipients: [pendingSigner] })).toContain('[send reminder]');
+  });
+
+  it('SECURITY: does not offer it to a SENDER who did not create the envelope, or to a VIEWER', async () => {
+    asUser('u_colleague', 'SENDER');
+    const html = await render('IN_PROGRESS', { recipients: [{ ...pendingSigner, sendStatus: 'FAILED' }] });
+    expect(html).not.toContain('[send reminder]');
+    // Nor does the failed-delivery notice tell them to use it.
+    expect(html).not.toContain('use Send reminder');
+    expect(html).toContain('Ask the sender or an administrator to send a reminder.');
+    asUser('u_viewer', 'VIEWER');
+    expect(await render('IN_PROGRESS', { recipients: [pendingSigner] })).not.toContain('[send reminder]');
   });
 });

@@ -23,6 +23,8 @@ export type Action =
   | 'envelope:send'
   /** Mail every pending signer a new link, which turns off the links they have. */
   | 'envelope:resend_links'
+  /** Mail the next pending signer a reminder with a new link, which turns off the link they have. */
+  | 'envelope:remind'
   | 'envelope:void'
   /** Post-send correction (details, add/replace/remove pending recipients). */
   | 'envelope:correct'
@@ -79,6 +81,8 @@ export const PERMISSIONS: Record<Action, OrgRole[]> = {
   'envelope:send': ['ADMIN', 'SENDER'],
   // Owner-scoped for SENDER (see OWNER_SCOPED_FOR_SENDER).
   'envelope:resend_links': ['ADMIN', 'SENDER'],
+  // Owner-scoped for SENDER, as resend_links (see OWNER_SCOPED_FOR_SENDER).
+  'envelope:remind': ['ADMIN', 'SENDER'],
   'envelope:void': ['ADMIN', 'SENDER'],
   // Correcting a sent envelope changes who signs it and when it expires, so
   // it is owner-scoped for SENDER exactly like void (see OWNER_SCOPED below).
@@ -145,6 +149,9 @@ export const OWNER_SCOPED_FOR_SENDER: ReadonlySet<Action> = new Set<Action>([
   // Resending kills every live link on the envelope and mails all its
   // pending signers: the sender's own call, or an admin's.
   'envelope:resend_links',
+  // A reminder does the same to one signer: their live link is replaced and
+  // they are mailed in the sender's name.
+  'envelope:remind',
   'template:delete',
   'template:publish_public_form',
   // Stopping a bulk send decides which of its recipients are never mailed.

@@ -155,6 +155,8 @@ export default async function EnvelopeDetailPage({
   const signersDue = env.routingMode === 'PARALLEL' ? signersPending : Math.min(signersPending, 1);
   // The same check the action makes, so the button is not offered to someone it would refuse.
   const mayResendLinks = can(ctx, 'envelope:resend_links', ownerScope);
+  // Likewise for a reminder, which replaces one signer's link: the creator or an ADMIN.
+  const mayRemind = can(ctx, 'envelope:remind', ownerScope);
   // The outcome of the last "Resend signing links", from the audit trail: it
   // is here after a reload even when the request that ran it timed out.
   const resent = lastResend(auditEvents);
@@ -201,7 +203,7 @@ export default async function EnvelopeDetailPage({
         </div>
         <div className="flex items-center gap-2">
           {canSignNow && <SignNowButton envelopeId={env.id} />}
-          {(env.status === 'SENT' || env.status === 'IN_PROGRESS') && (!canSignNow || failedDeliveries.length > 0) && (
+          {(env.status === 'SENT' || env.status === 'IN_PROGRESS') && mayRemind && (!canSignNow || failedDeliveries.length > 0) && (
             <SendReminderButton envelopeId={env.id} />
           )}
           {(env.status === 'SENT' || env.status === 'IN_PROGRESS') && signersDue > 0 && mayResendLinks && (
@@ -258,7 +260,12 @@ export default async function EnvelopeDetailPage({
         <Banner tone="error" role="alert" className="mt-3">
           <div>
             <p className="font-medium">Your document is saved, but an invitation email was not delivered.</p>
-            <p>{failedDeliveries.map((r) => r.name || r.email).join(', ')}: use Send reminder to retry delivery. If it fails again, contact your administrator.</p>
+            <p>
+              {failedDeliveries.map((r) => r.name || r.email).join(', ')}:{' '}
+              {mayRemind
+                ? 'use Send reminder to retry delivery. If it fails again, contact your administrator.'
+                : 'Ask the sender or an administrator to send a reminder.'}
+            </p>
           </div>
         </Banner>
       )}

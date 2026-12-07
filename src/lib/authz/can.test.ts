@@ -63,6 +63,21 @@ describe('can() — envelope:resend_links (mails every pending signer; owner-sco
   });
 });
 
+describe('can() — envelope:remind (replaces one signer\'s link and mails them; owner-scoped for SENDER)', () => {
+  it('SECURITY: SENDER may remind on their own envelope only, and fails closed without its creator', () => {
+    expect(can(senderCtx, 'envelope:remind', ownEnv)).toBe(true);
+    expect(can(senderCtx, 'envelope:remind', otherEnv)).toBe(false);
+    expect(can(senderCtx, 'envelope:remind')).toBe(false);
+    expect(can(senderCtx, 'envelope:remind', { orgId: 'org_1' })).toBe(false);
+  });
+
+  it('ADMIN may for any envelope of their org, VIEWER never', () => {
+    expect(can(adminCtx, 'envelope:remind', otherEnv)).toBe(true);
+    expect(can(adminCtx, 'envelope:remind', crossOrgEnv)).toBe(false);
+    expect(can(viewerCtx, 'envelope:remind', { orgId: 'org_1', createdById: 'u_viewer' })).toBe(false);
+  });
+});
+
 describe('can() — envelope:correct (post-send correction is owner-scoped for SENDER)', () => {
   it('sender can correct their own envelope', () => {
     expect(can(senderCtx, 'envelope:correct', ownEnv)).toBe(true);
@@ -288,7 +303,7 @@ describe('matrix completeness', () => {
   // the matrix is complete by construction. This test is a runtime backstop.
   it('all known actions return a boolean for at least one role', () => {
     const actions: Action[] = [
-      'envelope:create', 'envelope:read', 'envelope:update', 'envelope:send', 'envelope:resend_links',
+      'envelope:create', 'envelope:read', 'envelope:update', 'envelope:send', 'envelope:resend_links', 'envelope:remind',
       'envelope:void', 'envelope:correct', 'envelope:delete', 'envelope:download_sealed', 'envelope:audit_view',
       'template:create', 'template:read', 'template:update', 'template:delete', 'template:instantiate',
       'bulksend:create', 'bulksend:read', 'bulksend:cancel',
@@ -310,7 +325,7 @@ describe('matrix completeness', () => {
 
   it('PERMISSIONS has exactly one entry per known action, including the newly added ones', () => {
     const expectedActions: Action[] = [
-      'envelope:create', 'envelope:read', 'envelope:update', 'envelope:send', 'envelope:resend_links',
+      'envelope:create', 'envelope:read', 'envelope:update', 'envelope:send', 'envelope:resend_links', 'envelope:remind',
       'envelope:void', 'envelope:correct', 'envelope:delete', 'envelope:download_sealed', 'envelope:audit_view',
       'template:create', 'template:read', 'template:update', 'template:delete', 'template:instantiate',
       'bulksend:create', 'bulksend:read', 'bulksend:cancel',

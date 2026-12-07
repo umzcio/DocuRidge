@@ -101,8 +101,10 @@ import {
   correctEnvelopeAction,
   forwardCompletedAction,
   retrySealingAction,
+  sendReminderAction,
   voidEnvelopeAction,
 } from './actions';
+import { AuthorizationError } from '@/lib/authz/can';
 import { VOID_REASON_MAX } from '@/lib/envelopes/void-reason';
 import { EnvelopeEventBudgetError } from '@/lib/audit/chain-budget';
 
@@ -662,6 +664,31 @@ describe('void reason — bounded on the single and the bulk path', () => {
     const result = await voidEnvelopeAction({ ok: false }, data);
     expect(result.ok).toBe(false);
     expect(mocks.voidEnvelope).not.toHaveBeenCalled();
+  });
+});
+
+describe('sendReminderAction — owner-scoped (envelope:remind, decided in sendReminderToNextSigner)', () => {
+  const form = () => {
+    const data = new FormData();
+    data.set('envelopeId', 'env_1');
+    return data;
+  };
+
+  it('tells a SENDER who did not create the envelope who may remind, not the internal refusal', async () => {
+    actAs('u_colleague', 'SENDER');
+    mocks.sendReminderToNextSigner.mockRejectedValue(
+      new AuthorizationError('envelope:remind', { userId: 'u_colleague', orgId: 'org_1', role: 'SENDER' }),
+    );
+    const result = await sendReminderAction({ ok: false }, form());
+    expect(result).toEqual({ ok: false, error: "Only the envelope's sender or an org admin can send a reminder." });
+  });
+
+  it('reports the reminder it sent', async () => {
+    mocks.sendReminderToNextSigner.mockResolvedValue({ recipientId: 'r1', recipientName: 'Ada' });
+    expect(await sendReminderAction({ ok: false }, form())).toEqual({ ok: true, messageText: 'Reminder sent to Ada.' });
+    expect(mocks.sendReminderToNextSigner).toHaveBeenCalledWith({
+      ctx: { userId: 'u_owner', orgId: 'org_1', role: 'SENDER' }, envelopeId: 'env_1',
+    });
   });
 });
 

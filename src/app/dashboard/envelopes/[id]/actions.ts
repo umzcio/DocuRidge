@@ -4,7 +4,7 @@ import { redirect } from 'next/navigation';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { getSession } from '@/lib/auth/session';
-import { can } from '@/lib/authz/can';
+import { AuthorizationError, can } from '@/lib/authz/can';
 import {
   voidEnvelope,
   sendReminderToNextSigner,
@@ -115,6 +115,11 @@ export async function sendReminderAction(
     revalidatePath(`/dashboard/envelopes/${envelopeId}`);
     return { ok: true, messageText: `Reminder sent to ${result.recipientName}.` };
   } catch (err) {
+    // Owner-scoped like resend: refused before anything is written or mailed.
+    if (err instanceof AuthorizationError) {
+      log.warn({ envelopeId, userId: ctx.userId, role: ctx.role }, 'reminder refused: not owner');
+      return { ok: false, error: "Only the envelope's sender or an org admin can send a reminder." };
+    }
     const message = err instanceof Error ? err.message : 'Failed to send reminder';
     log.error({ err: message, envelopeId }, 'reminder failed');
     revalidatePath(`/dashboard/envelopes/${envelopeId}`);
