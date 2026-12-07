@@ -514,7 +514,14 @@ export async function forwardCompletedAction(
   }
 
   const viewUrl = `${getEnv().PUBLIC_URL}/share/${encodeURIComponent(attempt.token)}`;
-  const forwarderName = env.createdBy?.name ?? session.user.name ?? 'A DocuRidge user';
+  // The member who forwards is the sharer, and the author of the note: the
+  // same user the share row records (`createdById`) and the share page names.
+  // A retry is that user's too (retryableForward finds only their shares).
+  // The envelope's creator, when someone else, is named only as the original
+  // sender, so no colleague's name ever stands over another's note.
+  const forwarderName = session.user.name?.trim() || session.user.email || 'A DocuRidge user';
+  const originalSenderName =
+    env.createdById !== session.user.id && env.createdBy?.name ? env.createdBy.name : undefined;
 
   // The addresses still to be mailed are claimed, one conditional update for
   // them all: an address is mailed by the one request that claimed it, so a
@@ -534,6 +541,7 @@ export async function forwardCompletedAction(
     const tmpl = envelopeForwardTemplate({
       recipientEmail: email,
       forwarderName,
+      originalSenderName,
       documentTitle: env.title,
       viewUrl,
       note: attempt.note ?? undefined,

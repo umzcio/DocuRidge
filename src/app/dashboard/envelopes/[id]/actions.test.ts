@@ -36,6 +36,7 @@ const mocks = vi.hoisted(() => ({
   forwardMails: [] as Array<{ id: string; toAddress: string }>,
   sendMail: vi.fn(),
   mayMailRecipient: vi.fn(),
+  forwardTemplate: vi.fn(),
 }));
 
 vi.mock('next/navigation', () => ({ redirect: (url: string) => { throw new Error(`REDIRECT:${url}`); } }));
@@ -91,9 +92,7 @@ vi.mock('@/lib/share/forward-retry', async (actual) => ({
   claimForwardMails: mocks.claimForwardMails,
   settleForwardMail: mocks.settleForwardMail,
 }));
-vi.mock('@/lib/email/templates', () => ({
-  envelopeForwardTemplate: () => ({ subject: 'Forwarded', text: 'text', html: '<p>html</p>' }),
-}));
+vi.mock('@/lib/email/templates', () => ({ envelopeForwardTemplate: mocks.forwardTemplate }));
 vi.mock('@/lib/env', () => ({ getEnv: () => ({ PUBLIC_URL: 'https://sign.example.com' }) }));
 
 import {
@@ -168,6 +167,7 @@ beforeEach(() => {
   mocks.settleForwardMail.mockResolvedValue(undefined);
   mocks.shareCreate.mockResolvedValue({ id: 'share_1' });
   mocks.sendMail.mockResolvedValue({ delivered: true, refusedByAllowlist: false });
+  mocks.forwardTemplate.mockReturnValue({ subject: 'Forwarded', text: 'text', html: '<p>html</p>' });
   actAs('u_owner', 'SENDER');
   mocks.envelopeFindFirst.mockImplementation(async () => inFlightEnvelope());
   mocks.txRecipientCreate.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
@@ -499,6 +499,54 @@ describe('forwardCompletedAction — recipient list', () => {
     const result = await forwardCompletedAction({ ok: false }, forwardForm(`finance@example.com, ${evil}`));
     expect(result).toEqual({ ok: false, error: 'An email address can be at most 320 characters.' });
     expectNothingSharedOrMailed();
+  });
+});
+
+describe('forwardCompletedAction — who the mail says shared the document', () => {
+  function forwardForm(): FormData {
+    const data = new FormData();
+    data.set('envelopeId', 'env_1');
+    data.set('emails', 'outsider@example.com');
+    data.set('note', 'Here is the signed lease.');
+    return data;
+  }
+
+  beforeEach(() => {
+    // Created by u_owner ("Owner"), forwarded below by a colleague.
+    mocks.envelopeFindFirst.mockImplementation(async () => ({ ...inFlightEnvelope(), status: 'COMPLETED' }));
+    mocks.mayMailRecipient.mockReturnValue(true);
+  });
+
+  it.each(['SENDER', 'ADMIN'] as const)(
+    'SECURITY: names the %s who forwards as the sharer and the note\'s author, and the creator only as the original sender',
+    async (role) => {
+      actAs('u_colleague', role);
+      const result = await forwardCompletedAction({ ok: false }, forwardForm());
+      expect(result.ok).toBe(true);
+      expect(mocks.forwardTemplate).toHaveBeenCalledWith(expect.objectContaining({
+        forwarderName: 'u_colleague',
+        originalSenderName: 'Owner',
+        note: 'Here is the signed lease.',
+      }));
+      // The share the mail links to is the forwarder's too, as the share page says.
+      expect(mocks.shareCreate).toHaveBeenCalledWith({ data: expect.objectContaining({ createdById: 'u_colleague' }) });
+    },
+  );
+
+  it('SECURITY: a retry of the forward names the forwarder as well', async () => {
+    actAs('u_colleague', 'SENDER');
+    mocks.retryableForward.mockResolvedValue({ shareId: 'share_1', token: 'tok', expiresAt: new Date('2099-01-01'), note: 'Retry note' });
+    mocks.forwardMails = [{ id: 'mail_0', toAddress: 'outsider@example.com' }];
+    await forwardCompletedAction({ ok: false }, forwardForm());
+    expect(mocks.shareCreate).not.toHaveBeenCalled();
+    expect(mocks.forwardTemplate).toHaveBeenCalledWith(expect.objectContaining({ forwarderName: 'u_colleague', note: 'Retry note' }));
+  });
+
+  it('names the creator once, as the sharer, when the creator forwards', async () => {
+    mocks.session = { user: { id: 'u_owner', name: 'Owner', email: 'owner@example.com' }, orgId: 'org_1', role: 'SENDER' };
+    await forwardCompletedAction({ ok: false }, forwardForm());
+    expect(mocks.forwardTemplate).toHaveBeenCalledWith(expect.objectContaining({ forwarderName: 'Owner' }));
+    expect(mocks.forwardTemplate.mock.calls[0]![0].originalSenderName).toBeUndefined();
   });
 });
 
