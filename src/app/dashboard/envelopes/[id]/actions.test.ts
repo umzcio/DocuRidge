@@ -571,6 +571,16 @@ describe('forwardCompletedAction — who the mail says shared the document', () 
     expect(mocks.forwardTemplate).toHaveBeenCalledWith(expect.objectContaining({ forwarderName: 'Owner' }));
     expect(mocks.forwardTemplate.mock.calls[0]![0].originalSenderName).toBeUndefined();
   });
+
+  it('SECURITY: never puts a member\'s email address in mail to outside recipients when they have no name', async () => {
+    mocks.session = { user: { id: 'u_colleague', name: '  ', email: 'colleague@example.com' }, orgId: 'org_1', role: 'SENDER' };
+    mocks.envelopeFindFirst.mockImplementation(async () => ({ ...inFlightEnvelope(), status: 'COMPLETED', createdBy: { name: '' } }));
+    await forwardCompletedAction({ ok: false }, forwardForm());
+    const args = mocks.forwardTemplate.mock.calls[0]![0];
+    expect(args.forwarderName).toBe('A DocuRidge user');
+    expect(args.originalSenderName).toBe('A DocuRidge user');
+    expect(JSON.stringify(args)).not.toContain('colleague@example.com');
+  });
 });
 
 describe('forwardCompletedAction — size of the recipient list', () => {

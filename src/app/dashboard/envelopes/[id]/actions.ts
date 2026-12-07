@@ -538,10 +538,13 @@ export async function forwardCompletedAction(
   // same user the share row records (`createdById`) and the share page names.
   // A retry is that user's too (retryableForward finds only their shares).
   // The envelope's creator, when someone else, is named only as the original
-  // sender, so no colleague's name ever stands over another's note.
-  const forwarderName = session.user.name?.trim() || session.user.email || 'A DocuRidge user';
+  // sender, so no colleague's name ever stands over another's note. A member
+  // without a name is "A DocuRidge user": this mail goes outside the
+  // organisation, and a member's email address is not ours to hand out.
+  const memberName = (name: string | null | undefined) => name?.trim() || 'A DocuRidge user';
+  const forwarderName = memberName(session.user.name);
   const originalSenderName =
-    env.createdById !== session.user.id && env.createdBy?.name ? env.createdBy.name : undefined;
+    env.createdById !== session.user.id ? memberName(env.createdBy?.name) : undefined;
 
   // The addresses still to be mailed are claimed, one conditional update for
   // them all: an address is mailed by the one request that claimed it, so a
