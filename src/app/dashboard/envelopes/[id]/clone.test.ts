@@ -31,11 +31,13 @@ vi.mock('@/lib/storage', async (importOriginal) => ({
 }));
 vi.mock('@/lib/envelopes/lifecycle', () => ({}));
 vi.mock('@/lib/audit/envelope', () => ({ commitWithEnvelopeEvents: vi.fn(), recordEnvelopeEvent: mocks.recordEnvelopeEvent }));
-// The organisation's stamp budget: what is charged, and a refusal (stamp-budget.ts).
-const budget = vi.hoisted(() => ({ charge: vi.fn() }));
+// The organisation's stamp budget: the check before anything is written, and a
+// refusal (stamp-budget.ts). The charge itself is addField's, with each row.
+const budget = vi.hoisted(() => ({ charge: vi.fn(), room: vi.fn() }));
 vi.mock('@/lib/envelopes/stamp-budget', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/envelopes/stamp-budget')>()),
   chargeOrgStampBytes: budget.charge,
+  assertOrgStampRoom: budget.room,
 }));
 vi.mock('@/lib/prisma', () => ({
   prisma: { envelope: { findFirst: mocks.findFirst }, field: { update: vi.fn() }, recipient: { update: vi.fn() } },
@@ -183,7 +185,7 @@ describe('cloneEnvelopeAction', () => {
     await expect(clone()).rejects.toThrow('REDIRECT:/dashboard/envelopes/env_2');
   });
 
-  it('charges the copy\'s stamp images to the organisation before anything is created, and is refused past its budget', async () => {
+  it('holds the copy\'s stamp images to the organisation\'s budget before anything is created, and is refused past it', async () => {
     const stamped = {
       ...source,
       fields: [...source.fields, {
@@ -192,14 +194,22 @@ describe('cloneEnvelopeAction', () => {
     };
     mocks.findFirst.mockResolvedValue(stamped);
     await expect(clone()).rejects.toThrow('REDIRECT:/dashboard/envelopes/env_2');
-    expect(budget.charge).toHaveBeenCalledWith('org_1', 40);
-    expect(budget.charge.mock.invocationCallOrder[0]!).toBeLessThan(mocks.createDraft.mock.invocationCallOrder[0]!);
+    expect(budget.room).toHaveBeenCalledWith('org_1', 40);
+    expect(budget.room.mock.invocationCallOrder[0]!).toBeLessThan(mocks.createDraft.mock.invocationCallOrder[0]!);
+    // The action charges nothing itself: addField charges with each row.
+    expect(budget.charge).not.toHaveBeenCalled();
 
     vi.clearAllMocks();
     mocks.findFirst.mockResolvedValue(stamped);
-    budget.charge.mockRejectedValueOnce(new StampBudgetError(1024 ** 3));
+    budget.room.mockRejectedValueOnce(new StampBudgetError(1024 ** 3));
     const result = await clone();
     expect(result.error).toMatch(/^This envelope cannot be copied\. Your organisation has used its storage for stamp images/);
     expect(mocks.createDraft).not.toHaveBeenCalled();
+  });
+
+  it('returns a budget refusal while writing fields as state, naming the incomplete draft', async () => {
+    mocks.addField.mockRejectedValueOnce(new StampBudgetError(1024 ** 3));
+    const result = await clone();
+    expect(result.error).toMatch(/^Your organisation has used its storage for stamp images.* The new draft "Copy of Contract" is incomplete/);
   });
 });

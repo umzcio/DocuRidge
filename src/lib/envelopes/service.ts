@@ -14,6 +14,7 @@ import {
 import { childLogger } from '../logger';
 import type { RequestDeadline } from '../request-deadline';
 import { assertCanAddField } from './field-caps';
+import { chargeOrgStampBytes, stampImageBytes } from './stamp-budget';
 import { assertFieldDefaultsAllowed, assertFormulasReadable } from '../fields/rules';
 import { getEnvelopeSealLimits, type PdfSealCost } from '../pdf/seal-limits';
 import { EnvelopeNotSealableError, assertEnvelopeItemsSealable } from '../pdf/envelope-seal-check';
@@ -317,22 +318,29 @@ export async function addField(args: AddFieldArgs) {
     pageCount: await prisma.field.count({ where: { envelopeId: env.id, envelopeItemId: item.id, page } }),
   });
 
-  const field = await prisma.field.create({
-    data: {
-      envelopeId: env.id,
-      envelopeItemId: item.id,
-      recipientId: recipient.id,
-      type: args.type,
-      page,
-      x: new Prisma.Decimal(x),
-      y: new Prisma.Decimal(y),
-      w: new Prisma.Decimal(w),
-      h: new Prisma.Decimal(h),
-      required: args.required ?? true,
-      defaultValue: args.defaultValue ?? null,
-      meta: args.meta && hasAnyMeta(args.meta) ? (args.meta as Prisma.InputJsonValue) : Prisma.JsonNull,
-    },
-  });
+  const data: Prisma.FieldUncheckedCreateInput = {
+    envelopeId: env.id,
+    envelopeItemId: item.id,
+    recipientId: recipient.id,
+    type: args.type,
+    page,
+    x: new Prisma.Decimal(x),
+    y: new Prisma.Decimal(y),
+    w: new Prisma.Decimal(w),
+    h: new Prisma.Decimal(h),
+    required: args.required ?? true,
+    defaultValue: args.defaultValue ?? null,
+    meta: args.meta && hasAnyMeta(args.meta) ? (args.meta as Prisma.InputJsonValue) : Prisma.JsonNull,
+  };
+  // A stamp is counted against its organisation's budget in the transaction
+  // that stores it (stamp-budget.ts): a field that is not written is not charged.
+  const stampBytes = stampImageBytes([{ meta: args.meta }]);
+  const field = stampBytes > 0
+    ? await prisma.$transaction(async (tx) => {
+        await chargeOrgStampBytes(env.orgId, stampBytes, tx);
+        return tx.field.create({ data });
+      })
+    : await prisma.field.create({ data });
 
   await recordEnvelopeEvent({
     envelopeId: env.id,

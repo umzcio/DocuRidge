@@ -68,7 +68,7 @@ import { formulaRefs } from '@/lib/fields/visibility';
 import { MAX_TYPED_FORMULA_LENGTH, STORED_FIELD_ID_LENGTH, renameFormulaReferences } from '@/lib/formula/eval';
 import { EnvelopeNotSealableError, assertEnvelopeCostsSealable } from '@/lib/pdf/envelope-seal-check';
 import type { PdfSealCost } from '@/lib/pdf/seal-limits';
-import { StampBudgetError, chargeOrgStampBytes, stampImageBytes } from '@/lib/envelopes/stamp-budget';
+import { StampBudgetError, assertOrgStampRoom, stampImageBytes } from '@/lib/envelopes/stamp-budget';
 
 export interface CreateEnvelopeState {
   ok: boolean;
@@ -607,11 +607,12 @@ async function createAndSend(
   // Nothing more will be prepared: only the copies still held count from here.
   holding.group.reserve(0);
 
-  // The stamps this envelope will store, counted against the organisation's
-  // budget before anything is written (stamp-budget.ts). Not given back if a
-  // later step fails: the draft keeps what it wrote.
+  // The stamps this envelope will store, against the organisation's budget
+  // before anything is written (stamp-budget.ts). Nothing is charged here:
+  // each stamp is charged with its field's row (addField), so a save that
+  // fails before or while writing them costs only what it stored.
   try {
-    await chargeOrgStampBytes(ctx.orgId, stampImageBytes(parsedFields.map((f) => ({ meta: { stampImageBase64: f.stampImageBase64 } }))));
+    await assertOrgStampRoom(ctx.orgId, stampImageBytes(parsedFields.map((f) => ({ meta: { stampImageBase64: f.stampImageBase64 } }))));
   } catch (err) {
     if (err instanceof StampBudgetError) return { ok: false, error: err.message };
     throw err;

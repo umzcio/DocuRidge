@@ -12,6 +12,10 @@
  *       old), and, with --closed-older-than-days, what only envelopes voided,
  *       declined or expired that long ago hold. Never what a sent envelope
  *       that is not closed holds, nor a sealed file, nor an audit event.
+ *   storage-admin.cjs stamp-usage [--apply] [--org <slug or id>]
+ *       Each organisation's recorded STAMP image bytes (the budget,
+ *       ORG_STAMP_IMAGE_MAX_BYTES) beside what its field rows hold; with
+ *       --apply, sets the record to what is stored.
  *   storage-admin.cjs purge-org <slug or id> [--apply]
  *       Remove every stored file of one organisation, mark its document rows
  *       deleted and switch its public forms off. Its envelopes can no longer
@@ -21,6 +25,7 @@
  */
 import { purgeOrgStorage, storageUsage, sweepStorage } from '../storage-reclaim';
 import { prisma } from '../prisma';
+import { recountOrgStampUsage } from '../envelopes/stamp-budget';
 
 export interface StorageAdminIo {
   out?: (line: string) => void;
@@ -30,6 +35,7 @@ export interface StorageAdminIo {
 const USAGE =
   'usage: storage-admin.cjs usage\n' +
   '       storage-admin.cjs sweep [--apply] [--org <slug or id>] [--closed-older-than-days <n>]\n' +
+  '       storage-admin.cjs stamp-usage [--apply] [--org <slug or id>]\n' +
   '       storage-admin.cjs purge-org <slug or id> [--apply]';
 
 /** Bytes for a person: 1.5 GiB, 12.0 MiB, 900 B. */
@@ -110,6 +116,32 @@ export async function main(argv: string[], io: StorageAdminIo = {}): Promise<num
       );
     }
     out(`${apply ? 'removed' : 'would remove'} ${formatBytes(total)}${apply ? '' : ' (dry run: add --apply)'}`);
+    return 0;
+  }
+
+  if (command === 'stamp-usage') {
+    const org = flagValue(rest, '--org');
+    if (org === null) {
+      err(USAGE);
+      return 2;
+    }
+    let orgId: string | undefined;
+    if (org !== undefined) {
+      const found = await prisma.organisation.findFirst({ where: { OR: [{ id: org }, { slug: org }] }, select: { id: true } });
+      if (!found) {
+        err(`no organisation ${org}`);
+        return 2;
+      }
+      orgId = found.id;
+    }
+    const counts = await recountOrgStampUsage({ orgId, apply });
+    out('organisation (slug)  id  recorded  stored');
+    let differ = 0;
+    for (const c of counts) {
+      if (c.recorded !== c.stored) differ++;
+      out(`${c.slug}  ${c.orgId}  ${formatBytes(c.recorded)}  ${formatBytes(c.stored)}${c.recorded === c.stored ? '' : apply ? '  (set)' : '  (differs)'}`);
+    }
+    out(`${differ} organisation(s) ${apply ? 'set to what is stored' : 'differ (dry run: add --apply to set them)'}`);
     return 0;
   }
 
