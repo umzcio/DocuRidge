@@ -34,6 +34,20 @@ vi.mock('../crypto/org-key', () => ({
   signHexWithKey: async (_key: unknown, hexHash: string) => `test-signature-${hexHash.slice(0, 16)}`,
 }));
 vi.mock('../webhooks/dispatch', () => ({ dispatchWebhooks: () => undefined }));
+/** When set, the next link minted carries this jti: another row's, so the pin's update throws (tokenJti is unique). */
+const minting = vi.hoisted(() => ({ collideWith: null as string | null }));
+vi.mock('../signing/token', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../signing/token')>();
+  return {
+    ...real,
+    mintSigningToken: (async (args) => {
+      const minted = await real.mintSigningToken(args);
+      const jti = minting.collideWith;
+      minting.collideWith = null;
+      return jti ? { ...minted, jti } : minted;
+    }) as typeof real.mintSigningToken,
+  };
+});
 vi.mock('../mail', () => ({
   sendMail: async (m: { to: string }) => {
     mail.sent.push(m.to);
@@ -133,5 +147,26 @@ describe.skipIf(!TEST_DATABASE_URL)('Send reminder, against Postgres', () => {
       .rejects.toThrow(/Envelope not found/);
     expect((await row()).tokenJti).toBe(before.tokenJti);
     expect(mail.sent).toEqual([]);
+  });
+
+  it('gives the throttle back when pinning the new link throws, so the sender can try again at once', async () => {
+    const earlier = new Date(Date.now() - 5 * 60_000);
+    await prisma.recipient.update({ where: { id: recipientId }, data: { lastReminderSentAt: earlier } });
+    const before = await row();
+    // A row elsewhere holding the jti the next mint will carry: the pin's update hits the unique index and throws.
+    const other = await prisma.recipient.create({
+      data: { envelopeId, email: `other-${run}@example.com`, name: 'Other', signingOrder: 9, tokenJti: `jti-taken-${run}` },
+    });
+    minting.collideWith = `jti-taken-${run}`;
+    await expect(sendReminderToNextSigner({ ctx: as(ownerId, 'SENDER'), envelopeId })).rejects.toThrow();
+    const after = await row();
+    expect(after.lastReminderSentAt).toEqual(earlier);
+    expect(after.tokenJti).toBe(before.tokenJti);
+    expect(mail.sent).toEqual([]);
+    await prisma.recipient.delete({ where: { id: other.id } });
+
+    // Not held back by a reminder that never went out.
+    await expect(sendReminderToNextSigner({ ctx: as(ownerId, 'SENDER'), envelopeId })).resolves.toEqual({ recipientId, recipientName: 'Signer' });
+    expect(mail.sent).toEqual([`signer-${run}@example.com`]);
   });
 });

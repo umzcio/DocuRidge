@@ -459,41 +459,52 @@ export async function sendReminderToNextSigner(args: {
     }
     throw new RecipientChangedError(RECIPIENT_CHANGED_MESSAGE);
   }
-  // Who the row is addressed to and which link it holds as of the claim: the
-  // pin below is conditional on exactly these, so a replacement, a
-  // reassignment or a resend in between makes it fail instead of being
-  // overwritten. A row that changed hands since the claim is not found.
-  const holder = await prisma.recipient.findFirst({
-    where: { ...pendingRow, lastReminderSentAt: claimedAt },
-    select: { email: true, name: true, tokenJti: true },
-  });
-  if (!holder) throw new RecipientChangedError(RECIPIENT_CHANGED_MESSAGE);
-
-  const sender = await prisma.user.findUnique({ where: { id: env.createdById } });
-  const senderName = sender?.name ?? 'A DocuRidge sender';
-
-  // Reminders use a distinct template that prefixes "Reminder:" and has body
-  // copy explicitly explaining this is a follow-up. Mint a fresh signing URL.
-  const minted = await mintSigningToken({
-    envelopeId: env.id,
-    recipientId: nextSigner.id,
-    notAfter: env.expiresAt,
-  });
-  const pinned = await pinSigningToken({
-    envelopeId: env.id,
-    recipientId: nextSigner.id,
-    expect: { email: holder.email, tokenJti: holder.tokenJti },
-    minted,
-  });
-  if (!pinned) {
-    // Nothing was mailed: the throttle this claim took is put back, only on
-    // the row as the claim left it.
-    await prisma.recipient.updateMany({
-      where: { id: nextSigner.id, lastReminderSentAt: claimedAt, email: holder.email },
+  // Until a new link is pinned nothing has been mailed, so whatever stops the
+  // reminder before then (a pin that does not apply, or anything that throws)
+  // puts back the throttle this claim took, only on the row as the claim left
+  // it: never over a later claim, nor onto a row that changed hands.
+  let holderEmail: string | undefined;
+  const giveBackClaim = () =>
+    prisma.recipient.updateMany({
+      where: { id: nextSigner.id, lastReminderSentAt: claimedAt, ...(holderEmail ? { email: holderEmail } : {}) },
       data: { lastReminderSentAt: nextSigner.lastReminderSentAt },
     });
-    throw new RecipientChangedError(RECIPIENT_CHANGED_MESSAGE);
+  let pinnedReminder: { holder: { email: string; name: string }; minted: Awaited<ReturnType<typeof mintSigningToken>>; senderName: string };
+  try {
+    // Who the row is addressed to and which link it holds as of the claim:
+    // the pin below is conditional on exactly these, so a replacement, a
+    // reassignment or a resend in between makes it fail instead of being
+    // overwritten. A row that changed hands since the claim is not found.
+    const holder = await prisma.recipient.findFirst({
+      where: { ...pendingRow, lastReminderSentAt: claimedAt },
+      select: { email: true, name: true, tokenJti: true },
+    });
+    if (!holder) throw new RecipientChangedError(RECIPIENT_CHANGED_MESSAGE);
+    holderEmail = holder.email;
+
+    const sender = await prisma.user.findUnique({ where: { id: env.createdById } });
+    const senderName = sender?.name ?? 'A DocuRidge sender';
+
+    // Reminders use a distinct template that prefixes "Reminder:" and has body
+    // copy explicitly explaining this is a follow-up. Mint a fresh signing URL.
+    const minted = await mintSigningToken({
+      envelopeId: env.id,
+      recipientId: nextSigner.id,
+      notAfter: env.expiresAt,
+    });
+    const pinned = await pinSigningToken({
+      envelopeId: env.id,
+      recipientId: nextSigner.id,
+      expect: { email: holder.email, tokenJti: holder.tokenJti },
+      minted,
+    });
+    if (!pinned) throw new RecipientChangedError(RECIPIENT_CHANGED_MESSAGE);
+    pinnedReminder = { holder, minted, senderName };
+  } catch (err) {
+    await giveBackClaim().catch(() => undefined);
+    throw err;
   }
+  const { holder, minted, senderName } = pinnedReminder;
 
   const org = await prisma.organisation.findUnique({ where: { id: env.orgId } });
   const url = `${getEnv().PUBLIC_URL}/sign/${encodeURIComponent(minted.token)}`;
