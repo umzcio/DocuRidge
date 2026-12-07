@@ -56,7 +56,9 @@
  *     backlog, events are not queued for the slow ones (counted and noted).
  *   - A receiver has one deadline for lookup, connect and response headers,
  *     counted from when its delivery holds every shared thing it needs. No
- *     response body is read. Names are resolved as described in `dns-gate.ts`.
+ *     response body is read. The deadline and the quick-lane cut-off end the
+ *     delivery and give back its slot themselves (`endsWith`), whether or
+ *     not the request has ended. Names are resolved as described in `dns-gate.ts`.
  *   - A subscription that fails `WEBHOOK_SUSPEND_AFTER_FAILURES` deliveries
  *     in a row is suspended for a period that doubles while it keeps
  *     failing; skipped events are counted and noted when it is next tried.
@@ -1343,6 +1345,35 @@ function needsLookup(url: string): boolean {
   }
 }
 
+/**
+ * `request`, or a rejection the moment `signal` aborts, whichever is first.
+ * The deadline and the quick-lane cut-off end a delivery by aborting its
+ * controller; they must not depend on the transport honouring that abort,
+ * or a transport that never settles (once: `guardedFetch` given a `101`)
+ * holds its slot, and the event's charge, for the life of the process. So
+ * the delivery ends here, at once, and what the transport does later is
+ * ignored.
+ */
+function endsWith<T>(signal: AbortSignal, request: Promise<T>): Promise<T> {
+  // A late rejection is nobody's to handle any more.
+  request.catch(() => undefined);
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    request.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 /** Deliver one event to one subscription. True if it was cut off and queued to be sent again. */
 async function deliver(job: Job, slot: Slot): Promise<boolean> {
   const { event } = job;
@@ -1426,7 +1457,7 @@ async function deliver(job: Job, slot: Slot): Promise<boolean> {
   let starved = false;
   clock.resume();
   try {
-    const res = await transport.fetch(
+    const res = await endsWith(ctrl.signal, transport.fetch(
       sub.url,
       {
         method: 'POST',
@@ -1447,7 +1478,7 @@ async function deliver(job: Job, slot: Slot): Promise<boolean> {
         discardResponseBody: true,
         timeoutMs: 2 * WEBHOOK_DELIVERY_TIMEOUT_MS + WEBHOOK_DNS_GATE_WAIT_MS,
       },
-    );
+    ));
     status = res.status;
     if (!res.ok) failure = `HTTP ${res.status}`;
   } catch (err) {

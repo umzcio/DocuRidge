@@ -1,5 +1,6 @@
 import { prisma } from './prisma';
 import { getEnv } from './env';
+import { aiOrgPerHour, aiPerHour } from './ai/limits';
 
 /**
  * In-DB token bucket. Composite PK on (key, action, bucket) where bucket is
@@ -17,6 +18,10 @@ export type Action =
   | 'signing_token'
   | 'bulk_send_create'
   | 'ai_field_suggestions'
+  /** AI provider calls per org, all its users together: hourly (`DOCURIDGE_AI_ORG_PER_HOUR`). */
+  | 'ai_field_suggestions_org'
+  /** AI provider calls for the whole deployment, one key: hourly (`DOCURIDGE_AI_PER_HOUR`). */
+  | 'ai_field_suggestions_all'
   /** A sender's look at the canonical copy of a PDF before saving it (one worker job each), per user. */
   | 'document_preview'
   /**
@@ -62,7 +67,13 @@ export type Action =
  * receives, which a requester who changes address (or a botnet) must not be
  * able to multiply. Their limit is per hour.
  */
-const HOURLY: ReadonlySet<Action> = new Set<Action>(['password_reset_mail', 'registration_mail']);
+const HOURLY: ReadonlySet<Action> = new Set<Action>([
+  'password_reset_mail',
+  'registration_mail',
+  // A resource billed to the operator: accounts are free, so the bound that matters is not per user.
+  'ai_field_suggestions_org',
+  'ai_field_suggestions_all',
+]);
 
 /** Requests allowed per minute (per hour for the HOURLY actions). */
 const LIMITS_PER_MIN: Record<Action, () => number> = {
@@ -75,6 +86,8 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   signing_token: () => getEnv().RL_SIGNING_TOKEN_PER_MIN,
   bulk_send_create: () => 5,
   ai_field_suggestions: () => 20,
+  ai_field_suggestions_org: aiOrgPerHour,
+  ai_field_suggestions_all: aiPerHour,
   // Above an envelope's document cap (PDF_MAX_ENVELOPE_ITEMS, 25 by default), so one full envelope fits in a minute.
   document_preview: () => 30,
   // Each request may prepare a full envelope (PDF_MAX_ENVELOPE_ITEMS documents), but a user runs one
