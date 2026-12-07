@@ -3,6 +3,7 @@
 import { useActionState } from 'react';
 import { useFormStatus } from 'react-dom';
 import { submitPublicFormAction, type PublicFormSubmitState } from './actions';
+import { EMAIL_ADDRESS_MAX } from '@/lib/email-address';
 
 const initial: PublicFormSubmitState = { ok: false };
 
@@ -30,6 +31,7 @@ export function PublicFormClient({ token, brandColor }: { token: string; brandCo
           type="email"
           name="email"
           required
+          maxLength={EMAIL_ADDRESS_MAX}
           autoComplete="email"
           className="w-full h-9 px-3 rounded-md border border-border bg-card text-[13.5px] text-foreground outline-none focus:border-primary focus:ring-3 focus:ring-primary/12"
         />

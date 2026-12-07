@@ -12,8 +12,26 @@ import { childLogger } from '@/lib/logger';
 import { checkRateLimit } from '@/lib/ratelimit';
 import { clientLimitKey } from '@/lib/util';
 import { isSingleLineText, UNSUPPORTED_TEXT_MESSAGE } from '@/lib/storable-text';
+import { EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE } from '@/lib/email-address';
+import { EnvelopeNotSealableError } from '@/lib/pdf/envelope-seal-check';
+import { PdfWorkerError } from '@/lib/pdf-worker/runner';
 
 const log = childLogger({ action: 'public_form_submit' });
+
+/**
+ * What a visitor may be told when starting fails: text written for them.
+ * Anything else (a database, authorization or other internal error) goes to
+ * the server log, and the visitor gets the fixed START_FAILED_MESSAGE.
+ */
+const DOCUMENT_UNUSABLE_MESSAGE = "This form's document can't be used right now. Contact the sender.";
+const BUSY_MESSAGE = 'DocuRidge is busy. Try again in a moment.';
+const START_FAILED_MESSAGE = "Signing couldn't be started. Try again in a moment, or contact the sender.";
+
+function visitorMessage(err: unknown): string {
+  if (err instanceof EnvelopeNotSealableError) return err.retryable ? BUSY_MESSAGE : DOCUMENT_UNUSABLE_MESSAGE;
+  if (err instanceof PdfWorkerError && (err.reason === 'busy' || err.reason === 'unavailable')) return BUSY_MESSAGE;
+  return START_FAILED_MESSAGE;
+}
 
 export interface PublicFormSubmitState {
   ok: boolean;
@@ -23,8 +41,16 @@ export interface PublicFormSubmitState {
 const SubmitSchema = z.object({
   token: z.string().min(1),
   name: z.string().trim().min(1, 'Name is required').max(120).refine(isSingleLineText, UNSUPPORTED_TEXT_MESSAGE),
-  email: z.string().trim().toLowerCase().email('Enter a valid email address'),
+  email: z.string().trim().toLowerCase().max(EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE).email('Enter a valid email address'),
 });
+
+/**
+ * The longest each input is read at all, from its length alone, before
+ * anything trims, matches or stores it, or counts the request: the address
+ * as typed is held to EMAIL_ADDRESS_MAX, the name has room for white space
+ * around its 120 characters, and a form's token is 43.
+ */
+const INPUT_CEILINGS = { token: 256, name: 240, email: EMAIL_ADDRESS_MAX } as const;
 
 /**
  * Handle a public-form submission. Validates the visitor's name/email,
@@ -43,14 +69,22 @@ export async function submitPublicFormAction(
   const headerStore = await headers();
   const { ipAddress } = captureClientContext(headerStore);
 
-  const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
-  if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again in a moment.' };
-
-  const parsed = SubmitSchema.safeParse({
+  const values: Record<keyof typeof INPUT_CEILINGS, FormDataEntryValue | null> = {
     token: formData.get('token'),
     name: formData.get('name'),
     email: formData.get('email'),
-  });
+  };
+  for (const [key, max] of Object.entries(INPUT_CEILINGS) as Array<[keyof typeof INPUT_CEILINGS, number]>) {
+    const value = values[key];
+    if (value !== null && (typeof value !== 'string' || value.length > max)) {
+      return { ok: false, error: key === 'email' ? EMAIL_ADDRESS_TOO_LONG_MESSAGE : 'Invalid input.' };
+    }
+  }
+
+  const rl = await checkRateLimit(clientLimitKey(ipAddress), 'signing_token');
+  if (!rl.allowed) return { ok: false, error: 'Too many requests. Try again in a moment.' };
+
+  const parsed = SubmitSchema.safeParse(values);
   if (!parsed.success) {
     return { ok: false, error: parsed.error.errors[0]?.message ?? 'Invalid input.' };
   }
@@ -115,9 +149,11 @@ export async function submitPublicFormAction(
     });
     signingToken = minted.token;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Failed to start signing.';
+    // The error's own text is for the server log only (cut to a bounded
+    // length: a database error can quote what it was given).
+    const msg = err instanceof Error ? err.message.slice(0, 1000) : 'unknown';
     log.error({ err: msg, templateId: template.id }, 'public form submit failed');
-    return { ok: false, error: msg };
+    return { ok: false, error: visitorMessage(err) };
   }
 
   log.info({ templateId: template.id, envelopeId, visitorEmail: parsed.data.email }, 'public form envelope created');

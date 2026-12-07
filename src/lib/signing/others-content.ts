@@ -4,8 +4,8 @@ import { ACTIONABLE_ROLES } from '../audit/binding';
 import { fieldCondition } from '../fields/visibility';
 import { fieldDefault } from '../fields/defaults';
 import { SENDER_ANNOTATION_TYPES, isSenderContent } from '../fields/sender-content';
-import { imageDataUrl } from './stored-image';
 import { noteLinesAsSealed } from './note-lines';
+import type { SigningFieldMeta } from './field-meta';
 
 /**
  * The sender's content placed for another recipient who signs, as a signing
@@ -25,9 +25,18 @@ export interface OtherSenderContent {
   h: number;
   /** NOTE: its lines as the seal draws them. A read-only field: its default's lines. */
   lines?: string[];
-  /** STAMP: the image, read by the one reader of stored images. */
+  /** STAMP: the URL of its image (`/sign/<token>/stamp`), never the image itself. */
   stampSrc?: string;
   conditional: boolean;
+}
+
+/** The other recipients whose sender content a signing page shows: those who sign and were not skipped. */
+function othersWhere(envelopeId: string, recipientId: string) {
+  return {
+    envelopeId,
+    recipientId: { not: recipientId },
+    recipient: { recipientRole: { in: ACTIONABLE_ROLES as RecipientRole[] }, signingStatus: { not: 'SKIPPED' as const } },
+  };
 }
 
 /**
@@ -36,25 +45,37 @@ export interface OtherSenderContent {
  * draw on the pages `recipientId` signs, beyond their own fields. Nothing
  * of what those recipients entered is read: annotations hold only the
  * sender's meta, and a read-only field only its default.
+ *
+ * The fields' meta is read by `readMeta` without stamp images (field-meta.ts:
+ * the page reads it after its limit, holding a read slot when it is large),
+ * and a STAMP is shown by `stampUrl`, from its image's digest: no image
+ * bytes reach this process or the page.
  */
-export async function othersSenderContent(envelopeId: string, recipientId: string): Promise<OtherSenderContent[]> {
-  const rows = await prisma.field.findMany({
+export async function othersSenderContent(
+  envelopeId: string,
+  recipientId: string,
+  opts: {
+    readMeta: (ids: string[]) => Promise<Map<string, SigningFieldMeta>>;
+    stampUrl: (fieldId: string, digest: string) => string;
+  },
+): Promise<OtherSenderContent[]> {
+  const found = await prisma.field.findMany({
     where: {
-      envelopeId,
-      recipientId: { not: recipientId },
-      recipient: { recipientRole: { in: ACTIONABLE_ROLES as RecipientRole[] }, signingStatus: { not: 'SKIPPED' } },
+      ...othersWhere(envelopeId, recipientId),
       OR: [{ type: { in: [...SENDER_ANNOTATION_TYPES] as FieldType[] } }, { defaultValue: { not: null } }],
     },
     select: {
       id: true, type: true, envelopeItemId: true, page: true, x: true, y: true, w: true, h: true,
-      meta: true, defaultValue: true, recipient: { select: { meta: true } },
+      defaultValue: true, recipient: { select: { meta: true } },
     },
     orderBy: [{ page: 'asc' }, { id: 'asc' }],
   });
+  const metas = await opts.readMeta(found.map((f) => f.id));
+  const rows = found.map((f) => ({ ...f, meta: metas.get(f.id)?.meta ?? null, stampDigest: metas.get(f.id)?.stampDigest ?? null }));
   const out: OtherSenderContent[] = [];
   for (const f of rows) {
     if (!isSenderContent(f)) continue;
-    const meta = (f.meta && typeof f.meta === 'object' ? f.meta : {}) as { noteText?: unknown; stampImageBase64?: unknown };
+    const meta = (f.meta && typeof f.meta === 'object' ? f.meta : {}) as { noteText?: unknown };
     const content: OtherSenderContent = {
       id: f.id, type: f.type, itemId: f.envelopeItemId, page: f.page,
       x: Number(f.x), y: Number(f.y), w: Number(f.w), h: Number(f.h),
@@ -62,12 +83,24 @@ export async function othersSenderContent(envelopeId: string, recipientId: strin
     };
     if (f.type === 'NOTE') content.lines = await noteLinesAsSealed(meta.noteText);
     else if (f.type === 'STAMP') {
-      const src = imageDataUrl(typeof meta.stampImageBase64 === 'string' ? meta.stampImageBase64 : null);
-      if (src) content.stampSrc = src;
+      if (f.stampDigest) content.stampSrc = opts.stampUrl(f.id, f.stampDigest);
     } else if (f.type !== 'LINE') {
       content.lines = (fieldDefault(f.type, f.defaultValue) ?? '').split(/\r\n|\r|\n/);
     }
     out.push(content);
   }
   return out;
+}
+
+/**
+ * Whether `fieldId` is a STAMP that `othersSenderContent` shows
+ * `recipientId`: another signing recipient's, not skipped. For the stamp
+ * route, which serves a signer only the images their page shows.
+ */
+export async function isOthersStampShown(envelopeId: string, recipientId: string, fieldId: string): Promise<boolean> {
+  const found = await prisma.field.findFirst({
+    where: { ...othersWhere(envelopeId, recipientId), id: fieldId, type: 'STAMP' },
+    select: { id: true },
+  });
+  return found !== null;
 }
