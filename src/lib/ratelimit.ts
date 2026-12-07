@@ -52,7 +52,9 @@ export type Action =
   /** A contract-pipeline CSV export (up to 5,000 rows read in batches), per user. */
   | 'pipeline_export'
   /** Creating a folder, per user (an org's live folders are also capped: FOLDER_MAX_PER_ORG). */
-  | 'folder_create';
+  | 'folder_create'
+  /** Publishing, rotating or withdrawing a template's public form (one audit event each), per user. */
+  | 'public_form_change';
 
 /**
  * Actions counted per clock hour rather than per minute: the mail one address
@@ -97,6 +99,8 @@ const LIMITS_PER_MIN: Record<Action, () => number> = {
   pipeline_export: () => 6,
   // Someone setting up a filing scheme names a folder every few seconds at most.
   folder_create: () => 20,
+  // Publishing a form, rotating a leaked link, withdrawing it: a few a minute at most.
+  public_form_change: () => 10,
 };
 
 export interface RateLimitResult {
