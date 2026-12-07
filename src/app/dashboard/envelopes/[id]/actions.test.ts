@@ -37,6 +37,7 @@ const mocks = vi.hoisted(() => ({
   sendMail: vi.fn(),
   mayMailRecipient: vi.fn(),
   forwardTemplate: vi.fn(),
+  revokeShare: vi.fn(),
 }));
 
 vi.mock('next/navigation', () => ({ redirect: (url: string) => { throw new Error(`REDIRECT:${url}`); } }));
@@ -94,6 +95,11 @@ vi.mock('@/lib/share/forward-retry', async (actual) => ({
 }));
 vi.mock('@/lib/email/templates', () => ({ envelopeForwardTemplate: mocks.forwardTemplate }));
 vi.mock('@/lib/env', () => ({ getEnv: () => ({ PUBLIC_URL: 'https://sign.example.com' }) }));
+// Who may revoke and what it writes are revoke.ts's (revoke.integration.test.ts, against Postgres).
+vi.mock('@/lib/share/revoke', async (actual) => ({
+  ...(await actual<typeof import('@/lib/share/revoke')>()),
+  revokeShare: mocks.revokeShare,
+}));
 
 import {
   bulkDeleteDraftsAction,
@@ -102,8 +108,10 @@ import {
   forwardCompletedAction,
   retrySealingAction,
   sendReminderAction,
+  revokeShareAction,
   voidEnvelopeAction,
 } from './actions';
+import { ShareNotFoundError } from '@/lib/share/revoke';
 import { AuthorizationError } from '@/lib/authz/can';
 import { VOID_REASON_MAX } from '@/lib/envelopes/void-reason';
 import { EnvelopeEventBudgetError } from '@/lib/audit/chain-budget';
@@ -617,6 +625,46 @@ describe('forwardCompletedAction — size of the recipient list', () => {
     expect(list.length).toBeLessThanOrEqual(10_000);
     const result = await forwardCompletedAction({ ok: false }, forwardForm(list));
     expect(result).toMatchObject({ ok: true, success: 'Forwarded to 25 recipients.' });
+  });
+});
+
+describe('revokeShareAction', () => {
+  const form = (fields: Record<string, string> = { envelopeId: 'env_1', shareId: 'share_1' }) => {
+    const data = new FormData();
+    for (const [k, v] of Object.entries(fields)) data.set(k, v);
+    return data;
+  };
+
+  it('revokes the share named, for the envelope named, as the signed-in member', async () => {
+    mocks.revokeShare.mockResolvedValue('revoked');
+    expect(await revokeShareAction({ ok: false }, form())).toEqual({ ok: true, messageText: 'Link revoked. It no longer opens the document.' });
+    expect(mocks.revokeShare).toHaveBeenCalledWith({
+      ctx: { userId: 'u_owner', orgId: 'org_1', role: 'SENDER' }, envelopeId: 'env_1', shareId: 'share_1',
+    });
+    // Never held back by a rate limit.
+    expect(mocks.rateLimitKeys).toEqual([]);
+  });
+
+  it('says so when the link was already revoked', async () => {
+    mocks.revokeShare.mockResolvedValue('already_revoked');
+    expect(await revokeShareAction({ ok: false }, form())).toEqual({ ok: true, messageText: 'This link was already revoked.' });
+  });
+
+  it('tells a member who may not revoke it who can, and a missing share that it is not found', async () => {
+    actAs('u_colleague', 'SENDER');
+    mocks.revokeShare.mockRejectedValueOnce(
+      new AuthorizationError('envelope:revoke_share', { userId: 'u_colleague', orgId: 'org_1', role: 'SENDER' }),
+    );
+    expect((await revokeShareAction({ ok: false }, form())).error).toBe(
+      'Only the member who forwarded this link, the envelope\'s sender or an org admin can revoke it.',
+    );
+    mocks.revokeShare.mockRejectedValueOnce(new ShareNotFoundError());
+    expect(await revokeShareAction({ ok: false }, form())).toEqual({ ok: false, error: 'Share link not found.' });
+  });
+
+  it('refuses a form without both ids before revoking anything', async () => {
+    expect((await revokeShareAction({ ok: false }, form({ envelopeId: 'env_1' }))).ok).toBe(false);
+    expect(mocks.revokeShare).not.toHaveBeenCalled();
   });
 });
 

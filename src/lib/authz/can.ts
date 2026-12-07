@@ -31,6 +31,8 @@ export type Action =
   | 'envelope:delete'
   | 'envelope:download_sealed'
   | 'envelope:audit_view'
+  /** Turn off a share link to a completed envelope's sealed PDF (`EnvelopeShare.revokedAt`). */
+  | 'envelope:revoke_share'
   // Templates
   | 'template:create'
   | 'template:read'
@@ -91,6 +93,9 @@ export const PERMISSIONS: Record<Action, OrgRole[]> = {
   'envelope:delete': ['ADMIN', 'SENDER'],
   'envelope:download_sealed': ['ADMIN', 'SENDER', 'VIEWER'],
   'envelope:audit_view': ['ADMIN', 'SENDER', 'VIEWER'],
+  // Owner-scoped for SENDER (see OWNER_SCOPED_FOR_SENDER). The owner is the
+  // share's creator or the envelope's: share/revoke.ts asks for both.
+  'envelope:revoke_share': ['ADMIN', 'SENDER'],
 
   // Templates
   'template:create': ['ADMIN', 'SENDER'],
@@ -152,6 +157,9 @@ export const OWNER_SCOPED_FOR_SENDER: ReadonlySet<Action> = new Set<Action>([
   // A reminder does the same to one signer: their live link is replaced and
   // they are mailed in the sender's name.
   'envelope:remind',
+  // Turning off a share link someone else made for an envelope someone else
+  // sent is theirs to decide, or an admin's.
+  'envelope:revoke_share',
   'template:delete',
   'template:publish_public_form',
   // Stopping a bulk send decides which of its recipients are never mailed.

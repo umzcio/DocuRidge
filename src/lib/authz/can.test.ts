@@ -78,6 +78,20 @@ describe('can() — envelope:remind (replaces one signer\'s link and mails them;
   });
 });
 
+describe('can() — envelope:revoke_share (owner-scoped for SENDER; the owner is asked for by the caller)', () => {
+  it('SECURITY: SENDER only for a resource they created, failing closed without its creator', () => {
+    expect(can(senderCtx, 'envelope:revoke_share', ownEnv)).toBe(true);
+    expect(can(senderCtx, 'envelope:revoke_share', otherEnv)).toBe(false);
+    expect(can(senderCtx, 'envelope:revoke_share')).toBe(false);
+  });
+
+  it('ADMIN for anything of their org, never another org\'s; VIEWER never', () => {
+    expect(can(adminCtx, 'envelope:revoke_share', otherEnv)).toBe(true);
+    expect(can(adminCtx, 'envelope:revoke_share', crossOrgEnv)).toBe(false);
+    expect(can(viewerCtx, 'envelope:revoke_share', { orgId: 'org_1', createdById: 'u_viewer' })).toBe(false);
+  });
+});
+
 describe('can() — envelope:correct (post-send correction is owner-scoped for SENDER)', () => {
   it('sender can correct their own envelope', () => {
     expect(can(senderCtx, 'envelope:correct', ownEnv)).toBe(true);
@@ -304,7 +318,7 @@ describe('matrix completeness', () => {
   it('all known actions return a boolean for at least one role', () => {
     const actions: Action[] = [
       'envelope:create', 'envelope:read', 'envelope:update', 'envelope:send', 'envelope:resend_links', 'envelope:remind',
-      'envelope:void', 'envelope:correct', 'envelope:delete', 'envelope:download_sealed', 'envelope:audit_view',
+      'envelope:void', 'envelope:correct', 'envelope:delete', 'envelope:download_sealed', 'envelope:audit_view', 'envelope:revoke_share',
       'template:create', 'template:read', 'template:update', 'template:delete', 'template:instantiate',
       'bulksend:create', 'bulksend:read', 'bulksend:cancel',
       'org:read_settings', 'org:update_settings', 'org:invite_member', 'org:remove_member', 'org:read_audit',
@@ -326,7 +340,7 @@ describe('matrix completeness', () => {
   it('PERMISSIONS has exactly one entry per known action, including the newly added ones', () => {
     const expectedActions: Action[] = [
       'envelope:create', 'envelope:read', 'envelope:update', 'envelope:send', 'envelope:resend_links', 'envelope:remind',
-      'envelope:void', 'envelope:correct', 'envelope:delete', 'envelope:download_sealed', 'envelope:audit_view',
+      'envelope:void', 'envelope:correct', 'envelope:delete', 'envelope:download_sealed', 'envelope:audit_view', 'envelope:revoke_share',
       'template:create', 'template:read', 'template:update', 'template:delete', 'template:instantiate',
       'bulksend:create', 'bulksend:read', 'bulksend:cancel',
       'org:read_settings', 'org:update_settings', 'org:invite_member', 'org:remove_member', 'org:read_audit',

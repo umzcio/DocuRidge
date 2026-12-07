@@ -230,6 +230,7 @@ describe('every event type has a decision', () => {
     'envelope.sent': 'always',
     'envelope.deleted': 'always',
     'template.public_form_changed': 'always',
+    'envelope.share_revoked': 'always',
     'envelope.completed': 'reserved',
     'envelope.sealed': 'reserved',
     'envelope.voided_by_sender': 'reserved',

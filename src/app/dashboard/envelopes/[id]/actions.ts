@@ -43,6 +43,7 @@ import { checkRateLimit } from '@/lib/ratelimit';
 import { chainRefusalMessage } from '@/lib/audit/chain-budget';
 import { claimForwardMails, forwardOutcome, queueForwardMails, retryableForward, settleForwardMail } from '@/lib/share/forward-retry';
 import { EMAIL_ADDRESS_MAX, EMAIL_ADDRESS_TOO_LONG_MESSAGE, isEmailAddress } from '@/lib/email-address';
+import { revokeShare, ShareNotFoundError } from '@/lib/share/revoke';
 
 export interface VoidActionState {
   ok: boolean;
@@ -593,6 +594,52 @@ export async function forwardCompletedAction(
     };
   }
   return { ok: true, delivered, failed, success: `${retry ? 'Sent again' : 'Forwarded'} to ${count(delivered.length)}.` };
+}
+
+/**
+ * Turn off one share link of a completed envelope (see `revokeShare`): an
+ * ADMIN of the org, or the SENDER who forwarded it or sent the envelope.
+ * Recorded as `envelope.share_revoked`; from then on the link's page and
+ * download refuse it. Not rate-limited: each link is revoked once, and
+ * turning a leaked link off must never have to wait.
+ */
+export interface RevokeShareActionState {
+  ok: boolean;
+  error?: string;
+  messageText?: string;
+}
+
+export async function revokeShareAction(
+  _prev: RevokeShareActionState,
+  formData: FormData,
+): Promise<RevokeShareActionState> {
+  const log = childLogger({ action: 'envelope_revoke_share' });
+  const session = await getSession();
+  if (!session) return { ok: false, error: 'Sign in required.' };
+  const ctx = { userId: session.user.id, orgId: session.orgId, role: session.role };
+
+  const envelopeId = String(formData.get('envelopeId') ?? '').trim();
+  const shareId = String(formData.get('shareId') ?? '').trim();
+  if (!envelopeId || !shareId) return { ok: false, error: 'Share link not found.' };
+
+  try {
+    const outcome = await revokeShare({ ctx, envelopeId, shareId });
+    log.info({ envelopeId, shareId, outcome }, 'share link revoked');
+    revalidatePath(`/dashboard/envelopes/${envelopeId}`);
+    return {
+      ok: true,
+      messageText: outcome === 'revoked' ? 'Link revoked. It no longer opens the document.' : 'This link was already revoked.',
+    };
+  } catch (err) {
+    if (err instanceof AuthorizationError) {
+      log.warn({ envelopeId, shareId, userId: ctx.userId, role: ctx.role }, 'share revoke refused');
+      return { ok: false, error: 'Only the member who forwarded this link, the envelope\'s sender or an org admin can revoke it.' };
+    }
+    if (err instanceof ShareNotFoundError) return { ok: false, error: err.message };
+    const message = err instanceof Error ? err.message : 'Failed to revoke the link.';
+    log.error({ err: message, envelopeId, shareId }, 'share revoke failed');
+    return { ok: false, error: 'The link could not be revoked. Try again.' };
+  }
 }
 
 /**

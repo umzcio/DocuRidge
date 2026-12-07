@@ -540,6 +540,12 @@ export const EVENT_POLICY: Record<EnvelopeEventType, EventPolicy> = {
     kind: 'always',
     bound: 'an ADMIN publishing, rotating or withdrawing a template\'s public form: always evidence, and a template is never sealed',
   },
+  // Never refused: turning a leaked link off must not depend on the chain's
+  // room. Shares exist only on COMPLETED envelopes, whose signers are done.
+  'envelope.share_revoked': {
+    kind: 'always',
+    bound: `once per share link: written in the transaction that sets its revokedAt, only while it has none; ${FORWARDS_MAX} links per envelope at most (share/revoke.ts)`,
+  },
 
   // What a signer does to finish. Never refused, never thinned.
   'recipient.consent_given': { kind: 'always', reserve: true, bound: 'once per holder: written only while the row has no consent' },
