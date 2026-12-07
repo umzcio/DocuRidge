@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { parseSsoIssuerBindings } from './auth/sso-bindings';
+import { databaseUrlProblem } from './database-password';
 import { SECRET_SPECS } from './secret-check';
 import { describeProblem, effectiveSecret } from './secret-store';
 
@@ -23,7 +24,19 @@ const Schema = z.object({
 
   PUBLIC_URL: z.string().url(),
 
-  DATABASE_URL: z.string().min(1),
+  /**
+   * docker-compose.yml builds it from POSTGRES_USER, POSTGRES_PASSWORD and
+   * POSTGRES_DB. One whose password is empty text, or text a template in
+   * this repository ever shipped, is refused (./database-password): the
+   * container stops at boot and the line is named, never its value.
+   */
+  DATABASE_URL: z
+    .string()
+    .min(1)
+    .superRefine((url, ctx) => {
+      const problem = databaseUrlProblem(url);
+      if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+    }),
 
   MAIL_BACKEND: z.enum(['mailhog', 'smtp_relay']).default('mailhog'),
   MAILHOG_HOST: z.string().default('docuridge_mailhog'),

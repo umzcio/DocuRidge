@@ -1,0 +1,22 @@
+# DocuRidge: publish Postgres on the host's loopback interface. Opt-in.
+#
+# docker-compose.yml gives Postgres no host port: the app reaches it over the
+# docuridge_internal network, and nothing else needs to. Add this file only if
+# you run tools against the database from the host itself (psql, pg_dump):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.db-port.yml up -d postgres
+#
+# or set it for every command in .env (Compose reads COMPOSE_FILE from there):
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.db-port.yml
+#
+# The port is on 127.0.0.1, so every local user and process of the host can try
+# the password: it must be a generated one (DEPLOYMENT.md section 11). Without
+# this file, `docker compose exec postgres psql -U "$POSTGRES_USER"` and
+# `docker compose exec postgres pg_dump ...` reach it from inside the container.
+
+services:
+  postgres:
+    ports:
+      # 127.0.0.1 binding: never expose Postgres publicly.
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-54317}:5432"

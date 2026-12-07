@@ -244,6 +244,7 @@ Authenticated user sessions vs. unauthenticated signing-token sessions are *diff
 - Bootstrap token (one-time): read it from your `.env`, or with `docker compose -p docuridge exec app cat /data/secrets/BOOTSTRAP_TOKEN` if you left it empty. It is used once and can be removed after the first admin password is set.
 - `/setup` accepts only the `BOOTSTRAP_TOKEN` the app is running with now. It does not accept the token from first boot. While setup is pending, the entrypoint also re-syncs `bootstrap_state.tokenHash` to the current token on every boot. Rotating the value (`npm run bootstrap-token`, put it in `.env`, recreate the container; or delete `/data/secrets/BOOTSTRAP_TOKEN` and restart) therefore revokes the old token at once. Once setup is complete the token no longer matters.
 - No secret is ever returned by an API endpoint or rendered to a client view
+- **The database password** (since 2026-12). `.env.example` used to ship a fixed `POSTGRES_PASSWORD`, and Postgres was published on the host's loopback interface, so any local user of a host that kept the line could log in to the database as its superuser (sessions, share tokens, SSO and webhook secrets, the audit triggers). The template now leaves it empty; Compose will not run `docker-compose.yml` without one, the postgres service refuses to start with any password a template ever shipped, and `getEnv()` refuses a `DATABASE_URL` whose password is one of them (`src/lib/database-password.ts`), so the entrypoint stops the boot naming the setting, not the value. A password that is not generator output is a WARNING at boot and in `--check`/`--check-env-file`, not a refusal: Postgres was created with it. Postgres has no host port unless an operator adds `docker-compose.db-port.yml`; the app reaches it over `docuridge_internal` (DEPLOYMENT.md §11). Postgres reads the password only when it creates the database, so the guard on `POSTGRES_PASSWORD` itself covers a new database; the app's check covers an existing one, since `DATABASE_URL` must hold the database's real password to connect. Not changed: the app container and the PDF worker child share a network namespace with that route to Postgres (the child holds no credentials).
 
 #### 3.9.1 Secrets baked into images built before the `.dockerignore` fix
 
@@ -283,7 +284,7 @@ Authenticated user sessions vs. unauthenticated signing-token sessions are *diff
     email-verification links. Low impact.
   - `BOOTSTRAP_TOKEN` — only matters before `/setup` is completed. Rotating it and recreating the container revokes the old value even while setup is pending (§3.9).
   - `POSTGRES_PASSWORD` / `DATABASE_URL` — change in Postgres and in the
-    environment together.
+    environment together (DEPLOYMENT.md §11 has the commands).
   - `SESSION_SECRET` — harmless to rotate; see below.
 - **Not affected**: user sessions. `src/lib/auth/session.ts:27` mints session
   IDs with `randomBase64Url(32)` stored server-side; they are not signed with

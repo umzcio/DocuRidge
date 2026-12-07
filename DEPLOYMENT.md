@@ -990,3 +990,70 @@ password. It rewrites no table and signs nobody out.
   skip whose condition differs from the recorded one is not taken and the
   envelope stays in progress. Signings and sends recorded before this release
   are drawn and routed as before.
+
+## 11. The database: its password and its port (2026-12)
+
+**The password.** `.env.example` used to ship a fixed `POSTGRES_PASSWORD`
+(and repeated it in `DATABASE_URL`), and `docker-compose.yml` published
+Postgres on the host's loopback interface, so on a deployment that kept
+that line any local user or process of the host could log in to the
+database as its superuser. Now:
+
+- `POSTGRES_PASSWORD` has no value in the template, and Compose refuses to
+  run any command on `docker-compose.yml` while it is empty
+  (`required variable POSTGRES_PASSWORD is missing a value`).
+- The postgres service refuses to start with a password a template in this
+  repository ever shipped (`SHIPPED_DATABASE_PASSWORDS` in
+  `src/lib/secret-check.ts`), and the app refuses a `DATABASE_URL` whose
+  password is one of them: the entrypoint stops the boot naming
+  `DATABASE_URL`, never its value. `boot-secrets.cjs --check-env-file .env`
+  reports both lines before you recreate anything.
+- A password that is not the output of a generator, or that has characters
+  a URL must escape (Compose puts it into `DATABASE_URL` as it is), is
+  reported as a WARNING at every boot and by `--check` and
+  `--check-env-file`, never refused: Postgres was created with it, and
+  refusing a password that works would only stop the app.
+
+Use `openssl rand -hex 32`. Postgres reads `POSTGRES_PASSWORD` only when it
+creates the database, so changing the line in `.env` later does not change
+the database's password. To change it on a running instance, inside a quiet
+window:
+
+```bash
+pw=$(openssl rand -hex 32)
+printf "ALTER USER CURRENT_USER PASSWORD '%s';\n" "$pw" | docker compose -p docuridge exec -T postgres \
+  sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+# Put the same value on the POSTGRES_PASSWORD line of .env (no quotes, no comment), then:
+docker compose -p docuridge exec -T app node boot-secrets.cjs --check-env-file - < .env
+docker compose -p docuridge up -d --no-deps --force-recreate app
+```
+
+(Inside its container Postgres trusts its own socket, so `psql` there needs
+no password.) The app connects with the new `DATABASE_URL` once it is
+recreated; between the `ALTER USER` and that, it cannot open new
+connections.
+
+**The port.** Postgres has no host port any more: the app reaches it over
+`docuridge_internal`, and nothing else needs to. Back it up and inspect it
+from inside its container:
+
+```bash
+docker compose -p docuridge exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"' > docuridge.dump
+docker compose -p docuridge exec postgres sh -c 'psql -U "$POSTGRES_USER" "$POSTGRES_DB"'
+```
+
+An operator who does need it on the host adds `docker-compose.db-port.yml`
+(`127.0.0.1:${POSTGRES_HOST_PORT:-54317}`, as before), on the command line or
+for every command with `COMPOSE_FILE=docker-compose.yml:docker-compose.db-port.yml`
+in `.env`. Every local user and process of the host can then try the
+password, so it must be a generated one.
+
+**Upgrading.** Recreating the postgres container is what removes the port:
+`docker compose up -d --no-deps app` (the usual app-only deploy) leaves the
+running postgres container, and its port, as they are. The next
+`docker compose up -d` that touches postgres recreates it without the port
+(its data volume is kept; the app is briefly without its database). If
+anything on the host connects to `127.0.0.1:54317` (a backup job, a
+monitoring probe, an inventory that lists the port), move it to
+`docker compose exec` first, or add `docker-compose.db-port.yml` before that
+recreate.

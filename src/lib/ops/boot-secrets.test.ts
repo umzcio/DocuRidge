@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { build } from 'esbuild';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { envFileValue, main, resolveSecrets } from './boot-secrets';
+import { SHIPPED_DATABASE_PASSWORDS } from '../secret-check';
 
 const NAMES = ['SESSION_SECRET', 'JWS_SIGNING_TOKEN_SECRET', 'JWS_RESET_TOKEN_SECRET', 'BOOTSTRAP_TOKEN'];
 
@@ -26,9 +27,12 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
+/** A database password as `openssl rand -hex 32` writes one. */
+const DB_PASSWORD = '5f0c1e9a7b3d2486ae01c9f4d7b25e386c0a9f1e2d4b7c58a3e6f9d0b1c2e4a7';
+
 const REQUIRED_SETTINGS = {
   PUBLIC_URL: 'https://docuridge.example.com/DocuRidge',
-  DATABASE_URL: 'postgresql://user:pass@db.example.com:5432/docuridge',
+  DATABASE_URL: `postgresql://user:${DB_PASSWORD}@db.example.com:5432/docuridge`,
 };
 
 function run(env: Record<string, string>, argv: string[] = []) {
@@ -200,6 +204,23 @@ describe('boot-secrets', () => {
       expect(r.text).not.toMatch(/refusing to start/);
     });
 
+    it('flags a DATABASE_URL that carries a shipped password, and warns about a weak one, never printing either', () => {
+      for (const shipped of SHIPPED_DATABASE_PASSWORDS) {
+        const r = run({ DATABASE_URL: `postgresql://docuridge:${shipped}@docuridge_postgres:5432/docuridge` }, ['--check']);
+        expect(r.code).toBe(1);
+        expect(r.out.join('\n')).toMatch(/Setting REFUSED\. DATABASE_URL: its password is example text shipped with DocuRidge, which is public\. Set POSTGRES_PASSWORD/);
+        expect(r.text).not.toContain(shipped);
+      }
+      const weak = run({ DATABASE_URL: 'postgresql://docuridge:Winter2026@docuridge_postgres:5432/docuridge' }, ['--check']);
+      expect(weak.code).toBe(0);
+      expect(weak.out.join('\n')).toMatch(/Database password: WARNING: the database password in DATABASE_URL .*DEPLOYMENT\.md §11/);
+      expect(weak.text).not.toContain('Winter2026');
+      // The boot says the same, and starts.
+      const boot = run({ DATABASE_URL: 'postgresql://docuridge:Winter2026@docuridge_postgres:5432/docuridge' });
+      expect(boot.code).toBe(0);
+      expect(boot.out.join('\n')).toMatch(/\[entrypoint\] WARNING: the database password in DATABASE_URL/);
+    });
+
     it('flags template text and typed words', () => {
       const r = run(OLD_TEMPLATE_ENV, ['--check']);
       expect(r.code).toBe(1);
@@ -286,6 +307,7 @@ describe('boot-secrets', () => {
         `JWS_SIGNING_TOKEN_SECRET=${good()}`,
         `JWS_RESET_TOKEN_SECRET="${good()}"   # rotated in May`,
         `export BOOTSTRAP_TOKEN='${randomBytes(24).toString('base64url')}'`,
+        `POSTGRES_PASSWORD=${randomBytes(32).toString('hex')}`,
       ].join('\r\n');
       for (const viaStdin of [false, true]) {
         const r = check(text, viaStdin);
@@ -295,6 +317,7 @@ describe('boot-secrets', () => {
           'JWS_SIGNING_TOKEN_SECRET: ok (set in the file)',
           'JWS_RESET_TOKEN_SECRET: ok (set in the file)',
           'BOOTSTRAP_TOKEN: ok (set in the file)',
+          'POSTGRES_PASSWORD: ok (set in the file)',
         ]);
       }
       // Nothing was generated or read from the secrets directory.
@@ -330,6 +353,44 @@ describe('boot-secrets', () => {
       expect(envFileValue('AB=one\n', 'A')).toBeNull();
       expect(envFileValue('A=   # note', 'A')).toMatchObject({ value: '# note', dollar: false });
       expect(envFileValue('A=value # note', 'A')).toMatchObject({ value: 'value', dollar: false });
+    });
+
+    describe('the database password', () => {
+      const secrets = 'SESSION_SECRET=\nJWS_SIGNING_TOKEN_SECRET=\nJWS_RESET_TOKEN_SECRET=\nBOOTSTRAP_TOKEN=\n';
+
+      it('refuses the old templates\' password, in POSTGRES_PASSWORD and in DATABASE_URL, and prints neither', () => {
+        for (const shipped of SHIPPED_DATABASE_PASSWORDS) {
+          const r = check(
+            `${secrets}POSTGRES_PASSWORD=${shipped}\n` +
+              `DATABASE_URL=postgresql://docuridge:${shipped}@docuridge_postgres:5432/docuridge?schema=public\n`,
+          );
+          expect(r.code).toBe(1);
+          expect(r.out.join('\n')).toMatch(/POSTGRES_PASSWORD: REFUSED\. POSTGRES_PASSWORD \(in the file\) is example text shipped with DocuRidge, which is public: the stack will not start\. .*openssl rand -hex 32/);
+          expect(r.out.join('\n')).toMatch(/DATABASE_URL: REFUSED\. DATABASE_URL \(set in the file\) its password is example text shipped with DocuRidge/);
+          expect(r.text).not.toContain(shipped);
+        }
+      });
+
+      it('refuses a file with none, as Compose would', () => {
+        for (const text of [secrets, `${secrets}POSTGRES_PASSWORD=\n`]) {
+          const r = check(text);
+          expect(r.code).toBe(1);
+          expect(r.out.join('\n')).toMatch(/POSTGRES_PASSWORD: REFUSED\. POSTGRES_PASSWORD \(in the file\) is (not set|empty): the stack will not start/);
+        }
+      });
+
+      it('warns about one a generator would not write, or one a URL must escape, without refusing it', () => {
+        for (const [password, why] of [
+          ['Winter2026', /must be at least 32 characters|reads as words/],
+          [`${randomBytes(24).toString('base64')}/+`, /characters a URL must escape/],
+        ] as const) {
+          const r = check(`${secrets}POSTGRES_PASSWORD=${password}\n`);
+          expect(r.code).toBe(0);
+          expect(r.out.join('\n')).toMatch(/POSTGRES_PASSWORD: WARNING\. POSTGRES_PASSWORD \(set in the file\) /);
+          expect(r.out.join('\n')).toMatch(why);
+          expect(r.text).not.toContain(password);
+        }
+      });
     });
 
     it('says so when the file cannot be read', () => {

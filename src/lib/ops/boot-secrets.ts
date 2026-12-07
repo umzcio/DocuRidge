@@ -15,6 +15,13 @@ import {
   writeSync,
 } from 'node:fs';
 import path from 'node:path';
+import {
+  DATABASE_PASSWORD_REMEDY,
+  databasePasswordProblem,
+  databasePasswordWeakness,
+  databaseUrlPassword,
+  databaseUrlProblem,
+} from '../database-password';
 import { inspectEnvironment } from '../env';
 import { SECRET_NAMES, SECRET_SPECS, secretProblem, type SecretSpec } from '../secret-check';
 import { describeProblem, describeSource, effectiveSecret, secretsDir, type EffectiveSecret } from '../secret-store';
@@ -323,7 +330,49 @@ function checkEnvFile(text: string, out: (line: string) => void): number {
         'comment on it) or set it to the output of `openssl rand -base64 32`.',
     );
   }
+  const database = checkEnvFileDatabase(text, out);
+  return refused === 0 && database === 0 ? 0 : 1;
+}
+
+/**
+ * The database password in an env file: POSTGRES_PASSWORD (what Postgres is
+ * created with, and what docker-compose.yml builds the app's DATABASE_URL
+ * from) and, if the file sets one, DATABASE_URL (read only outside Compose).
+ * Refused: none, or text a template ever shipped (database-password.ts).
+ * Warned about: one a generator would not write, or one a URL must escape.
+ */
+function checkEnvFileDatabase(text: string, out: (line: string) => void): number {
+  let refused = 0;
+  const password = envFileValue(text, 'POSTGRES_PASSWORD');
+  const problem = password ? databasePasswordProblem(password.value) : 'is not set';
+  if (problem) {
+    refused++;
+    out(`POSTGRES_PASSWORD: REFUSED. POSTGRES_PASSWORD (in the file) ${problem}: the stack will not start. ${DATABASE_PASSWORD_REMEDY}.`);
+  } else {
+    const weakness = password!.dollar
+      ? 'contains "$", which Compose reads as a variable: Postgres and the app would get a shortened value'
+      : databasePasswordWeakness(password!.value);
+    out(weakness ? `POSTGRES_PASSWORD: WARNING. POSTGRES_PASSWORD (set in the file) ${weakness}.` : 'POSTGRES_PASSWORD: ok (set in the file)');
+  }
+  const url = envFileValue(text, 'DATABASE_URL');
+  const urlProblem = url && url.value !== '' ? databaseUrlProblem(url.value) : null;
+  if (urlProblem) {
+    refused++;
+    out(`DATABASE_URL: REFUSED. DATABASE_URL (set in the file) ${urlProblem}.`);
+  }
   return refused === 0 ? 0 : 1;
+}
+
+/**
+ * A line about the database password the app runs with, when it is a poor
+ * one: said at every boot and by `--check`, never a reason to stop (a
+ * refused one stops the boot through the environment check, boot-env.ts).
+ */
+function databasePasswordWarning(env: Record<string, string | undefined>): string | null {
+  const password = databaseUrlPassword(env.DATABASE_URL ?? '');
+  if (password === null || databasePasswordProblem(password)) return null;
+  const weakness = databasePasswordWeakness(password);
+  return weakness ? `the database password in DATABASE_URL (POSTGRES_PASSWORD under Compose) ${weakness} (DEPLOYMENT.md §11).` : null;
 }
 
 /**
@@ -376,6 +425,8 @@ export function main(argv: string[], io: BootSecretsIo = {}): number {
     // generated is not one of them: this check is run ahead of that start,
     // also in the container of a release that never stored its secrets.
     const settings = inspectEnvironment(env, { secretsToCome: true }).settings;
+    const weakDatabase = databasePasswordWarning(env);
+    if (weakDatabase) out(`Database password: WARNING: ${weakDatabase}`);
     if (settings.length === 0) out('Other settings: ok');
     for (const line of settings) out(`Setting REFUSED. ${line}`);
     if (refused.length > 0) err('If this instance has served requests with a refused value, read DEPLOYMENT.md §6.');
@@ -395,6 +446,8 @@ export function main(argv: string[], io: BootSecretsIo = {}): number {
     else if (s.source === 'stored') out(`[entrypoint] ${s.name}: using the generated value stored in ${s.file}`);
     if (s.shadowsStored) out(`[entrypoint] ${s.name}: set in the environment; ${shadowWarning(s)}`);
   }
+  const weakDatabase = databasePasswordWarning(env);
+  if (weakDatabase) out(`[entrypoint] WARNING: ${weakDatabase}`);
   // SECRETS_DIR is named so a wrong mount shows in the log.
   out(`[entrypoint] secrets checked (generated values live in ${secretsDir(env)})`);
   return 0;
