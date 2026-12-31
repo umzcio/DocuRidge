@@ -108,7 +108,7 @@ export async function buildCompletionCertificate(
   });
   cursor -= 12;
 
-  const BOTTOM_GUARD = 170; // leave room for digest + verify box below the table
+  const BOTTOM_GUARD = 204; // leave room for digest + verify box below the table
   for (const r of input.recipients) {
     if (cursor < BOTTOM_GUARD) break;
     const outcome = r.signedAt
@@ -153,8 +153,9 @@ export async function buildCompletionCertificate(
   // "How to verify" box — bottom-anchored at a fixed position. The recipient
   // guard above guarantees the table never descends into it, so the box sits
   // at the same place on every certificate.
-  const BOX_HEIGHT = 64;
-  const boxTop = 118;
+  // Tall enough for instructions that name two key fingerprints.
+  const BOX_HEIGHT = 98;
+  const boxTop = 152;
   page.drawRectangle({
     x: M,
     y: boxTop - BOX_HEIGHT,
