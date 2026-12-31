@@ -16,6 +16,7 @@ const db = vi.hoisted(() => ({ state: null as unknown as Db }));
 
 vi.mock('../env', () => ({ getEnv: () => ({ SEALED_DIR: sealedDir }) }));
 vi.mock('../prisma', () => ({ prisma: {} }));
+vi.mock('../crypto/org-pq-key', () => import('../crypto/__fixtures__/org-pq-key'));
 vi.mock('../crypto/org-key', () => ({ getOrCreateOrgKey: vi.fn(), signHex: vi.fn() }));
 vi.mock('../audit/envelope', async () => {
   // One transaction at a time per envelope, like the envelope row lock; each
@@ -72,7 +73,7 @@ import { persistSealedEnvelope, type SealedBuild } from './seal';
 function build(content: string): SealedBuild {
   return {
     envelopeId: 'env1', orgId: 'org1', bytes: Buffer.from(`%PDF-${content}`), sha256: content.padEnd(64, '0'),
-    manifest: { content }, manifestSignature: 'sig', chainHeadHash: '0'.repeat(64), signedByKeyId: 'k1',
+    manifest: { content }, manifestSignature: 'sig', chainHeadHash: '0'.repeat(64), signedByKeyId: 'k1', signedByPqKeyId: 'pq1',
     sourceDocumentCount: 1, recipients: [],
   };
 }
@@ -95,7 +96,7 @@ describe('persistSealedEnvelope', () => {
     expect(readFileSync(finalPath).toString()).toBe('%PDF-a');
     expect(db.state.documentFiles).toHaveLength(1);
     expect(db.state.documentFiles[0]).toMatchObject({ storagePath: 'org1/env1.pdf', sizeBytes: 6 });
-    expect(db.state.sealed).toMatchObject({ envelopeId: 'env1', documentFileId: 'file1', manifestJson: { content: 'a' } });
+    expect(db.state.sealed).toMatchObject({ envelopeId: 'env1', documentFileId: 'file1', manifestJson: { content: 'a' }, signedByKeyId: 'k1', signedByPqKeyId: 'pq1' });
     expect(db.state.events.map((e) => e.type)).toEqual(['envelope.sealed']);
     expect(leftovers()).toEqual([]);
   });

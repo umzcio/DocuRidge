@@ -3,6 +3,7 @@ import { redirectTo } from '@/lib/request-origin';
 import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { getOrgKeyOnVolume } from '@/lib/crypto/org-key';
+import { getOrgPqKeyOnVolume } from '@/lib/crypto/org-pq-key';
 import { authorize } from '@/lib/authz/can';
 import { recordEnvelopeEvent } from '@/lib/audit/envelope';
 import { buildCompletionCertificate } from '@/lib/completion-certificate';
@@ -43,10 +44,11 @@ export async function GET(
   // verifier which fingerprint to pin (the PDF's own key proves nothing).
   const sealedDoc = await prisma.sealedDocument.findUnique({
     where: { envelopeId: env.id },
-    select: { signedByKeyId: true },
+    select: { signedByKeyId: true, signedByPqKeyId: true },
   });
   // Taken from the key volume: a fingerprint only the table vouches for is not printed.
   const signingKey = sealedDoc?.signedByKeyId ? await getOrgKeyOnVolume(env.orgId, sealedDoc.signedByKeyId) : null;
+  const pqKey = sealedDoc ? await getOrgPqKeyOnVolume(env.orgId, sealedDoc.signedByPqKeyId) : null;
 
   const head = await prisma.auditEvent.findFirst({
     where: { envelopeId: env.id },
@@ -68,7 +70,7 @@ export async function GET(
     auditChainHash: head?.eventHash ?? '',
     verifyInstructions: signingKey
       ? 'The sealed PDF for this envelope re-verifies offline, forever. Run: ' +
-        `npm run verify -- --fingerprint ${signingKey.fingerprint} <sealed.pdf> ` +
+        `npm run verify -- --fingerprint ${signingKey.fingerprint} ${pqKey ? `--pq-fingerprint ${pqKey.fingerprint} ` : ''}<sealed.pdf> ` +
         "to recompute the audit chain and confirm the manifest was signed by this organization's key. " +
         'Without a trusted fingerprint or key the verifier reports UNTRUSTED.'
       : 'The sealed PDF for this envelope re-verifies offline. Run: npm run verify -- --fingerprint ' +

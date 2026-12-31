@@ -31,6 +31,7 @@ vi.mock('../prisma', async () => {
   return { prisma: { envelope: { findUnique: async () => state.envelope }, documentFile: fakeDocumentFileTable(state.rows) } };
 });
 vi.mock('../env', () => ({ getEnv: () => ({ UPLOADS_DIR: state.uploadsDir }) }));
+vi.mock('../crypto/org-pq-key', () => import('../crypto/__fixtures__/org-pq-key'));
 vi.mock('../crypto/org-key', async () => {
   const { vi: v } = await import('vitest');
   const { hexToBytes } = await import('../audit/canonical');
@@ -46,6 +47,7 @@ vi.mock('../crypto/org-key', async () => {
 
 import { buildSealedEnvelope, containsAttachedManifest } from './seal';
 import { PdfWorkerError } from '../pdf-worker/errors';
+import { TEST_PQ_KEY } from '../crypto/__fixtures__/org-pq-key';
 import { prepareEnvelopeEvent, type PreparedEnvelopeEvent } from '../audit/envelope';
 import { verifySealedPdf } from '../verify/sealed-pdf';
 import { makeTestKey } from '../verify/__fixtures__/sealed-pdf';
@@ -104,7 +106,7 @@ function envelope(ids: string[]) {
   };
 }
 
-const trust = () => ({ trust: { publicKeys: [], fingerprints: [state.key.fingerprint], source: 'test' } });
+const trust = () => ({ trust: { publicKeys: [], fingerprints: [state.key.fingerprint], pqFingerprints: [TEST_PQ_KEY.fingerprint], source: 'test' } });
 
 beforeAll(async () => {
   const test = await makeTestKey();
@@ -148,7 +150,11 @@ describe('buildSealedEnvelope in a real PDF worker', () => {
     expect(result.reason).toBeUndefined();
     expect(result.ok).toBe(true);
     expect((await PDFDocument.load(build.bytes)).getPageCount()).toBe(4);
-    expect(build.manifest).toMatchObject({ sealedContent: { digestVersion: 4, pageCount: 4 } });
+    expect(result).toMatchObject({ pqSigned: true, pqKeyTrusted: true });
+    expect(build.manifest).toMatchObject({ version: 4, sealedContent: { digestVersion: 4, pageCount: 4 } });
+    expect(build.signedByPqKeyId).toBe(TEST_PQ_KEY.keyId);
+    // The private half never reaches the file.
+    expect(JSON.stringify(build.manifest)).not.toContain(Buffer.from(TEST_PQ_KEY.secretKey).toString('hex').slice(0, 64));
     expect(build.chainHeadHash).toBe(history.at(-1)!.eventHash);
     // The parent's byte check passed on the child's real output: the file
     // attaches exactly the manifest the parent signed.

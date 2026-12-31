@@ -1264,3 +1264,40 @@ fills it from the stamps already stored. Neither rewrites an existing table.
   user"), not the envelope's creator.
 - [ ] A webhook receiver that answers `101 Switching Protocols` now fails
   the delivery (and counts toward suspension).
+
+## 14. ML-DSA-65 signatures on seals (manifest version 4)
+
+From this release every seal is signed with an ML-DSA-65 key as well as the
+Ed25519 one ([SECURITY.md](SECURITY.md) §3.6). One migration,
+`20261230000000_sealed_document_pq_key`, adds a column with a constant
+default to `sealed_document`; no row is rewritten. Documents already sealed
+are not changed and verify as before.
+
+**Before deploying**
+
+- [ ] Give relying parties the new verifier (`verify.cjs`, README). An older
+  one refuses a version 4 file with `manifest_hash`, as if it were altered.
+- [ ] Back up the database and the key volume.
+
+**After deploying, before anything is sealed**
+
+```bash
+# Create the ML-DSA key of each organisation that already signs, and print its fingerprint.
+docker exec -w /app <app-container> node signing-keys.cjs create-pq
+# Every key of every organisation, as the key volume holds it.
+docker exec -w /app <app-container> node signing-keys.cjs list
+```
+
+- [ ] Back up the key volume again: the backup above does not hold the new
+  keys. An organisation that first signs later gets its ML-DSA key at its
+  first seal, so keep the key volume in the regular backups.
+- [ ] Publish each ML-DSA fingerprint wherever the Ed25519 one is published,
+  labelled with its algorithm, and say from which date documents carry it.
+
+A seal needs both keys. If an organisation's ML-DSA key file is missing or
+does not match its row, its envelopes complete but are not sealed until the
+file is restored; nothing is sealed with Ed25519 alone.
+
+**Rolling back** the app is safe for the database (the older app ignores the
+column) and for documents sealed before. Version 4 documents sealed in the
+meantime are still valid, and still need the new verifier.

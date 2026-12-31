@@ -3,16 +3,27 @@
  * DocuRidge — verify command.
  *
  * Usage:
- *   npm run verify -- [--strict] [--allow-legacy-manifest] (--fingerprint <sha256> | --key <org-public-key.pem>) <sealed.pdf>
+ *   npm run verify -- [--strict] [--allow-legacy-manifest] <trust anchors> <sealed.pdf>
+ *   node verify.cjs   [same arguments]       (the bundle in the app image; needs only Node)
+ *
+ * `-` for the file reads the PDF from standard input.
  *
  * Trust anchor (required for a passing result). The manifest inside the PDF
  * names the key that signed it, but anyone can re-sign a forged PDF with their
  * own key, so the key must come from somewhere else:
- *   --fingerprint <hex>   the org's signing-key SHA-256 fingerprint (repeatable)
- *   --key <file>          a file holding the org's public key PEM block(s)
- *   DOCURIDGE_VERIFY_FINGERPRINT / DOCURIDGE_VERIFY_KEY_FILE   env equivalents,
- *                         used when neither flag is given (comma-separated
- *                         fingerprints allowed)
+ *   --fingerprint <hex>      SHA-256 fingerprint of the org's Ed25519 signing key (repeatable)
+ *   --pq-fingerprint <hex>   SHA-256 fingerprint of the org's ML-DSA-65 key (repeatable)
+ *   --key <file>             a file holding the org's public key PEM block(s), of
+ *                            either algorithm: each block's label says which
+ *   DOCURIDGE_VERIFY_FINGERPRINT / DOCURIDGE_VERIFY_PQ_FINGERPRINT /
+ *   DOCURIDGE_VERIFY_KEY_FILE   env equivalents, used when none of the flags
+ *                         is given (comma-separated fingerprints allowed)
+ *
+ * With an ML-DSA anchor, a document without a matching ML-DSA signature fails
+ * (pq_signature_missing, untrusted_pq_key), including every one sealed before
+ * the org signed with ML-DSA: whoever can forge Ed25519 signatures could strip
+ * the ML-DSA one and present the file as older. A fingerprint does not say
+ * which algorithm it is of, so give each with its own flag.
  *
  * First checks the file is a single revision whose cross-reference table
  * resolves every object to its one definition (post_seal_revision,
@@ -78,14 +89,15 @@ import { printable } from '../src/lib/verify/printable';
  */
 interface ReportedManifest {
   envelope?: { title?: unknown; id?: unknown } | null;
-  signedBy?: { fingerprint?: unknown; algorithm?: unknown } | null;
+  signedBy?: { fingerprint?: unknown; algorithm?: unknown; pq?: { fingerprint?: unknown } | null } | null;
   documents?: unknown;
   recipients?: { length?: unknown } | null;
   auditChain?: { length?: unknown } | null;
 }
 
 const USAGE =
-  'Usage: verify [--strict] [--allow-legacy-manifest] (--fingerprint <sha256> | --key <org-public-key.pem>) <sealed.pdf>';
+  'Usage: verify [--strict] [--allow-legacy-manifest] [--fingerprint <sha256>] [--pq-fingerprint <sha256>] [--key <org-public-key.pem>] <sealed.pdf | ->\n' +
+  '       (at least one trusted fingerprint or key is needed for a passing result)';
 
 function usage(message?: string): never {
   if (message) console.error(message);
@@ -105,24 +117,27 @@ function parseArgs(argv: string[]): Args {
   let allowLegacyManifest = false;
   const keyFiles: string[] = [];
   const fingerprints: string[] = [];
+  const pqFingerprints: string[] = [];
   const positional: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === '--strict') strict = true;
     else if (arg === '--allow-legacy-manifest') allowLegacyManifest = true;
-    else if (arg === '--key' || arg === '--fingerprint') {
+    else if (arg === '--key' || arg === '--fingerprint' || arg === '--pq-fingerprint') {
       const value = argv[++i];
       if (!value) usage(`${arg} needs a value.`);
-      (arg === '--key' ? keyFiles : fingerprints).push(value);
+      (arg === '--key' ? keyFiles : arg === '--fingerprint' ? fingerprints : pqFingerprints).push(value);
     } else if (arg.startsWith('--')) usage(`Unknown option ${arg}.`);
     else positional.push(arg);
   }
   if (positional.length !== 1) usage();
 
   const sources: string[] = [];
-  if (keyFiles.length === 0 && fingerprints.length === 0) {
+  const noAnchor = () => keyFiles.length === 0 && fingerprints.length === 0 && pqFingerprints.length === 0;
+  if (noAnchor()) {
     const envKey = process.env.DOCURIDGE_VERIFY_KEY_FILE?.trim();
     const envFp = process.env.DOCURIDGE_VERIFY_FINGERPRINT?.trim();
+    const envPqFp = process.env.DOCURIDGE_VERIFY_PQ_FINGERPRINT?.trim();
     if (envKey) {
       keyFiles.push(envKey);
       sources.push('DOCURIDGE_VERIFY_KEY_FILE');
@@ -131,16 +146,26 @@ function parseArgs(argv: string[]): Args {
       fingerprints.push(...envFp.split(',').filter((f) => f.trim()));
       sources.push('DOCURIDGE_VERIFY_FINGERPRINT');
     }
+    if (envPqFp) {
+      pqFingerprints.push(...envPqFp.split(',').filter((f) => f.trim()));
+      sources.push('DOCURIDGE_VERIFY_PQ_FINGERPRINT');
+    }
   } else {
     if (fingerprints.length) sources.push('--fingerprint');
+    if (pqFingerprints.length) sources.push('--pq-fingerprint');
     for (const f of keyFiles) sources.push(`--key ${f}`);
   }
-  if (keyFiles.length === 0 && fingerprints.length === 0) return { strict, allowLegacyManifest, path: positional[0]! };
+  if (noAnchor()) return { strict, allowLegacyManifest, path: positional[0]! };
 
-  const trust: TrustAnchors = { publicKeys: [], fingerprints: [], source: sources.join(', ') };
+  const trust = { publicKeys: [], fingerprints: [], pqPublicKeys: [], pqFingerprints: [], source: sources.join(', ') } as Required<TrustAnchors>;
   try {
     for (const fp of fingerprints) trust.fingerprints.push(normalizeFingerprint(fp));
-    for (const file of keyFiles) trust.publicKeys.push(...parsePublicKeyFile(readFileSync(resolve(file), 'utf8')));
+    for (const fp of pqFingerprints) trust.pqFingerprints.push(normalizeFingerprint(fp));
+    for (const file of keyFiles) {
+      const keys = parsePublicKeyFile(readFileSync(resolve(file), 'utf8'));
+      trust.publicKeys.push(...keys.ed25519);
+      trust.pqPublicKeys.push(...keys.mlDsa65);
+    }
   } catch (err) {
     usage(err instanceof Error ? err.message : String(err));
   }
@@ -149,13 +174,14 @@ function parseArgs(argv: string[]): Args {
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
-  const path = resolve(args.path);
-  if (!existsSync(path)) {
+  const stdin = args.path === '-';
+  const path = stdin ? '(standard input)' : resolve(args.path);
+  if (!stdin && !existsSync(path)) {
     console.error(`File not found: ${path}`);
     process.exit(2);
   }
 
-  const bytes = readFileSync(path);
+  const bytes = readFileSync(stdin ? 0 : path);
   const pdfSha256 = createHash('sha256').update(bytes).digest('hex');
 
   console.log('DocuRidge audit verification');
@@ -171,6 +197,8 @@ async function main(): Promise<void> {
     console.log('');
     console.log(`  envelope:    ${printable(manifest.envelope?.title)} (${printable(manifest.envelope?.id)})`);
     console.log(`  signed by:   ${printable(result.embeddedFingerprint ?? manifest.signedBy?.fingerprint)} (${printable(manifest.signedBy?.algorithm)})`);
+    const pqFingerprint = result.embeddedPqFingerprint ?? manifest.signedBy?.pq?.fingerprint;
+    if (pqFingerprint !== undefined) console.log(`  and by:      ${printable(pqFingerprint)} (ml-dsa-65)`);
     console.log(`  documents:   ${Array.isArray(manifest.documents) ? documents.length : printable(manifest.documents)}`);
     for (const doc of documents as ({ title?: unknown; canonicalSha256?: unknown } | null)[]) {
       if (doc?.canonicalSha256) console.log(`    ${printable(doc.title)}: signed copy sha256 ${printable(doc.canonicalSha256)}`);
@@ -248,10 +276,20 @@ async function main(): Promise<void> {
     console.log('  fingerprint from the org through a channel you trust and');
     console.log('  re-run with --fingerprint <fingerprint> (or --key <file>).');
     console.log(`  Key embedded in this document: ${result.embeddedFingerprint}`);
+    if (result.embeddedPqFingerprint) console.log(`  ML-DSA key embedded in it:     ${result.embeddedPqFingerprint}`);
     console.log('  ──────────────────────────────────────────────────────────');
     console.log('');
     console.log('VERIFY UNTRUSTED — key taken from the document; authenticity NOT established');
     process.exit(4);
+  }
+
+  if (!result.pqKeyTrusted) {
+    console.log('');
+    console.log(
+      result.pqSigned
+        ? '  NOTE: the ML-DSA key was not checked against a trusted one (--pq-fingerprint), so this result rests on Ed25519 alone.'
+        : '  NOTE: signed with Ed25519 only, as documents sealed before the organisation signed with ML-DSA are.',
+    );
   }
 
   console.log('');

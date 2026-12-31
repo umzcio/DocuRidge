@@ -640,6 +640,8 @@ model SealedDocument {
   manifestSignature  String   @default("")
   chainHeadHash      String
   signedByKeyId      String   @default("")
+  /// The ML-DSA-65 key that signed the manifest too (version 4 on); empty for older seals.
+  signedByPqKeyId    String   @default("")
   sealedAt           DateTime @default(now())
 
   envelope     Envelope     @relation(fields: [envelopeId], references: [id], onDelete: Restrict)

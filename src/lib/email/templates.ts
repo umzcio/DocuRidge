@@ -218,9 +218,9 @@ ${signersText || '  (none)'}
 Completed: ${completedAtPretty}
 ${args.downloadUrl ? `\nDownload the sealed copy:\n${args.downloadUrl}\n` : ''}${args.emailFooter ? `\n— ${args.emailFooter}\n` : ''}
 This document was sealed with an Ed25519-signed audit chain. To verify it
-offline, get the sender organization's signing-key fingerprint from them
+offline, get the sender organization's signing-key fingerprints from them
 through a channel you trust (not from the PDF itself), then run:
-  npm run verify -- --fingerprint <fingerprint> <sealed.pdf>`;
+  npm run verify -- --fingerprint <Ed25519 fingerprint> --pq-fingerprint <ML-DSA fingerprint> <sealed.pdf>`;
 
   const logoHtml = args.orgLogoBase64 && args.orgLogoMimeType
     ? `<img src="data:${args.orgLogoMimeType};base64,${args.orgLogoBase64}" alt="${escapeAttr(args.orgName ?? '')}" style="max-height:40px;max-width:160px;display:block;margin-bottom:18px;" />`

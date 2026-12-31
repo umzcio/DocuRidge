@@ -86,8 +86,9 @@ describe('trust anchor parsing', () => {
     const a = await makeTestKey();
     const b = await makeTestKey();
     const keys = parsePublicKeyFile(`${a.publicKeyPem}\n${b.publicKeyPem}`);
-    expect(keys).toHaveLength(2);
-    expect(Buffer.from(keys[1]!)).toEqual(Buffer.from(publicKeyFromPem(b.publicKeyPem)));
+    expect(keys.ed25519).toHaveLength(2);
+    expect(keys.mlDsa65).toHaveLength(0);
+    expect(Buffer.from(keys.ed25519[1]!)).toEqual(Buffer.from(publicKeyFromPem(b.publicKeyPem)));
   });
 
   it('rejects a key file with no PEM block', () => {
@@ -179,6 +180,7 @@ describe('npm run verify (CLI) exit codes', () => {
 
     // Manifests missing what the report prints, or holding it in the wrong shape.
     writeFileSync(join(dir, 'malformed-empty.pdf'), await pdfWithManifest({}));
+    writeFileSync(join(dir, 'malformed-no-key.pdf'), await pdfWithManifest({ version: 3 }));
     writeFileSync(join(dir, 'malformed-shapes.pdf'), await pdfWithManifest({
       version: 3, signedBy, envelope: null, documents: { length: FAKE_PASS }, recipients: 7, auditChain: 'x',
     }));
@@ -343,7 +345,7 @@ describe('npm run verify (CLI) exit codes', () => {
   });
 
   it('reports a manifest missing, or misshaping, what it prints as VERIFY FAILED, not an unexpected error', () => {
-    for (const [file, failure] of [['malformed-empty.pdf', 'bad_public_key'], ['malformed-shapes.pdf', 'manifest_hash']]) {
+    for (const [file, failure] of [['malformed-empty.pdf', 'manifest_version'], ['malformed-no-key.pdf', 'bad_public_key'], ['malformed-shapes.pdf', 'manifest_hash']]) {
       const { code, out } = run(['--fingerprint', orgKey.fingerprint, join(dir, file!)]);
       expect(code, out).toBe(1);
       expect(out).toMatch(new RegExp(`code:\\s+${failure}`));

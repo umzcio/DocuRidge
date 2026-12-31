@@ -25,6 +25,7 @@ vi.mock('../storage', async (orig) => ({
   ...(await orig<typeof import('../storage')>()),
   stageSealedPdf: mocks.write,
 }));
+vi.mock('../crypto/org-pq-key', () => import('../crypto/__fixtures__/org-pq-key'));
 vi.mock('../crypto/org-key', () => ({
   getOrCreateOrgKey: async () => ({ keyId: 'key', fingerprint: 'fp', publicKeyPem: 'pem', algorithm: 'ed25519' }),
   signHex: async () => 'sig',

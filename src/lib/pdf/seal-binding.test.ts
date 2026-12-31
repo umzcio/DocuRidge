@@ -30,6 +30,7 @@ vi.mock('../prisma', async () => {
   return { prisma: { envelope: { findUnique: async () => state.envelope }, documentFile: fakeDocumentFileTable(state.rows) } };
 });
 vi.mock('../env', () => ({ getEnv: () => ({ UPLOADS_DIR: state.uploadsDir }) }));
+vi.mock('../crypto/org-pq-key', () => import('../crypto/__fixtures__/org-pq-key'));
 vi.mock('../crypto/org-key', async () => {
   const { hexToBytes } = await import('../audit/canonical');
   const sign = async (hex: string) => Buffer.from(await ed.signAsync(hexToBytes(hex), state.key.privateKey)).toString('hex');

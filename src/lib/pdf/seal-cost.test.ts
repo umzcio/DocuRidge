@@ -15,6 +15,7 @@ vi.mock('../prisma', async () => {
   return { prisma: { envelope: { findUnique: mocks.envelopeFind }, documentFile: fakeDocumentFileTable(mocks.rows) } };
 });
 vi.mock('../env', () => ({ getEnv: () => ({ UPLOADS_DIR: mocks.uploadsDir }) }));
+vi.mock('../crypto/org-pq-key', () => import('../crypto/__fixtures__/org-pq-key'));
 vi.mock('../crypto/org-key', () => ({
   getOrCreateOrgKey: async () => ({ keyId: 'key', fingerprint: 'fp', publicKeyPem: 'pem', algorithm: 'ed25519' }),
   signHex: async () => 'sig',

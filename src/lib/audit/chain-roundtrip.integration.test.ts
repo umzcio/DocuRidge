@@ -56,7 +56,7 @@ import { recordEnvelopeEvent, verifyEnvelopeChain } from './envelope';
 import { auditEventHashVersion, auditEventTime, storedAuditEventBody } from './canonical';
 import { buildManifest } from '../pdf/seal';
 import { verifySealedPdf } from '../verify/sealed-pdf';
-import { buildSealedPdf, makeTestKey, type TestKey } from '../verify/__fixtures__/sealed-pdf';
+import { buildSealedPdf, makeTestKey, makeTestPqKey, type TestKey } from '../verify/__fixtures__/sealed-pdf';
 
 const run = randomUUID().slice(0, 8);
 let testKey: TestKey;
@@ -69,14 +69,16 @@ const stored = () => prisma.auditEvent.findMany({ where: { envelopeId }, orderBy
 /** The stored chain as a seal lists it, in a file signed with the test key, verified offline against that key. */
 async function sealedAndVerified() {
   const envelope = await prisma.envelope.findUniqueOrThrow({ where: { id: envelopeId } });
+  const pqKey = makeTestPqKey();
   const manifest = await buildManifest(
     { ...envelope, items: [], recipients: [], auditEvents: await stored() },
     { keyId: key.material.keyId, fingerprint: testKey.fingerprint, algorithm: 'ed25519', publicKeyPem: testKey.publicKeyPem },
+    pqKey,
     { algorithm: 'sha256', digestVersion: 4, pageCount: 1, pageDigests: ['0'.repeat(64)] } as never,
     [],
   );
   const { sealedContent: _replaced, ...body } = manifest;
-  const pdf = await buildSealedPdf({ key: testKey, manifestFrom: body });
+  const pdf = await buildSealedPdf({ key: testKey, pqKey, manifestFrom: body });
   const result = await verifySealedPdf(pdf, { trust: { publicKeys: [], fingerprints: [testKey.fingerprint], source: 'test' } });
   return { manifest, result };
 }

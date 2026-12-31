@@ -12,19 +12,19 @@ import {
 } from '../storage';
 import { CanonicalCheckDeferredError, CanonicalCopyFaultSealError, CanonicalSealSourceError } from './seal-errors';
 import {
-  canonicalJson,
   commitWithEnvelopeEvents,
   prepareEnvelopeEvent,
   type AppendedEnvelopeEvent,
   type PreparedEnvelopeEvent,
 } from '../audit/envelope';
-import { sha256Hex } from '../util';
 import { SealBindingError, assertDocumentsMatchChain, assertRecipientsMatchChain } from '../audit/seal-binding';
 import { chainBindings } from '../audit/binding';
 import { attachmentUploader } from '../envelopes/attachment-holder';
-import { auditEventTime } from '../audit/canonical';
+import { auditEventTime, manifestContentHash } from '../audit/canonical';
 import { childLogger } from '../logger';
 import { getOrCreateOrgKey, signHex } from '../crypto/org-key';
+import { getOrCreateOrgPqKey, type OrgPqKey } from '../crypto/org-pq-key';
+import { ML_DSA_65, signManifestHash } from '../crypto/ml-dsa';
 import { PdfWorkerError, pdfWorkerQueueMs, runPdfJob } from '../pdf-worker/runner';
 import { ResidentBytesBusyError, reserveResidentBytes, type ResidentBytesLease } from '../resident-bytes';
 import { COPY_CHECKS_VERSION, FIRST_FLATTENED_CANONICAL_VERSION } from './canonical-result';
@@ -65,6 +65,8 @@ export interface SealedBuild {
   manifestSignature: string;
   chainHeadHash: string;
   signedByKeyId: string;
+  /** The org's ML-DSA-65 key, whose signature the manifest carries beside the Ed25519 one. */
+  signedByPqKeyId: string;
   sourceDocumentCount: number;
   /**
    * The recipients exactly as the manifest and audit page record them, so a
@@ -179,6 +181,7 @@ export async function buildSealedEnvelope(args: {
     }
   }
   const orgKey = await getOrCreateOrgKey(env.orgId);
+  const pqKey = await getOrCreateOrgPqKey(env.orgId);
   const head = env.auditEvents[env.auditEvents.length - 1];
   const completionEvent = args.completion
     ? await prepareEnvelopeEvent({
@@ -229,7 +232,7 @@ export async function buildSealedEnvelope(args: {
   let built: SealedBuild;
   try {
     const input = await sealRenderInput(sealedEnv, sources);
-    const signer = manifestSigner(sealedEnv, orgKey, documents);
+    const signer = manifestSigner(sealedEnv, orgKey, pqKey, documents);
     let output: unknown;
     try {
       output = await runPdfJob('seal', input, {
@@ -278,6 +281,7 @@ export async function buildSealedEnvelope(args: {
       chainHeadHash: auditEvents[auditEvents.length - 1]?.eventHash ?? '0'.repeat(64),
       completionEvent,
       signedByKeyId: orgKey.keyId,
+      signedByPqKeyId: pqKey.keyId,
       sourceDocumentCount: env.items.length,
       recipients: signed.recipients,
       release: () => held.release(),
@@ -653,6 +657,7 @@ type SignedManifest = Record<string, unknown> & { recipients: SealedRecipient[] 
 function manifestSigner(
   sealedEnv: { id: string; orgId: string },
   orgKey: Awaited<ReturnType<typeof getOrCreateOrgKey>>,
+  pqKey: OrgPqKey,
   documents: readonly CanonicalDocument[],
 ) {
   let requests = 0;
@@ -679,16 +684,17 @@ function manifestSigner(
       }
       try {
         // Build + sign the manifest exactly as the in-process sealer did.
-        const manifest = await buildManifest(sealedEnv, orgKey, sealedContent, documents);
-        const manifestSha = await sha256Hex(canonicalJson({ ...manifest, manifestSha256: undefined, manifestSignature: undefined }));
+        const manifest = await buildManifest(sealedEnv, orgKey, pqKey, sealedContent, documents);
+        const manifestSha = await manifestContentHash(manifest);
         const manifestSignature = await signHex(sealedEnv.orgId, manifestSha);
-        const signedManifest: SignedManifest = { ...manifest, manifestSha256: manifestSha, manifestSignature };
+        const manifestSignaturePq = signManifestHash(pqKey.secretKey, manifestSha);
+        const signedManifest: SignedManifest = { ...manifest, manifestSha256: manifestSha, manifestSignature, manifestSignaturePq };
         const manifestBytes = new TextEncoder().encode(JSON.stringify(signedManifest));
         signed = { manifest: signedManifest, manifestSignature, recipients: manifest.recipients, manifestBytes };
         // Every signature the org key issues is traceable, even one whose
         // sealed file the child then discards.
         log.info(
-          { envelopeId: sealedEnv.id, manifestSha256: manifestSha, signedByKeyId: orgKey.keyId },
+          { envelopeId: sealedEnv.id, manifestSha256: manifestSha, signedByKeyId: orgKey.keyId, signedByPqKeyId: pqKey.keyId },
           'seal manifest signed for the PDF worker',
         );
         // A copy: the IPC send (or an inline handler) must not share the
@@ -956,6 +962,7 @@ export async function persistSealedEnvelope(
           manifestSignature: build.manifestSignature,
           chainHeadHash: build.chainHeadHash,
           signedByKeyId: build.signedByKeyId,
+          signedByPqKeyId: build.signedByPqKeyId,
         },
       });
       await record({
@@ -989,6 +996,7 @@ export async function persistSealedEnvelope(
 export async function buildManifest(
   env: any,
   orgKey: { keyId: string; fingerprint: string; publicKeyPem: string; algorithm: string },
+  pqKey: { keyId: string; fingerprint: string; publicKeyPem: string },
   sealedContent: SealedContentDigest,
   documents: readonly CanonicalDocument[],
 ) {
@@ -1026,8 +1034,9 @@ export async function buildManifest(
     signedByKeyId: e.signedByKeyId,
   }));
   return {
+    // 4: signed with ML-DSA-65 as well as Ed25519 (`signedBy.pq`, `manifestSignaturePq`).
     // 3: sealedContent carries digestVersion (see content-digest.ts).
-    version: 3,
+    version: 4,
     generator: 'DocuRidge',
     envelope: {
       id: env.id,
@@ -1041,6 +1050,13 @@ export async function buildManifest(
       fingerprint: orgKey.fingerprint,
       algorithm: orgKey.algorithm,
       publicKeyPem: orgKey.publicKeyPem,
+      // Inside the hashed content, so each signature covers both keys.
+      pq: {
+        keyId: pqKey.keyId,
+        fingerprint: pqKey.fingerprint,
+        algorithm: ML_DSA_65,
+        publicKeyPem: pqKey.publicKeyPem,
+      },
     },
     documents: sourceHashes,
     sealedContent,

@@ -5,6 +5,7 @@ import { can } from '@/lib/authz/can';
 import { prisma } from '@/lib/prisma';
 import { pickerFolders } from '@/lib/folders/service';
 import { getOrgKeyOnVolume } from '@/lib/crypto/org-key';
+import { getOrgPqKeyOnVolume } from '@/lib/crypto/org-pq-key';
 import { getEnvelopeForOwner } from '@/lib/envelopes/service';
 import { expireEnvelope } from '@/lib/envelopes/lifecycle';
 import { Banner } from '@/components/ui/banner';
@@ -87,6 +88,7 @@ export default async function EnvelopeDetailPage({
   ]);
   // From the key volume, never the table's word alone: relying parties pin what this panel prints.
   const orgKey = sealed ? await getOrgKeyOnVolume(env.orgId, sealed.signedByKeyId) : null;
+  const pqKey = sealed ? await getOrgPqKeyOnVolume(env.orgId, sealed.signedByPqKeyId) : null;
 
   // Resolve actor user names so the activity log doesn't show "System" for
   // every event the sender triggered.
@@ -371,6 +373,7 @@ export default async function EnvelopeDetailPage({
               latestEventHash={chainHead}
               sealed={sealed}
               orgKey={orgKey}
+              pqKey={pqKey}
               senderName={createdBy?.name ?? '—'}
               senderEmail={createdBy?.email ?? null}
             />
@@ -661,6 +664,7 @@ function AuditCertificatePane({
   latestEventHash,
   sealed,
   orgKey,
+  pqKey,
   senderName,
   senderEmail,
 }: {
@@ -686,8 +690,9 @@ function AuditCertificatePane({
   };
   /** The hash of the chain's latest event, read when there is no seal to show instead. */
   latestEventHash: string | null;
-  sealed: { chainHeadHash: string; signedByKeyId?: string; documentFile: { sha256: string } } | null;
+  sealed: { chainHeadHash: string; signedByKeyId?: string; signedByPqKeyId?: string; documentFile: { sha256: string } } | null;
   orgKey: { fingerprint: string } | null;
+  pqKey: { fingerprint: string } | null;
   senderName: string;
   senderEmail: string | null;
 }) {
@@ -779,6 +784,14 @@ function AuditCertificatePane({
           <p className="text-muted-foreground leading-snug">
             {orgKey ? orgKey.fingerprint : sealed?.signedByKeyId ? 'unavailable · the signing key is not on the key volume' : 'unsigned · pre-Phase-4 envelope'}
           </p>
+          {sealed?.signedByPqKeyId && (
+            <>
+              <p className="mt-3 text-faint uppercase tracking-[0.06em] text-[10.5px]">Post-quantum key · ml-dsa-65</p>
+              <p className="text-muted-foreground break-all leading-snug">
+                {pqKey ? pqKey.fingerprint : 'unavailable · the signing key is not on the key volume'}
+              </p>
+            </>
+          )}
         </div>
 
         <p className="mt-6 pt-4 border-t border-border text-[11.5px] text-faint leading-relaxed">

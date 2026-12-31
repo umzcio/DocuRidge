@@ -35,6 +35,15 @@ export async function sha256Hex(input: string): Promise<string> {
   return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
+/**
+ * The hash a manifest's signatures are made over: every field but the hash
+ * and the signatures themselves. Versions before 4 have no
+ * `manifestSignaturePq`; the verifier refuses one that does.
+ */
+export async function manifestContentHash(manifest: object): Promise<string> {
+  return sha256Hex(canonicalJson({ ...manifest, manifestSha256: undefined, manifestSignature: undefined, manifestSignaturePq: undefined }));
+}
+
 export interface AuditEventBodyInput {
   envelopeId: string;
   seq: number;

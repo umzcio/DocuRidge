@@ -5,13 +5,12 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
-import { createHash } from 'node:crypto';
 import * as ed from '@noble/ed25519';
 import { sha512 } from '@noble/hashes/sha512';
 import { prisma } from '../prisma';
 import { getEnv } from '../env';
 import { childLogger } from '../logger';
+import { FINGERPRINT_HEX, ORG_ID_IN_FILENAME, fingerprintOf, keyVolumePath, publicKeyRecordName, sameBytes } from './key-volume';
 
 // @noble/ed25519 v2 needs SHA-512 wired in for sync usage. Both sync and async
 // paths benefit from this; failure to wire it makes signing throw.
@@ -60,35 +59,10 @@ const cache = new Map<string, OrgKeyMaterial>();
  * `signedByKeyId` names; what it says about the key (PEM, fingerprint) is
  * checked against the volume every time and refused on any difference.
  */
-const FINGERPRINT_HEX = /^[0-9a-f]{64}$/;
 /** Verified public keys by `${orgId}:${fingerprint}`: a fingerprint fixes the key, so a hit never goes stale. */
 const recordCache = new Map<string, Uint8Array>();
 /** Rows already reported as having nothing on the key volume, so a page of events does not log one line each. */
 const reportedUntrusted = new Set<string>();
-
-function fingerprintOf(publicKey: Uint8Array): string {
-  return createHash('sha256').update(publicKey).digest('hex');
-}
-
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-  return a.length === b.length && Buffer.from(a).equals(Buffer.from(b));
-}
-
-/**
- * An organisation id as it may appear in a file name on the key volume:
- * letters, digits, `_` and `-`, which is every id the application makes.
- * Every path this module builds from an org id goes through `keyVolumePath`,
- * so an id written into the database with a path separator or `..` in it can
- * neither read nor create a file outside KEYS_DIR.
- */
-const ORG_ID_IN_FILENAME = /^[A-Za-z0-9_-]+$/;
-
-function keyVolumePath(orgId: string, filename: string): string {
-  if (!ORG_ID_IN_FILENAME.test(orgId) || !/^[A-Za-z0-9_.-]+$/.test(filename) || filename.includes('..')) {
-    throw new Error('Refusing a key file name that is not a plain file name on the key volume.');
-  }
-  return join(getEnv().KEYS_DIR, filename);
-}
 
 function defaultKeyFilename(orgId: string): string {
   return `org_${orgId}_ed25519.key`;
@@ -99,10 +73,6 @@ function isOrgKeyFilename(orgId: string, filename: string): boolean {
   if (filename === defaultKeyFilename(orgId)) return true;
   const prefix = `org_${orgId}_ed25519_`;
   return filename.startsWith(prefix) && /^[0-9a-f]{16}\.key$/.test(filename.slice(prefix.length));
-}
-
-function publicKeyRecordName(orgId: string, fingerprint: string): string {
-  return `org_${orgId}_${fingerprint}.pub`;
 }
 
 /** The public key the key volume records under `fingerprint` for this org, or null. A record that does not hold the key its name gives is refused. */

@@ -508,7 +508,7 @@ async function fakeBuild(args?: Parameters<typeof buildSealedEnvelope>[0]): Prom
   return {
     envelopeId: 'env1', orgId: 'org1', bytes: Buffer.from('%PDF-sealed'), sha256: 'f'.repeat(64),
     manifest: {}, manifestSignature: 'sig', chainHeadHash: completionEvent?.eventHash ?? head?.eventHash ?? '0'.repeat(64),
-    signedByKeyId: 'k1', sourceDocumentCount: 1, recipients, completionEvent,
+    signedByKeyId: 'k1', signedByPqKeyId: 'pq1', sourceDocumentCount: 1, recipients, completionEvent,
   };
 }
 async function fakePersist(): Promise<'sealed' | 'already_sealed' | 'not_completed'> {

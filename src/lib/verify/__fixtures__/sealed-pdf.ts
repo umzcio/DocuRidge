@@ -7,7 +7,8 @@ import { createHash } from 'node:crypto';
 import { crc32, deflateSync } from 'node:zlib';
 import * as ed from '@noble/ed25519';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-import { GENESIS_PREV_HASH, canonicalJson, hashAuditEventBody, hexToBytes, sha256Hex } from '../../audit/canonical';
+import { GENESIS_PREV_HASH, hashAuditEventBody, hexToBytes, manifestContentHash } from '../../audit/canonical';
+import { ML_DSA_65, mlDsaFingerprint, mlDsaKeyPair, mlDsaPublicKeyToPem, signManifestHash } from '../../crypto/ml-dsa';
 import { appendUprightPage } from '../../pdf/upright-page';
 import {
   CURRENT_SEALED_CONTENT_DIGEST_VERSION,
@@ -30,6 +31,19 @@ export async function makeTestKey(): Promise<TestKey> {
     publicKeyPem: `-----BEGIN DOCURIDGE ED25519 PUBLIC KEY-----\n${b64}\n-----END DOCURIDGE ED25519 PUBLIC KEY-----\n`,
     fingerprint: createHash('sha256').update(publicKey).digest('hex'),
   };
+}
+
+export interface TestPqKey {
+  keyId: string;
+  secretKey: Uint8Array;
+  publicKeyPem: string;
+  fingerprint: string;
+}
+
+/** An ML-DSA-65 key; another `seed` byte gives another key. */
+export function makeTestPqKey(seed = 1): TestPqKey {
+  const { publicKey, secretKey } = mlDsaKeyPair(new Uint8Array(32).fill(seed));
+  return { keyId: 'pq_test', secretKey, publicKeyPem: mlDsaPublicKeyToPem(publicKey), fingerprint: mlDsaFingerprint(publicKey) };
 }
 
 function pngChunk(type: string, data: Buffer): Buffer {
@@ -115,6 +129,12 @@ export async function manifestChain(
 
 export async function buildSealedPdf(opts: {
   key: TestKey;
+  /** Seal as version 4, signed with this ML-DSA key too. Without it: version 3, as sealed before ML-DSA. */
+  pqKey?: TestPqKey;
+  /** Edit the manifest before it is hashed and signed (what a holder of the signing keys could write). */
+  editManifest?: (manifest: Record<string, unknown>) => void;
+  /** Edit the signed manifest before it is attached (what anyone could write). */
+  editSigned?: (manifest: Record<string, unknown>) => void;
   digestVersion?: SealedContentDigestVersion;
   /** Override the signed manifest's digestVersion (to simulate unknown versions). */
   declaredDigestVersion?: number;
@@ -162,20 +182,28 @@ export async function buildSealedPdf(opts: {
   };
   if (opts.declaredDigestVersion !== undefined) sealedContent.digestVersion = opts.declaredDigestVersion;
 
-  const manifest = opts.manifestFrom ? { ...opts.manifestFrom, sealedContent } : {
-    version: opts.legacyManifest ? 1 : 3,
+  const manifest: Record<string, unknown> = opts.manifestFrom ? { ...opts.manifestFrom, sealedContent } : {
+    version: opts.legacyManifest ? 1 : opts.pqKey ? 4 : 3,
     generator: 'DocuRidge',
     envelope: { id: 'env_test', orgId: 'org_test', title: opts.title ?? 'Test', sentAt: null, completedAt: null },
-    signedBy: { keyId: 'key_test', fingerprint: opts.key.fingerprint, algorithm: 'ed25519', publicKeyPem: opts.key.publicKeyPem },
+    signedBy: { keyId: 'key_test', fingerprint: opts.key.fingerprint, algorithm: 'ed25519', publicKeyPem: opts.key.publicKeyPem,
+      ...(opts.pqKey ? { pq: { keyId: opts.pqKey.keyId, fingerprint: opts.pqKey.fingerprint, algorithm: ML_DSA_65, publicKeyPem: opts.pqKey.publicKeyPem } } : {}),
+    },
     documents: opts.documents ?? [],
     ...(opts.legacyManifest ? {} : { sealedContent }),
     recipients: opts.recipients ?? [],
     auditChain: { head: opts.events?.at(-1)?.eventHash ?? null, length: opts.events?.length ?? 0, events: opts.events ?? [] },
   };
-  const manifestSha256 = await sha256Hex(canonicalJson({ ...manifest, manifestSha256: undefined, manifestSignature: undefined }));
+  opts.editManifest?.(manifest);
+  const manifestSha256 = await manifestContentHash(manifest);
   const manifestSignature = Buffer.from(await ed.signAsync(hexToBytes(manifestSha256), opts.key.privateKey)).toString('hex');
+  const signed: Record<string, unknown> = {
+    ...manifest, manifestSha256, manifestSignature,
+    ...(opts.pqKey ? { manifestSignaturePq: signManifestHash(opts.pqKey.secretKey, manifestSha256) } : {}),
+  };
+  opts.editSigned?.(signed);
   await doc.attach(
-    new TextEncoder().encode(JSON.stringify({ ...manifest, manifestSha256, manifestSignature })),
+    new TextEncoder().encode(JSON.stringify(signed)),
     'docuridge-manifest.json',
     { mimeType: 'application/json' },
   );

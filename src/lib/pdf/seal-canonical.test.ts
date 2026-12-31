@@ -42,6 +42,7 @@ vi.mock('../prisma', async () => {
   };
 });
 vi.mock('../env', () => ({ getEnv: () => ({ UPLOADS_DIR: uploadsDir }) }));
+vi.mock('../crypto/org-pq-key', () => import('../crypto/__fixtures__/org-pq-key'));
 vi.mock('../crypto/org-key', async () => {
   const { vi: v } = await import('vitest');
   const { hexToBytes } = await import('../audit/canonical');

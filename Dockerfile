@@ -73,6 +73,12 @@ RUN chmod 0644 /app/storage-admin.cjs
 COPY --from=build /app/dist/boot-secrets.cjs ./boot-secrets.cjs
 RUN chmod 0644 /app/boot-secrets.cjs
 
+# The offline verifier (esbuild bundle of scripts/verify.ts: `npm run verify`
+# needs tsx, which the image has not) and the operator's signing key tool
+# (scripts/signing-keys.ts; see DEPLOYMENT.md §14). Root-owned, mode 0644.
+COPY --from=build /app/dist/verify.cjs /app/dist/signing-keys.cjs ./
+RUN chmod 0644 /app/verify.cjs /app/signing-keys.cjs
+
 # Defense in depth: .dockerignore keeps .env out of the build context, but
 # Next's standalone output would copy one into the image if it ever got in.
 # Runtime configuration comes from the environment (compose `env_file`), never

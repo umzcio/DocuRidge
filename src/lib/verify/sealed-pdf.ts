@@ -9,8 +9,12 @@
  * recomputes the per-page sealed-content digest with the version the
  * manifest declares. It never consults the database.
  *
- * Every check above is relative to the public key in `signedBy`, which
- * comes from the PDF under test: a forger can re-sign an altered document
+ * A version 4 manifest is signed twice, with Ed25519 and with ML-DSA-65, and
+ * both signatures must verify. The audit events carry Ed25519 signatures only;
+ * the ML-DSA one covers them through the manifest hash.
+ *
+ * Every check above is relative to the public keys in `signedBy`, which
+ * come from the PDF under test: a forger can re-sign an altered document
  * with a fresh key and pass all of them. Authenticity therefore needs a
  * trust anchor obtained independently of the PDF (`options.trust`: the org's
  * public key or its SHA-256 fingerprint). Without one, `keyTrusted` is false
@@ -23,12 +27,12 @@ import { PDFDict, PDFDocument, PDFName, PDFNumber, PDFRawStream, PDFString } fro
 import {
   GENESIS_PREV_HASH,
   auditEventHashVersion,
-  canonicalJson,
   hashAuditEventBody,
+  manifestContentHash,
   publicKeyFromPem,
-  sha256Hex,
   verifyHexSignature,
 } from '../audit/canonical';
+import { ML_DSA_65, mlDsaFingerprint, mlDsaPublicKeyFromPem, verifyManifestHash } from '../crypto/ml-dsa';
 import { ACTIONABLE_ROLES, chainBindings, rosterDigest, signerIdentityDigest, titleDigest, type SigningBinding } from '../audit/binding';
 import {
   CURRENT_SEALED_CONTENT_DIGEST_VERSION,
@@ -59,8 +63,17 @@ import {
 import { PdfStructureError, checkPdfStructure } from './pdf-structure';
 import { printable } from './printable';
 
-/** A genuine manifest is tens of KB; refuse to inflate an attachment past this. */
-const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
+/**
+ * A genuine manifest is tens of KB; refuse to inflate an attachment past
+ * this. It has to admit the largest one a seal makes by default: an audit
+ * chain of 32 MiB (AUDIT_CHAIN_SEAL_MAX_BYTES, audit/chain-budget.ts) and the
+ * summaries beside it.
+ */
+const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
+
+/** 1: no sealedContent. 2, 3: with it. 4: signed with ML-DSA-65 as well. */
+const SUPPORTED_MANIFEST_VERSIONS = [1, 2, 3, 4];
+const FIRST_PQ_MANIFEST_VERSION = 4;
 
 export interface ManifestEvent {
   seq: number;
@@ -80,7 +93,14 @@ export interface Manifest {
   version: number;
   generator: string;
   envelope: { id: string; orgId: string; title: string; sentAt: string | null; completedAt: string | null };
-  signedBy: { keyId: string; fingerprint: string; algorithm: string; publicKeyPem: string };
+  signedBy: {
+    keyId: string;
+    fingerprint: string;
+    algorithm: string;
+    publicKeyPem: string;
+    /** The ML-DSA-65 key (version 4 on). */
+    pq?: { keyId: string; fingerprint: string; algorithm: string; publicKeyPem: string };
+  };
   /** `canonicalSha256`: the canonical copy the signers were shown and the seal was built from (seals since 2026-10-24). */
   documents: { itemOrder: number; title: string; sourceSha256: string; canonicalSha256?: string; pageCount: number }[];
   sealedContent?: { algorithm: string; digestVersion?: number; pageCount: number; pageDigests: string[] };
@@ -88,13 +108,25 @@ export interface Manifest {
   auditChain: { head: string | null; length: number; events: ManifestEvent[] };
   manifestSha256: string;
   manifestSignature: string;
+  /** ML-DSA-65 over `manifestSha256` (version 4 on). */
+  manifestSignaturePq?: string;
 }
 
 /** Keys the relying party trusts, obtained out of band (never from the PDF). */
 export interface TrustAnchors {
+  /** Ed25519 keys. */
   publicKeys: Uint8Array[];
   /** Lower-case hex SHA-256 of the raw 32-byte Ed25519 public key. */
   fingerprints: string[];
+  /**
+   * ML-DSA-65 keys and fingerprints. Kept apart from the Ed25519 ones because
+   * a fingerprint does not say which algorithm it is of: with one list, a
+   * forger who can make Ed25519 signatures would strip the ML-DSA fields and
+   * pass on the Ed25519 match alone. When any is given, a document without a
+   * matching ML-DSA signature fails.
+   */
+  pqPublicKeys?: Uint8Array[];
+  pqFingerprints?: string[];
   /** Where the anchors came from, for the report (e.g. "--key org.pem"). */
   source: string;
 }
@@ -122,11 +154,15 @@ export function normalizeFingerprint(input: string): string {
   return fp;
 }
 
-/** Every DocuRidge Ed25519 PEM block in a key file (a file may list rotated keys). */
-export function parsePublicKeyFile(contents: string): Uint8Array[] {
-  const blocks = contents.match(/-----BEGIN [A-Z0-9 ]*PUBLIC KEY-----[\s\S]*?-----END [A-Z0-9 ]*PUBLIC KEY-----/g) ?? [];
+/** Every DocuRidge public key PEM block in a key file (a file may list rotated keys), by the algorithm its label names. */
+export function parsePublicKeyFile(contents: string): { ed25519: Uint8Array[]; mlDsa65: Uint8Array[] } {
+  const blocks = contents.match(/-----BEGIN [A-Z0-9 -]*PUBLIC KEY-----[\s\S]*?-----END [A-Z0-9 -]*PUBLIC KEY-----/g) ?? [];
   if (blocks.length === 0) throw new Error('Key file contains no PEM public key block.');
-  return blocks.map((block) => publicKeyFromPem(block));
+  const isMlDsa = (block: string) => block.startsWith('-----BEGIN DOCURIDGE ML-DSA-65 ');
+  return {
+    ed25519: blocks.filter((b) => !isMlDsa(b)).map((block) => publicKeyFromPem(block)),
+    mlDsa65: blocks.filter(isMlDsa).map((block) => mlDsaPublicKeyFromPem(block)),
+  };
 }
 
 export interface VerifyResult {
@@ -170,12 +206,21 @@ export interface VerifyResult {
    * the manifest signature only. Set once the chain has been walked.
    */
   eventTimesSigned?: number;
-  /** True only when the signing key matched a trust anchor supplied by the caller. */
+  /** True only when the document's keys matched every kind of trust anchor the caller supplied, and at least one was. */
   keyTrusted: boolean;
+  /** The manifest carries an ML-DSA-65 signature as well (version 4 on). */
+  pqSigned: boolean;
+  /**
+   * True only when the ML-DSA key matched an ML-DSA anchor supplied by the
+   * caller. When false, nothing but the Ed25519 signature vouches for it.
+   */
+  pqKeyTrusted: boolean;
   /** Where the key the signatures were checked against came from. */
   keySource: string;
   /** Fingerprint computed from the key embedded in the manifest. */
   embeddedFingerprint?: string;
+  /** Fingerprint computed from the ML-DSA key embedded in the manifest. */
+  embeddedPqFingerprint?: string;
 }
 
 class VerifyFailure extends Error {
@@ -210,6 +255,8 @@ export async function verifySealedPdf(bytes: Uint8Array, options: VerifyOptions 
     legacyManifest: false,
     legacyDigest: false,
     keyTrusted: false,
+    pqSigned: false,
+    pqKeyTrusted: false,
     keySource: UNTRUSTED_KEY_SOURCE,
   };
   try {
@@ -281,6 +328,22 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
   result.manifest = manifest;
   result.checks.push('manifest attachment is stored as the sealer writes it, and its text is the text that was signed');
 
+  // The version decides which signatures are required, so it is read before
+  // any is checked: an unknown one is not guessed at, and ML-DSA fields on a
+  // version that has none are not passed over.
+  const manifestVersion: unknown = manifest.version;
+  if (!SUPPORTED_MANIFEST_VERSIONS.includes(manifestVersion as number)) {
+    fail(`Unsupported manifest version ${printable(manifestVersion)}; upgrade the verifier.`, 'manifest_version');
+  }
+  const pqKeyEntry: unknown = manifest.signedBy?.pq;
+  if ((manifestVersion as number) < FIRST_PQ_MANIFEST_VERSION) {
+    if (pqKeyEntry !== undefined || manifest.manifestSignaturePq !== undefined) {
+      fail(`The manifest carries ML-DSA fields, which a version ${printable(manifestVersion)} manifest does not have.`, 'manifest_version');
+    }
+  } else if (typeof pqKeyEntry !== 'object' || pqKeyEntry === null || manifest.manifestSignaturePq === undefined) {
+    fail(`A version ${printable(manifestVersion)} manifest is signed with ML-DSA-65 too, and this one lacks that key or signature.`, 'pq_signature_missing');
+  }
+
   let publicKey: Uint8Array;
   try {
     // `?.`: a manifest without signedBy is refused here, as any bad key is.
@@ -297,9 +360,39 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
     );
   }
 
-  // 0. Trust anchor: the embedded key must be one the caller already trusts.
+  let pqPublicKey: Uint8Array | null = null;
+  if (manifest.signedBy.pq) {
+    const pq = manifest.signedBy.pq;
+    if (pq.algorithm !== ML_DSA_65) fail(`Unsupported second signature algorithm ${printable(pq.algorithm)}; upgrade the verifier.`, 'manifest_version');
+    try {
+      pqPublicKey = mlDsaPublicKeyFromPem(pq.publicKeyPem);
+    } catch {
+      fail('Manifest carries no valid ML-DSA-65 public key.', 'bad_public_key');
+    }
+    const pqFingerprint = mlDsaFingerprint(pqPublicKey);
+    result.embeddedPqFingerprint = pqFingerprint;
+    if (pq.fingerprint !== pqFingerprint) {
+      fail(
+        [`Manifest signedBy.pq.fingerprint does not match its embedded public key.`, `  declared ${printable(pq.fingerprint)}`, `  computed ${pqFingerprint}`],
+        'fingerprint_mismatch',
+      );
+    }
+  }
+
+  // 0. Trust anchors: the embedded keys must be ones the caller already
+  //    trusts, one of each kind of anchor supplied.
   if (options.trust) {
+    const { pqPublicKeys = [], pqFingerprints = [] } = options.trust;
+    const pqPinned = pqPublicKeys.length > 0 || pqFingerprints.length > 0;
+    const edPinned = options.trust.publicKeys.length > 0 || options.trust.fingerprints.length > 0;
+    if (result.embeddedPqFingerprint && options.trust.fingerprints.includes(result.embeddedPqFingerprint)) {
+      fail(
+        `The trusted fingerprint ${result.embeddedPqFingerprint} is this document's ML-DSA key, given as an Ed25519 one, where it would check nothing; give it with --pq-fingerprint.`,
+        'anchor_algorithm',
+      );
+    }
     const trusted =
+      (pqPinned && !edPinned) ||
       options.trust.fingerprints.includes(embeddedFingerprint) ||
       options.trust.publicKeys.some((k) => Buffer.from(k).equals(Buffer.from(publicKey)));
     if (!trusted) {
@@ -308,14 +401,36 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
         'untrusted_key',
       );
     }
+    if (pqPinned) {
+      if (!pqPublicKey) {
+        fail(
+          [
+            `This document has no ML-DSA signature, and a trusted ML-DSA key was supplied (${options.trust.source}).`,
+            '  It was either sealed before the organisation signed with ML-DSA, or had that signature removed. Nothing in the file can tell which.',
+          ],
+          'pq_signature_missing',
+        );
+      }
+      const pqTrusted =
+        pqFingerprints.includes(result.embeddedPqFingerprint!) ||
+        pqPublicKeys.some((k) => Buffer.from(k).equals(Buffer.from(pqPublicKey!)));
+      if (!pqTrusted) {
+        fail(
+          `This document's ML-DSA key is ${result.embeddedPqFingerprint}, which is not the trusted one (${options.trust.source}).`,
+          'untrusted_pq_key',
+        );
+      }
+      result.pqKeyTrusted = true;
+      result.checks.push(`ML-DSA key ${result.embeddedPqFingerprint} matches the trusted key (${options.trust.source})`);
+    }
     result.keyTrusted = true;
     result.keySource = options.trust.source;
-    result.checks.push(`signing key ${embeddedFingerprint} matches the trusted key (${options.trust.source})`);
+    if (edPinned) result.checks.push(`signing key ${embeddedFingerprint} matches the trusted key (${options.trust.source})`);
   }
 
   // 1. Manifest content hash + signature.
   const reportedSha = manifest.manifestSha256;
-  const recomputedSha = await sha256Hex(canonicalJson({ ...manifest, manifestSha256: undefined, manifestSignature: undefined }));
+  const recomputedSha = await manifestContentHash(manifest);
   if (recomputedSha !== reportedSha) {
     fail([`Manifest content hash mismatch.`, `  reported: ${printable(reportedSha)}`, `  recomputed: ${recomputedSha}`], 'manifest_hash');
   }
@@ -324,6 +439,13 @@ async function runChecks(bytes: Uint8Array, options: VerifyOptions, result: Veri
   const manifestSigOk = await verifyHexSignature({ publicKey, hexHash: reportedSha, hexSignature: manifest.manifestSignature });
   if (!manifestSigOk) fail('Manifest signature is invalid.', 'manifest_signature');
   result.checks.push('manifest signature verified');
+  if (pqPublicKey) {
+    if (!verifyManifestHash({ publicKey: pqPublicKey, manifestSha256: reportedSha, signature: manifest.manifestSignaturePq })) {
+      fail('Manifest ML-DSA signature is invalid.', 'pq_manifest_signature');
+    }
+    result.pqSigned = true;
+    result.checks.push('manifest ML-DSA-65 signature verified');
+  }
 
   // 2. Audit chain integrity + signatures.
   let prev = GENESIS_PREV_HASH;

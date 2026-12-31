@@ -40,6 +40,7 @@ vi.mock('./canonical-source', () => ({
     rechecked: false,
   }),
 }));
+vi.mock('../crypto/org-pq-key', () => import('../crypto/__fixtures__/org-pq-key'));
 vi.mock('../crypto/org-key', () => ({
   getOrCreateOrgKey: async () => ({ keyId: 'key', fingerprint: 'fp', publicKeyPem: 'pem', algorithm: 'ed25519' }),
   signHex: mocks.signHex,
@@ -328,7 +329,7 @@ describe('buildSealedEnvelope as the parent of the seal job', () => {
     const signedLogs = mocks.logInfo.mock.calls.filter((c) => c[1] === 'seal manifest signed for the PDF worker');
     expect(signedLogs).toHaveLength(1);
     expect(signedLogs[0]![0]).toEqual({
-      envelopeId: 'env', manifestSha256: build.manifest.manifestSha256, signedByKeyId: 'key',
+      envelopeId: 'env', manifestSha256: build.manifest.manifestSha256, signedByKeyId: 'key', signedByPqKeyId: 'pq-key',
     });
     expect(build.manifest.manifestSha256).toMatch(/^[0-9a-f]{64}$/);
   });
