@@ -187,6 +187,19 @@ test.describe.serial('phase 4 — cryptographic hardening', () => {
       .locator('xpath=following-sibling::p[1]').innerText()).trim();
     expect(orgFingerprint).toMatch(/^[0-9a-f]{64}$/);
 
+    // The seal's second key, shown beside the first.
+    const pqFingerprint = (await page.getByText('Post-quantum key · ml-dsa-65', { exact: true })
+      .locator('xpath=following-sibling::p[1]').innerText()).trim();
+    expect(pqFingerprint).toMatch(/^ml-dsa-65:[0-9a-f]{64}$/);
+
+    // The bundle in the image, reading the file from standard input, with both keys pinned.
+    const inImage = execSync(
+      `docker exec -i ${APP_CONTAINER} node verify.cjs --fingerprint ${orgFingerprint} --pq-fingerprint ${pqFingerprint} -`,
+      { encoding: 'utf8', input: pdfBytes },
+    );
+    expect(inImage).toMatch(/manifest ML-DSA-65 signature verified/);
+    expect(inImage).toMatch(/^VERIFY OK$/m);
+
     // verify command should exit 0 against the pinned org key
     const result = runVerify(sealedPath, ['--fingerprint', orgFingerprint]);
     expect(result.code, `verify failed:\n${result.stdout}\n${result.stderr}`).toBe(0);

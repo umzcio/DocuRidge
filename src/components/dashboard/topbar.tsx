@@ -172,7 +172,7 @@ function HelpMenu() {
           <HelpItem
             icon={<ShieldIcon />}
             title="Verify a sealed PDF"
-            description="docker compose exec app npm run verify -- --fingerprint <org key fingerprint> <file>"
+            description="docker compose exec -T app node verify.cjs --fingerprint <Ed25519 fingerprint> --pq-fingerprint <ML-DSA fingerprint> - < sealed.pdf"
           />
           <HelpItem
             icon={<MailIcon />}

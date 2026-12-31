@@ -154,10 +154,30 @@ export function normalizeFingerprint(input: string): string {
   return fp;
 }
 
-/** Every DocuRidge public key PEM block in a key file (a file may list rotated keys), by the algorithm its label names. */
+const PQ_PREFIX = /^\s*ml-dsa-65\s*:/i;
+
+/** Whether a fingerprint says it is of an ML-DSA-65 key, as the app prints those. */
+export function isPqFingerprint(input: string): boolean {
+  return PQ_PREFIX.test(input);
+}
+
+export function normalizePqFingerprint(input: string): string {
+  return normalizeFingerprint(input.replace(PQ_PREFIX, ''));
+}
+
+/**
+ * Every DocuRidge public key PEM block in a key file (a file may list rotated
+ * keys), by the algorithm its label names. Lines starting with `#` are
+ * comments; anything else outside a block is refused, because it may be a
+ * damaged block, and a key silently left out is a check silently not made.
+ */
 export function parsePublicKeyFile(contents: string): { ed25519: Uint8Array[]; mlDsa65: Uint8Array[] } {
   const blocks = contents.match(/-----BEGIN [A-Z0-9 -]*PUBLIC KEY-----[\s\S]*?-----END [A-Z0-9 -]*PUBLIC KEY-----/g) ?? [];
   if (blocks.length === 0) throw new Error('Key file contains no PEM public key block.');
+  const rest = blocks.reduce((text, block) => text.replace(block, ''), contents);
+  if (rest.split(/\r?\n/).some((line) => line.trim() && !line.trim().startsWith('#'))) {
+    throw new Error('Key file contains text outside its PEM public key blocks; one may be damaged. Start comments with #.');
+  }
   const isMlDsa = (block: string) => block.startsWith('-----BEGIN DOCURIDGE ML-DSA-65 ');
   return {
     ed25519: blocks.filter((b) => !isMlDsa(b)).map((block) => publicKeyFromPem(block)),
@@ -206,7 +226,7 @@ export interface VerifyResult {
    * the manifest signature only. Set once the chain has been walked.
    */
   eventTimesSigned?: number;
-  /** True only when the document's keys matched every kind of trust anchor the caller supplied, and at least one was. */
+  /** True only when the document's keys matched every kind of trust anchor the caller supplied, and at least one was. Set before the signatures are checked: it means nothing unless `ok`. */
   keyTrusted: boolean;
   /** The manifest carries an ML-DSA-65 signature as well (version 4 on). */
   pqSigned: boolean;

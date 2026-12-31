@@ -55,8 +55,17 @@ export function mlDsaFingerprint(publicKey: Uint8Array): string {
   return createHash('sha256').update(publicKey).digest('hex');
 }
 
+/**
+ * The fingerprint as the app shows it. The prefix is part of it: a bare hash
+ * does not say which algorithm it is of, and one taken for an Ed25519
+ * fingerprint would check nothing.
+ */
+export function labelledFingerprint(fingerprint: string): string {
+  return `${ML_DSA_65}:${fingerprint}`;
+}
+
 const PEM_LABEL = 'DOCURIDGE ML-DSA-65 PUBLIC KEY';
-const PEM = new RegExp(`^-----BEGIN ${PEM_LABEL}-----\\n([A-Za-z0-9+/]+={0,2})\\n-----END ${PEM_LABEL}-----$`);
+const PEM = new RegExp(`^-----BEGIN ${PEM_LABEL}-----\\n([A-Za-z0-9+/=\\n]+)\\n-----END ${PEM_LABEL}-----$`);
 
 /** The raw public key in the same minimal container as the Ed25519 key's (org-key.ts), under its own label. */
 export function mlDsaPublicKeyToPem(publicKey: Uint8Array): string {
@@ -66,7 +75,10 @@ export function mlDsaPublicKeyToPem(publicKey: Uint8Array): string {
 export function mlDsaPublicKeyFromPem(pem: unknown): Uint8Array {
   const match = typeof pem === 'string' ? PEM.exec(pem.replace(/\r\n/g, '\n').trim()) : null;
   if (!match) throw new Error('Not an ML-DSA-65 public key PEM block');
-  const raw = Buffer.from(match[1]!, 'base64');
+  // One line as written, or wrapped by whatever carried it.
+  const b64 = match[1]!.replace(/\n/g, '');
+  const raw = Buffer.from(b64, 'base64');
+  if (raw.toString('base64') !== b64) throw new Error('Not an ML-DSA-65 public key PEM block');
   if (raw.length !== ML_DSA_65_PUBLIC_KEY_BYTES) throw new Error(`Invalid ML-DSA-65 public key length: ${raw.length} bytes`);
   return new Uint8Array(raw);
 }

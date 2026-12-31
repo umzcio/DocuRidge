@@ -6,6 +6,7 @@ import { prisma } from '@/lib/prisma';
 import { pickerFolders } from '@/lib/folders/service';
 import { getOrgKeyOnVolume } from '@/lib/crypto/org-key';
 import { getOrgPqKeyOnVolume } from '@/lib/crypto/org-pq-key';
+import { labelledFingerprint } from '@/lib/crypto/ml-dsa';
 import { getEnvelopeForOwner } from '@/lib/envelopes/service';
 import { expireEnvelope } from '@/lib/envelopes/lifecycle';
 import { Banner } from '@/components/ui/banner';
@@ -784,11 +785,15 @@ function AuditCertificatePane({
           <p className="text-muted-foreground leading-snug">
             {orgKey ? orgKey.fingerprint : sealed?.signedByKeyId ? 'unavailable · the signing key is not on the key volume' : 'unsigned · pre-Phase-4 envelope'}
           </p>
-          {sealed?.signedByPqKeyId && (
+          {sealed && (
             <>
               <p className="mt-3 text-faint uppercase tracking-[0.06em] text-[10.5px]">Post-quantum key · ml-dsa-65</p>
               <p className="text-muted-foreground break-all leading-snug">
-                {pqKey ? pqKey.fingerprint : 'unavailable · the signing key is not on the key volume'}
+                {pqKey
+                  ? labelledFingerprint(pqKey.fingerprint)
+                  : sealed.signedByPqKeyId
+                    ? 'unavailable · the signing key is not on the key volume'
+                    : 'none recorded · signed with ed25519 only'}
               </p>
             </>
           )}

@@ -15,7 +15,8 @@
  */
 import { getOrgKeyOnVolume } from '../crypto/org-key';
 import { getOrCreateOrgPqKey, getOrgPqKeyOnVolume } from '../crypto/org-pq-key';
-import { ML_DSA_65 } from '../crypto/ml-dsa';
+import { ORG_ID_IN_FILENAME } from '../crypto/key-volume';
+import { ML_DSA_65, labelledFingerprint } from '../crypto/ml-dsa';
 import { prisma } from '../prisma';
 
 const USAGE = 'usage: signing-keys.cjs list\n       signing-keys.cjs create-pq [--org <slug or id>]';
@@ -34,9 +35,19 @@ export async function main(argv: string[], io: Io = { out: (l) => process.stdout
   return 2;
 }
 
+/**
+ * The organisation as it is printed. Slugs are database text, and this output
+ * is what operators publish: one holding spaces, a line break or a terminal
+ * escape could write a line of its own naming someone else's key.
+ */
+function shownOrg(org: { id: string; slug: string }): string {
+  if (/^[A-Za-z0-9_-]+$/.test(org.slug)) return org.slug;
+  return ORG_ID_IN_FILENAME.test(org.id) ? `id:${org.id}` : '(unprintable organisation)';
+}
+
 async function list(io: Io): Promise<number> {
   const rows = await prisma.orgSigningKey.findMany({
-    include: { org: { select: { slug: true } } },
+    include: { org: { select: { id: true, slug: true } } },
     orderBy: [{ orgId: 'asc' }, { algorithm: 'asc' }, { createdAt: 'asc' }],
   });
   if (rows.length === 0) io.out('No organisation has a signing key yet.');
@@ -44,7 +55,9 @@ async function list(io: Io): Promise<number> {
   for (const row of rows) {
     const key = row.algorithm === ML_DSA_65 ? await getOrgPqKeyOnVolume(row.orgId, row.id) : await getOrgKeyOnVolume(row.orgId, row.id);
     if (!key) untrusted += 1;
-    io.out(`${row.org.slug}  ${row.algorithm}  ${key ? key.fingerprint : 'NOT ON THE KEY VOLUME: do not publish'}${row.revokedAt ? '  (revoked)' : ''}`);
+    // `key` is null for a row of any other algorithm, so its name is never printed.
+    const shown = !key ? 'NOT ON THE KEY VOLUME: do not publish' : row.algorithm === ML_DSA_65 ? labelledFingerprint(key.fingerprint) : `ed25519  ${key.fingerprint}`;
+    io.out(`${shownOrg(row.org)}  ${shown}${row.revokedAt ? '  (revoked)' : ''}`);
   }
   return untrusted > 0 ? 1 : 0;
 }
@@ -59,6 +72,6 @@ async function createPq(io: Io, named?: string): Promise<number> {
     io.err(named ? `No organisation "${named}".` : 'No organisation signs yet; each gets its keys when it first does.');
     return named ? 1 : 0;
   }
-  for (const org of orgs) io.out(`${org.slug}  ${ML_DSA_65}  ${(await getOrCreateOrgPqKey(org.id)).fingerprint}`);
+  for (const org of orgs) io.out(`${shownOrg(org)}  ${labelledFingerprint((await getOrCreateOrgPqKey(org.id)).fingerprint)}`);
   return 0;
 }

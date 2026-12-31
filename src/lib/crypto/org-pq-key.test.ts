@@ -7,28 +7,31 @@ import { join } from 'node:path';
 const h = vi.hoisted(() => ({
   keysDir: '',
   rows: [] as Array<Record<string, unknown>>,
-  beforeCreate: null as null | (() => void),
+  onLock: null as null | (() => void),
 }));
 
 vi.mock('../env', () => ({ getEnv: () => ({ KEYS_DIR: h.keysDir }) }));
 vi.mock('../logger', () => ({ childLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }) }));
 vi.mock('../prisma', () => {
   const matches = (row: Record<string, unknown>, where: Record<string, unknown>): boolean =>
-    Object.entries(where).every(([k, v]) => (k === 'NOT' ? !matches(row, v as Record<string, unknown>) : row[k] === v));
-  return {
-    prisma: {
-      orgSigningKey: {
-        findFirst: async ({ where }: { where: Record<string, unknown> }) => [...h.rows].reverse().find((r) => matches(r, where)) ?? null,
-        create: async ({ data }: { data: Record<string, unknown> }) => {
-          h.beforeCreate?.();
-          if (h.rows.some((r) => r.fingerprint === data.fingerprint)) throw Object.assign(new Error('unique'), { code: 'P2002' });
-          const row = { id: `key-${h.rows.length + 1}`, revokedAt: null, ...data };
-          h.rows.push(row);
-          return row;
-        },
+    Object.entries(where).every(([k, v]) => row[k] === v);
+  const prisma = {
+    $executeRaw: async () => {
+      h.onLock?.();
+      return 0;
+    },
+    $transaction: (fn: (tx: unknown) => Promise<unknown>) => fn(prisma),
+    orgSigningKey: {
+      findFirst: async ({ where }: { where: Record<string, unknown> }) => [...h.rows].reverse().find((r) => matches(r, where)) ?? null,
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        if (h.rows.some((r) => r.fingerprint === data.fingerprint)) throw Object.assign(new Error('unique'), { code: 'P2002' });
+        const row = { id: `key-${h.rows.length + 1}`, revokedAt: null, ...data };
+        h.rows.push(row);
+        return row;
       },
     },
   };
+  return { prisma };
 });
 
 import { forgetCachedOrgPqKeys, getOrCreateOrgPqKey, getOrgPqKeyOnVolume } from './org-pq-key';
@@ -39,7 +42,7 @@ afterAll(() => rmSync(h.keysDir, { recursive: true, force: true }));
 beforeEach(() => {
   for (const name of readdirSync(h.keysDir)) unlinkSync(join(h.keysDir, name));
   h.rows.length = 0;
-  h.beforeCreate = null;
+  h.onLock = null;
   forgetCachedOrgPqKeys();
 });
 const KEY_FILE = 'org_org1_mldsa65.key';
@@ -70,10 +73,11 @@ describe('getOrCreateOrgPqKey', () => {
     expect(h.rows).toHaveLength(1);
   });
 
-  it('takes the row another process wrote for the same key file', async () => {
-    h.beforeCreate = () => {
-      h.beforeCreate = null;
-      const { publicKey } = mlDsaKeyPair(new Uint8Array(readFileSync(join(h.keysDir, KEY_FILE))));
+  it('takes the key another process made while this one waited for its turn', async () => {
+    h.onLock = () => {
+      const seed = new Uint8Array(32).fill(5);
+      writeFileSync(join(h.keysDir, KEY_FILE), seed);
+      const { publicKey } = mlDsaKeyPair(seed);
       h.rows.push({
         id: 'theirs', orgId: 'org1', algorithm: 'ml-dsa-65', revokedAt: null, keyFilename: KEY_FILE,
         publicKeyPem: mlDsaPublicKeyToPem(publicKey), fingerprint: mlDsaFingerprint(publicKey),

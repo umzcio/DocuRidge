@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { signManifestHash } from '../crypto/ml-dsa';
+import { labelledFingerprint, signManifestHash } from '../crypto/ml-dsa';
 import { parsePublicKeyFile, verifySealedPdf, type TrustAnchors } from './sealed-pdf';
 import { buildSealedPdf, makeTestKey, makeTestPqKey, manifestChain, type TestKey } from './__fixtures__/sealed-pdf';
 
@@ -101,6 +101,12 @@ describe('SECURITY: other alterations', () => {
     expect((await verifySealedPdf(pdf, { trust: pq() })).code).toBe('manifest_signature');
   });
 
+  it('refuses a signature that is not the text a signer writes, which could carry unsigned text', async () => {
+    const asArray = (m: Signed) => { m.manifestSignature = [...(m.manifestSignature as string).match(/../g)!, 'UNSIGNED TEXT']; };
+    const upper = (m: Signed) => { m.manifestSignature = (m.manifestSignature as string).toUpperCase(); };
+    for (const editSigned of [asArray, upper]) expect(await code({ editSigned })).toBe('manifest_signature');
+  });
+
   it('refuses a version it does not know, and ML-DSA fields on one that has none', async () => {
     for (const version of [5, 0, '4', 3.5, null, undefined]) {
       expect(await code({ editManifest: (m) => { m.version = version; } })).toBe('manifest_version');
@@ -172,6 +178,59 @@ describe('the verify command, bundled as in the image', () => {
     const r = run(['--key', 'org.pem', 'older.pdf']);
     expect(r.code).toBe(1);
     expect(r.out).toContain('code:   pq_signature_missing');
+  });
+
+  it('keeps the ML-DSA check of the environment when a flag names only the Ed25519 key', () => {
+    const flags = ['--fingerprint', key.fingerprint, 'older.pdf'];
+    const envs: Record<string, string>[] = [{ DOCURIDGE_VERIFY_PQ_FINGERPRINT: pqKey.fingerprint }, { DOCURIDGE_VERIFY_KEY_FILE: 'org.pem' }];
+    for (const env of envs) {
+      const r = run(flags, { env });
+      expect(r.code, r.out).toBe(1);
+      expect(r.out).toContain('pq_signature_missing');
+    }
+    // A flag still replaces the environment's key of its own algorithm.
+    const other = run(flags, { env: { DOCURIDGE_VERIFY_FINGERPRINT: 'ab'.repeat(32) } });
+    expect(other.code, other.out).toBe(0);
+  });
+
+  it('refuses a variable that is set and holds nothing', () => {
+    const r = run(['sealed.pdf'], { env: { DOCURIDGE_VERIFY_FINGERPRINT: key.fingerprint, DOCURIDGE_VERIFY_PQ_FINGERPRINT: ',' } });
+    expect(r.code, r.out).toBe(2);
+  });
+
+  it('refuses a key file with a damaged block instead of leaving that key out', () => {
+    const good = `# our keys\n${key.publicKeyPem}`;
+    const damaged = {
+      truncated: `${pqKey.publicKeyPem.slice(0, 900)}\n`,
+      dash: pqKey.publicKeyPem.replace('-----BEGIN', '\u2014BEGIN'),
+      label: pqKey.publicKeyPem.replaceAll('DOCURIDGE ML-DSA-65 PUBLIC KEY', 'docuridge ml-dsa-65 public key'),
+    };
+    for (const [name, block] of Object.entries(damaged)) {
+      writeFileSync(join(dir, `${name}.pem`), good + block);
+      writeFileSync(join(dir, `${name}-first.pem`), block + good);
+      for (const file of [`${name}.pem`, `${name}-first.pem`]) {
+        const r = run(['--key', file, 'older.pdf']);
+        expect(r.code, `${file}\n${r.out}`).toBe(2);
+      }
+    }
+    writeFileSync(join(dir, 'good.pem'), good);
+    expect(run(['--key', 'good.pem', 'older.pdf']).code).toBe(0);
+  });
+
+  it('takes a labelled ML-DSA fingerprint as one, whichever flag or variable carries it', () => {
+    const label = labelledFingerprint(pqKey.fingerprint);
+    const ways = (file: string) => [
+      run(['--fingerprint', key.fingerprint, '--fingerprint', label, file]),
+      run(['--fingerprint', key.fingerprint, '--pq-fingerprint', label, file]),
+      run([file], { env: { DOCURIDGE_VERIFY_FINGERPRINT: `${key.fingerprint},${label}` } }),
+    ];
+    for (const r of ways('sealed.pdf')) expect(r.code, r.out).toBe(0);
+    for (const r of ways('older.pdf')) expect(r.out).toContain('pq_signature_missing');
+  });
+
+  it('says when a bare fingerprint matched nothing, as an ML-DSA one given as Ed25519 does', () => {
+    const r = run(['--fingerprint', key.fingerprint, '--fingerprint', pqKey.fingerprint, 'older.pdf']);
+    expect(r.out).toContain(`not a key of this document: ${pqKey.fingerprint}`);
   });
 
   it('notes a result that rests on Ed25519 alone', () => {

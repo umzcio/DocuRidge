@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import type { Prisma } from '@prisma/client';
 import { prisma } from '../prisma';
 import { getEnv } from '../env';
 import { childLogger } from '../logger';
@@ -49,20 +50,33 @@ function readSeed(orgId: string, filename: string): Uint8Array {
 
 /**
  * Put a file on the key volume whole or not at all, never over one that is
- * there: written under a temporary name, then linked to its own. False when
- * the name is taken.
+ * there: written and flushed under a temporary name, then linked to its own,
+ * and on disk when this returns, before anything is signed with it. False
+ * when the name is taken.
  */
 function placeFile(orgId: string, filename: string, contents: Uint8Array | string): boolean {
   const staged = keyVolumePath(orgId, `${filename}.${randomBytes(8).toString('hex')}.partial`);
-  writeFileSync(staged, contents, { mode: 0o600, flag: 'wx' });
   try {
+    const fd = openSync(staged, 'wx', 0o600);
+    try {
+      writeFileSync(fd, contents);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     linkSync(staged, keyVolumePath(orgId, filename));
+    const dir = openSync(getEnv().KEYS_DIR, 'r');
+    try {
+      fsyncSync(dir);
+    } finally {
+      closeSync(dir);
+    }
     return true;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'EEXIST') return false;
     throw err;
   } finally {
-    unlinkSync(staged);
+    if (existsSync(staged)) unlinkSync(staged);
   }
 }
 
@@ -121,35 +135,50 @@ export async function getOrCreateOrgPqKey(orgId: string): Promise<OrgPqKey> {
   return key;
 }
 
+type Db = Pick<Prisma.TransactionClient, 'orgSigningKey'>;
+
+/** The key of the org's active row, or null when it has none. */
+async function loadActive(db: Db, orgId: string): Promise<OrgPqKey | null> {
+  const row = await db.orgSigningKey.findFirst({
+    where: { orgId, revokedAt: null, algorithm: ML_DSA_65 },
+    orderBy: { createdAt: 'desc' },
+  });
+  if (!row) return null;
+  if (!isPqKeyFilename(orgId, row.keyFilename)) {
+    throw new Error(`ML-DSA signing key row ${row.id} names a key file that is not this organisation's. Refusing to sign with it: investigate before continuing.`);
+  }
+  if (!existsSync(keyVolumePath(orgId, row.keyFilename))) {
+    throw new Error(`ML-DSA signing key file missing on disk: ${row.keyFilename}. Refusing to silently regenerate: investigate before continuing.`);
+  }
+  return material(orgId, row, readSeed(orgId, row.keyFilename));
+}
+
 async function loadOrCreate(orgId: string): Promise<OrgPqKey> {
   if (!ORG_ID_IN_FILENAME.test(orgId)) {
     throw new Error('This organisation id cannot be used for a signing key file. Refusing to create one: investigate before continuing.');
   }
-  const existing = await prisma.orgSigningKey.findFirst({
-    where: { orgId, revokedAt: null, algorithm: ML_DSA_65 },
-    orderBy: { createdAt: 'desc' },
+  const existing = await loadActive(prisma, orgId);
+  if (existing) return existing;
+  // One creator at a time across processes (the app, signing-keys.cjs), and a
+  // second look once it is this one's turn: an org has one active key.
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`docuridge:org-pq-key:${orgId}`}, 0))`;
+    return (await loadActive(tx, orgId)) ?? create(tx, orgId);
   });
-  if (existing) {
-    if (!isPqKeyFilename(orgId, existing.keyFilename)) {
-      throw new Error(`ML-DSA signing key row ${existing.id} names a key file that is not this organisation's. Refusing to sign with it: investigate before continuing.`);
-    }
-    if (!existsSync(keyVolumePath(orgId, existing.keyFilename))) {
-      throw new Error(`ML-DSA signing key file missing on disk: ${existing.keyFilename}. Refusing to silently regenerate: investigate before continuing.`);
-    }
-    return material(orgId, existing, readSeed(orgId, existing.keyFilename));
-  }
+}
 
+async function create(db: Db, orgId: string): Promise<OrgPqKey> {
   const { KEYS_DIR } = getEnv();
   if (!existsSync(KEYS_DIR)) mkdirSync(KEYS_DIR, { recursive: true, mode: 0o700 });
   let keyFilename = defaultKeyFilename(orgId);
   let seed: Uint8Array = new Uint8Array(randomBytes(ML_DSA_65_SEED_BYTES));
   if (!placeFile(orgId, keyFilename, seed)) {
     // A key file with no active row. Either its row is revoked, and the org
-    // gets a new key beside it; or its row was never written (a process that
-    // died in between, or another one creating it now), and it is the key.
+    // gets a new key beside it; or its row was never committed, by a process
+    // that died in between, and it is the key.
     const found = readSeed(orgId, keyFilename);
     const fingerprint = fingerprintOf(mlDsaKeyPair(found).publicKey);
-    if (await prisma.orgSigningKey.findFirst({ where: { orgId, algorithm: ML_DSA_65, fingerprint, NOT: { revokedAt: null } } })) {
+    if (await db.orgSigningKey.findFirst({ where: { orgId, algorithm: ML_DSA_65, fingerprint } })) {
       keyFilename = `org_${orgId}_mldsa65_${fingerprintOf(mlDsaKeyPair(seed).publicKey).slice(0, 16)}.key`;
       if (!placeFile(orgId, keyFilename, seed)) throw new Error(`Refusing to replace a key file that is already there: ${keyFilename}`);
     } else {
@@ -158,19 +187,10 @@ async function loadOrCreate(orgId: string): Promise<OrgPqKey> {
   }
   const { publicKey } = mlDsaKeyPair(seed);
   const fingerprint = fingerprintOf(publicKey);
-  let row: KeyRow;
-  try {
-    row = await prisma.orgSigningKey.create({
-      data: { orgId, algorithm: ML_DSA_65, publicKeyPem: mlDsaPublicKeyToPem(publicKey), keyFilename, fingerprint },
-    });
-    log.info({ orgId, keyId: row.id, fingerprint }, 'ML-DSA-65 org signing key generated');
-  } catch (err) {
-    // The fingerprint is unique: another process recorded this same key first.
-    if ((err as { code?: unknown }).code !== 'P2002') throw err;
-    const theirs = await prisma.orgSigningKey.findFirst({ where: { orgId, algorithm: ML_DSA_65, fingerprint, revokedAt: null } });
-    if (!theirs) throw err;
-    row = theirs;
-  }
+  const row = await db.orgSigningKey.create({
+    data: { orgId, algorithm: ML_DSA_65, publicKeyPem: mlDsaPublicKeyToPem(publicKey), keyFilename, fingerprint },
+  });
+  log.info({ orgId, keyId: row.id, fingerprint }, 'ML-DSA-65 org signing key generated');
   return material(orgId, row, seed);
 }
 

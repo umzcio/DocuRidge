@@ -78,6 +78,8 @@ describe('ML-DSA-65 public key PEM', () => {
     const pem = mlDsaPublicKeyToPem(publicKey);
     expect(hex(mlDsaPublicKeyFromPem(pem))).toBe(hex(publicKey));
     expect(hex(mlDsaPublicKeyFromPem(pem.replace(/\n/g, '\r\n')))).toBe(hex(publicKey));
+    // Wrapped at 64 columns, as mail and other tools do to a long line.
+    expect(hex(mlDsaPublicKeyFromPem(pem.replace(/[A-Za-z0-9+/=]{64}/g, '$&\n')))).toBe(hex(publicKey));
   });
 
   it('refuses another label, another length and anything that is not text', () => {

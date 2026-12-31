@@ -16,14 +16,18 @@
  *   --key <file>             a file holding the org's public key PEM block(s), of
  *                            either algorithm: each block's label says which
  *   DOCURIDGE_VERIFY_FINGERPRINT / DOCURIDGE_VERIFY_PQ_FINGERPRINT /
- *   DOCURIDGE_VERIFY_KEY_FILE   env equivalents, used when none of the flags
- *                         is given (comma-separated fingerprints allowed)
+ *   DOCURIDGE_VERIFY_KEY_FILE   env equivalents (comma-separated fingerprints
+ *                         allowed). For each algorithm the flags replace the
+ *                         environment, and an algorithm no flag covers keeps
+ *                         the environment's keys: naming one key on the command
+ *                         line never drops the check of the other
  *
  * With an ML-DSA anchor, a document without a matching ML-DSA signature fails
  * (pq_signature_missing, untrusted_pq_key), including every one sealed before
  * the org signed with ML-DSA: whoever can forge Ed25519 signatures could strip
- * the ML-DSA one and present the file as older. A fingerprint does not say
- * which algorithm it is of, so give each with its own flag.
+ * the ML-DSA one and present the file as older. The app prints an ML-DSA
+ * fingerprint as `ml-dsa-65:<hex>`, which --fingerprint takes as one too; bare
+ * hex does not say which algorithm it is of, so give that with its own flag.
  *
  * First checks the file is a single revision whose cross-reference table
  * resolves every object to its one definition (post_seal_revision,
@@ -73,7 +77,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import {
+  isPqFingerprint,
   normalizeFingerprint,
+  normalizePqFingerprint,
   parsePublicKeyFile,
   verifySealedPdf,
   type TrustAnchors,
@@ -132,44 +138,78 @@ function parseArgs(argv: string[]): Args {
   }
   if (positional.length !== 1) usage();
 
-  const sources: string[] = [];
-  const noAnchor = () => keyFiles.length === 0 && fingerprints.length === 0 && pqFingerprints.length === 0;
-  if (noAnchor()) {
-    const envKey = process.env.DOCURIDGE_VERIFY_KEY_FILE?.trim();
-    const envFp = process.env.DOCURIDGE_VERIFY_FINGERPRINT?.trim();
-    const envPqFp = process.env.DOCURIDGE_VERIFY_PQ_FINGERPRINT?.trim();
-    if (envKey) {
-      keyFiles.push(envKey);
-      sources.push('DOCURIDGE_VERIFY_KEY_FILE');
-    }
-    if (envFp) {
-      fingerprints.push(...envFp.split(',').filter((f) => f.trim()));
-      sources.push('DOCURIDGE_VERIFY_FINGERPRINT');
-    }
-    if (envPqFp) {
-      pqFingerprints.push(...envPqFp.split(',').filter((f) => f.trim()));
-      sources.push('DOCURIDGE_VERIFY_PQ_FINGERPRINT');
-    }
-  } else {
-    if (fingerprints.length) sources.push('--fingerprint');
-    if (pqFingerprints.length) sources.push('--pq-fingerprint');
-    for (const f of keyFiles) sources.push(`--key ${f}`);
-  }
-  if (noAnchor()) return { strict, allowLegacyManifest, path: positional[0]! };
-
-  const trust = { publicKeys: [], fingerprints: [], pqPublicKeys: [], pqFingerprints: [], source: sources.join(', ') } as Required<TrustAnchors>;
+  let trust: TrustAnchors | undefined;
   try {
-    for (const fp of fingerprints) trust.fingerprints.push(normalizeFingerprint(fp));
-    for (const fp of pqFingerprints) trust.pqFingerprints.push(normalizeFingerprint(fp));
-    for (const file of keyFiles) {
-      const keys = parsePublicKeyFile(readFileSync(resolve(file), 'utf8'));
-      trust.publicKeys.push(...keys.ed25519);
-      trust.pqPublicKeys.push(...keys.mlDsa65);
-    }
+    trust = resolveAnchors({ keyFiles, fingerprints, pqFingerprints });
   } catch (err) {
     usage(err instanceof Error ? err.message : String(err));
   }
   return { strict, allowLegacyManifest, path: positional[0]!, trust };
+}
+
+/** The keys of one algorithm, and which flags or variables gave them. */
+interface AnchorSet {
+  keys: Uint8Array[];
+  fingerprints: string[];
+  sources: string[];
+}
+const isEmpty = (set: AnchorSet) => set.keys.length === 0 && set.fingerprints.length === 0;
+
+function readAnchors(from: { keyFiles: [string, string][]; fingerprints: [string, string][]; pqFingerprints: [string, string][] }) {
+  const ed: AnchorSet = { keys: [], fingerprints: [], sources: [] };
+  const pq: AnchorSet = { keys: [], fingerprints: [], sources: [] };
+  for (const [source, value] of from.fingerprints) {
+    const set = isPqFingerprint(value) ? pq : ed;
+    set.fingerprints.push(set === pq ? normalizePqFingerprint(value) : normalizeFingerprint(value));
+    set.sources.push(source);
+  }
+  for (const [source, value] of from.pqFingerprints) {
+    pq.fingerprints.push(normalizePqFingerprint(value));
+    pq.sources.push(source);
+  }
+  for (const [source, file] of from.keyFiles) {
+    const keys = parsePublicKeyFile(readFileSync(resolve(file), 'utf8'));
+    for (const [set, found] of [[ed, keys.ed25519], [pq, keys.mlDsa65]] as const) {
+      set.keys.push(...found);
+      if (found.length > 0) set.sources.push(source);
+    }
+  }
+  return { ed, pq };
+}
+
+function resolveAnchors(flags: { keyFiles: string[]; fingerprints: string[]; pqFingerprints: string[] }): TrustAnchors | undefined {
+  const given = readAnchors({
+    keyFiles: flags.keyFiles.map((f) => [`--key ${f}`, f]),
+    fingerprints: flags.fingerprints.map((f) => ['--fingerprint', f]),
+    pqFingerprints: flags.pqFingerprints.map((f) => ['--pq-fingerprint', f]),
+  });
+  if (isEmpty(given.ed) || isEmpty(given.pq)) {
+    /** A variable's values; one that is set and holds none is an error, not a check left out. */
+    const listed = (name: string): [string, string][] => {
+      const raw = process.env[name]?.trim();
+      if (!raw) return [];
+      const values = raw.split(',').filter((v) => v.trim());
+      if (values.length === 0) throw new Error(`${name} is set but holds no fingerprint.`);
+      return values.map((v) => [name, v]);
+    };
+    const keyFile = process.env.DOCURIDGE_VERIFY_KEY_FILE?.trim();
+    const env = readAnchors({
+      keyFiles: keyFile ? [['DOCURIDGE_VERIFY_KEY_FILE', keyFile]] : [],
+      fingerprints: listed('DOCURIDGE_VERIFY_FINGERPRINT'),
+      pqFingerprints: listed('DOCURIDGE_VERIFY_PQ_FINGERPRINT'),
+    });
+    if (isEmpty(given.ed)) given.ed = env.ed;
+    if (isEmpty(given.pq)) given.pq = env.pq;
+  }
+  const { ed, pq } = given;
+  if (isEmpty(ed) && isEmpty(pq)) return undefined;
+  return {
+    publicKeys: ed.keys,
+    fingerprints: ed.fingerprints,
+    pqPublicKeys: pq.keys,
+    pqFingerprints: pq.fingerprints,
+    source: [...new Set([...ed.sources, ...pq.sources])].join(', '),
+  };
 }
 
 async function main(): Promise<void> {
@@ -189,6 +229,11 @@ async function main(): Promise<void> {
   console.log(`  size:        ${bytes.length} bytes`);
   console.log(`  file sha256 (informational, not verified): ${pdfSha256}`);
   console.log(`  trusted key: ${args.trust ? args.trust.source : 'NONE SUPPLIED — signatures can only be checked against the key inside the document'}`);
+
+  if (args.trust) {
+    const { publicKeys, fingerprints, pqPublicKeys = [], pqFingerprints = [] } = args.trust;
+    console.log(`  checking for: ${publicKeys.length + fingerprints.length} trusted Ed25519 key(s), ${pqPublicKeys.length + pqFingerprints.length} trusted ML-DSA-65 key(s)`);
+  }
 
   const result = await verifySealedPdf(bytes, { strict: args.strict, trust: args.trust });
   const manifest: ReportedManifest | undefined = result.manifest;
@@ -283,6 +328,12 @@ async function main(): Promise<void> {
     process.exit(4);
   }
 
+  const unmatched = args.trust?.fingerprints.filter((fp) => fp !== result.embeddedFingerprint) ?? [];
+  if (unmatched.length > 0) {
+    console.log('');
+    console.log(`  NOTE: trusted as Ed25519 but not a key of this document: ${unmatched.join(', ')}.`);
+    console.log('  If one of these is an ML-DSA fingerprint it was not checked: give it with --pq-fingerprint.');
+  }
   if (!result.pqKeyTrusted) {
     console.log('');
     console.log(

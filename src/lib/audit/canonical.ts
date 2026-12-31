@@ -171,6 +171,10 @@ export async function verifyHexSignature(args: {
   hexHash: string;
   hexSignature: string;
 }): Promise<boolean> {
+  // Exactly the text a signer writes: "hex" that merely parses to the same
+  // bytes (an array, other characters between the digits) would let a file
+  // that verifies carry text nobody signed.
+  if (typeof args.hexSignature !== 'string' || !/^[0-9a-f]{128}$/.test(args.hexSignature)) return false;
   try {
     return await ed.verifyAsync(
       hexToBytes(args.hexSignature),

@@ -4,6 +4,7 @@ import { getSession } from '@/lib/auth/session';
 import { prisma } from '@/lib/prisma';
 import { getOrgKeyOnVolume } from '@/lib/crypto/org-key';
 import { getOrgPqKeyOnVolume } from '@/lib/crypto/org-pq-key';
+import { labelledFingerprint } from '@/lib/crypto/ml-dsa';
 import { authorize } from '@/lib/authz/can';
 import { recordEnvelopeEvent } from '@/lib/audit/envelope';
 import { buildCompletionCertificate } from '@/lib/completion-certificate';
@@ -70,9 +71,10 @@ export async function GET(
     auditChainHash: head?.eventHash ?? '',
     verifyInstructions: signingKey
       ? 'The sealed PDF for this envelope re-verifies offline, forever. Run: ' +
-        `npm run verify -- --fingerprint ${signingKey.fingerprint} ${pqKey ? `--pq-fingerprint ${pqKey.fingerprint} ` : ''}<sealed.pdf> ` +
+        `npm run verify -- --fingerprint ${signingKey.fingerprint} ${pqKey ? `--pq-fingerprint ${labelledFingerprint(pqKey.fingerprint)} ` : ''}<sealed.pdf> ` +
         "to recompute the audit chain and confirm the manifest was signed by this organization's key. " +
-        'Without a trusted fingerprint or key the verifier reports UNTRUSTED.'
+        'Without a trusted fingerprint or key the verifier reports UNTRUSTED.' +
+        (pqKey ? '' : ' No ML-DSA (post-quantum) key could be shown for this document, so this command checks its Ed25519 signature only.')
       : 'The sealed PDF for this envelope re-verifies offline. Run: npm run verify -- --fingerprint ' +
         "<your organization's signing-key fingerprint> <sealed.pdf>. Without it the verifier reports UNTRUSTED.",
   });

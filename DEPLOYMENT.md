@@ -1292,11 +1292,17 @@ docker exec -w /app <app-container> node signing-keys.cjs list
   keys. An organisation that first signs later gets its ML-DSA key at its
   first seal, so keep the key volume in the regular backups.
 - [ ] Publish each ML-DSA fingerprint wherever the Ed25519 one is published,
-  labelled with its algorithm, and say from which date documents carry it.
+  with its `ml-dsa-65:` prefix, and say from which date documents carry it.
 
-A seal needs both keys. If an organisation's ML-DSA key file is missing or
-does not match its row, its envelopes complete but are not sealed until the
-file is restored; nothing is sealed with Ed25519 alone.
+A seal needs both keys, and nothing is sealed with Ed25519 alone. If an
+organisation's ML-DSA key file is missing or does not match its row, an
+envelope whose last recipient signs keeps every signature but stays in
+progress, marked as not sealed. Restore the file, then press "Retry sealing"
+on each such envelope: this failure is not retried by itself.
+
+`verify` reads manifests up to 64 MiB. An instance that raised
+`AUDIT_CHAIN_SEAL_MAX_BYTES` near or past that could seal an envelope that
+`verify` refuses as `manifest_encoding`.
 
 **Rolling back** the app is safe for the database (the older app ignores the
 column) and for documents sealed before. Version 4 documents sealed in the
